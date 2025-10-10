@@ -1,7 +1,10 @@
+
+```
 Vezha:
 	agent:
 		get settings from from service
 		stream snapshots to service
+         - server uptime
 		 - cpu load
 		 - cpu per core load
 		 - ram load
@@ -44,3 +47,4 @@ Vezha:
 		- manage incidents,
 		- manage invoices / payments
 		- manage reports
+```
