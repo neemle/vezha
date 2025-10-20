@@ -1,7 +1,3 @@
-Perfect! Here’s the **final, fully updated `CODE_OF_CONDUCT.md`**, with explicit rules for **LLM-generated code review and verification** integrated throughout the document. It’s ready to commit.
-
----
-
 # Code-of-Conduct – Distributed Asynchronous Team
 
 *(for projects that use multiple technologies – Node.js, TypeScript, Rust, Go, Python, etc.)*
