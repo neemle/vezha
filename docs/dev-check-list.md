@@ -79,6 +79,3 @@
 * [ ] Maintain modular, DRY, SOLID design
 * [ ] Profile before optimizing; avoid premature optimization
 
----
-
-If you want, I can also **format it as a ready-to-use PR template** with checkboxes that developers can tick before merge.
