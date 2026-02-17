@@ -1,0 +1,42 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG SERVICE_NAME
+
+WORKDIR /src
+
+# Copy solution and project files
+COPY Directory.Build.props .
+COPY Vezha.slnx .
+COPY src/Vezha.Proto/Vezha.Proto.csproj src/Vezha.Proto/
+COPY src/Vezha.Domain/Vezha.Domain.csproj src/Vezha.Domain/
+COPY src/Vezha.Infrastructure/Vezha.Infrastructure.csproj src/Vezha.Infrastructure/
+COPY src/Vezha.BusinessApi/Vezha.BusinessApi.csproj src/Vezha.BusinessApi/
+COPY src/Vezha.Enrollment/Vezha.Enrollment.csproj src/Vezha.Enrollment/
+COPY src/Vezha.Ingress/Vezha.Ingress.csproj src/Vezha.Ingress/
+COPY src/Vezha.LiveView/Vezha.LiveView.csproj src/Vezha.LiveView/
+COPY src/Vezha.AlertEvaluator/Vezha.AlertEvaluator.csproj src/Vezha.AlertEvaluator/
+COPY src/Vezha.Notifications/Vezha.Notifications.csproj src/Vezha.Notifications/
+COPY src/Vezha.AuditExport/Vezha.AuditExport.csproj src/Vezha.AuditExport/
+COPY tests/Vezha.UnitTests/Vezha.UnitTests.csproj tests/Vezha.UnitTests/
+COPY tests/Vezha.IntegrationTests/Vezha.IntegrationTests.csproj tests/Vezha.IntegrationTests/
+
+# Copy proto files
+COPY proto/ proto/
+
+# Restore
+RUN dotnet restore
+
+# Copy everything and build
+COPY . .
+RUN dotnet publish "src/${SERVICE_NAME}/${SERVICE_NAME}.csproj" -c Release -o /app/publish --no-restore
+RUN echo "${SERVICE_NAME}.dll" > /app/publish/entrypoint.txt
+
+# Runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /app/publish .
+
+ENV ASPNETCORE_URLS=http://+:8080
+EXPOSE 8080
+
+ENTRYPOINT ["sh", "-c", "dotnet $(cat /app/entrypoint.txt)"]

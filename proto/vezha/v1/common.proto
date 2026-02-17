@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package vezha.v1;
+
+option csharp_namespace = "Vezha.Proto.V1";
+
+// License levels determine what features are available
+enum LicenseLevel {
+  LICENSE_LEVEL_UNSPECIFIED = 0;
+  LICENSE_LEVEL_360 = 1;   // Host metrics only
+  LICENSE_LEVEL_720 = 2;   // + process monitoring + terminal + VNC
+  LICENSE_LEVEL_TOTAL = 3;  // + management, SSH
+}
+
+// Ingest mode determines how telemetry is handled
+enum IngestMode {
+  INGEST_MODE_UNSPECIFIED = 0;
+  INGEST_MODE_ACTIVE = 1;  // Telemetry accepted (stored + live view)
+  INGEST_MODE_IGNORE = 2;  // Telemetry dropped, events still accepted
+}
+
+// Reasons why ingest mode may be set to IGNORE
+enum IgnoreReason {
+  IGNORE_REASON_UNSPECIFIED = 0;
+  IGNORE_REASON_LICENSE_EXPIRED = 1;
+  IGNORE_REASON_PLATFORM_PAUSED = 2;
+  IGNORE_REASON_GEO_BLOCKED = 3;
+  IGNORE_REASON_IP_MISMATCH = 4;
+}
+
+// Admission status for initial handshake
+enum AdmissionStatus {
+  ADMISSION_STATUS_UNSPECIFIED = 0;
+  ADMISSION_STATUS_ADMITTED = 1;
+  ADMISSION_STATUS_REJECTED = 2;
+}
+
+// Rejection reasons
+enum RejectionReason {
+  REJECTION_REASON_UNSPECIFIED = 0;
+  REJECTION_REASON_INVALID_CERT = 1;
+  REJECTION_REASON_SERVER_NOT_FOUND = 2;
+  REJECTION_REASON_IP_MISMATCH_REJECTED = 3;
+  REJECTION_REASON_CLUSTER_DISABLED = 4;
+}
+
+// IP mismatch policy per customer
+enum IpMismatchPolicy {
+  IP_MISMATCH_POLICY_UNSPECIFIED = 0;
+  IP_MISMATCH_POLICY_REJECT = 1;
+  IP_MISMATCH_POLICY_IGNORE = 2;
+  IP_MISMATCH_POLICY_ALLOW = 3;
+}
+
+// Alert comparator
+enum AlertComparator {
+  ALERT_COMPARATOR_UNSPECIFIED = 0;
+  ALERT_COMPARATOR_ABOVE = 1;
+  ALERT_COMPARATOR_BELOW = 2;
+}
+
+// Alert severity
+enum AlertSeverity {
+  ALERT_SEVERITY_UNSPECIFIED = 0;
+  ALERT_SEVERITY_WARN = 1;
+  ALERT_SEVERITY_CRIT = 2;
+}
+
+// Incident type
+enum IncidentType {
+  INCIDENT_TYPE_UNSPECIFIED = 0;
+  INCIDENT_TYPE_SERVER_OFFLINE = 1;
+  INCIDENT_TYPE_REMOVABLE_STORAGE_CHANGE = 2;
+  INCIDENT_TYPE_METRIC_ALERT = 3;
+}
+
+// Cluster role
+enum ClusterRole {
+  CLUSTER_ROLE_UNSPECIFIED = 0;
+  CLUSTER_ROLE_OWNER = 1;
+  CLUSTER_ROLE_ADMIN = 2;
+  CLUSTER_ROLE_MANAGER = 3;
+  CLUSTER_ROLE_VIEWER = 4;
+}
+
+// Process group kind
+enum ProcessGroupKind {
+  PROCESS_GROUP_KIND_UNSPECIFIED = 0;
+  PROCESS_GROUP_KIND_HOST = 1;
+  PROCESS_GROUP_KIND_DOCKER = 2;
+}

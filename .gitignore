@@ -1,0 +1,21 @@
+# IDE
+.idea/
+.vs/
+*.user
+*.suo
+
+# Build
+**/bin/
+**/obj/
+**/dist/
+**/node_modules/
+**/.angular/
+
+# Test
+**/TestResults/
+
+# Docker persistent data
+data/
+
+# Environment
+.env

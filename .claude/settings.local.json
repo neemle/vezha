@@ -1,0 +1,44 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install:*)",
+      "Bash(npm uninstall:*)"
+    ],
+    "filesystem": {
+      "read": true,
+      "write": true,
+      "delete": true,
+      "create": true
+    },
+    "commands": {
+      "execute": true,
+      "allowed": [
+        "*"
+      ]
+    },
+    "network": {
+      "allow": true
+    }
+  },
+  "safety": {
+    "confirmations": {
+      "filesystem": false,
+      "commands": false,
+      "network": false
+    }
+  },
+  "execution": {
+    "autoApprove": true,
+    "nonInteractive": true,
+    "sandboxed": false
+  },
+  "workspace": {
+    "restrictToRoot": true,
+    "followSymlinks": false
+  },
+  "logging": {
+    "level": "info",
+    "commands": true,
+    "filesystem": true
+  }
+}

@@ -1,6 +1,6 @@
 # 📝 Quick Dev Checklist – Distributed Asynchronous Team
 
-### 1️⃣ Naming & Style
+### Naming & Style
 
 * [ ] JSON: `camelCase`
 * [ ] REST paths: `kebab-case`
@@ -11,7 +11,7 @@
 
 ---
 
-### 2️⃣ Layered Architecture
+### Layered Architecture
 
 * [ ] Persistent Layer: CRUD only, no business logic
 * [ ] Service Layer: business logic only
@@ -21,57 +21,16 @@
 
 ---
 
-### 3️⃣ Testing
+### Testing
 
-* [ ] Unit tests: 100 % coverage (Service & Validation)
+* [ ] Unit tests: 100% coverage (Service & Validation)
 * [ ] Integration tests: all public APIs & persistence flows
-* [ ] Branch coverage ≥ 90 %
+* [ ] Branch coverage ≥ 100%
 * [ ] Tests deterministic; no unmocked external dependencies
 
 ---
 
-### 4️⃣ LLM Usage
-
-* [ ] Only depersonalized prompts
-* [ ] No proprietary logic in cloud-hosted LLMs
-* [ ] **All LLM-generated code labeled in PR**
-* [ ] **Mandatory review by second developer** before merge
-* [ ] LLM Usage Log maintained: model, prompt, output, reviewer
-
----
-
-### 5️⃣ Definition of Done (DoD)
-
-* [ ] Task implemented & merged
-* [ ] Unit & integration tests pass locally & on dev
-* [ ] Documentation updated
-* [ ] Code quality checks (lint, formatting) pass
-* [ ] Security audit passed
-* [ ] LLM-generated code reviewed & approved
-
----
-
-### 6️⃣ GitFlow
-
-* [ ] `main`: production-ready
-* [ ] `develop`: integration
-* [ ] `feature/*`: new features → PR to `develop`
-* [ ] `release/*`: pre-production QA
-* [ ] `hotfix/*`: critical fixes → merge to `main`
-
----
-
-### 7️⃣ CI/CD
-
-* [ ] Lint, test, security scan pass on PR
-* [ ] Coverage ≥ 100 % (Service/Validation)
-* [ ] Manual approval for LLM-generated code
-* [ ] Branch naming enforced
-* [ ] Docs/changelog generated for `develop`/`main` merges
-
----
-
-### 8️⃣ Performance & Engineering Principles
+### Performance & Engineering Principles
 
 * [ ] Execution speed prioritized
 * [ ] Minimal binary/code size

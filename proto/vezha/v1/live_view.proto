@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package vezha.v1;
+
+option csharp_namespace = "Vezha.Proto.V1";
+
+import "google/protobuf/timestamp.proto";
+import "vezha/v1/common.proto";
+import "vezha/v1/events.proto";
+
+// Live view service for web clients
+service LiveView {
+  // Subscribe to real-time telemetry for a server
+  rpc Subscribe(LiveViewRequest) returns (stream LiveViewResponse);
+}
+
+// Request to subscribe to live telemetry
+message LiveViewRequest {
+  string server_id = 1;
+  string cluster_id = 2;
+  string auth_token = 3;        // user auth token
+  bool include_process_groups = 4;
+  google.protobuf.Timestamp since = 5;  // optional: replay from this time (within buffer window)
+}
+
+// Response stream item
+message LiveViewResponse {
+  oneof payload {
+    LiveViewStatus status = 1;
+    TelemetrySample telemetry = 2;
+    UserSessionEvent user_session_event = 3;
+    RemovableStorageEvent removable_storage_event = 4;
+  }
+}
+
+// Status message (sent first, and on policy changes)
+message LiveViewStatus {
+  IngestMode ingest_mode = 1;
+  repeated IgnoreReason ignore_reasons = 2;
+  bool server_online = 3;
+  string ingress_instance_id = 4;
+  google.protobuf.Timestamp buffer_start = 5;   // earliest available buffered data
+  google.protobuf.Timestamp buffer_end = 6;      // latest available buffered data
+}

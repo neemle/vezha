@@ -1,0 +1,136 @@
+mod config;
+mod grpc;
+mod metrics;
+mod events;
+mod process;
+mod service;
+mod proxy;
+mod vnc;
+mod terminal;
+mod tls;
+
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(name = "vezha-agent", version, about = "Vezha server monitoring agent")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Join a new server to a cluster using OTP
+    Join {
+        /// Cluster ID
+        #[arg(long)]
+        cluster_id: String,
+        /// OTP code
+        #[arg(long)]
+        otp: String,
+        /// Enrollment service endpoint (protocol://host:port)
+        #[arg(long, default_value = "http://localhost:5101")]
+        endpoint: String,
+        /// Ingress service endpoint (protocol://host:port)
+        #[arg(long, default_value = "http://localhost:5102")]
+        ingress_endpoint: String,
+    },
+    /// Reconnect an existing server using reconnect OTP
+    Reconnect {
+        /// Server ID
+        #[arg(long)]
+        server_id: String,
+        /// Reconnect OTP code
+        #[arg(long)]
+        otp: String,
+        /// Enrollment service endpoint (protocol://host:port)
+        #[arg(long, default_value = "http://localhost:5101")]
+        endpoint: String,
+        /// Ingress service endpoint (protocol://host:port)
+        #[arg(long, default_value = "http://localhost:5102")]
+        ingress_endpoint: String,
+    },
+    /// Run the agent (normal service mode)
+    Run {
+        /// Config file path (defaults to platform config dir)
+        #[arg(long)]
+        config: Option<String>,
+    },
+    /// Install as system service
+    Install,
+    /// Uninstall system service
+    Uninstall,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("vezha_agent=info".parse()?))
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Join { cluster_id, otp, endpoint, ingress_endpoint } => {
+            tracing::info!("Joining cluster {} with OTP", cluster_id);
+            let cfg = config::AgentConfig::new_for_join(&endpoint);
+            let result = grpc::client::join_with_otp(&cfg, &cluster_id, &otp).await?;
+            tracing::info!("Joined as server_id={}", result.server_id);
+
+            // Mint certificate
+            let cert = grpc::client::mint_cert(&cfg, &result.bootstrap_token).await?;
+            tls::store_credentials(&result.server_id, &cert)?;
+            tracing::info!("Certificate minted and stored");
+
+            // Save config
+            let agent_config = config::AgentConfig {
+                server_id: result.server_id,
+                endpoint,
+                ingress_endpoint,
+                ..cfg
+            };
+            agent_config.save_default()?;
+            tracing::info!("Config saved. Run 'vezha-agent run' to start.");
+        }
+        Commands::Reconnect { server_id, otp, endpoint, ingress_endpoint } => {
+            tracing::info!("Reconnecting server {}", server_id);
+            let mut cfg = config::AgentConfig::new_for_join(&endpoint);
+            cfg.ingress_endpoint = ingress_endpoint.clone();
+            let result = grpc::client::reconnect_with_otp(&cfg, &server_id, &otp).await?;
+
+            let cert = grpc::client::mint_cert(&cfg, &result.bootstrap_token).await?;
+            tls::store_credentials(&server_id, &cert)?;
+            tracing::info!("New certificate minted and stored for reconnect");
+
+            // Save config
+            let agent_config = config::AgentConfig {
+                server_id,
+                endpoint,
+                ingress_endpoint,
+                ..cfg
+            };
+            agent_config.save_default()?;
+            tracing::info!("Config saved. Run 'vezha-agent run' to start.");
+        }
+        Commands::Run { config: config_path } => {
+            let path = config_path.unwrap_or_else(|| {
+                config::AgentConfig::config_dir()
+                    .join("agent.toml")
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let cfg = config::AgentConfig::load(&path)?;
+            tracing::info!("Starting agent for server_id={}", cfg.server_id);
+            grpc::stream::run_agent_loop(cfg).await?;
+        }
+        Commands::Install => {
+            service::install()?;
+        }
+        Commands::Uninstall => {
+            service::uninstall()?;
+        }
+    }
+
+    Ok(())
+}

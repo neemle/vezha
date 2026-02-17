@@ -1,0 +1,271 @@
+services:
+  # ── Infrastructure ──
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: vezha
+      POSTGRES_PASSWORD: vezha_dev_password
+      POSTGRES_DB: vezha_business
+    volumes:
+      - ./data/db/business:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vezha -d vezha_business"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg18
+    environment:
+      POSTGRES_USER: vezha
+      POSTGRES_PASSWORD: vezha_dev_password
+      POSTGRES_DB: vezha_metrics
+    volumes:
+      - ./data/db/timescale:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vezha -d vezha_metrics"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - ./data/cache/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    volumes:
+      - ./data/queue/rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ./data/storage/minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb local/vezha-audit --ignore-existing;
+      exit 0;
+      "
+
+  # ── Application Services ──
+  business-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.BusinessApi
+    ports:
+      - "5100:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  enrollment:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.Enrollment
+    ports:
+      - "5101:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      Kestrel__EndpointDefaults__Protocols: Http2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  ingress:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.Ingress
+    ports:
+      - "5102:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      Kestrel__EndpointDefaults__Protocols: Http2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  live-view:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.LiveView
+    ports:
+      - "5103:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  alert-evaluator:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.AlertEvaluator
+    ports:
+      - "5104:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  notifications:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.Notifications
+    ports:
+      - "5105:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  audit-export:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      args:
+        SERVICE_NAME: Vezha.AuditExport
+    ports:
+      - "5106:8080"
+    env_file: .env
+    environment:
+      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
+      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  # ── Frontend ──
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "4200:80"
+    depends_on:
+      - business-api
+    restart: unless-stopped
+
+  # ── Test Services ──
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+    command: ["dotnet", "test", "Vezha.slnx", "--no-build", "--logger", "console;verbosity=detailed"]
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+    profiles:
+      - test
+
+  curl-tests:
+    image: curlimages/curl:latest
+    volumes:
+      - ./tests/curl-tests:/tests:ro
+    entrypoint: ["/bin/sh", "/tests/run-all.sh"]
+    environment:
+      BASE_URL: http://business-api:8080
+    depends_on:
+      business-api:
+        condition: service_healthy
+    profiles:
+      - test
+
+  e2e-tests:
+    build:
+      context: ./tests/e2e
+      dockerfile: Dockerfile
+    environment:
+      BASE_URL: http://frontend:80
+    depends_on:
+      - frontend
+      - business-api
+    profiles:
+      - test

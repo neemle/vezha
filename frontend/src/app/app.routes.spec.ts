@@ -1,0 +1,102 @@
+import { routes } from './app.routes';
+
+describe('App Routes', () => {
+  it('should have routes defined', () => {
+    expect(routes).toBeTruthy();
+    expect(routes.length).toBeGreaterThan(0);
+  });
+
+  it('should redirect root to dashboard', () => {
+    const rootRoute = routes.find((r) => r.path === '');
+    expect(rootRoute).toBeTruthy();
+    expect(rootRoute?.redirectTo).toBe('dashboard');
+    expect(rootRoute?.pathMatch).toBe('full');
+  });
+
+  it('should have auth routes without guards', () => {
+    const loginRoute = routes.find((r) => r.path === 'auth/login');
+    const registerRoute = routes.find((r) => r.path === 'auth/register');
+    expect(loginRoute).toBeTruthy();
+    expect(registerRoute).toBeTruthy();
+    expect(loginRoute?.canActivate).toBeUndefined();
+    expect(registerRoute?.canActivate).toBeUndefined();
+  });
+
+  it('should have dashboard route with auth guard', () => {
+    const route = routes.find((r) => r.path === 'dashboard');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+    expect(route?.canActivate?.length).toBe(1);
+  });
+
+  it('should have protected cluster routes', () => {
+    const listRoute = routes.find((r) => r.path === 'clusters');
+    const detailRoute = routes.find((r) => r.path === 'clusters/:id');
+    expect(listRoute?.canActivate).toBeTruthy();
+    expect(detailRoute?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected server routes', () => {
+    const listRoute = routes.find((r) => r.path === 'servers/cluster/:id');
+    const detailRoute = routes.find((r) => r.path === 'servers/:id');
+    expect(listRoute?.canActivate).toBeTruthy();
+    expect(detailRoute?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected live-view route', () => {
+    const route = routes.find((r) => r.path === 'live-view/:serverId');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected alert-rules route', () => {
+    const route = routes.find((r) => r.path === 'alert-rules');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected incident routes', () => {
+    const listRoute = routes.find((r) => r.path === 'incidents/cluster/:id');
+    const detailRoute = routes.find((r) => r.path === 'incidents/:id');
+    expect(listRoute?.canActivate).toBeTruthy();
+    expect(detailRoute?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected notifications route', () => {
+    const route = routes.find((r) => r.path === 'notifications');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+  });
+
+  it('should have protected audit route', () => {
+    const route = routes.find((r) => r.path === 'audit/cluster/:id');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+  });
+
+  it('should have admin routes with double guards', () => {
+    const adminRoute = routes.find((r) => r.path === 'admin');
+    const geoBlocksRoute = routes.find((r) => r.path === 'admin/geo-blocks');
+    expect(adminRoute?.canActivate?.length).toBe(2);
+    expect(geoBlocksRoute?.canActivate?.length).toBe(2);
+  });
+
+  it('should have protected prometheus route', () => {
+    const route = routes.find((r) => r.path === 'prometheus');
+    expect(route).toBeTruthy();
+    expect(route?.canActivate).toBeTruthy();
+  });
+
+  it('should have wildcard redirect to dashboard', () => {
+    const wildcardRoute = routes.find((r) => r.path === '**');
+    expect(wildcardRoute).toBeTruthy();
+    expect(wildcardRoute?.redirectTo).toBe('dashboard');
+  });
+
+  it('should use lazy loading for all feature components', () => {
+    const lazyRoutes = routes.filter(
+      (r) => r.loadComponent !== undefined,
+    );
+    expect(lazyRoutes.length).toBe(16);
+  });
+});

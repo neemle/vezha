@@ -1,0 +1,7 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0
+
+WORKDIR /app
+COPY . .
+RUN dotnet restore Vezha.slnx
+RUN dotnet build Vezha.slnx --no-restore
+ENTRYPOINT ["dotnet", "test", "Vezha.slnx", "--no-build", "--logger", "console;verbosity=detailed"]

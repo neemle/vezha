@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package vezha.v1;
+
+option csharp_namespace = "Vezha.Proto.V1";
+
+import "google/protobuf/timestamp.proto";
+
+// Enrollment service for OTP join, reconnect, and certificate minting
+service Enrollment {
+  // Join a new server to a cluster using OTP
+  rpc JoinWithOtp(JoinWithOtpRequest) returns (JoinWithOtpResponse);
+
+  // Reconnect an existing server using reconnect OTP
+  rpc ReconnectWithOtp(ReconnectWithOtpRequest) returns (ReconnectWithOtpResponse);
+
+  // Mint a client certificate using bootstrap token
+  rpc MintCert(MintCertRequest) returns (MintCertResponse);
+}
+
+message JoinWithOtpRequest {
+  string otp = 1;
+  string cluster_id = 2;
+  string hostname = 3;
+  string os = 4;
+  string os_version = 5;
+  string arch = 6;
+}
+
+message JoinWithOtpResponse {
+  string server_id = 1;
+  string bootstrap_token = 2;
+  string pinned_ip = 3;
+  string cluster_name = 4;
+}
+
+message ReconnectWithOtpRequest {
+  string server_id = 1;
+  string reconnect_otp = 2;
+}
+
+message ReconnectWithOtpResponse {
+  string bootstrap_token = 1;
+}
+
+message MintCertRequest {
+  string bootstrap_token = 1;
+}
+
+message MintCertResponse {
+  bytes client_cert_pem = 1;
+  bytes client_key_pem = 2;
+  bytes ca_chain_pem = 3;
+  google.protobuf.Timestamp not_before = 4;
+  google.protobuf.Timestamp not_after = 5;
+  string serial = 6;
+}

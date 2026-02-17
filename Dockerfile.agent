@@ -1,0 +1,41 @@
+FROM rust:1.85 AS build
+
+WORKDIR /app
+
+# Install protobuf compiler and X11/XCB dev libraries (needed by enigo + scrap crates)
+RUN apt-get update && apt-get install -y \
+    protobuf-compiler \
+    libxdo-dev \
+    libxcb-randr0-dev \
+    libxcb-shm0-dev \
+    libxcb1-dev \
+    libssl-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy proto files
+COPY proto/ proto/
+
+# Copy Cargo files for dependency caching
+COPY agent/Cargo.toml agent/Cargo.toml
+COPY agent/Cargo.lock agent/Cargo.lock
+COPY agent/build.rs agent/build.rs
+
+# Create a dummy main for dependency pre-build
+RUN mkdir -p agent/src && echo "fn main() {}" > agent/src/main.rs
+WORKDIR /app/agent
+RUN cargo build --release 2>/dev/null || true
+
+# Copy actual source
+COPY agent/src/ src/
+RUN touch src/main.rs
+RUN cargo build --release
+
+# Runtime
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /app/agent/target/release/vezha-agent /usr/local/bin/vezha-agent
+
+ENTRYPOINT ["vezha-agent"]
+CMD ["run", "--config", "/etc/vezha/agent.toml"]

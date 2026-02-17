@@ -1,0 +1,131 @@
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideZonelessChangeDetection } from '@angular/core';
+import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
+import { provideHttpClient } from '@angular/common/http';
+import { provideRouter, Router } from '@angular/router';
+import { HttpErrorResponse } from '@angular/common/http';
+import { of, throwError } from 'rxjs';
+import { MatSnackBar } from '@angular/material/snack-bar';
+import { MatDialog } from '@angular/material/dialog';
+import { ClusterListComponent } from './cluster-list.component';
+import { ClusterService } from '../../core/api/cluster.service';
+import { Cluster } from '../../core/models/cluster.model';
+
+describe('ClusterListComponent', () => {
+  let component: ClusterListComponent;
+  let fixture: ComponentFixture<ClusterListComponent>;
+  let clusterServiceSpy: any;
+  let snackBarSpy: any;
+  let router: Router;
+
+  const mockClusters: Cluster[] = [
+    {
+      id: 'cluster-1',
+      ownerId: 'owner-1',
+      name: 'Production',
+      offlineThresholdSeconds: 120,
+      createdAt: '2024-01-01T00:00:00Z',
+      selectedCharts: null,
+    },
+  ];
+
+  beforeEach(async () => {
+    clusterServiceSpy = { getAll: vi.fn(), create: vi.fn() };
+    snackBarSpy = { open: vi.fn() };
+
+    clusterServiceSpy.getAll.mockReturnValue(of(mockClusters));
+
+    await TestBed.configureTestingModule({
+      imports: [ClusterListComponent],
+      providers: [
+        provideZonelessChangeDetection(),
+        provideAnimationsAsync(),
+        provideHttpClient(),
+        provideRouter([]),
+        { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: MatSnackBar, useValue: snackBarSpy },
+      ],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(ClusterListComponent);
+    component = fixture.componentInstance;
+    router = TestBed.inject(Router);
+  });
+
+  it('should create', () => {
+    expect(component).toBeTruthy();
+  });
+
+  it('should load clusters on init', () => {
+    component.ngOnInit();
+    expect(clusterServiceSpy.getAll).toHaveBeenCalled();
+    expect(component.clusters()).toEqual(mockClusters);
+  });
+
+  it('should handle cluster loading error with HttpErrorResponse', () => {
+    const httpError = new HttpErrorResponse({ status: 500, statusText: 'Error' });
+    clusterServiceSpy.getAll.mockReturnValue(throwError(() => httpError));
+
+    component.ngOnInit();
+
+    expect(component.errorMessage()).toBe('Failed to load clusters: Error');
+    expect(component.loading()).toBe(false);
+  });
+
+  it('should handle cluster loading error with generic error', () => {
+    clusterServiceSpy.getAll.mockReturnValue(throwError(() => new Error('fail')));
+
+    component.ngOnInit();
+
+    expect(component.errorMessage()).toBe('Failed to load clusters.');
+  });
+
+  it('should navigate to cluster detail', () => {
+    vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
+    component.navigateToDetail('cluster-1');
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1']);
+  });
+
+  it('should not create cluster when name is empty', () => {
+    component.newClusterName = '';
+    component.onCreate();
+    expect(clusterServiceSpy.create).not.toHaveBeenCalled();
+  });
+
+  it('should create cluster and reload on success', () => {
+    const newCluster: Cluster = { ...mockClusters[0], id: 'cluster-2', name: 'Staging' };
+    clusterServiceSpy.create.mockReturnValue(of(newCluster));
+
+    component.newClusterName = 'Staging';
+    component.onCreate();
+
+    expect(clusterServiceSpy.create).toHaveBeenCalledWith({
+      name: 'Staging',
+    });
+    expect(component.creating()).toBe(false);
+    expect(component.showCreateForm()).toBe(false);
+    expect(component.newClusterName).toBe('');
+    expect(snackBarSpy.open).toHaveBeenCalledWith('Cluster created', 'Close', { duration: 3000 });
+  });
+
+  it('should handle cluster creation error', () => {
+    const httpError = new HttpErrorResponse({
+      error: { error: 'Duplicate name' },
+      status: 409,
+      statusText: 'Conflict',
+    });
+    clusterServiceSpy.create.mockReturnValue(throwError(() => httpError));
+
+    component.newClusterName = 'Staging';
+    component.onCreate();
+
+    expect(component.creating()).toBe(false);
+    expect(snackBarSpy.open).toHaveBeenCalledWith('Duplicate name', 'Close', { duration: 5000 });
+  });
+
+  it('should toggle create form visibility', () => {
+    expect(component.showCreateForm()).toBe(false);
+    component.showCreateForm.set(true);
+    expect(component.showCreateForm()).toBe(true);
+  });
+});

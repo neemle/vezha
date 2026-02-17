@@ -1,0 +1,46 @@
+[package]
+name = "vezha-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Vezha server monitoring agent"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.11", features = ["tls"] }
+prost = "0.12"
+prost-types = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sysinfo = "0.30"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "socks"] }
+rustls = "0.22"
+rustls-pemfile = "2"
+tokio-rustls = "0.25"
+rcgen = "0.12"
+async-trait = "0.1"
+thiserror = "1"
+dirs = "5"
+nix = { version = "0.28", features = ["user", "fs"] }
+libc = "0.2"
+hostname = "0.4"
+local-ip-address = "0.6"
+tokio-stream = "0.1"
+tokio-util = "0.7"
+portable-pty = "0.8"
+scrap = "0.5"
+enigo = { version = "0.2", features = [] }
+image = { version = "0.24", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.6"
+winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi"] }
+wmi = "0.13"
+
+[build-dependencies]
+tonic-build = "0.11"

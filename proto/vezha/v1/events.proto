@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package vezha.v1;
+
+option csharp_namespace = "Vezha.Proto.V1";
+
+import "google/protobuf/timestamp.proto";
+import "vezha/v1/common.proto";
+
+// User session event types
+enum UserSessionEventType {
+  USER_SESSION_EVENT_TYPE_UNSPECIFIED = 0;
+  USER_SESSION_EVENT_TYPE_LOGIN_SUCCESS = 1;
+  USER_SESSION_EVENT_TYPE_LOGIN_FAILURE = 2;
+  USER_SESSION_EVENT_TYPE_LOGOUT = 3;
+}
+
+// Removable storage event types
+enum RemovableStorageEventType {
+  REMOVABLE_STORAGE_EVENT_TYPE_UNSPECIFIED = 0;
+  REMOVABLE_STORAGE_EVENT_TYPE_MOUNTED = 1;
+  REMOVABLE_STORAGE_EVENT_TYPE_UNMOUNTED = 2;
+}
+
+// Login/logout event from agent
+message UserSessionEvent {
+  string server_id = 1;
+  string session_id = 2;
+  UserSessionEventType event_type = 3;
+  string username = 4;
+  string method = 5;           // e.g., "console", "ssh", "rdp"
+  string source_ip = 6;       // source IP if known
+  string logon_id = 7;        // OS session/logon id
+  google.protobuf.Timestamp timestamp = 8;
+}
+
+// Removable storage mount/unmount event
+message RemovableStorageEvent {
+  string server_id = 1;
+  string session_id = 2;
+  RemovableStorageEventType event_type = 3;
+  string device_id = 4;
+  string mountpoint = 5;
+  string fs_type = 6;
+  int64 total_bytes = 7;
+  int64 free_bytes = 8;
+  int64 free_delta_bytes = 9;   // free_at_mount - last_known_free_before_unmount (if computable)
+  bool free_delta_available = 10;
+  google.protobuf.Timestamp timestamp = 11;
+}
+
+// Heartbeat event (sent every 10s during IGNORE mode)
+message HeartbeatEvent {
+  string server_id = 1;
+  string session_id = 2;
+  uint64 seq = 3;
+  google.protobuf.Timestamp timestamp = 4;
+}
+
+// A single telemetry sample (1Hz when ACTIVE)
+message TelemetrySample {
+  string server_id = 1;
+  string session_id = 2;
+  uint64 seq = 3;
+  google.protobuf.Timestamp timestamp = 4;
+  repeated MetricPoint metrics = 5;
+  repeated ProcessGroupSample process_groups = 6;
+}
+
+// Single metric data point
+message MetricPoint {
+  string metric_key = 1;      // e.g., "cpu.total_pct", "net.rx_kib_s"
+  map<string, string> labels = 2;  // e.g., {"core": "0"}, {"iface": "eth0"}
+  double value = 3;
+}
+
+// Process group sample (license >= 720)
+message ProcessGroupSample {
+  ProcessGroupKind group_kind = 1;
+  string group_id = 2;        // stable string identifier
+  map<string, string> labels = 3;  // systemd_unit, exe, stack, service, image
+  repeated MetricPoint metrics = 4;
+  bool is_watched = 5;        // true if this group is being watched (drill-down)
+}

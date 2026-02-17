@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- TargetFramework inherited from Directory.Build.props -->
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Grpc.Tools" Version="2.68.1" PrivateAssets="All" />
+    <PackageReference Include="Grpc.AspNetCore" Version="2.67.0" />
+    <PackageReference Include="Google.Protobuf" Version="3.33.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="../../proto/vezha/v1/*.proto" GrpcServices="Both" ProtoRoot="../../proto" />
+  </ItemGroup>
+
+</Project>

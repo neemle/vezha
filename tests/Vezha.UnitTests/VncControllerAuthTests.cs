@@ -1,0 +1,58 @@
+using Xunit;
+using Moq;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+using Vezha.BusinessApi.Controllers;
+using Vezha.Domain.Interfaces;
+
+namespace Vezha.UnitTests;
+
+public class VncControllerAuthTests
+{
+    private readonly Mock<IBusinessDbContext> _dbContextMock;
+    private readonly Mock<IRemoteSessionPublisher> _sessionPublisherMock;
+    private readonly Mock<ICommandPublisher> _commandPublisherMock;
+    private readonly Mock<IAuditService> _auditServiceMock;
+    private readonly Mock<ILogger<VncController>> _loggerMock;
+    private readonly VncController _controller;
+
+    public VncControllerAuthTests()
+    {
+        _dbContextMock = new Mock<IBusinessDbContext>();
+        _sessionPublisherMock = new Mock<IRemoteSessionPublisher>();
+        _commandPublisherMock = new Mock<ICommandPublisher>();
+        _auditServiceMock = new Mock<IAuditService>();
+        _loggerMock = new Mock<ILogger<VncController>>();
+
+        _controller = new VncController(
+            _dbContextMock.Object,
+            _sessionPublisherMock.Object,
+            _commandPublisherMock.Object,
+            _auditServiceMock.Object,
+            _loggerMock.Object);
+    }
+
+    [Fact]
+    public void Controller_can_be_constructed_with_dependencies()
+    {
+        Assert.NotNull(_controller);
+    }
+
+    [Fact]
+    public async Task Non_websocket_request_returns_BadRequest()
+    {
+        // Arrange: set up a non-WebSocket HTTP context
+        var httpContext = new DefaultHttpContext();
+        _controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = httpContext
+        };
+
+        // Act
+        var result = await _controller.Vnc(Guid.NewGuid(), ct: CancellationToken.None);
+
+        // Assert
+        Assert.IsType<BadRequestObjectResult>(result);
+    }
+}

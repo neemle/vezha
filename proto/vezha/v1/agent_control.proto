@@ -1,0 +1,181 @@
+syntax = "proto3";
+
+package vezha.v1;
+
+option csharp_namespace = "Vezha.Proto.V1";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+import "vezha/v1/common.proto";
+import "vezha/v1/events.proto";
+
+// Agent control service — single bidi stream per server
+service AgentControl {
+  // Permanent bidirectional stream between agent and server
+  rpc AgentStream(stream AgentToServer) returns (stream ServerToAgent);
+}
+
+// Messages from agent to server
+message AgentToServer {
+  oneof payload {
+    Hello hello = 1;
+    TelemetrySample telemetry = 2;
+    HeartbeatEvent heartbeat = 3;
+    UserSessionEvent user_session_event = 4;
+    RemovableStorageEvent removable_storage_event = 5;
+    CommandResult command_result = 6;
+    VncData vnc_data = 7;
+    TerminalData terminal_data = 8;
+  }
+}
+
+// Messages from server to agent
+message ServerToAgent {
+  oneof payload {
+    Welcome welcome = 1;
+    PolicyUpdate policy_update = 2;
+    ConfigUpdate config_update = 3;
+    Command command = 4;
+    SessionEvicted session_evicted = 5;
+    VncData vnc_data = 6;
+    TerminalData terminal_data = 7;
+  }
+}
+
+// First message from agent — identifies itself
+message Hello {
+  string server_id = 1;
+  string agent_version = 2;
+  string hostname = 3;
+  string os = 4;
+  string os_version = 5;
+  string arch = 6;
+
+  // IP discovery
+  bool proxy_in_use = 7;
+  string proxy_type = 8;         // "http", "https", "socks5"
+  string agent_public_ip = 9;    // auto-discovered, may be empty
+  repeated string local_ips = 10;
+
+  // Session tracking
+  string session_id = 11;        // unique per connection attempt
+}
+
+// First message from server — admission result
+message Welcome {
+  AdmissionStatus admission = 1;
+  RejectionReason rejection_reason = 2;
+  string rejection_message = 3;
+
+  IngestMode ingest_mode = 4;
+  repeated IgnoreReason ignore_reasons = 5;
+
+  LicenseLevel effective_license = 6;
+  google.protobuf.Timestamp license_expires_at = 7;
+
+  IpMismatchPolicy ip_mismatch_policy = 8;
+  string effective_ip = 9;
+  string pinned_ip = 10;
+
+  // Initial config snapshot
+  MetricConfig metric_config = 11;
+}
+
+// Metric/telemetry configuration pushed to agent
+message MetricConfig {
+  int32 topn_size = 1;
+  map<string, int32> metric_windows = 2;  // metric_key -> window_seconds
+  repeated ProcessWatch watches = 3;
+  int32 watch_ttl_seconds = 4;
+}
+
+// A process watch (drill-down)
+message ProcessWatch {
+  string watch_id = 1;
+  ProcessGroupKind group_kind = 2;
+  string group_id = 3;
+  google.protobuf.Timestamp expires_at = 4;
+  bool include_children = 5;
+}
+
+// Policy change notification
+message PolicyUpdate {
+  IngestMode ingest_mode = 1;
+  repeated IgnoreReason ignore_reasons = 2;
+  LicenseLevel effective_license = 3;
+  google.protobuf.Timestamp license_expires_at = 4;
+  IpMismatchPolicy ip_mismatch_policy = 5;
+}
+
+// Config change notification
+message ConfigUpdate {
+  MetricConfig metric_config = 1;
+}
+
+// Terminal session actions
+enum TerminalAction {
+  TERMINAL_ACTION_UNSPECIFIED = 0;
+  TERMINAL_ACTION_DATA = 1;
+  TERMINAL_ACTION_RESIZE = 2;
+  TERMINAL_ACTION_STARTED = 3;
+  TERMINAL_ACTION_EXITED = 4;
+}
+
+// Terminal tunnel data (bidirectional)
+message TerminalData {
+  string session_id = 1;
+  bytes data = 2;
+  TerminalAction action = 3;
+}
+
+// VNC session actions
+enum VncAction {
+  VNC_ACTION_UNSPECIFIED = 0;
+  VNC_ACTION_FRAME = 1;
+  VNC_ACTION_INPUT = 2;
+  VNC_ACTION_STARTED = 3;
+  VNC_ACTION_STOPPED = 4;
+  VNC_ACTION_ERROR = 5;
+}
+
+// Command types
+enum CommandType {
+  COMMAND_TYPE_UNSPECIFIED = 0;
+  COMMAND_TYPE_RESTART_SERVICE = 1;
+  COMMAND_TYPE_EXEC_SHELL = 2;
+  COMMAND_TYPE_VNC_START = 3;
+  COMMAND_TYPE_VNC_STOP = 4;
+  COMMAND_TYPE_SSH_KEY_ADD = 5;
+  COMMAND_TYPE_SSH_KEY_REMOVE = 6;
+  COMMAND_TYPE_CERT_RENEW = 7;
+  COMMAND_TYPE_TERMINAL_START = 8;
+  COMMAND_TYPE_TERMINAL_STOP = 9;
+}
+
+// Management command from server to agent
+message Command {
+  string command_id = 1;
+  CommandType command_type = 2;
+  map<string, string> params = 3;
+}
+
+// Command execution result from agent to server
+message CommandResult {
+  string command_id = 1;
+  bool success = 2;
+  string output = 3;
+  string error = 4;
+  int32 exit_code = 5;
+}
+
+// Session eviction notice
+message SessionEvicted {
+  string reason = 1;
+}
+
+// VNC tunnel data (bidirectional)
+message VncData {
+  string session_id = 1;
+  bytes data = 2;
+  VncAction action = 3;
+}

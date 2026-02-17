@@ -1,0 +1,18 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Vezha.AlertEvaluator/Vezha.AlertEvaluator.csproj" />
+    <Project Path="src/Vezha.AuditExport/Vezha.AuditExport.csproj" />
+    <Project Path="src/Vezha.BusinessApi/Vezha.BusinessApi.csproj" />
+    <Project Path="src/Vezha.Domain/Vezha.Domain.csproj" />
+    <Project Path="src/Vezha.Enrollment/Vezha.Enrollment.csproj" />
+    <Project Path="src/Vezha.Infrastructure/Vezha.Infrastructure.csproj" />
+    <Project Path="src/Vezha.Ingress/Vezha.Ingress.csproj" />
+    <Project Path="src/Vezha.LiveView/Vezha.LiveView.csproj" />
+    <Project Path="src/Vezha.Notifications/Vezha.Notifications.csproj" />
+    <Project Path="src/Vezha.Proto/Vezha.Proto.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Vezha.IntegrationTests/Vezha.IntegrationTests.csproj" />
+    <Project Path="tests/Vezha.UnitTests/Vezha.UnitTests.csproj" />
+  </Folder>
+</Solution>
