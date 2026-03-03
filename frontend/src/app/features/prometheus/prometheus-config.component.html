@@ -1,0 +1,93 @@
+  <div class="page-container">
+    <div class="page-header">
+      <h1>Prometheus Export</h1>
+    </div>
+
+    <nz-card class="endpoint-card">
+      <p class="description">
+        Add this endpoint to your Prometheus configuration to scrape Vezha metrics.
+      </p>
+      <div class="endpoint-row">
+        <code class="endpoint-url">{{ scrapeUrl() }}</code>
+        <button nz-button nzType="text" nz-tooltip="Copy URL"
+                (click)="copyUrl()">
+          <span nz-icon nzType="copy"></span>
+        </button>
+      </div>
+      <div class="config-example">
+        <p class="config-label">prometheus.yml</p>
+        <pre class="config-block">scrape_configs:
+- job_name: 'vezha'
+  scheme: https
+  bearer_token: '&lt;your-api-token&gt;'
+  static_configs:
+    - targets: ['your-vezha-host']
+  metrics_path: '{{ scrapeUrl() }}'</pre>
+      </div>
+      <div class="actions-row">
+        <button nz-button nzType="primary"
+                (click)="testScrape()"
+                [nzLoading]="metricsLoading()">
+          <span nz-icon nzType="api"></span>
+          Test Scrape
+        </button>
+      </div>
+    </nz-card>
+
+    @if (metricsLoading()) {
+      <app-loading-spinner message="Fetching metrics..." />
+    } @else if (metricsError()) {
+      <nz-card>
+        <div class="error-message">{{ metricsError() }}</div>
+      </nz-card>
+    } @else if (metrics().length > 0) {
+      <nz-card nzTitle="Metrics" [nzExtra]="countTpl" class="metrics-card">
+        <ng-template #countTpl>
+          <nz-tag>{{ metrics().length }} metrics</nz-tag>
+        </ng-template>
+        <nz-table #metricsTable
+                  [nzData]="metrics()"
+                  [nzPageSize]="50"
+                  nzSize="small"
+                  [nzShowSizeChanger]="true">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Labels</th>
+              <th nzWidth="120px" nzAlign="right">Value</th>
+              <th>Type</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of metricsTable.data; track row.name + row.labels) {
+              <tr>
+                <td>
+                  <code class="metric-name">{{ row.name }}</code>
+                  @if (row.help) {
+                    <span nz-icon nzType="info-circle" nz-tooltip
+                          [nzTooltipTitle]="row.help"
+                          class="help-icon"></span>
+                  }
+                </td>
+                <td>
+                  @if (row.labels) {
+                    <code class="metric-labels">{{ row.labels }}</code>
+                  } @else {
+                    <span class="no-labels">-</span>
+                  }
+                </td>
+                <td nzAlign="right">
+                  <code>{{ row.value }}</code>
+                </td>
+                <td>
+                  @if (row.type) {
+                    <nz-tag>{{ row.type }}</nz-tag>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </nz-table>
+      </nz-card>
+    }
+  </div>

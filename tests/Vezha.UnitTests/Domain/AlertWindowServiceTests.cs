@@ -8,7 +8,7 @@ public class AlertWindowStateTests
     [Fact]
     public void WindowState_CreatesCorrectly()
     {
-        var state = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, LastSessionId: "session1", LastSeq: 5);
+        var state = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, Idx: 0, LastSessionId: "session1", LastSeq: 5, Ring: Array.Empty<double>());
 
         Assert.Equal(100.0, state.Sum);
         Assert.Equal(10, state.Count);
@@ -20,7 +20,7 @@ public class AlertWindowStateTests
     [Fact]
     public void WindowState_Average_IsCorrect()
     {
-        var state = new WindowState(Sum: 50.0, Count: 5, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
+        var state = new WindowState(Sum: 50.0, Count: 5, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
         var avg = state.Sum / state.Count;
         Assert.Equal(10.0, avg);
     }

@@ -30,12 +30,23 @@ public class NotificationsControllerTests : IClassFixture<VezhaWebApplicationFac
         // Seed User entity to satisfy FK constraint on NotificationChannel.UserId
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
+        var customerId = Guid.NewGuid();
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"NotifCustomer-{customerId:N}",
+            LicenseLevel = Domain.Enums.LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
         db.Users.Add(new User
         {
             Id = userId,
             Email = email,
             Name = "Test User",
             PasswordHash = "hash",
+            CustomerId = customerId,
+            UpdatedAt = DateTime.UtcNow,
             CreatedAt = DateTime.UtcNow
         });
         await db.SaveChangesAsync();

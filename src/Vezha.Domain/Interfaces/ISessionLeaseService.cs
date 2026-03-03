@@ -6,4 +6,5 @@ public interface ISessionLeaseService
     Task<bool> RenewAsync(Guid serverId, string ingressInstanceId, CancellationToken ct = default);
     Task ReleaseAsync(Guid serverId, string ingressInstanceId, CancellationToken ct = default);
     Task<string?> GetOwnerAsync(Guid serverId, CancellationToken ct = default);
+    IAsyncEnumerable<Guid> SubscribeEvictionsAsync(string ingressInstanceId, CancellationToken ct = default);
 }

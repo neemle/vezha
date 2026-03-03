@@ -31,8 +31,18 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
         var ownerId = Guid.NewGuid();
+        var customerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
         var serverId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
 
         db.Users.Add(new User
         {
@@ -40,9 +50,7 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
             Email = $"srv-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"SrvOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -77,7 +85,17 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
         var ownerId = Guid.NewGuid();
+        var customerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
 
         db.Users.Add(new User
         {
@@ -85,9 +103,7 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
             Email = $"srv-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"SrvOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -114,13 +130,23 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
         return (ownerId, clusterId);
     }
 
-    private async Task<Guid> SeedClusterAsync()
+    private async Task<(Guid OwnerId, Guid ClusterId)> SeedClusterAsync()
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
         var ownerId = Guid.NewGuid();
+        var customerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
 
         db.Users.Add(new User
         {
@@ -128,9 +154,7 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
             Email = $"srv-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"SrvOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -145,14 +169,14 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
         });
 
         await db.SaveChangesAsync();
-        return clusterId;
+        return (ownerId, clusterId);
     }
 
     [Fact]
     public async Task ListByCluster_ReturnsServers()
     {
-        var (_, clusterId, serverId) = await SeedServerAsync();
-        var client = CreateAuthClient();
+        var (ownerId, clusterId, serverId) = await SeedServerAsync();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/servers/cluster/{clusterId}");
 
@@ -171,8 +195,8 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
     [Fact]
     public async Task GetById_ReturnsServer()
     {
-        var (_, clusterId, serverId) = await SeedServerAsync("test-get-by-id");
-        var client = CreateAuthClient();
+        var (ownerId, clusterId, serverId) = await SeedServerAsync("test-get-by-id");
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/servers/{serverId}");
 
@@ -189,8 +213,8 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
     [Fact]
     public async Task GenerateJoinOtp_Returns6DigitOtp()
     {
-        var clusterId = await SeedClusterAsync();
-        var client = CreateAuthClient();
+        var (ownerId, clusterId) = await SeedClusterAsync();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.PostAsync($"/api/servers/{clusterId}/generate-otp", null);
 
@@ -237,15 +261,35 @@ public class ServersControllerTests : IClassFixture<VezhaWebApplicationFactory>
         var viewerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"otp-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"OtpOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+
+        db.Users.Add(new User
+        {
+            Id = viewerId,
+            Email = $"viewer-{viewerId:N}@test.com",
+            PasswordHash = "not-a-real-hash",
+            Name = $"OtpViewer-{viewerId:N}",
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });

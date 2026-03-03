@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -7,8 +9,8 @@ use uuid::Uuid;
 use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
-    AgentToServer, Hello, HeartbeatEvent,
-    CommandType, TerminalAction,
+    AgentToServer, Hello, HeartbeatEvent, IngestMode,
+    CommandResult, CommandType, ProcessWatch, TerminalAction,
 };
 use crate::config::AgentConfig;
 use crate::metrics;
@@ -18,6 +20,8 @@ use crate::vnc::VncManager;
 
 pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
     loop {
+        check_cert_renewal(&config).await;
+
         match run_stream(&config).await {
             Ok(()) => {
                 tracing::info!("Stream ended, reconnecting in 5 seconds...");
@@ -30,15 +34,68 @@ pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::erro
     }
 }
 
+async fn check_cert_renewal(config: &AgentConfig) {
+    tracing::debug!("Checking certificate renewal status");
+    if let Err(e) = try_renew_cert(config).await {
+        tracing::warn!("Certificate renewal check failed: {}", e);
+    }
+}
+
+async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let meta = crate::tls::load_cert_meta()?;
+    let not_after = prost_types::Timestamp {
+        seconds: meta.not_after_seconds,
+        nanos: meta.not_after_nanos,
+    };
+    if !crate::tls::needs_renewal(&not_after) {
+        return Ok(());
+    }
+    tracing::info!("Certificate nearing expiry, renewing");
+    let token = format!("{}:{}", config.server_id, Uuid::new_v4().as_simple());
+    let cert = super::client::mint_cert(config, &token).await?;
+    crate::tls::store_credentials(&config.server_id, &cert)?;
+    tracing::info!("Certificate renewed successfully (serial={})", cert.serial);
+    Ok(())
+}
+
+async fn build_channel(
+    config: &AgentConfig,
+    url: &str,
+) -> Result<Channel, Box<dyn std::error::Error>> {
+    let mut endpoint = Channel::from_shared(url.to_string())?;
+
+    // Load mTLS credentials if available
+    if let Ok((cert, key, ca)) = crate::tls::load_credentials() {
+        let tls = tonic::transport::ClientTlsConfig::new()
+            .identity(tonic::transport::Identity::from_pem(&cert, &key))
+            .ca_certificate(tonic::transport::Certificate::from_pem(&ca));
+
+        // Append custom CA if configured
+        if !config.tls.custom_ca_path.is_empty() {
+            if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
+                let tls = tls.ca_certificate(
+                    tonic::transport::Certificate::from_pem(&custom_ca),
+                );
+                endpoint = endpoint.tls_config(tls)?;
+            }
+        } else {
+            endpoint = endpoint.tls_config(tls)?;
+        }
+    }
+
+    // Note: gRPC proxy support in tonic uses system env vars
+    // (http_proxy / https_proxy). No additional config needed here.
+
+    Ok(endpoint.connect().await?)
+}
+
 async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
     let ingress_url = if config.ingress_endpoint.is_empty() {
         &config.endpoint
     } else {
         &config.ingress_endpoint
     };
-    let channel = Channel::from_shared(ingress_url.clone())?
-        .connect()
-        .await?;
+    let channel = build_channel(config, ingress_url).await?;
 
     let mut client = AgentControlClient::new(channel);
     let session_id = Uuid::new_v4().to_string();
@@ -92,33 +149,97 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
         return Err("Connection rejected".into());
     }
 
-    let ingest_mode = welcome.ingest_mode();
+    let initial_ingest = welcome.ingest_mode();
     tracing::info!(
         "Connected: ingest_mode={:?}, license={:?}",
-        ingest_mode,
+        initial_ingest,
         welcome.effective_license()
     );
+
+    // Shared TOPN size: updated by ConfigUpdate, read by telemetry loop
+    const MAX_PROCESS_ENTRIES: u32 = 2000;
+    let initial_topn = welcome
+        .metric_config
+        .as_ref()
+        .map(|c| c.topn_size as u32)
+        .filter(|&v| v > 0)
+        .unwrap_or(config.topn_size as u32);
+    let shared_topn = Arc::new(AtomicU32::new(initial_topn));
+
+    // Shared process entry limit: 0 means "use default"
+    let initial_entry_limit = welcome
+        .metric_config
+        .as_ref()
+        .map(|c| c.process_entry_limit as u32)
+        .filter(|&v| v > 0)
+        .unwrap_or(200)
+        .min(MAX_PROCESS_ENTRIES);
+    let shared_entry_limit = Arc::new(AtomicU32::new(initial_entry_limit));
+
+    // Shared ingest mode: updated by PolicyUpdate, read by telemetry loop
+    let shared_ingest = Arc::new(AtomicI32::new(initial_ingest as i32));
+
+    // Shared watches: updated by ConfigUpdate, read by telemetry loop
+    let initial_watches = welcome
+        .metric_config
+        .as_ref()
+        .map(|c| c.watches.clone())
+        .unwrap_or_default();
+    let shared_watches: Arc<Mutex<Vec<ProcessWatch>>> =
+        Arc::new(Mutex::new(initial_watches));
+
+    // Shared favorite cmdline patterns: updated by ConfigUpdate
+    let initial_favorites = welcome
+        .metric_config
+        .as_ref()
+        .map(|c| c.favorite_cmdlines.clone())
+        .unwrap_or_default();
+    let shared_favorites: Arc<Mutex<Vec<String>>> =
+        Arc::new(Mutex::new(initial_favorites));
 
     // Create terminal and VNC managers
     let terminal_mgr = TerminalManager::new(tx.clone());
     let vnc_mgr = VncManager::new(tx.clone());
 
+    // Start background process collectors (host + Docker)
+    metrics::start_process_collectors();
+
     // Spawn telemetry/heartbeat sender
     let tx_clone = tx.clone();
     let server_id = config.server_id.clone();
     let sid = session_id.clone();
+    let topn_handle = Arc::clone(&shared_topn);
+    let ingest_handle = Arc::clone(&shared_ingest);
+    let watches_handle = Arc::clone(&shared_watches);
+    let entry_limit_handle = Arc::clone(&shared_entry_limit);
+    let favorites_handle = Arc::clone(&shared_favorites);
 
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             interval.tick().await;
             seq += 1;
 
-            if ingest_mode == super::proto::IngestMode::Active {
+            let mode = IngestMode::try_from(ingest_handle.load(Ordering::Relaxed))
+                .unwrap_or(IngestMode::Ignore);
+
+            if mode == IngestMode::Active {
+                let topn = topn_handle.load(Ordering::Relaxed) as usize;
+                let entry_limit = entry_limit_handle.load(Ordering::Relaxed) as usize;
+                let active_watches = {
+                    let guard = watches_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                let active_favorites = {
+                    let guard = favorites_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
                 let sample = metrics::collect_telemetry_sample(
-                    &server_id, &sid, seq,
+                    &server_id, &sid, seq, topn, &active_watches,
+                    entry_limit, &active_favorites,
                 );
 
                 if tx_clone
@@ -162,12 +283,34 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     while let Some(msg) = stream.message().await? {
         match msg.payload {
             Some(server_to_agent::Payload::PolicyUpdate(update)) => {
-                tracing::info!("Policy update: ingest_mode={:?}", update.ingest_mode());
+                let new_mode = update.ingest_mode();
+                tracing::info!("Policy update: ingest_mode={:?}", new_mode);
+                shared_ingest.store(new_mode as i32, Ordering::Relaxed);
             }
             Some(server_to_agent::Payload::ConfigUpdate(update)) => {
                 tracing::info!("Config update received");
                 if let Some(cfg) = update.metric_config {
-                    tracing::info!("New TOPN size: {}", cfg.topn_size);
+                    let new_topn = cfg.topn_size as u32;
+                    tracing::info!("TOPN size updated: {}", new_topn);
+                    shared_topn.store(new_topn, Ordering::Relaxed);
+
+                    let new_limit = (cfg.process_entry_limit as u32).min(MAX_PROCESS_ENTRIES);
+                    shared_entry_limit.store(new_limit, Ordering::Relaxed);
+                    tracing::info!("Process entry limit updated: {}", new_limit);
+
+                    let watch_count = cfg.watches.len();
+                    {
+                        let mut guard = shared_watches.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = cfg.watches;
+                    }
+                    tracing::info!("Watches updated: {} active", watch_count);
+
+                    let fav_count = cfg.favorite_cmdlines.len();
+                    {
+                        let mut guard = shared_favorites.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = cfg.favorite_cmdlines;
+                    }
+                    tracing::info!("Favorite cmdlines updated: {} patterns", fav_count);
                 }
             }
             Some(server_to_agent::Payload::Command(cmd)) => {
@@ -202,6 +345,104 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             .map(|s| s.as_str())
                             .unwrap_or(&cmd.command_id);
                         vnc_mgr.stop_session(sess_id).await;
+                    }
+                    CommandType::DockerContainerStart
+                    | CommandType::DockerContainerStop
+                    | CommandType::DockerContainerRestart => {
+                        let action = match cmd.command_type() {
+                            CommandType::DockerContainerStart => "start",
+                            CommandType::DockerContainerStop => "stop",
+                            _ => "restart",
+                        };
+                        let cid = cmd.params.get("container_id")
+                            .cloned().unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let result = match crate::process::docker::docker_action(&cid, action).await {
+                                Ok(_) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: true,
+                                    output: format!("Container {} successful", action),
+                                    ..Default::default()
+                                },
+                                Err(e) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: false,
+                                    error: e.to_string(),
+                                    ..Default::default()
+                                },
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
+                    CommandType::DockerContainerLogs => {
+                        let cid = cmd.params.get("container_id")
+                            .cloned().unwrap_or_default();
+                        let tail: u32 = cmd.params.get("tail")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1000);
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let result = match crate::process::docker::docker_logs(&cid, tail).await {
+                                Ok(logs) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: true,
+                                    output: logs,
+                                    ..Default::default()
+                                },
+                                Err(e) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: false,
+                                    error: e.to_string(),
+                                    ..Default::default()
+                                },
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
+                    CommandType::DockerExecStart => {
+                        let sess_id = cmd.params.get("session_id")
+                            .map(|s| s.as_str())
+                            .unwrap_or(&cmd.command_id);
+                        let cid = cmd.params.get("container_id")
+                            .map(|s| s.as_str())
+                            .unwrap_or_default();
+                        terminal_mgr.start_docker_exec_session(sess_id, cid).await;
+                    }
+                    CommandType::DockerExecStop => {
+                        let sess_id = cmd.params.get("session_id")
+                            .map(|s| s.as_str())
+                            .unwrap_or(&cmd.command_id);
+                        terminal_mgr.stop_session(sess_id).await;
+                    }
+                    CommandType::DockerImagePrune => {
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let result = match crate::process::docker::docker_image_prune().await {
+                                Ok(output) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: true,
+                                    output,
+                                    ..Default::default()
+                                },
+                                Err(e) => CommandResult {
+                                    command_id: cmd_id,
+                                    success: false,
+                                    error: e.to_string(),
+                                    ..Default::default()
+                                },
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
                     }
                     _ => {}
                 }
@@ -255,7 +496,13 @@ fn get_local_ips() -> Vec<String> {
 }
 
 async fn discover_public_ip() -> Option<String> {
-    match reqwest::get("https://api.ipify.org").await {
+    // Use a direct (non-proxy) client for accurate IP discovery
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    match client.get("https://api.ipify.org").send().await {
         Ok(resp) => resp.text().await.ok(),
         Err(_) => None,
     }

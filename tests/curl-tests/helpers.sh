@@ -68,3 +68,40 @@ print_summary() {
     echo "  Total:  $((PASS_COUNT + FAIL_COUNT))"
     echo "========================================"
 }
+
+# decode_base64url(input)
+# Decodes a base64url string into plain text.
+decode_base64url() {
+    local input="$1"
+    local padded
+    local mod
+
+    padded="$(printf '%s' "${input}" | tr '_-' '/+')"
+    mod=$(( ${#padded} % 4 ))
+    if [ "${mod}" -eq 2 ]; then
+        padded="${padded}=="
+    elif [ "${mod}" -eq 3 ]; then
+        padded="${padded}="
+    elif [ "${mod}" -eq 1 ]; then
+        padded="${padded}==="
+    fi
+
+    printf '%s' "${padded}" | base64 -d 2>/dev/null \
+        || printf '%s' "${padded}" | base64 --decode 2>/dev/null \
+        || printf '%s' "${padded}" | base64 -D 2>/dev/null
+}
+
+# jwt_claim(token, claim_path)
+# Extracts a claim from a JWT payload using jq path, e.g. "sub".
+jwt_claim() {
+    local token="$1"
+    local claim_path="$2"
+    local payload
+
+    payload="$(printf '%s' "${token}" | cut -d'.' -f2)"
+    if [ -z "${payload}" ]; then
+        return 1
+    fi
+
+    decode_base64url "${payload}" | jq -r ".${claim_path} // empty" 2>/dev/null
+}

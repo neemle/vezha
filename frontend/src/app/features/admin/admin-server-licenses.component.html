@@ -1,0 +1,162 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Server License Stack</h1>
+    <button nz-button nzType="primary" (click)="openIssueModal()">
+      <span nz-icon nzType="plus"></span>
+      Issue License
+    </button>
+  </div>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading license assignments..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (assignments().length === 0) {
+    <app-empty-state
+      icon="safety-certificate"
+      title="No license assignments"
+      message="This server has no license assignments yet." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #assignmentTable
+        [nzData]="assignments()"
+        [nzShowPagination]="false"
+        nzSize="middle">
+        <thead>
+          <tr>
+            <th>Level</th>
+            <th>Start Date</th>
+            <th>End Date</th>
+            <th>Duration</th>
+            <th>Status</th>
+            <th>Deactivated</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (a of assignmentTable.data; track a.id) {
+            <tr>
+              <td>
+                <nz-tag nzColor="blue">{{ a.level }}</nz-tag>
+              </td>
+              <td>{{ a.activatesAt }}</td>
+              <td>{{ a.endDate }}</td>
+              <td>
+                @if (a.durationMonths > 0) {
+                  {{ a.durationMonths }} month{{ a.durationMonths !== 1 ? 's' : '' }}
+                } @else {
+                  1 day
+                }
+              </td>
+              <td>
+                <nz-tag [nzColor]="statusColor(a)">
+                  {{ assignmentStatus(a) }}
+                </nz-tag>
+              </td>
+              <td>
+                @if (a.deactivatedAt) {
+                  {{ a.deactivatedAt | relativeTime }}
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td>
+                @if (!a.deactivatedAt && !a.isPending) {
+                  <button nz-button nzType="link" nzSize="small" nzDanger
+                          (click)="openCancelModal(a)">
+                    Cancel
+                  </button>
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+    </nz-card>
+  }
+</div>
+
+<!-- Issue License Modal -->
+<nz-modal
+  [(nzVisible)]="showIssueModal"
+  nzTitle="Issue License to Server"
+  (nzOnCancel)="showIssueModal.set(false)"
+  (nzOnOk)="submitIssueLicense()"
+  [nzOkLoading]="issueLoading()">
+  <ng-container *nzModalContent>
+    <nz-form-item>
+      <nz-form-label>Level</nz-form-label>
+      <nz-form-control>
+        <nz-select [ngModel]="issueLevel()"
+                    (ngModelChange)="issueLevel.set($event)">
+          @for (lvl of licenseLevels; track lvl) {
+            <nz-option [nzValue]="lvl" [nzLabel]="lvl"></nz-option>
+          }
+        </nz-select>
+      </nz-form-control>
+    </nz-form-item>
+
+    <nz-form-item>
+      <nz-form-label>Duration</nz-form-label>
+      <nz-form-control>
+        <nz-select [ngModel]="issueDuration()"
+                    (ngModelChange)="issueDuration.set($event)">
+          @for (d of durationOptions; track d) {
+            <nz-option [nzValue]="d"
+                        [nzLabel]="d + ' month' + (d !== 1 ? 's' : '')">
+            </nz-option>
+          }
+        </nz-select>
+      </nz-form-control>
+    </nz-form-item>
+
+    <nz-form-item>
+      <nz-form-label>Start Date</nz-form-label>
+      <nz-form-control>
+        <span class="computed-date">{{ formatStartDate() }}</span>
+        @if (!hasActiveAssignment()) {
+          <div class="hint">
+            No active license — a 1-day license for today will also be issued
+            to allow immediate ingestion.
+          </div>
+        }
+      </nz-form-control>
+    </nz-form-item>
+  </ng-container>
+</nz-modal>
+
+<!-- Cancel License Modal -->
+<nz-modal
+  [(nzVisible)]="showCancelModal"
+  nzTitle="Cancel License"
+  (nzOnCancel)="showCancelModal.set(false)"
+  (nzOnOk)="submitCancelLicense()"
+  [nzOkLoading]="cancelLoading()"
+  nzOkDanger>
+  <ng-container *nzModalContent>
+    <nz-form-item>
+      <nz-form-label>Reason</nz-form-label>
+      <nz-form-control>
+        <input nz-input
+               placeholder="Reason for cancellation"
+               [ngModel]="cancelReason()"
+               (ngModelChange)="cancelReason.set($event)" />
+      </nz-form-control>
+    </nz-form-item>
+
+    <nz-form-item>
+      <nz-form-label>Comment</nz-form-label>
+      <nz-form-control>
+        <textarea nz-input
+                  placeholder="Additional comments (optional)"
+                  [ngModel]="cancelComment()"
+                  (ngModelChange)="cancelComment.set($event)"
+                  [nzAutosize]="{ minRows: 2, maxRows: 4 }">
+        </textarea>
+      </nz-form-control>
+    </nz-form-item>
+  </ng-container>
+</nz-modal>

@@ -17,7 +17,7 @@ public class DependencyInjectionTests
                 ["ConnectionStrings:BusinessDb"] = "Host=localhost;Database=test",
                 ["ConnectionStrings:MetricsDb"] = "Host=localhost;Database=metrics",
                 ["REDIS_CONNECTION"] = "localhost:6379",
-                ["RABBITMQ_HOST"] = "localhost"
+                ["NATS_URL"] = "nats://localhost:4222"
             })
             .Build();
 
@@ -40,7 +40,7 @@ public class DependencyInjectionTests
                 ["ConnectionStrings:BusinessDb"] = "Host=localhost;Database=test",
                 ["ConnectionStrings:MetricsDb"] = "Host=localhost;Database=metrics",
                 ["REDIS_CONNECTION"] = "localhost:6379",
-                ["RABBITMQ_HOST"] = "localhost"
+                ["NATS_URL"] = "nats://localhost:4222"
             })
             .Build();
 
@@ -66,7 +66,7 @@ public class DependencyInjectionTests
                 ["ConnectionStrings:BusinessDb"] = "Host=localhost;Database=test",
                 ["ConnectionStrings:MetricsDb"] = "Host=localhost;Database=metrics",
                 ["REDIS_CONNECTION"] = "localhost:6379",
-                ["RABBITMQ_HOST"] = "localhost"
+                ["NATS_URL"] = "nats://localhost:4222"
             })
             .Build();
 

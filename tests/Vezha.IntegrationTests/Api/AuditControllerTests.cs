@@ -19,10 +19,10 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
         _factory = factory;
     }
 
-    private HttpClient CreateAuthClient()
+    private HttpClient CreateAuthClient(Guid? userId = null)
     {
-        var userId = Guid.NewGuid();
-        return _factory.CreateAuthenticatedClient(userId, $"audit-test-{userId:N}@test.com");
+        var id = userId ?? Guid.NewGuid();
+        return _factory.CreateAuthenticatedClient(id, $"audit-test-{id:N}@test.com");
     }
 
     private async Task<(Guid OwnerId, Guid ClusterId)> SeedOwnerAndClusterAsync()
@@ -30,15 +30,23 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = $"AuditTestCustomer-{Guid.NewGuid():N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        };
+        db.Customers.Add(customer);
+
         var owner = new User
         {
             Id = Guid.NewGuid(),
             Email = $"audit-owner-{Guid.NewGuid():N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"AuditTestOwner-{Guid.NewGuid():N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customer.Id,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -53,6 +61,15 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
             CreatedAt = DateTime.UtcNow
         };
         db.Clusters.Add(cluster);
+
+        db.ClusterAccessGrants.Add(new ClusterAccessGrant
+        {
+            Id = Guid.NewGuid(),
+            ClusterId = cluster.Id,
+            UserId = owner.Id,
+            Role = ClusterRole.Owner,
+            CreatedAt = DateTime.UtcNow
+        });
 
         await db.SaveChangesAsync();
         return (owner.Id, cluster.Id);
@@ -88,10 +105,10 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
     [Fact]
     public async Task ListByCluster_ReturnsAuditLogs()
     {
-        var (_, clusterId) = await SeedOwnerAndClusterAsync();
+        var (ownerId, clusterId) = await SeedOwnerAndClusterAsync();
         await SeedAuditLogsAsync(clusterId, 3);
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(ownerId);
         var response = await client.GetAsync($"/api/audit/cluster/{clusterId}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -117,10 +134,10 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
     [Fact]
     public async Task Pagination_WorksCorrectly()
     {
-        var (_, clusterId) = await SeedOwnerAndClusterAsync();
+        var (ownerId, clusterId) = await SeedOwnerAndClusterAsync();
         await SeedAuditLogsAsync(clusterId, 5);
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(ownerId);
 
         // Request page 2 with pageSize 2
         var response = await client.GetAsync($"/api/audit/cluster/{clusterId}?page=2&pageSize=2");
@@ -139,7 +156,7 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
     [Fact]
     public async Task DateFiltering_ReturnsFilteredResults()
     {
-        var (_, clusterId) = await SeedOwnerAndClusterAsync();
+        var (ownerId, clusterId) = await SeedOwnerAndClusterAsync();
 
         // Seed logs at specific times
         using var scope = _factory.Services.CreateScope();
@@ -175,7 +192,7 @@ public class AuditControllerTests : IClassFixture<VezhaWebApplicationFactory>
 
         await db.SaveChangesAsync();
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(ownerId);
 
         // Filter to only get the recent log (from 2 hours ago to now)
         var from = now.AddHours(-2).ToString("o");

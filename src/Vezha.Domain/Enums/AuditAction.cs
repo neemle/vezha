@@ -37,5 +37,22 @@ public enum AuditAction
     TerminalSessionStarted = 32,
     TerminalSessionEnded = 33,
     VncSessionStarted = 34,
-    VncSessionEnded = 35
+    VncSessionEnded = 35,
+    RuleGroupCreate = 36,
+    RuleGroupUpdate = 37,
+    RuleGroupDelete = 38,
+    ProcessFavoriteCreate = 39,
+    ProcessFavoriteDelete = 40,
+    LicenseCancel = 41,
+    ServiceStart = 42,
+    ServiceStop = 43,
+    ServiceRestart = 44,
+    DockerContainerStart = 45,
+    DockerContainerStop = 46,
+    DockerContainerRestart = 47,
+    DockerContainerLogs = 48,
+    DockerExecSessionStarted = 49,
+    DockerExecSessionEnded = 50,
+    DockerImagePrune = 51,
+    LicenseDelete = 52
 }

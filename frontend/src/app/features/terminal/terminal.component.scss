@@ -1,0 +1,11 @@
+.terminal-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.terminal-container {
+  height: calc(100vh - 200px);
+  min-height: 400px;
+  background: var(--vzh-bg-component);
+  padding: 4px;
+}

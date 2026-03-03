@@ -1,0 +1,18 @@
+@if (items().length > 0) {
+  <nz-breadcrumb class="breadcrumb-bar">
+    <nz-breadcrumb-item>
+      <a routerLink="/dashboard">
+        <span nz-icon nzType="home"></span>
+      </a>
+    </nz-breadcrumb-item>
+    @for (item of items(); track item.label; let last = $last) {
+      <nz-breadcrumb-item>
+        @if (item.path && !last) {
+          <a [routerLink]="item.path">{{ item.label }}</a>
+        } @else {
+          <span>{{ item.label }}</span>
+        }
+      </nz-breadcrumb-item>
+    }
+  </nz-breadcrumb>
+}

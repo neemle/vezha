@@ -1,0 +1,21 @@
+.controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(500px, 1fr));
+  gap: 16px;
+}
+
+.chart-card {
+  padding: 8px;
+}
+
+.chart-container {
+  position: relative;
+  height: 250px;
+  margin-top: 8px;
+}

@@ -1,178 +1,61 @@
 import { Component, inject, signal, OnInit, input } from '@angular/core';
+import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
-import { MatCardModule } from '@angular/material/card';
-import { MatButtonModule } from '@angular/material/button';
-import { MatIconModule } from '@angular/material/icon';
-import { MatChipsModule } from '@angular/material/chips';
-import { MatDividerModule } from '@angular/material/divider';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzTagModule } from 'ng-zorro-antd/tag';
+import { NzTableModule } from 'ng-zorro-antd/table';
+import { NzDividerModule } from 'ng-zorro-antd/divider';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzModalService } from 'ng-zorro-antd/modal';
+import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
-import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner.component';
-import { RelativeTimePipe } from '../../shared/pipes/relative-time.pipe';
+import { LoadingSpinnerComponent } from '../../shared/components';
+import { RelativeTimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server } from '../../core/models/server.model';
+import {
+  ServerLicenseAssignment,
+  DailyLicenseLog,
+} from '../../core/models/platform-admin.model';
 
 @Component({
   selector: 'app-server-detail',
   standalone: true,
   imports: [
-    MatCardModule,
-    MatButtonModule,
-    MatIconModule,
-    MatChipsModule,
-    MatDividerModule,
+    FormsModule,
+    NzCardModule,
+    NzButtonModule,
+    NzIconModule,
+    NzTagModule,
+    NzTableModule,
+    NzDividerModule,
+    NzInputModule,
     LoadingSpinnerComponent,
     RelativeTimePipe,
   ],
-  template: `
-    <div class="page-container">
-      @if (loading()) {
-        <app-loading-spinner message="Loading server..." />
-      } @else if (errorMessage()) {
-        <div class="error-message">{{ errorMessage() }}</div>
-      } @else if (server()) {
-        <div class="page-header">
-          <h1>{{ server()!.name || server()!.hostname }}</h1>
-          <div class="header-actions">
-            <button mat-flat-button color="primary" (click)="navigateToLiveView()">
-              <mat-icon>show_chart</mat-icon>
-              Live View
-            </button>
-            @if (isAdmin()) {
-              <button mat-flat-button (click)="navigateToTerminal()">
-                <mat-icon>terminal</mat-icon>
-                Terminal
-              </button>
-              <button mat-flat-button (click)="navigateToVnc()">
-                <mat-icon>desktop_windows</mat-icon>
-                Remote Desktop
-              </button>
-            }
-          </div>
-        </div>
-
-        <mat-card class="detail-card">
-          <mat-card-header>
-            <mat-card-title>Server Information</mat-card-title>
-          </mat-card-header>
-          <mat-card-content>
-            <div class="detail-grid">
-              <div class="detail-item">
-                <span class="detail-label">Server ID</span>
-                <span class="detail-value monospace">{{ server()!.id }}</span>
-              </div>
-              <div class="detail-item">
-                <span class="detail-label">Hostname</span>
-                <span class="detail-value">{{ server()!.hostname }}</span>
-              </div>
-              <div class="detail-item">
-                <span class="detail-label">Operating System</span>
-                <span class="detail-value">{{ server()!.os }}</span>
-              </div>
-              <div class="detail-item">
-                <span class="detail-label">Pinned IP</span>
-                <span class="detail-value">{{ server()!.pinnedIp ?? 'Not set' }}</span>
-              </div>
-              <div class="detail-item">
-                <span class="detail-label">Cluster ID</span>
-                <span class="detail-value monospace">{{ server()!.clusterId }}</span>
-              </div>
-              <div class="detail-item">
-                <span class="detail-label">Created</span>
-                <span class="detail-value">{{ server()!.createdAt | relativeTime }}</span>
-              </div>
-            </div>
-
-            <mat-divider class="section-divider" />
-
-            <h3>Status</h3>
-            <mat-chip-set>
-              <mat-chip [class.active]="server()!.ingestMode === 'Active'"
-                        [class.ignore]="server()!.ingestMode !== 'Active'">
-                Ingest: {{ server()!.ingestMode }}
-              </mat-chip>
-              @if (server()!.platformPaused) {
-                <mat-chip class="paused">Platform Paused</mat-chip>
-              }
-            </mat-chip-set>
-          </mat-card-content>
-          <mat-card-actions>
-            <button mat-button (click)="navigateToClusterServers()">
-              <mat-icon>arrow_back</mat-icon>
-              Back to Servers
-            </button>
-          </mat-card-actions>
-        </mat-card>
-      }
-    </div>
-  `,
-  styles: `
-    .header-actions {
-      display: flex;
-      gap: 8px;
-    }
-
-    .detail-card {
-      margin-bottom: 24px;
-    }
-
-    .detail-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-      gap: 16px;
-      margin-top: 16px;
-    }
-
-    .detail-item {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-
-    .detail-label {
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      opacity: 0.6;
-    }
-
-    .detail-value {
-      font-size: 16px;
-    }
-
-    .monospace {
-      font-family: 'Roboto Mono', monospace;
-      font-size: 14px;
-    }
-
-    .section-divider {
-      margin: 24px 0;
-    }
-
-    .active {
-      --mdc-chip-label-text-color: #4caf50;
-    }
-
-    .ignore {
-      --mdc-chip-label-text-color: #ff9800;
-    }
-
-    .paused {
-      --mdc-chip-label-text-color: #f44336;
-    }
-  `,
+  templateUrl: './server-detail.component.html',
+  styleUrl: './server-detail.component.scss',
 })
 export class ServerDetailComponent implements OnInit {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
   private readonly router = inject(Router);
-
+  private readonly modal = inject(NzModalService);
+  private readonly message = inject(NzMessageService);
   readonly id = input.required<string>();
 
   readonly server = signal<Server | null>(null);
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly isAdmin = signal(false);
+  readonly assignments = signal<ServerLicenseAssignment[]>([]);
+  readonly licenseLog = signal<DailyLicenseLog[]>([]);
+  readonly editingAlias = signal(false);
+  readonly savingAlias = signal(false);
+  aliasValue = '';
 
   ngOnInit(): void {
     this.loadServer();
@@ -180,30 +63,101 @@ export class ServerDetailComponent implements OnInit {
 
   navigateToLiveView(): void {
     const s = this.server();
-    if (s) {
-      void this.router.navigate(['/live-view', s.id]);
-    }
+    if (s) void this.router.navigate(['/live-view', s.id]);
   }
 
-  navigateToTerminal(): void {
+  navigateToHistorical(): void {
     const s = this.server();
-    if (s) {
-      void this.router.navigate(['/terminal', s.id]);
-    }
+    if (s) void this.router.navigate(['/historical', s.id]);
   }
 
-  navigateToVnc(): void {
+  hasLicense720(): boolean {
     const s = this.server();
-    if (s) {
-      void this.router.navigate(['/vnc', s.id]);
+    if (!s) return false;
+    return s.effectiveLicenseLevel === 'Level720'
+      || s.effectiveLicenseLevel === 'Total';
+  }
+
+  hasLicenseTotal(): boolean {
+    const s = this.server();
+    if (!s) return false;
+    return s.effectiveLicenseLevel === 'Total';
+  }
+
+  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers'): void {
+    const s = this.server();
+    if (!s) return;
+    if (action === 'containers') {
+      if (!this.hasLicenseTotal()) {
+        this.showLicenseRequiredModal(action);
+        return;
+      }
+    } else if (!this.hasLicense720()) {
+      this.showLicenseRequiredModal(action);
+      return;
     }
+    const routes: Record<string, string> = {
+      processes: '/processes',
+      terminal: '/terminal',
+      vnc: '/vnc',
+      services: '/services',
+      containers: '/containers',
+    };
+    void this.router.navigate([routes[action], s.id]);
   }
 
   navigateToClusterServers(): void {
     const s = this.server();
-    if (s) {
-      void this.router.navigate(['/servers/cluster', s.clusterId]);
-    }
+    if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers']);
+  }
+
+  startAliasEdit(): void {
+    const s = this.server();
+    this.aliasValue = s?.alias ?? s?.hostname ?? '';
+    this.editingAlias.set(true);
+  }
+
+  cancelAliasEdit(): void {
+    this.editingAlias.set(false);
+  }
+
+  saveAlias(): void {
+    const s = this.server();
+    if (!s) return;
+
+    const trimmed = this.aliasValue.trim();
+    const aliasToSend = trimmed === s.hostname ? '' : trimmed;
+
+    this.savingAlias.set(true);
+    this.serverService.update(s.id, { alias: aliasToSend }).subscribe({
+      next: (updated) => {
+        this.server.set(updated);
+        this.editingAlias.set(false);
+        this.savingAlias.set(false);
+        this.message.success('Alias updated');
+      },
+      error: () => {
+        this.savingAlias.set(false);
+        this.message.error('Failed to update alias');
+      },
+    });
+  }
+
+  private showLicenseRequiredModal(feature: string): void {
+    const labels: Record<string, string> = {
+      processes: 'Process Monitoring',
+      terminal: 'Terminal Access',
+      vnc: 'Remote Desktop',
+      services: 'Service Management',
+      containers: 'Container Management',
+    };
+    const licenseRequired = feature === 'containers' ? 'Total' : 'Level 720 or higher';
+    this.modal.info({
+      nzTitle: 'License Upgrade Required',
+      nzContent: `"${labels[feature]}" requires a ${licenseRequired} license. `
+        + 'Please upgrade your license to access this feature.',
+      nzOkText: 'OK',
+    });
   }
 
   private loadServer(): void {
@@ -214,6 +168,7 @@ export class ServerDetailComponent implements OnInit {
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
+        this.loadLicenseData(server.id);
         this.clusterService.getMyRole(server.clusterId).subscribe({
           next: (result) => {
             const role = result.role;
@@ -234,6 +189,15 @@ export class ServerDetailComponent implements OnInit {
           this.errorMessage.set('Failed to load server.');
         }
       },
+    });
+  }
+
+  private loadLicenseData(serverId: string): void {
+    this.serverService.getLicenseAssignments(serverId).subscribe({
+      next: (a) => this.assignments.set(a),
+    });
+    this.serverService.getLicenseLog(serverId).subscribe({
+      next: (l) => this.licenseLog.set(l),
     });
   }
 }

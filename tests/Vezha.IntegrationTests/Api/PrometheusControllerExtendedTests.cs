@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Vezha.BusinessApi.Dtos;
@@ -21,10 +22,15 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         _factory = factory;
     }
 
-    private HttpClient CreateAuthClient()
+    private HttpClient CreateAuthClient(Guid? userId = null)
     {
-        var userId = Guid.NewGuid();
-        return _factory.CreateAuthenticatedClient(userId, $"prom-ext-{userId:N}@test.com");
+        var id = userId ?? Guid.NewGuid();
+        return _factory.CreateAuthenticatedClient(id, $"prom-ext-{id:N}@test.com");
+    }
+
+    private static string FormatMetricValue(double value)
+    {
+        return value.ToString("G17", CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -41,15 +47,23 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         var userId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = licenseLevel,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = userId,
             Email = $"prom-ext-{userId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"PromExtUser-{userId:N}",
-            LicenseLevel = licenseLevel,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -104,10 +118,10 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         mockReader
             .Setup(x => x.GetLatestHostMetricsAsync(
                 It.Is<IEnumerable<Guid>>(ids => ids.Any(id => serverIds.Contains(id))),
-                It.IsAny<CancellationToken>()))
+                It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(hostMetrics);
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(userId);
         var response = await client.GetAsync($"/api/prometheus/user/{userId}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -133,10 +147,10 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         Assert.Contains("# TYPE vezha_host_memory_used_pct gauge", body);
 
         // Actual values should appear
-        Assert.Contains("45.7", body);
-        Assert.Contains("62.3", body);
-        Assert.Contains("12.1", body);
-        Assert.Contains("88.9", body);
+        Assert.Contains(FormatMetricValue(45.7), body);
+        Assert.Contains(FormatMetricValue(62.3), body);
+        Assert.Contains(FormatMetricValue(12.1), body);
+        Assert.Contains(FormatMetricValue(88.9), body);
 
         // Server IDs should appear in the labels
         Assert.Contains(serverIds[0].ToString(), body);
@@ -144,7 +158,7 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
 
         // Reset the mock to default (empty) to not affect other tests
         mockReader
-            .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<LatestHostMetric>());
     }
 
@@ -171,16 +185,16 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         mockReader
             .Setup(x => x.GetLatestHostMetricsAsync(
                 It.Is<IEnumerable<Guid>>(ids => ids.Any(id => serverIds.Contains(id))),
-                It.IsAny<CancellationToken>()))
+                It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(hostMetrics);
 
         mockReader
             .Setup(x => x.GetLatestProcessMetricsAsync(
                 It.Is<IEnumerable<Guid>>(ids => ids.Any(id => serverIds.Contains(id))),
-                It.IsAny<CancellationToken>()))
+                It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(processMetrics);
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(userId);
         var response = await client.GetAsync($"/api/prometheus/user/{userId}");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -193,7 +207,7 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
 
         // Host metrics should be present
         Assert.Contains("vezha_host_cpu_usage", body);
-        Assert.Contains("33.3", body);
+        Assert.Contains(FormatMetricValue(33.3), body);
 
         // Process metrics should be present (720+ license)
         Assert.Contains("vezha_process_proc_cpu", body);
@@ -206,9 +220,9 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
         Assert.Contains("# TYPE vezha_process_proc_mem_mb gauge", body);
 
         // Process metric values
-        Assert.Contains("5.5", body);
-        Assert.Contains("256", body);
-        Assert.Contains("2.1", body);
+        Assert.Contains(FormatMetricValue(5.5), body);
+        Assert.Contains(FormatMetricValue(256.0), body);
+        Assert.Contains(FormatMetricValue(2.1), body);
 
         // Process metric labels should include group_kind and group_id
         Assert.Contains("group_kind=\"pid\"", body);
@@ -217,10 +231,10 @@ public class PrometheusControllerExtendedTests : IClassFixture<VezhaWebApplicati
 
         // Reset mocks to default to not affect other tests
         mockReader
-            .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<LatestHostMetric>());
         mockReader
-            .Setup(x => x.GetLatestProcessMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.GetLatestProcessMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<LatestProcessMetric>());
     }
 }

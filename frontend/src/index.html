@@ -6,10 +6,21 @@
   <base href="/">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500&display=swap" rel="stylesheet">
-  <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+  <link id="theme-light" rel="stylesheet" href="themes/ng-zorro-antd.min.css">
+  <link id="theme-dark" rel="stylesheet" href="themes/ng-zorro-antd.dark.min.css">
+  <script>
+    (function() {
+      var c = localStorage.getItem('vezha_theme') || 'system';
+      var d = c === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : c;
+      document.documentElement.setAttribute('data-theme', d);
+      var off = d === 'dark' ? 'light' : 'dark';
+      document.getElementById('theme-' + off).disabled = true;
+    })();
+  </script>
 </head>
-<body class="mat-typography">
+<body>
   <app-root></app-root>
 </body>
 </html>

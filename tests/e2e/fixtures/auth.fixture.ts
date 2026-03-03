@@ -1,6 +1,6 @@
 import { test as base, type Page, type APIRequestContext } from '@playwright/test';
 
-const API_BASE = process.env.API_BASE_URL ?? 'http://localhost:5000';
+const API_BASE = process.env.API_BASE_URL ?? 'http://localhost:5100';
 
 export interface TestUser {
   email: string;
@@ -119,25 +119,16 @@ export const test = base.extend<AuthFixtures>({
   adminUser: async ({ apiContext }, use) => {
     if (!cachedAdminUser) {
       const email = process.env.ADMIN_EMAIL ?? 'admin@vezha.io';
-      const password = process.env.ADMIN_PASSWORD ?? 'AdminPass123!';
-      try {
-        cachedAdminUser = await registerUser(
-          apiContext,
-          email,
-          password,
-          'Platform Admin',
-        );
-      } catch {
-        // Admin may need to already exist with platform admin rights
-        const tokens = await loginUser(apiContext, email, password);
-        cachedAdminUser = {
-          email,
-          password,
-          name: 'Platform Admin',
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-        };
-      }
+      const password = process.env.ADMIN_PASSWORD ?? 'Admin12345';
+      // Admin must come from seeded platform-admin credentials to satisfy admin guard.
+      const tokens = await loginUser(apiContext, email, password);
+      cachedAdminUser = {
+        email,
+        password,
+        name: 'Platform Admin',
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      };
     }
     await use(cachedAdminUser);
   },

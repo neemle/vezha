@@ -1,5 +1,4 @@
 using System.Text.Json;
-using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Interfaces;
@@ -7,7 +6,7 @@ using Vezha.Domain.Messages;
 
 namespace Vezha.Notifications.Consumers;
 
-public class NotificationRequestConsumer : IConsumer<NotificationRequest>
+public class NotificationRequestConsumer : IMessageHandler<NotificationRequest>
 {
     private static readonly Prometheus.Counter NotificationsSentTotal = Prometheus.Metrics
         .CreateCounter("vezha_notifications_sent_total", "Total notifications sent successfully");
@@ -17,26 +16,26 @@ public class NotificationRequestConsumer : IConsumer<NotificationRequest>
     private readonly IEmailSender _emailSender;
     private readonly ITelegramSender _telegramSender;
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly IPublishEndpoint _publishEndpoint;
+    private readonly IEventBus _eventBus;
     private readonly ILogger<NotificationRequestConsumer> _logger;
 
     public NotificationRequestConsumer(
         IEmailSender emailSender,
         ITelegramSender telegramSender,
         IServiceScopeFactory scopeFactory,
-        IPublishEndpoint publishEndpoint,
+        IEventBus eventBus,
         ILogger<NotificationRequestConsumer> logger)
     {
         _emailSender = emailSender;
         _telegramSender = telegramSender;
         _scopeFactory = scopeFactory;
-        _publishEndpoint = publishEndpoint;
+        _eventBus = eventBus;
         _logger = logger;
     }
 
-    public async Task Consume(ConsumeContext<NotificationRequest> context)
+    public async Task HandleAsync(NotificationRequest message, DateTime sentTime, CancellationToken ct)
     {
-        var msg = context.Message;
+        var msg = message;
         var success = false;
         string? error = null;
 
@@ -50,10 +49,15 @@ public class NotificationRequestConsumer : IConsumer<NotificationRequest>
                         using (var scope = _scopeFactory.CreateScope())
                         {
                             var db = scope.ServiceProvider.GetRequiredService<IBusinessDbContext>();
-                            var user = await db.Users.FindAsync(new object[] { msg.UserId }, context.CancellationToken);
-                            if (user is not null)
+                            var emailAddress = ResolveEmailAddress(msg.ConfigJson);
+                            if (emailAddress is null)
                             {
-                                await _emailSender.SendAsync(user.Email, msg.Subject, msg.Body, context.CancellationToken);
+                                var user = await db.Users.FindAsync(new object[] { msg.UserId }, ct);
+                                emailAddress = user?.Email;
+                            }
+                            if (emailAddress is not null)
+                            {
+                                await _emailSender.SendAsync(emailAddress, msg.Subject, msg.Body, ct);
                                 success = true;
                             }
                             else
@@ -70,7 +74,7 @@ public class NotificationRequestConsumer : IConsumer<NotificationRequest>
                             if (config is not null && config.TryGetValue("chat_id", out var chatIdElement))
                             {
                                 var chatId = chatIdElement.GetInt64();
-                                await _telegramSender.SendAsync(chatId, $"{msg.Subject}\n\n{msg.Body}", context.CancellationToken);
+                                await _telegramSender.SendAsync(chatId, $"{msg.Subject}\n\n{msg.Body}", ct);
                                 success = true;
                             }
                             else
@@ -97,7 +101,26 @@ public class NotificationRequestConsumer : IConsumer<NotificationRequest>
         else
             NotificationsFailedTotal.Inc();
 
-        await _publishEndpoint.Publish(new NotificationResult(
-            msg.NotificationId, success, error, DateTime.UtcNow), context.CancellationToken);
+        await _eventBus.PublishAsync(new NotificationResult(
+            msg.NotificationId, success, error, DateTime.UtcNow), ct);
+    }
+
+    private static string? ResolveEmailAddress(string? configJson)
+    {
+        if (string.IsNullOrEmpty(configJson)) return null;
+        try
+        {
+            var config = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(configJson);
+            if (config is not null && config.TryGetValue("email", out var emailEl))
+            {
+                var email = emailEl.GetString();
+                if (!string.IsNullOrWhiteSpace(email)) return email;
+            }
+        }
+        catch (JsonException)
+        {
+            // Invalid JSON — fall back to user email
+        }
+        return null;
     }
 }

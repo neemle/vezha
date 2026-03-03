@@ -23,9 +23,20 @@ public static class TestDbContextHelper
         var db = CreateInMemoryContext(dbName);
         var mockScope = new Mock<IServiceScope>();
         var mockServiceProvider = new Mock<IServiceProvider>();
+        var mockMetricsWriter = new Mock<IMetricsWriter>();
+        mockMetricsWriter
+            .Setup(m => m.WriteHostMetricsAsync(It.IsAny<IReadOnlyList<HostMetricRow>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        mockMetricsWriter
+            .Setup(m => m.WriteProcessMetricsAsync(It.IsAny<IReadOnlyList<ProcessMetricRow>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
         mockServiceProvider
             .Setup(sp => sp.GetService(typeof(IBusinessDbContext)))
             .Returns(db);
+        mockServiceProvider
+            .Setup(sp => sp.GetService(typeof(IMetricsWriter)))
+            .Returns(mockMetricsWriter.Object);
         mockScope
             .Setup(s => s.ServiceProvider)
             .Returns(mockServiceProvider.Object);

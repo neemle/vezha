@@ -1,10 +1,10 @@
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
-using MassTransit;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
+using StackExchange.Redis;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Interfaces;
 using Vezha.Domain.Messages;
@@ -22,13 +22,14 @@ public class AgentControlServiceTests
     private readonly Infrastructure.Data.BusinessDbContext _db;
     private readonly Mock<ISessionLeaseService> _mockSessionLease;
     private readonly Mock<IGeoIpService> _mockGeoIp;
-    private readonly Mock<IPublishEndpoint> _mockPublish;
+    private readonly Mock<IEventBus> _mockPublish;
     private readonly Mock<IRemoteSessionPublisher> _mockRemoteSession;
     private readonly Mock<ICommandPublisher> _mockCommandPublisher;
     private readonly Mock<ILogger<AgentControlService>> _mockLogger;
     private readonly LiveViewBuffer _liveViewBuffer;
     private readonly IConfiguration _configuration;
     private readonly Mock<IServiceScopeFactory> _mockScopeFactory;
+    private readonly Mock<IConnectionMultiplexer> _mockRedis;
     private readonly string _instanceId = "test-instance-1";
 
     public AgentControlServiceTests()
@@ -36,7 +37,7 @@ public class AgentControlServiceTests
         _db = TestDbContextHelper.CreateInMemoryContext();
         _mockSessionLease = new Mock<ISessionLeaseService>();
         _mockGeoIp = new Mock<IGeoIpService>();
-        _mockPublish = new Mock<IPublishEndpoint>();
+        _mockPublish = new Mock<IEventBus>();
         _mockRemoteSession = new Mock<IRemoteSessionPublisher>();
         _mockCommandPublisher = new Mock<ICommandPublisher>();
         _mockLogger = new Mock<ILogger<AgentControlService>>();
@@ -81,6 +82,27 @@ public class AgentControlServiceTests
         _mockCommandPublisher
             .Setup(c => c.SubscribeCommandsAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
             .Returns(EmptyAsyncEnumerable<byte[]>());
+
+        // Set up Redis mock so LoadActiveWatchesAsync doesn't throw
+        _mockRedis = new Mock<IConnectionMultiplexer>();
+        var mockRedisDb = new Mock<IDatabase>();
+        var mockRedisServer = new Mock<IServer>();
+        var endpoint = new System.Net.DnsEndPoint("localhost", 6379);
+        _mockRedis
+            .Setup(r => r.GetEndPoints(It.IsAny<bool>()))
+            .Returns(new System.Net.EndPoint[] { endpoint });
+        _mockRedis
+            .Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>()))
+            .Returns(mockRedisDb.Object);
+        _mockRedis
+            .Setup(r => r.GetServer(It.IsAny<System.Net.EndPoint>(), It.IsAny<object>()))
+            .Returns(mockRedisServer.Object);
+        mockRedisServer
+            .Setup(s => s.KeysAsync(
+                It.IsAny<int>(), It.IsAny<RedisValue>(),
+                It.IsAny<int>(), It.IsAny<long>(),
+                It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Returns(EmptyAsyncEnumerable<RedisKey>());
     }
 
     private AgentControlService CreateService()
@@ -89,10 +111,13 @@ public class AgentControlServiceTests
             _mockScopeFactory.Object,
             _mockSessionLease.Object,
             _mockGeoIp.Object,
+            _mockRedis.Object,
             _liveViewBuffer,
             _mockPublish.Object,
             _mockRemoteSession.Object,
             _mockCommandPublisher.Object,
+            Mock.Of<ICommandResultStore>(),
+            Mock.Of<IAuditService>(),
             _mockLogger.Object,
             _configuration);
     }
@@ -105,16 +130,24 @@ public class AgentControlServiceTests
         bool serverPaused = false,
         string? pinnedIp = null)
     {
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = "TestCustomer",
+            LicenseLevel = licenseLevel,
+            LicenseExpiresAt = licenseExpiresAt,
+            PlatformPaused = ownerPaused,
+            CreatedAt = DateTime.UtcNow.AddDays(-31)
+        };
+        _db.Customers.Add(customer);
+
         var owner = new User
         {
             Id = Guid.NewGuid(),
             Name = "TestOwner",
             Email = $"owner-{Guid.NewGuid():N}@test.com",
             PasswordHash = "not-a-real-hash",
-            LicenseLevel = licenseLevel,
-            IpMismatchPolicy = ipPolicy,
-            LicenseExpiresAt = licenseExpiresAt,
-            PlatformPaused = ownerPaused,
+            CustomerId = customer.Id,
             CreatedAt = DateTime.UtcNow
         };
         _db.Users.Add(owner);
@@ -124,6 +157,7 @@ public class AgentControlServiceTests
             Id = Guid.NewGuid(),
             OwnerId = owner.Id,
             Name = "TestCluster",
+            IpMismatchPolicy = ipPolicy,
             CreatedAt = DateTime.UtcNow
         };
         _db.Clusters.Add(cluster);
@@ -170,6 +204,19 @@ public class AgentControlServiceTests
     {
         await Task.CompletedTask;
         yield break;
+    }
+
+    /// <summary>
+    /// Waits for the GrpcWriteQueue background task to flush at
+    /// least <paramref name="minCount"/> messages to the writer.
+    /// </summary>
+    private static async Task WaitForWrittenAsync<T>(
+        CaptureServerStreamWriter<T> writer, int minCount,
+        int timeoutMs = 2000) where T : class
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (writer.Written.Count < minCount && sw.ElapsedMilliseconds < timeoutMs)
+            await Task.Delay(10);
     }
 
     [Fact]
@@ -267,6 +314,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         // First message is Welcome, then disconnect happens
         Assert.True(writer.Written.Count >= 1);
@@ -294,6 +342,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         Assert.True(writer.Written.Count >= 1);
         var welcome = writer.Written[0].Welcome;
@@ -319,6 +368,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         Assert.True(writer.Written.Count >= 1);
         var welcome = writer.Written[0].Welcome;
@@ -345,6 +395,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         Assert.True(writer.Written.Count >= 1);
         var welcome = writer.Written[0].Welcome;
@@ -361,7 +412,7 @@ public class AgentControlServiceTests
         _db.GeoBlocks.Add(new GeoBlock
         {
             Id = Guid.NewGuid(),
-            UserId = owner.Id,
+            CustomerId = owner.CustomerId,
             Level = DomainEnums.GeoBlockLevel.Country,
             Code = "US",
             CreatedAt = DateTime.UtcNow
@@ -381,6 +432,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         Assert.True(writer.Written.Count >= 1);
         var welcome = writer.Written[0].Welcome;
@@ -429,6 +481,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         var welcome = writer.Written[0].Welcome;
         Assert.Equal(Proto.V1.LicenseLevel._360, welcome.EffectiveLicense);
@@ -451,6 +504,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         var welcome = writer.Written[0].Welcome;
         Assert.Equal(Proto.V1.LicenseLevel._720, welcome.EffectiveLicense);
@@ -473,6 +527,7 @@ public class AgentControlServiceTests
         var ctx = CreateMockCallContext();
 
         await service.AgentStream(reader, writer, ctx);
+        await WaitForWrittenAsync(writer, 1);
 
         var welcome = writer.Written[0].Welcome;
         Assert.Equal(Proto.V1.LicenseLevel.Total, welcome.EffectiveLicense);
@@ -508,7 +563,7 @@ public class AgentControlServiceTests
 
         await service.AgentStream(reader, writer, ctx);
 
-        _mockPublish.Verify(p => p.Publish(
+        _mockPublish.Verify(p => p.PublishAsync(
             It.IsAny<TelemetryAccepted>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -546,7 +601,7 @@ public class AgentControlServiceTests
         await service.AgentStream(reader, writer, ctx);
 
         // TelemetryAccepted should NOT be published (only AgentSessionConnected and AgentSessionDisconnected)
-        _mockPublish.Verify(p => p.Publish(
+        _mockPublish.Verify(p => p.PublishAsync(
             It.IsAny<TelemetryAccepted>(),
             It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -580,7 +635,7 @@ public class AgentControlServiceTests
 
         await service.AgentStream(reader, writer, ctx);
 
-        _mockPublish.Verify(p => p.Publish(
+        _mockPublish.Verify(p => p.PublishAsync(
             It.IsAny<UserSessionEventMessage>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -617,7 +672,7 @@ public class AgentControlServiceTests
 
         await service.AgentStream(reader, writer, ctx);
 
-        _mockPublish.Verify(p => p.Publish(
+        _mockPublish.Verify(p => p.PublishAsync(
             It.IsAny<RemovableStorageEventMessage>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -712,7 +767,7 @@ public class AgentControlServiceTests
             s => s.ReleaseAsync(server.Id, _instanceId, It.IsAny<CancellationToken>()),
             Times.Once);
 
-        _mockPublish.Verify(p => p.Publish(
+        _mockPublish.Verify(p => p.PublishAsync(
             It.IsAny<AgentSessionDisconnected>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }

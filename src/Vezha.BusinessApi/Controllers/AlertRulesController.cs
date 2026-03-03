@@ -15,10 +15,12 @@ namespace Vezha.BusinessApi.Controllers;
 public class AlertRulesController : ControllerBase
 {
     private readonly IBusinessDbContext _db;
+    private readonly IAuditService _audit;
 
-    public AlertRulesController(IBusinessDbContext db)
+    public AlertRulesController(IBusinessDbContext db, IAuditService audit)
     {
         _db = db;
+        _audit = audit;
     }
 
     private Guid GetUserId() => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -44,7 +46,7 @@ public class AlertRulesController : ControllerBase
         new(r.Id, r.UserId, r.ClusterId, r.MetricKey,
             r.DimensionFilterJson, r.Comparator.ToString(), r.WarnEnabled, r.WarnThreshold,
             r.CritEnabled, r.CritThreshold, r.CooldownSeconds, r.ChannelsJson, r.CreatedAt,
-            r.TargetUserId);
+            r.TargetUserId, r.GroupId);
 
     [HttpGet]
     public async Task<ActionResult<List<AlertRuleResponse>>> GetMyRules(CancellationToken ct)
@@ -111,6 +113,15 @@ public class AlertRulesController : ControllerBase
             }
         }
 
+        // Validate GroupId belongs to the same cluster
+        if (request.GroupId.HasValue)
+        {
+            var groupExists = await _db.AlertRuleGroups.AnyAsync(
+                g => g.Id == request.GroupId.Value && g.ClusterId == request.ClusterId, ct);
+            if (!groupExists)
+                return BadRequest(new { error = "Group does not exist in this cluster" });
+        }
+
         var rule = new AlertRule
         {
             Id = Guid.NewGuid(),
@@ -126,11 +137,17 @@ public class AlertRulesController : ControllerBase
             CooldownSeconds = request.CooldownSeconds ?? 300,
             ChannelsJson = request.ChannelsJson,
             TargetUserId = request.TargetUserId,
+            GroupId = request.GroupId,
             CreatedAt = DateTime.UtcNow
         };
 
         _db.AlertRules.Add(rule);
         await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            rule.ClusterId, ActorType.User, GetUserId().ToString(),
+            AuditAction.RuleCreate, "AlertRule", rule.Id.ToString(),
+            ct: ct);
 
         return CreatedAtAction(nameof(GetMyRules), null, ToResponse(rule));
     }
@@ -169,8 +186,25 @@ public class AlertRulesController : ControllerBase
         if (request.CritThreshold.HasValue) rule.CritThreshold = request.CritThreshold;
         if (request.CooldownSeconds.HasValue) rule.CooldownSeconds = request.CooldownSeconds.Value;
         if (request.ChannelsJson is not null) rule.ChannelsJson = request.ChannelsJson;
+        if (request.GroupId.HasValue)
+        {
+            // Validate GroupId belongs to the same cluster
+            if (request.GroupId.Value != Guid.Empty)
+            {
+                var groupExists = await _db.AlertRuleGroups.AnyAsync(
+                    g => g.Id == request.GroupId.Value && g.ClusterId == rule.ClusterId, ct);
+                if (!groupExists)
+                    return BadRequest(new { error = "Group does not exist in this cluster" });
+            }
+            rule.GroupId = request.GroupId;
+        }
 
         await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            rule.ClusterId, ActorType.User, GetUserId().ToString(),
+            AuditAction.RuleUpdate, "AlertRule", rule.Id.ToString(),
+            ct: ct);
 
         return Ok(ToResponse(rule));
     }
@@ -201,6 +235,11 @@ public class AlertRulesController : ControllerBase
 
         _db.AlertRules.Remove(rule);
         await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            rule.ClusterId, ActorType.User, GetUserId().ToString(),
+            AuditAction.RuleDelete, "AlertRule", id.ToString(),
+            ct: ct);
 
         return NoContent();
     }

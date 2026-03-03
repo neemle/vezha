@@ -19,10 +19,10 @@ public class ServersControllerExtendedTests : IClassFixture<VezhaWebApplicationF
         _factory = factory;
     }
 
-    private HttpClient CreateAuthClient()
+    private HttpClient CreateAuthClient(Guid? userId = null)
     {
-        var userId = Guid.NewGuid();
-        return _factory.CreateAuthenticatedClient(userId, $"srv-ext-{userId:N}@test.com");
+        var id = userId ?? Guid.NewGuid();
+        return _factory.CreateAuthenticatedClient(id, $"srv-ext-{id:N}@test.com");
     }
 
     private async Task<(Guid OwnerId, Guid ClusterId, Guid ServerId)> SeedServerAsync(
@@ -40,15 +40,23 @@ public class ServersControllerExtendedTests : IClassFixture<VezhaWebApplicationF
         var clusterId = Guid.NewGuid();
         var serverId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"srv-ext-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"SrvExtOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -84,7 +92,7 @@ public class ServersControllerExtendedTests : IClassFixture<VezhaWebApplicationF
     {
         var serverName = $"ext-test-server-{Guid.NewGuid():N}";
         var hostname = $"ext-host-{Guid.NewGuid():N}.example.com";
-        var (_, clusterId, serverId) = await SeedServerAsync(
+        var (ownerId, clusterId, serverId) = await SeedServerAsync(
             serverName: serverName,
             hostname: hostname,
             os: "windows",
@@ -92,7 +100,7 @@ public class ServersControllerExtendedTests : IClassFixture<VezhaWebApplicationF
             pinnedIp: "10.0.0.42",
             platformPaused: false);
 
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/servers/{serverId}");
 
@@ -115,8 +123,8 @@ public class ServersControllerExtendedTests : IClassFixture<VezhaWebApplicationF
     [Fact]
     public async Task ReconnectOtp_ExistingServer_Returns200()
     {
-        var (_, _, serverId) = await SeedServerAsync(serverName: "reconnect-otp-target");
-        var client = CreateAuthClient();
+        var (ownerId, _, serverId) = await SeedServerAsync(serverName: "reconnect-otp-target");
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.PostAsync($"/api/servers/{serverId}/reconnect-otp", null);
 

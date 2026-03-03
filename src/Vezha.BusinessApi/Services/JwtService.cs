@@ -30,7 +30,9 @@ public class JwtService
         var claims = new List<Claim>
         {
             new(JwtRegisteredClaimNames.Sub, userId.ToString()),
+            new(ClaimTypes.NameIdentifier, userId.ToString()),
             new(JwtRegisteredClaimNames.Email, email),
+            new(ClaimTypes.Email, email),
             new("is_platform_admin", isPlatformAdmin ? "true" : "false")
         };
 

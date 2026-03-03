@@ -1,258 +1,251 @@
-import { Component, inject, signal, OnInit } from '@angular/core';
-import { FormsModule } from '@angular/forms';
-import { MatCardModule } from '@angular/material/card';
-import { MatButtonModule } from '@angular/material/button';
-import { MatIconModule } from '@angular/material/icon';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { MatSelectModule } from '@angular/material/select';
-import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
-import { MatDialog } from '@angular/material/dialog';
-import { MatTableModule } from '@angular/material/table';
-import { HttpErrorResponse } from '@angular/common/http';
-import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner.component';
-import { EmptyStateComponent } from '../../shared/components/empty-state.component';
 import {
-  ConfirmDialogComponent,
-  ConfirmDialogData,
-} from '../../shared/components/confirm-dialog.component';
-import { RelativeTimePipe } from '../../shared/pipes/relative-time.pipe';
+  Component,
+  inject,
+  signal,
+  computed,
+  OnInit,
+} from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzTableModule } from 'ng-zorro-antd/table';
+import { NzCheckboxModule } from 'ng-zorro-antd/checkbox';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { HttpErrorResponse } from '@angular/common/http';
+import { LoadingSpinnerComponent, PaginatorComponent, PageEvent } from '../../shared/components';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
-import { UserLicense } from '../../core/models/platform-admin.model';
-import { GeoBlock, CreateGeoBlockDto } from '../../core/models/geo-block.model';
+import { GlobalGeoBlock } from '../../core/models/geo-block.model';
+import { CONTINENTS, COUNTRIES, Country } from '../../core/data/countries';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+
+interface GeoRow {
+  level: string;
+  code: string;
+  name: string;
+  continent: string;
+  isContinent: boolean;
+}
 
 @Component({
   selector: 'app-geo-blocks',
   standalone: true,
   imports: [
     FormsModule,
-    MatCardModule,
-    MatButtonModule,
-    MatIconModule,
-    MatFormFieldModule,
-    MatInputModule,
-    MatSelectModule,
-    MatSnackBarModule,
-    MatTableModule,
+    NzCardModule,
+    NzInputModule,
+    NzTableModule,
+    NzCheckboxModule,
+    NzIconModule,
     LoadingSpinnerComponent,
-    EmptyStateComponent,
-    RelativeTimePipe,
+    PaginatorComponent,
   ],
-  template: `
-    <div class="page-container">
-      <div class="page-header">
-        <h1>Geo Blocks</h1>
-      </div>
-
-      <mat-card class="controls-card">
-        <mat-card-content>
-          <div class="filter-row">
-            <mat-form-field appearance="outline">
-              <mat-label>Select User</mat-label>
-              <mat-select [(ngModel)]="selectedUserId" (selectionChange)="onUserChange()">
-                @for (user of users(); track user.id) {
-                  <mat-option [value]="user.id">{{ user.name }} ({{ user.email }})</mat-option>
-                }
-              </mat-select>
-            </mat-form-field>
-          </div>
-        </mat-card-content>
-      </mat-card>
-
-      @if (selectedUserId) {
-        <mat-card class="create-form-card">
-          <mat-card-header>
-            <mat-card-title>Add Geo Block</mat-card-title>
-          </mat-card-header>
-          <mat-card-content>
-            <form (ngSubmit)="onCreateBlock()">
-              <div class="form-row">
-                <mat-form-field appearance="outline">
-                  <mat-label>Level</mat-label>
-                  <mat-select [(ngModel)]="newBlockLevel" name="level" required>
-                    <mat-option value="Continent">Continent</mat-option>
-                    <mat-option value="Country">Country</mat-option>
-                    <mat-option value="Subdivision">Subdivision</mat-option>
-                    <mat-option value="City">City</mat-option>
-                  </mat-select>
-                </mat-form-field>
-                <mat-form-field appearance="outline">
-                  <mat-label>Code</mat-label>
-                  <input matInput [(ngModel)]="newBlockCode" name="code" required
-                         placeholder="e.g. US, EU, CA-ON" />
-                </mat-form-field>
-                <button mat-flat-button color="primary" type="submit" [disabled]="creating()">
-                  Add Block
-                </button>
-              </div>
-            </form>
-          </mat-card-content>
-        </mat-card>
-
-        @if (blocksLoading()) {
-          <app-loading-spinner message="Loading geo blocks..." />
-        } @else if (blocks().length === 0) {
-          <app-empty-state
-            icon="public"
-            title="No geo blocks"
-            message="No geographic blocks configured for this user." />
-        } @else {
-          <mat-card>
-            <table mat-table [dataSource]="blocks()" class="blocks-table">
-              <ng-container matColumnDef="level">
-                <th mat-header-cell *matHeaderCellDef>Level</th>
-                <td mat-cell *matCellDef="let row">{{ row.level }}</td>
-              </ng-container>
-
-              <ng-container matColumnDef="code">
-                <th mat-header-cell *matHeaderCellDef>Code</th>
-                <td mat-cell *matCellDef="let row">{{ row.code }}</td>
-              </ng-container>
-
-              <ng-container matColumnDef="createdAt">
-                <th mat-header-cell *matHeaderCellDef>Created</th>
-                <td mat-cell *matCellDef="let row">{{ row.createdAt | relativeTime }}</td>
-              </ng-container>
-
-              <ng-container matColumnDef="actions">
-                <th mat-header-cell *matHeaderCellDef>Actions</th>
-                <td mat-cell *matCellDef="let row">
-                  <button mat-icon-button color="warn" (click)="onDeleteBlock(row)">
-                    <mat-icon>delete</mat-icon>
-                  </button>
-                </td>
-              </ng-container>
-
-              <tr mat-header-row *matHeaderRowDef="blockColumns"></tr>
-              <tr mat-row *matRowDef="let row; columns: blockColumns"></tr>
-            </table>
-          </mat-card>
-        }
-      }
-    </div>
-  `,
-  styles: `
-    .controls-card {
-      margin-bottom: 24px;
-    }
-
-    .filter-row {
-      display: flex;
-      gap: 16px;
-    }
-
-    .create-form-card {
-      margin-bottom: 24px;
-    }
-
-    .form-row {
-      display: flex;
-      gap: 16px;
-      align-items: center;
-    }
-
-    .blocks-table {
-      width: 100%;
-    }
-  `,
+  templateUrl: './geo-blocks.component.html',
+  styleUrl: './geo-blocks.component.scss',
 })
 export class GeoBlocksComponent implements OnInit {
   private readonly adminService = inject(PlatformAdminService);
-  private readonly snackBar = inject(MatSnackBar);
-  private readonly dialog = inject(MatDialog);
+  private readonly message = inject(NzMessageService);
 
-  readonly users = signal<UserLicense[]>([]);
-  readonly blocks = signal<GeoBlock[]>([]);
   readonly loading = signal(false);
-  readonly blocksLoading = signal(false);
-  readonly creating = signal(false);
+  readonly blockSet = signal<Map<string, string>>(new Map());
+  readonly searchTerm = signal('');
+  readonly pageIndex = signal(0);
+  readonly pageSize = signal(50);
+  searchText = '';
 
-  selectedUserId = '';
-  newBlockLevel = '';
-  newBlockCode = '';
+  private readonly allRows: GeoRow[] = this.buildAllRows();
+  private readonly countriesByContinent: Map<string, Country[]> =
+    this.buildCountriesByContinent();
 
-  readonly blockColumns = ['level', 'code', 'createdAt', 'actions'];
+  readonly filteredRows = computed(() => {
+    const term = this.searchTerm().toLowerCase().trim();
+    if (!term) {
+      return this.allRows;
+    }
+    return this.allRows.filter(
+      (r) =>
+        r.name.toLowerCase().includes(term) ||
+        r.code.toLowerCase().includes(term),
+    );
+  });
+
+  readonly pagedRows = computed(() => {
+    const rows = this.filteredRows();
+    const start = this.pageIndex() * this.pageSize();
+    return rows.slice(start, start + this.pageSize());
+  });
 
   ngOnInit(): void {
-    this.loadUsers();
+    this.loadBlocks();
   }
 
-  onUserChange(): void {
-    if (this.selectedUserId) {
-      this.loadBlocks();
+  onSearch(): void {
+    this.searchTerm.set(this.searchText);
+    this.pageIndex.set(0);
+  }
+
+  onPageChange(event: PageEvent): void {
+    this.pageIndex.set(event.pageIndex);
+    this.pageSize.set(event.pageSize);
+  }
+
+  isChecked(level: string, code: string, blockType: string): boolean {
+    return this.blockSet().has(`${level}:${code}:${blockType}`);
+  }
+
+  isIndeterminate(
+    continentCode: string,
+    blockType: string,
+  ): boolean {
+    const countries = this.countriesByContinent.get(continentCode);
+    if (!countries || countries.length === 0) return false;
+    const set = this.blockSet();
+    let checkedCount = 0;
+    for (const c of countries) {
+      if (set.has(`Country:${c.code}:${blockType}`)) {
+        checkedCount++;
+      }
+    }
+    return checkedCount > 0 && checkedCount < countries.length;
+  }
+
+  isContinentChecked(
+    continentCode: string,
+    blockType: string,
+  ): boolean {
+    const countries = this.countriesByContinent.get(continentCode);
+    if (!countries || countries.length === 0) {
+      return this.blockSet().has(
+        `Continent:${continentCode}:${blockType}`,
+      );
+    }
+    const set = this.blockSet();
+    return countries.every((c) =>
+      set.has(`Country:${c.code}:${blockType}`),
+    );
+  }
+
+  onToggle(row: GeoRow, blockType: string): void {
+    if (row.isContinent) {
+      this.toggleContinent(row.code, blockType);
+    } else {
+      this.toggleSingle(row.level, row.code, blockType);
     }
   }
 
-  onCreateBlock(): void {
-    if (!this.newBlockLevel || !this.newBlockCode || !this.selectedUserId) {
-      return;
+  private toggleContinent(
+    continentCode: string,
+    blockType: string,
+  ): void {
+    const countries = this.countriesByContinent.get(continentCode);
+    if (!countries) return;
+
+    const allChecked = this.isContinentChecked(
+      continentCode,
+      blockType,
+    );
+
+    if (allChecked) {
+      this.deleteContinentBlock(continentCode, blockType);
+      for (const c of countries) {
+        this.deleteBlockIfExists('Country', c.code, blockType);
+      }
+    } else {
+      this.createBlockIfMissing(
+        'Continent',
+        continentCode,
+        blockType,
+      );
+      for (const c of countries) {
+        this.createBlockIfMissing('Country', c.code, blockType);
+      }
     }
-
-    this.creating.set(true);
-
-    const dto: CreateGeoBlockDto = {
-      userId: this.selectedUserId,
-      level: this.newBlockLevel,
-      code: this.newBlockCode,
-    };
-
-    this.adminService.createGeoBlock(dto).subscribe({
-      next: () => {
-        this.creating.set(false);
-        this.newBlockLevel = '';
-        this.newBlockCode = '';
-        this.snackBar.open('Geo block created', 'Close', { duration: 3000 });
-        this.loadBlocks();
-      },
-      error: (err: unknown) => {
-        this.creating.set(false);
-        if (err instanceof HttpErrorResponse) {
-          this.snackBar.open(
-            getApiErrorMessage(err.error, 'Failed to create geo block'),
-            'Close',
-            { duration: 5000 },
-          );
-        }
-      },
-    });
   }
 
-  onDeleteBlock(block: GeoBlock): void {
-    const data: ConfirmDialogData = {
-      title: 'Delete Geo Block',
-      message: `Are you sure you want to delete the geo block for "${block.code}" (${block.level})?`,
-      confirmLabel: 'Delete',
-      cancelLabel: 'Cancel',
-    };
+  private toggleSingle(
+    level: string,
+    code: string,
+    blockType: string,
+  ): void {
+    const key = `${level}:${code}:${blockType}`;
+    if (this.blockSet().has(key)) {
+      this.deleteBlockIfExists(level, code, blockType);
+    } else {
+      this.createBlockIfMissing(level, code, blockType);
+    }
+  }
 
-    this.dialog
-      .open(ConfirmDialogComponent, { data, width: '400px' })
-      .afterClosed()
-      .subscribe((confirmed: boolean | undefined) => {
-        if (confirmed) {
-          this.adminService.deleteGeoBlock(block.id).subscribe({
-            next: () => {
-              this.snackBar.open('Geo block deleted', 'Close', {
-                duration: 3000,
-              });
-              this.loadBlocks();
-            },
-            error: () => {
-              this.snackBar.open('Failed to delete geo block', 'Close', {
-                duration: 5000,
-              });
-            },
+  private createBlockIfMissing(
+    level: string,
+    code: string,
+    blockType: string,
+  ): void {
+    const key = `${level}:${code}:${blockType}`;
+    if (this.blockSet().has(key)) return;
+
+    this.adminService
+      .createGlobalGeoBlock(level, code, blockType)
+      .subscribe({
+        next: (block: GlobalGeoBlock) => {
+          this.blockSet.update((m) => {
+            const copy = new Map(m);
+            copy.set(key, block.id);
+            return copy;
           });
-        }
+        },
+        error: (err: unknown) => {
+          if (err instanceof HttpErrorResponse) {
+            this.message.error(
+              getApiErrorMessage(
+                err.error,
+                'Failed to create geo block',
+              ),
+            );
+          }
+        },
       });
   }
 
-  private loadUsers(): void {
+  private deleteBlockIfExists(
+    level: string,
+    code: string,
+    blockType: string,
+  ): void {
+    const key = `${level}:${code}:${blockType}`;
+    const id = this.blockSet().get(key);
+    if (!id) return;
+
+    this.adminService.deleteGlobalGeoBlock(id).subscribe({
+      next: () => {
+        this.blockSet.update((m) => {
+          const copy = new Map(m);
+          copy.delete(key);
+          return copy;
+        });
+      },
+      error: () => {
+        this.message.error('Failed to delete geo block');
+      },
+    });
+  }
+
+  private deleteContinentBlock(
+    continentCode: string,
+    blockType: string,
+  ): void {
+    this.deleteBlockIfExists('Continent', continentCode, blockType);
+  }
+
+  private loadBlocks(): void {
     this.loading.set(true);
-    this.adminService.getUsers().subscribe({
-      next: (users) => {
-        this.users.set(users);
+    this.adminService.getGlobalGeoBlocks().subscribe({
+      next: (blocks: GlobalGeoBlock[]) => {
+        const map = new Map<string, string>();
+        for (const b of blocks) {
+          map.set(`${b.level}:${b.code}:${b.blockType}`, b.id);
+        }
+        this.blockSet.set(map);
         this.loading.set(false);
       },
       error: () => {
@@ -261,16 +254,40 @@ export class GeoBlocksComponent implements OnInit {
     });
   }
 
-  private loadBlocks(): void {
-    this.blocksLoading.set(true);
-    this.adminService.getGeoBlocks(this.selectedUserId).subscribe({
-      next: (blocks) => {
-        this.blocks.set(blocks);
-        this.blocksLoading.set(false);
-      },
-      error: () => {
-        this.blocksLoading.set(false);
-      },
-    });
+  private buildAllRows(): GeoRow[] {
+    const rows: GeoRow[] = [];
+    for (const continent of CONTINENTS) {
+      rows.push({
+        level: 'Continent',
+        code: continent.code,
+        name: continent.name,
+        continent: continent.code,
+        isContinent: true,
+      });
+      const countries = COUNTRIES.filter(
+        (c) => c.continent === continent.code,
+      );
+      for (const country of countries) {
+        rows.push({
+          level: 'Country',
+          code: country.code,
+          name: country.name,
+          continent: continent.code,
+          isContinent: false,
+        });
+      }
+    }
+    return rows;
+  }
+
+  private buildCountriesByContinent(): Map<string, Country[]> {
+    const map = new Map<string, Country[]>();
+    for (const continent of CONTINENTS) {
+      map.set(
+        continent.code,
+        COUNTRIES.filter((c) => c.continent === continent.code),
+      );
+    }
+    return map;
   }
 }

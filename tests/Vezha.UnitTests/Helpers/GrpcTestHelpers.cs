@@ -47,10 +47,12 @@ public class MockAsyncStreamReader<T> : IAsyncStreamReader<T> where T : class
 {
     private readonly IReadOnlyList<T> _messages;
     private int _index = -1;
+    private readonly int _endDelayMs;
 
-    public MockAsyncStreamReader(IEnumerable<T> messages)
+    public MockAsyncStreamReader(IEnumerable<T> messages, int endDelayMs = 50)
     {
         _messages = messages.ToList();
+        _endDelayMs = endDelayMs;
     }
 
     public T Current
@@ -63,11 +65,14 @@ public class MockAsyncStreamReader<T> : IAsyncStreamReader<T> where T : class
         }
     }
 
-    public Task<bool> MoveNext(CancellationToken cancellationToken)
+    public async Task<bool> MoveNext(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _index++;
-        return Task.FromResult(_index < _messages.Count);
+        var hasMore = _index < _messages.Count;
+        if (!hasMore && _endDelayMs > 0)
+            await Task.Delay(_endDelayMs, cancellationToken).ConfigureAwait(false);
+        return hasMore;
     }
 }
 
@@ -75,6 +80,7 @@ public class CaptureServerStreamWriter<T> : IServerStreamWriter<T> where T : cla
 {
     private readonly List<T> _written = new();
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _signal = new(0);
 
     public WriteOptions? WriteOptions { get; set; }
 
@@ -95,6 +101,22 @@ public class CaptureServerStreamWriter<T> : IServerStreamWriter<T> where T : cla
         {
             _written.Add(message);
         }
+        _signal.Release();
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Waits until at least <paramref name="count"/> messages have
+    /// been written, or the timeout expires.
+    /// </summary>
+    public async Task WaitForCountAsync(int count, int timeoutMs = 2000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (Written.Count < count && DateTime.UtcNow < deadline)
+        {
+            var remaining = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (remaining <= 0) break;
+            await _signal.WaitAsync(Math.Min(remaining, 50));
+        }
     }
 }

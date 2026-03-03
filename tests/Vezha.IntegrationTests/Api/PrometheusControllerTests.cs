@@ -22,7 +22,7 @@ public class PrometheusControllerTests : IClassFixture<VezhaWebApplicationFactor
     /// <summary>
     /// Registers a real user via the auth API and returns an authenticated client + userId.
     /// </summary>
-    private async Task<(HttpClient Client, Guid UserId)> CreateRegisteredAuthClientAsync()
+    private async Task<(HttpClient Client, Guid UserId)> CreateRegisteredAuthClientAsync(bool isPlatformAdmin = false)
     {
         var anonClient = _factory.CreateClient();
         var email = $"prom-test-{Guid.NewGuid():N}@test.com";
@@ -44,7 +44,7 @@ public class PrometheusControllerTests : IClassFixture<VezhaWebApplicationFactor
             || c.Type == "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier");
         var userId = Guid.Parse(userIdClaim.Value);
 
-        var client = _factory.CreateAuthenticatedClient(userId, email);
+        var client = _factory.CreateAuthenticatedClient(userId, email, isPlatformAdmin);
         return (client, userId);
     }
 
@@ -107,7 +107,7 @@ public class PrometheusControllerTests : IClassFixture<VezhaWebApplicationFactor
     [Fact]
     public async Task NotFound_ForUnknownUser()
     {
-        var (client, _) = await CreateRegisteredAuthClientAsync();
+        var (client, _) = await CreateRegisteredAuthClientAsync(isPlatformAdmin: true);
         var unknownId = Guid.NewGuid();
 
         var response = await client.GetAsync($"/api/prometheus/user/{unknownId}");

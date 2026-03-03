@@ -19,17 +19,17 @@ public class IncidentsControllerExtendedTests : IClassFixture<VezhaWebApplicatio
         _factory = factory;
     }
 
-    private HttpClient CreateAuthClient()
+    private HttpClient CreateAuthClient(Guid? userId = null)
     {
-        var userId = Guid.NewGuid();
-        return _factory.CreateAuthenticatedClient(userId, $"inc-ext-{userId:N}@test.com");
+        var id = userId ?? Guid.NewGuid();
+        return _factory.CreateAuthenticatedClient(id, $"inc-ext-{id:N}@test.com");
     }
 
     /// <summary>
     /// Seeds a User (owner) -> Cluster -> Incident with a specific set of events.
     /// Returns the incident ID and a list of (eventId, eventType, message) tuples.
     /// </summary>
-    private async Task<(Guid ClusterId, Guid IncidentId, List<(Guid Id, string EventType, string Message)> Events)>
+    private async Task<(Guid OwnerId, Guid ClusterId, Guid IncidentId, List<(Guid Id, string EventType, string Message)> Events)>
         SeedIncidentWithPopulatedEventsAsync()
     {
         using var scope = _factory.Services.CreateScope();
@@ -40,15 +40,23 @@ public class IncidentsControllerExtendedTests : IClassFixture<VezhaWebApplicatio
         var incidentId = Guid.NewGuid();
         var serverId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"inc-ext-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"IncExtOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -137,14 +145,14 @@ public class IncidentsControllerExtendedTests : IClassFixture<VezhaWebApplicatio
         });
 
         await db.SaveChangesAsync();
-        return (clusterId, incidentId, events);
+        return (ownerId, clusterId, incidentId, events);
     }
 
     [Fact]
     public async Task GetEvents_PopulatedIncident_ReturnsEvents()
     {
-        var (_, incidentId, seededEvents) = await SeedIncidentWithPopulatedEventsAsync();
-        var client = CreateAuthClient();
+        var (ownerId, _, incidentId, seededEvents) = await SeedIncidentWithPopulatedEventsAsync();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/incidents/{incidentId}/events");
 

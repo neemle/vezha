@@ -8,8 +8,8 @@ public class WindowStateTests
     [Fact]
     public void WindowState_RecordEquality()
     {
-        var state1 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
-        var state2 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
+        var state1 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
+        var state2 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
 
         Assert.Equal(state1, state2);
     }
@@ -17,8 +17,8 @@ public class WindowStateTests
     [Fact]
     public void WindowState_RecordInequality_DifferentSum()
     {
-        var state1 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
-        var state2 = new WindowState(Sum: 200.0, Count: 10, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
+        var state1 = new WindowState(Sum: 100.0, Count: 10, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
+        var state2 = new WindowState(Sum: 200.0, Count: 10, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
 
         Assert.NotEqual(state1, state2);
     }
@@ -26,14 +26,14 @@ public class WindowStateTests
     [Fact]
     public void WindowState_NullSessionId()
     {
-        var state = new WindowState(Sum: 0, Count: 0, WindowSize: 10, LastSessionId: null, LastSeq: 0);
+        var state = new WindowState(Sum: 0, Count: 0, WindowSize: 10, Idx: 0, LastSessionId: null, LastSeq: 0, Ring: Array.Empty<double>());
         Assert.Null(state.LastSessionId);
     }
 
     [Fact]
     public void WindowState_Average_Calculation()
     {
-        var state = new WindowState(Sum: 250.0, Count: 5, WindowSize: 10, LastSessionId: "s1", LastSeq: 5);
+        var state = new WindowState(Sum: 250.0, Count: 5, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 5, Ring: Array.Empty<double>());
         var avg = state.Sum / state.Count;
         Assert.Equal(50.0, avg);
     }
@@ -41,7 +41,7 @@ public class WindowStateTests
     [Fact]
     public void WindowState_ZeroCount_NoAverage()
     {
-        var state = new WindowState(Sum: 0.0, Count: 0, WindowSize: 10, LastSessionId: "s1", LastSeq: 0);
+        var state = new WindowState(Sum: 0.0, Count: 0, WindowSize: 10, Idx: 0, LastSessionId: "s1", LastSeq: 0, Ring: Array.Empty<double>());
         Assert.Equal(0, state.Count);
     }
 

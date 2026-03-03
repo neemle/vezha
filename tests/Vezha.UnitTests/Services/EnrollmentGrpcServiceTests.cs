@@ -27,6 +27,7 @@ public class EnrollmentGrpcServiceTests
         _service = new EnrollmentGrpcService(
             _db,
             _mockCa.Object,
+            Mock.Of<IAuditService>(),
             Mock.Of<ILogger<EnrollmentGrpcService>>());
     }
 
@@ -39,14 +40,22 @@ public class EnrollmentGrpcServiceTests
 
     private (User Owner, Cluster Cluster) SeedClusterWithOwner()
     {
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = "TestCustomer",
+            LicenseLevel = DomainEnums.LicenseLevel.Level360,
+            CreatedAt = DateTime.UtcNow
+        };
+        _db.Customers.Add(customer);
+
         var owner = new User
         {
             Id = Guid.NewGuid(),
             Email = $"enroll-test-{Guid.NewGuid():N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = "TestOwner",
-            LicenseLevel = DomainEnums.LicenseLevel.Level360,
-            IpMismatchPolicy = DomainEnums.IpMismatchPolicy.Reject,
+            CustomerId = customer.Id,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -111,6 +120,48 @@ public class EnrollmentGrpcServiceTests
         Assert.NotNull(server);
         Assert.Equal("test-host", server.Hostname);
         Assert.Equal(cluster.Id, server.ClusterId);
+    }
+
+    [Fact]
+    public async Task JoinWithOtp_CreatesFreeLicense()
+    {
+        var (owner, cluster) = SeedClusterWithOwner();
+        var otp = "free-license-otp";
+        SeedJoinOtp(cluster.Id, otp);
+
+        var request = new JoinWithOtpRequest
+        {
+            Otp = otp,
+            ClusterId = cluster.Id.ToString(),
+            Hostname = "free-lic-host",
+            Os = "Linux",
+            OsVersion = "6.1",
+            Arch = "x86_64"
+        };
+
+        var ctx = GrpcTestHelpers.CreateMockServerCallContext();
+        var response = await _service.JoinWithOtp(request, ctx);
+
+        var serverId = Guid.Parse(response.ServerId);
+
+        // Verify license was created
+        var license = _db.Licenses.FirstOrDefault(
+            l => l.CreatedByUserId == owner.Id);
+        Assert.NotNull(license);
+        Assert.Equal(DomainEnums.LicenseLevel.Total, license.Level);
+        Assert.Equal(1, license.DurationMonths);
+
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        Assert.Equal(today, license.StartDate);
+        Assert.Equal(today.AddDays(30), license.EndDate);
+
+        // Verify assignment was created
+        var assignment = _db.ServerLicenseAssignments.FirstOrDefault(
+            a => a.ServerId == serverId);
+        Assert.NotNull(assignment);
+        Assert.Equal(license.Id, assignment.LicenseId);
+        Assert.False(assignment.IsPending);
+        Assert.Equal(today, assignment.ActivatesAt);
     }
 
     [Fact]

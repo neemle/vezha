@@ -10,8 +10,12 @@ public class Server
     public string Hostname { get; set; } = string.Empty;
     public string Os { get; set; } = string.Empty;
     public string? PinnedIp { get; set; }
+    public string? ObservedIp { get; set; }
+    public string? AgentPublicIp { get; set; }
     public bool PlatformPaused { get; set; }
+    public string? Alias { get; set; }
     public IngestMode IngestMode { get; set; } = IngestMode.Active;
+    public DateTime? LastSeenAt { get; set; }
     public DateTime CreatedAt { get; set; }
 
     public Cluster Cluster { get; set; } = null!;

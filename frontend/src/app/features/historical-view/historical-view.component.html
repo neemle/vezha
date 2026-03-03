@@ -1,0 +1,50 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server info..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Historical View: {{ server()!.name || server()!.hostname }}</h1>
+      <div class="controls">
+        <nz-range-picker
+          [(ngModel)]="dateRange"
+          [nzShowTime]="true"
+          nzFormat="yyyy-MM-dd HH:mm" />
+        <nz-select [(ngModel)]="selectedInterval" style="width: 140px">
+          @for (opt of intervalOptions; track opt.value) {
+            <nz-option
+              [nzValue]="opt.value"
+              [nzLabel]="opt.label" />
+          }
+        </nz-select>
+        <button nz-button nzType="primary"
+                (click)="loadData()"
+                [disabled]="fetching()">
+          <span nz-icon nzType="search"></span> Load
+        </button>
+      </div>
+    </div>
+
+    @if (fetching()) {
+      <app-loading-spinner message="Loading historical data..." />
+    } @else if (noData()) {
+      <app-empty-state
+        icon="bar-chart"
+        title="No data"
+        message="No metrics found for the selected time range." />
+    } @else if (chartsReady()) {
+      <div class="charts-grid">
+        @for (group of activeGroups(); track group.id) {
+          <nz-card [nzTitle]="group.title" class="chart-card">
+            <div class="chart-container">
+              <canvas
+                [attr.data-chart-id]="group.id"
+                #chartCanvas></canvas>
+            </div>
+          </nz-card>
+        }
+      </div>
+    }
+  }
+</div>

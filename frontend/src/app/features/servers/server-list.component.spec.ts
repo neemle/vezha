@@ -5,8 +5,8 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { MatSnackBar } from '@angular/material/snack-bar';
-import { MatDialog } from '@angular/material/dialog';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
 import { ServerListComponent } from './server-list.component';
 import { ServerService } from '../../core/api/server.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
@@ -16,7 +16,8 @@ describe('ServerListComponent', () => {
   let fixture: ComponentFixture<ServerListComponent>;
   let componentRef: ComponentRef<ServerListComponent>;
   let serverServiceSpy: any;
-  let snackBarSpy: any;
+  let messageSpy: any;
+  let modalSpy: any;
   let router: Router;
 
   const mockServers: Server[] = [
@@ -30,6 +31,8 @@ describe('ServerListComponent', () => {
       platformPaused: false,
       ingestMode: 'Active',
       createdAt: '2024-01-01T00:00:00Z',
+      effectiveLicenseLevel: 'Level360',
+      alias: null,
     },
   ];
 
@@ -45,7 +48,8 @@ describe('ServerListComponent', () => {
       generateJoinOtp: vi.fn(),
       generateReconnectOtp: vi.fn(),
     };
-    snackBarSpy = { open: vi.fn() };
+    messageSpy = { success: vi.fn(), error: vi.fn() };
+    modalSpy = { confirm: vi.fn(), info: vi.fn() };
     serverServiceSpy.getByCluster.mockReturnValue(of(mockServers));
 
     await TestBed.configureTestingModule({
@@ -56,7 +60,8 @@ describe('ServerListComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ServerService, useValue: serverServiceSpy },
-        { provide: MatSnackBar, useValue: snackBarSpy },
+        { provide: NzMessageService, useValue: messageSpy },
+        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
@@ -74,7 +79,7 @@ describe('ServerListComponent', () => {
 
   it('should load servers on init', () => {
     component.ngOnInit();
-    expect(serverServiceSpy.getByCluster).toHaveBeenCalledWith('cluster-1');
+    expect(serverServiceSpy.getByCluster).toHaveBeenCalledWith('cluster-1', undefined);
     expect(component.servers()).toEqual(mockServers);
     expect(component.loading()).toBe(false);
   });
@@ -103,14 +108,11 @@ describe('ServerListComponent', () => {
     expect(router.navigate).toHaveBeenCalledWith(['/servers', 'server-1']);
   });
 
-  it('should navigate to live view and stop propagation', () => {
+  it('should navigate to live view', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
-    const event = new Event('click');
-    vi.spyOn(event, 'stopPropagation');
 
-    component.navigateToLiveView('server-1', event);
+    component.navigateToLiveView('server-1');
 
-    expect(event.stopPropagation).toHaveBeenCalled();
     expect(router.navigate).toHaveBeenCalledWith(['/live-view', 'server-1']);
   });
 
@@ -133,17 +135,14 @@ describe('ServerListComponent', () => {
 
     component.generateJoinOtp();
 
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Rate limited', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Rate limited');
   });
 
-  it('should generate reconnect OTP and stop propagation', () => {
+  it('should generate reconnect OTP', () => {
     serverServiceSpy.generateReconnectOtp.mockReturnValue(of(mockOtp));
-    const event = new Event('click');
-    vi.spyOn(event, 'stopPropagation');
 
-    component.generateReconnectOtp('server-1', event);
+    component.generateReconnectOtp('server-1');
 
-    expect(event.stopPropagation).toHaveBeenCalled();
     expect(serverServiceSpy.generateReconnectOtp).toHaveBeenCalledWith('server-1');
     expect(component.otpResult()).toEqual(mockOtp);
   });
@@ -155,12 +154,34 @@ describe('ServerListComponent', () => {
       statusText: 'Not Found',
     });
     serverServiceSpy.generateReconnectOtp.mockReturnValue(throwError(() => httpError));
-    const event = new Event('click');
-    vi.spyOn(event, 'stopPropagation');
 
-    component.generateReconnectOtp('server-1', event);
+    component.generateReconnectOtp('server-1');
 
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Server not found', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Server not found');
+  });
+
+  it('should show license modal for gated action when license below 720', () => {
+    const server = mockServers[0];
+    component.onGatedAction(server, 'processes');
+    expect(modalSpy.info).toHaveBeenCalledWith(
+      expect.objectContaining({ nzTitle: 'License Upgrade Required' }),
+    );
+  });
+
+  it('should navigate for gated action when license is 720+', () => {
+    vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
+    const server = { ...mockServers[0], effectiveLicenseLevel: 'Level720' };
+    component.onGatedAction(server, 'processes');
+    expect(router.navigate).toHaveBeenCalledWith(['/processes', 'server-1']);
+  });
+
+  it('should return true for hasLicense720 with Total license', () => {
+    const server = { ...mockServers[0], effectiveLicenseLevel: 'Total' };
+    expect(component.hasLicense720(server)).toBe(true);
+  });
+
+  it('should return false for hasLicense720 with Level360 license', () => {
+    expect(component.hasLicense720(mockServers[0])).toBe(false);
   });
 
   it('should handle empty server list', () => {

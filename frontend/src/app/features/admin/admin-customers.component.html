@@ -1,0 +1,117 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Customers</h1>
+  </div>
+
+  <div class="filters-bar">
+    <nz-input-group nzPrefixIcon="search" class="search-box">
+      <input
+        nz-input
+        placeholder="Search by email or name..."
+        [ngModel]="searchTerm()"
+        (ngModelChange)="onSearchInput($event)" />
+    </nz-input-group>
+
+    <nz-range-picker
+      [ngModel]="dateRange()"
+      (ngModelChange)="onDateRangeChange($event)"
+      nzPlaceHolder="['Registered from', 'Registered to']">
+    </nz-range-picker>
+  </div>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading customers..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (items().length === 0) {
+    <app-empty-state
+      icon="team"
+      title="No customers"
+      message="No customers found matching your criteria." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #customerTable
+        [nzData]="items()"
+        [nzShowPagination]="false"
+        nzSize="middle"
+        class="customers-table">
+        <thead>
+          <tr>
+            <th nzColumnKey="email"
+                [nzSortOrder]="sortKey() === 'email' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('email', $event)">
+              Email
+            </th>
+            <th nzColumnKey="name"
+                [nzSortOrder]="sortKey() === 'name' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('name', $event)">
+              Name
+            </th>
+            <th>Role</th>
+            <th nzColumnKey="createdAt"
+                [nzSortOrder]="sortKey() === 'createdAt' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('createdAt', $event)">
+              Registered
+            </th>
+            <th nzColumnKey="clusterCount"
+                [nzSortOrder]="sortKey() === 'clusterCount' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('clusterCount', $event)">
+              Clusters
+            </th>
+            <th nzColumnKey="serverCount"
+                [nzSortOrder]="sortKey() === 'serverCount' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('serverCount', $event)">
+              Servers
+            </th>
+            <th nzColumnKey="licenseCount"
+                [nzSortOrder]="sortKey() === 'licenseCount' ? sortDirection() : null"
+                (nzSortOrderChange)="onSortChange('licenseCount', $event)">
+              Licenses
+            </th>
+            <th>SSH</th>
+            <th>VNC</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (row of customerTable.data; track row.id) {
+            <tr>
+              <td>{{ row.email }}</td>
+              <td>{{ row.name }}</td>
+              <td>
+                <nz-tag
+                  [nzColor]="row.isPlatformAdmin ? 'blue' : 'green'"
+                  class="role-tag"
+                  (click)="toggleRole(row)">
+                  {{ row.isPlatformAdmin ? 'Admin' : 'Customer' }}
+                </nz-tag>
+              </td>
+              <td>{{ row.createdAt | relativeTime }}</td>
+              <td>
+                <a routerLink="/admin/clusters"
+                   [queryParams]="{ownerId: row.id}">
+                  {{ row.clusterCount }}
+                </a>
+              </td>
+              <td>
+                <a routerLink="/admin/servers"
+                   [queryParams]="{ownerId: row.id}">
+                  {{ row.serverCount }}
+                </a>
+              </td>
+              <td>{{ row.licenseCount }}</td>
+              <td>{{ row.activeSshSessions }}</td>
+              <td>{{ row.activeVncSessions }}</td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+
+      <app-paginator
+        [totalItems]="totalItems()"
+        [pageSize]="pageSize()"
+        [pageIndex]="pageIndex()"
+        (pageChange)="onPageChange($event)" />
+    </nz-card>
+  }
+</div>

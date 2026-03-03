@@ -1,22 +1,31 @@
-@use '@angular/material' as mat;
+html[data-theme='dark'] {
+  --vzh-bg-body: #141414;
+  --vzh-bg-component: #1e1e1e;
+  --vzh-bg-subtle: rgba(255, 255, 255, 0.05);
+  --vzh-border-subtle: rgba(255, 255, 255, 0.08);
+  --vzh-divider: rgba(255, 255, 255, 0.1);
+  --vzh-text: rgba(255, 255, 255, 0.85);
+  --vzh-text-secondary: rgba(255, 255, 255, 0.5);
+  --vzh-accent: #4dd0e1;
+  --vzh-chart-grid: rgba(255, 255, 255, 0.05);
+  --vzh-chart-tick: rgba(255, 255, 255, 0.5);
+  --vzh-chart-legend: rgba(255, 255, 255, 0.7);
+  --vzh-error: #ff4d4f;
+}
 
-$vezha-theme: mat.define-theme((
-  color: (
-    theme-type: dark,
-    primary: mat.$cyan-palette,
-    tertiary: mat.$orange-palette,
-  ),
-  typography: (
-    brand-family: 'Roboto, "Helvetica Neue", sans-serif',
-    plain-family: 'Roboto, "Helvetica Neue", sans-serif',
-  ),
-  density: (
-    scale: 0,
-  ),
-));
-
-html {
-  @include mat.all-component-themes($vezha-theme);
+html[data-theme='light'] {
+  --vzh-bg-body: #f0f2f5;
+  --vzh-bg-component: #ffffff;
+  --vzh-bg-subtle: rgba(0, 0, 0, 0.02);
+  --vzh-border-subtle: rgba(0, 0, 0, 0.06);
+  --vzh-divider: rgba(0, 0, 0, 0.06);
+  --vzh-text: rgba(0, 0, 0, 0.88);
+  --vzh-text-secondary: rgba(0, 0, 0, 0.45);
+  --vzh-accent: #1890ff;
+  --vzh-chart-grid: rgba(0, 0, 0, 0.06);
+  --vzh-chart-tick: rgba(0, 0, 0, 0.45);
+  --vzh-chart-legend: rgba(0, 0, 0, 0.65);
+  --vzh-error: #ff4d4f;
 }
 
 html,
@@ -27,13 +36,14 @@ body {
 }
 
 body {
-  font-family: Roboto, "Helvetica Neue", sans-serif;
-  background-color: #121212;
-  color: #e0e0e0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    'Helvetica Neue', Arial, sans-serif;
+  background-color: var(--vzh-bg-body);
+  color: var(--vzh-text);
 }
 
 a {
-  color: #4dd0e1;
+  color: var(--vzh-accent);
   text-decoration: none;
 
   &:hover {
@@ -57,6 +67,7 @@ a {
     margin: 0;
     font-size: 24px;
     font-weight: 400;
+    color: var(--vzh-text);
   }
 }
 
@@ -67,42 +78,9 @@ a {
 }
 
 .error-message {
-  color: #ef5350;
+  color: var(--vzh-error);
   margin: 8px 0;
   font-size: 14px;
-}
-
-.mat-mdc-snack-bar-container {
-  &.snackbar-error {
-    --mdc-snackbar-container-color: #d32f2f;
-    --mdc-snackbar-supporting-text-color: #ffffff;
-  }
-
-  &.snackbar-success {
-    --mdc-snackbar-container-color: #388e3c;
-    --mdc-snackbar-supporting-text-color: #ffffff;
-  }
-}
-
-// Table styles for dark theme
-.data-table {
-  width: 100%;
-  background: transparent !important;
-
-  .mat-mdc-header-row {
-    background: rgba(255, 255, 255, 0.05);
-  }
-
-  .mat-mdc-row {
-    &:hover {
-      background: rgba(255, 255, 255, 0.08);
-    }
-  }
-
-  .mat-mdc-cell,
-  .mat-mdc-header-cell {
-    border-bottom-color: rgba(255, 255, 255, 0.1);
-  }
 }
 
 .clickable-row {

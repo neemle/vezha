@@ -1,0 +1,69 @@
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
+.detail-card,
+.edit-card,
+.charts-card,
+.members-card,
+.invitations-card,
+.danger-card {
+  margin-bottom: 24px;
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  opacity: 0.6;
+}
+
+.detail-value {
+  font-size: 16px;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.charts-hint {
+  opacity: 0.7;
+  margin-bottom: 16px;
+}
+
+.charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.data-table {
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.invite-form {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.danger-card {
+  border: 1px solid #f44336;
+}

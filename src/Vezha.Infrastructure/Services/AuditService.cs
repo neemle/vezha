@@ -1,4 +1,3 @@
-using MassTransit;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Interfaces;
 using Vezha.Domain.Messages;
@@ -7,11 +6,11 @@ namespace Vezha.Infrastructure.Services;
 
 public class AuditService : IAuditService
 {
-    private readonly IPublishEndpoint _publishEndpoint;
+    private readonly IEventBus _eventBus;
 
-    public AuditService(IPublishEndpoint publishEndpoint)
+    public AuditService(IEventBus eventBus)
     {
-        _publishEndpoint = publishEndpoint;
+        _eventBus = eventBus;
     }
 
     public async Task AppendAsync(
@@ -25,7 +24,7 @@ public class AuditService : IAuditService
         string? ip = null,
         CancellationToken ct = default)
     {
-        await _publishEndpoint.Publish(new AuditAppend(
+        await _eventBus.PublishAsync(new AuditAppend(
             ClusterId: clusterId,
             ActorType: actorType.ToString(),
             ActorId: actorId,

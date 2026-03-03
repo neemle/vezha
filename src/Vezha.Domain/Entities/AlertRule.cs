@@ -17,9 +17,11 @@ public class AlertRule
     public int CooldownSeconds { get; set; } = 300;
     public string? ChannelsJson { get; set; }
     public Guid? TargetUserId { get; set; }
+    public Guid? GroupId { get; set; }
     public DateTime CreatedAt { get; set; }
 
     public User User { get; set; } = null!;
     public Cluster Cluster { get; set; } = null!;
     public User? TargetUser { get; set; }
+    public AlertRuleGroup? Group { get; set; }
 }

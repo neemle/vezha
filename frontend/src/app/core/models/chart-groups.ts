@@ -12,6 +12,8 @@ export interface ChartGroupDef {
   datasets: ChartDatasetDef[];
   yAxis?: { suggestedMin?: number; suggestedMax?: number };
   fill?: boolean;
+  /** Special chart type override (default: 'line') */
+  chartType?: 'line' | 'bar';
 }
 
 export const CHART_GROUPS: ChartGroupDef[] = [
@@ -39,8 +41,18 @@ export const CHART_GROUPS: ChartGroupDef[] = [
   {
     id: 'mem',
     title: 'Memory (MiB)',
-    datasets: [{ label: 'RAM Used MiB', color: '#ff9800', metricKey: 'mem.ram_used_mib' }],
+    datasets: [
+      { label: 'RAM Used MiB', color: '#ff9800', metricKey: 'mem.ram_used_mib' },
+      { label: 'RAM Free MiB', color: '#66bb6a', metricKey: 'mem.free_mib' },
+    ],
     yAxis: { suggestedMin: 0 },
+    fill: false,
+  },
+  {
+    id: 'mem_pct',
+    title: 'Memory Free (%)',
+    datasets: [{ label: 'Free %', color: '#66bb6a', metricKey: 'mem.free_pct' }],
+    yAxis: { suggestedMin: 0, suggestedMax: 100 },
     fill: true,
   },
   {
@@ -82,6 +94,30 @@ export const CHART_GROUPS: ChartGroupDef[] = [
     ],
     yAxis: { suggestedMin: 0 },
     fill: false,
+  },
+  {
+    id: 'fs_pct',
+    title: 'Filesystem Free (%)',
+    datasets: [
+      { label: 'Free %', color: '#66bb6a', metricKey: 'fs.free_pct', aggregate: true },
+    ],
+    yAxis: { suggestedMin: 0, suggestedMax: 100 },
+    fill: true,
+  },
+  {
+    id: 'ssl',
+    title: 'SSL Certificates (days until expiry)',
+    datasets: [{ label: 'Days', color: '#66bb6a', metricKey: 'ssl.days_until_expiry' }],
+    yAxis: { suggestedMin: 0 },
+    fill: false,
+    chartType: 'bar',
+  },
+  {
+    id: 'license',
+    title: 'License (days until expiry)',
+    datasets: [{ label: 'Days', color: '#ab47bc', metricKey: 'license.days_until_expiry' }],
+    yAxis: { suggestedMin: 0 },
+    fill: true,
   },
 ];
 

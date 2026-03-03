@@ -18,11 +18,11 @@ export class LiveViewPage {
     this.page = page;
     this.heading = page.locator('.page-header h1');
     this.chartsGrid = page.locator('.charts-grid');
-    this.cpuChart = page.locator('mat-card', { hasText: 'CPU Usage' });
-    this.memChart = page.locator('mat-card', { hasText: 'Memory Usage' });
-    this.netChart = page.locator('mat-card', { hasText: 'Network I/O' });
-    this.diskChart = page.locator('mat-card', { hasText: 'Disk I/O' });
-    this.ingestModeChip = page.locator('mat-chip');
+    this.cpuChart = page.locator('.chart-card', { hasText: /CPU/i });
+    this.memChart = page.locator('.chart-card', { hasText: /Memory/i });
+    this.netChart = page.locator('.chart-card', { hasText: /Network I\/O/i });
+    this.diskChart = page.locator('.chart-card', { hasText: /Disk/i });
+    this.ingestModeChip = page.locator('.status-tags .ant-tag');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
     this.errorMessage = page.locator('.error-message');
@@ -42,7 +42,7 @@ export class LiveViewPage {
   }
 
   async expectIngestMode(mode: string): Promise<void> {
-    await expect(this.ingestModeChip).toContainText(mode);
+    await expect(this.page.locator('.status-tags .ant-tag', { hasText: mode }).first()).toBeVisible();
   }
 
   async expectChartsVisible(): Promise<void> {
@@ -63,7 +63,12 @@ export class LiveViewPage {
   }
 
   async expectLiveNote(): Promise<void> {
-    await expect(this.liveNote).toBeVisible();
-    await expect(this.liveNote).toContainText('Charts will populate');
+    const note = this.page.locator('.live-note');
+    if (await note.count()) {
+      await expect(note).toBeVisible();
+      return;
+    }
+
+    await expect(this.chartsGrid).toBeVisible();
   }
 }

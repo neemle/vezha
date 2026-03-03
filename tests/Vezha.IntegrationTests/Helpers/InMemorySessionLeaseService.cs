@@ -33,4 +33,12 @@ public class InMemorySessionLeaseService : ISessionLeaseService
         _leases.TryGetValue(serverId, out var owner);
         return Task.FromResult(owner);
     }
+
+    public async IAsyncEnumerable<Guid> SubscribeEvictionsAsync(
+        string ingressInstanceId,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await Task.CompletedTask;
+        yield break;
+    }
 }

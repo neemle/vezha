@@ -5,10 +5,10 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { PageEvent } from '@angular/material/paginator';
 import { AuditListComponent } from './audit-list.component';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLogPage } from '../../core/models/audit-log.model';
+import { PageEvent } from '../../shared/components';
 
 describe('AuditListComponent', () => {
   let component: AuditListComponent;
@@ -37,7 +37,7 @@ describe('AuditListComponent', () => {
   };
 
   beforeEach(async () => {
-    auditServiceSpy = { getByCluster: vi.fn() } as any;
+    auditServiceSpy = { getByCluster: vi.fn() };
     auditServiceSpy.getByCluster.mockReturnValue(of(mockPage));
 
     await TestBed.configureTestingModule({
@@ -94,8 +94,6 @@ describe('AuditListComponent', () => {
     const pageEvent: PageEvent = {
       pageIndex: 1,
       pageSize: 25,
-      length: 100,
-      previousPageIndex: 0,
     };
 
     component.onPageChange(pageEvent);
@@ -104,12 +102,6 @@ describe('AuditListComponent', () => {
     expect(component.pageSize()).toBe(25);
     // Page param is pageIndex + 1
     expect(auditServiceSpy.getByCluster).toHaveBeenCalledWith('cluster-1', 2, 25);
-  });
-
-  it('should have correct displayed columns', () => {
-    expect(component.displayedColumns).toEqual([
-      'createdAt', 'action', 'actorType', 'actorId', 'resourceType', 'ip',
-    ]);
   });
 
   it('should handle empty audit log', () => {

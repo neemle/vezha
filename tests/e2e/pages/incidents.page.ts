@@ -9,8 +9,8 @@ export class IncidentsPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'Incidents' });
-    this.incidentCards = page.locator('.incident-card');
+    this.heading = page.locator('.page-header h1');
+    this.incidentCards = page.locator('.incident-card, .card-grid .ant-card');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
   }
@@ -25,24 +25,24 @@ export class IncidentsPage {
 
   async expectEmptyState(): Promise<void> {
     await expect(this.emptyState).toBeVisible();
-    await expect(this.page.getByText('No incidents')).toBeVisible();
+    await expect(this.page.getByRole('heading', { name: 'No incidents' })).toBeVisible();
   }
 
   async expectIncidentCard(type: string): Promise<void> {
-    await expect(this.page.locator('.incident-card', { hasText: type })).toBeVisible();
+    await expect(this.page.locator('.incident-card, .card-grid .ant-card', { hasText: type })).toBeVisible();
   }
 
   async clickIncidentCard(type: string): Promise<void> {
-    await this.page.locator('.incident-card', { hasText: type }).click();
+    await this.page.locator('.incident-card, .card-grid .ant-card', { hasText: type }).first().click();
   }
 
   async expectActiveIncident(type: string): Promise<void> {
-    const card = this.page.locator('.incident-card', { hasText: type });
-    await expect(card.locator('.active-chip, mat-chip:has-text("Active")')).toBeVisible();
+    const card = this.page.locator('.incident-card, .card-grid .ant-card', { hasText: type }).first();
+    await expect(card.getByText('Active')).toBeVisible();
   }
 
   async expectSeverityChip(type: string, severity: string): Promise<void> {
-    const card = this.page.locator('.incident-card', { hasText: type });
+    const card = this.page.locator('.incident-card, .card-grid .ant-card', { hasText: type }).first();
     await expect(card.getByText(severity)).toBeVisible();
   }
 }
@@ -62,10 +62,10 @@ export class IncidentDetailPage {
     this.heading = page.locator('.page-header h1');
     this.detailCard = page.locator('.detail-card');
     this.eventsCard = page.locator('.events-card');
-    this.eventsList = page.locator('mat-list');
+    this.eventsList = page.locator('.events-card .ant-list');
     this.loadingSpinner = page.locator('app-loading-spinner');
     this.errorMessage = page.locator('.error-message');
-    this.severityChips = page.locator('mat-chip-set mat-chip');
+    this.severityChips = page.locator('.header-tags .ant-tag');
   }
 
   async goto(incidentId: string): Promise<void> {
@@ -86,7 +86,7 @@ export class IncidentDetailPage {
   }
 
   async expectEventEntry(eventType: string): Promise<void> {
-    await expect(this.page.locator('mat-list-item', { hasText: eventType })).toBeVisible();
+    await expect(this.page.locator('.events-card .ant-list-item', { hasText: eventType })).toBeVisible();
   }
 
   async expectSeverity(severity: string): Promise<void> {

@@ -87,6 +87,8 @@ message MetricConfig {
   map<string, int32> metric_windows = 2;  // metric_key -> window_seconds
   repeated ProcessWatch watches = 3;
   int32 watch_ttl_seconds = 4;
+  int32 process_entry_limit = 5;          // max individual process entries (0 = disabled)
+  repeated string favorite_cmdlines = 6;  // persistent cmdline patterns for process favorites
 }
 
 // A process watch (drill-down)
@@ -150,6 +152,15 @@ enum CommandType {
   COMMAND_TYPE_CERT_RENEW = 7;
   COMMAND_TYPE_TERMINAL_START = 8;
   COMMAND_TYPE_TERMINAL_STOP = 9;
+  COMMAND_TYPE_START_SERVICE = 10;
+  COMMAND_TYPE_STOP_SERVICE = 11;
+  COMMAND_TYPE_DOCKER_CONTAINER_START = 12;
+  COMMAND_TYPE_DOCKER_CONTAINER_STOP = 13;
+  COMMAND_TYPE_DOCKER_CONTAINER_RESTART = 14;
+  COMMAND_TYPE_DOCKER_CONTAINER_LOGS = 15;
+  COMMAND_TYPE_DOCKER_EXEC_START = 16;
+  COMMAND_TYPE_DOCKER_EXEC_STOP = 17;
+  COMMAND_TYPE_DOCKER_IMAGE_PRUNE = 18;
 }
 
 // Management command from server to agent

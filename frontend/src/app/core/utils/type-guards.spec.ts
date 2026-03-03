@@ -40,6 +40,55 @@ describe('getApiErrorMessage', () => {
     const errorBody = { error: 'Bad request', status: 400 };
     expect(getApiErrorMessage(errorBody, 'fallback')).toBe('Bad request');
   });
+
+  it('should extract messages from ValidationProblemDetails errors', () => {
+    const errorBody = {
+      type: 'https://tools.ietf.org/html/rfc9110#section-15.5.1',
+      title: 'One or more validation errors occurred.',
+      status: 400,
+      errors: {
+        Email: ['The Email field is not a valid e-mail address.'],
+        Password: [
+          "The field Password must be a string or array type with a minimum length of '8'.",
+        ],
+      },
+    };
+    const result = getApiErrorMessage(errorBody, 'fallback');
+    expect(result).toContain('The Email field is not a valid e-mail address.');
+    expect(result).toContain('minimum length');
+  });
+
+  it('should extract single validation error', () => {
+    const errorBody = {
+      errors: { Email: ['The Email field is not a valid e-mail address.'] },
+    };
+    expect(getApiErrorMessage(errorBody, 'fallback')).toBe(
+      'The Email field is not a valid e-mail address.',
+    );
+  });
+
+  it('should fall back to title when errors object is empty', () => {
+    const errorBody = {
+      title: 'One or more validation errors occurred.',
+      errors: {},
+    };
+    expect(getApiErrorMessage(errorBody, 'fallback')).toBe(
+      'One or more validation errors occurred.',
+    );
+  });
+
+  it('should prefer error property over errors object', () => {
+    const errorBody = {
+      error: 'Custom error',
+      errors: { Email: ['Validation error'] },
+    };
+    expect(getApiErrorMessage(errorBody, 'fallback')).toBe('Custom error');
+  });
+
+  it('should return fallback when errors contains non-array values', () => {
+    const errorBody = { errors: { Email: 'not an array' } };
+    expect(getApiErrorMessage(errorBody, 'fallback')).toBe('fallback');
+  });
 });
 
 describe('parseJwtPayload', () => {

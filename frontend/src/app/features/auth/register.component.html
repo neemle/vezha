@@ -1,0 +1,74 @@
+<div class="auth-container">
+  <nz-card class="auth-card" nzTitle="Create Account">
+    @if (errorMessage()) {
+      <div class="error-message">{{ errorMessage() }}</div>
+    }
+    <form (ngSubmit)="onSubmit()">
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="user">
+            <input nz-input
+                   type="text"
+                   placeholder="First Name"
+                   [(ngModel)]="firstName"
+                   name="firstName"
+                   [disabled]="loading()" />
+          </nz-input-group>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="user">
+            <input nz-input
+                   type="text"
+                   placeholder="Last Name"
+                   [(ngModel)]="lastName"
+                   name="lastName"
+                   [disabled]="loading()" />
+          </nz-input-group>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="mail">
+            <input nz-input
+                   type="email"
+                   placeholder="Email"
+                   [(ngModel)]="email"
+                   name="email"
+                   [disabled]="loading()" />
+          </nz-input-group>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="lock"
+                          [nzSuffix]="passwordSuffix">
+            <input nz-input
+                   [type]="hidePassword() ? 'password' : 'text'"
+                   placeholder="Password"
+                   [(ngModel)]="password"
+                   name="password"
+                   [disabled]="loading()" />
+          </nz-input-group>
+          <ng-template #passwordSuffix>
+            <span nz-icon
+                  [nzType]="hidePassword() ? 'eye-invisible' : 'eye'"
+                  class="toggle-pw"
+                  (click)="hidePassword.set(!hidePassword())">
+            </span>
+          </ng-template>
+        </nz-form-control>
+      </nz-form-item>
+      <button nz-button nzType="primary" nzBlock
+              class="submit-button"
+              [nzLoading]="loading()">
+        Create Account
+      </button>
+    </form>
+    <p class="auth-link">
+      Already have an account?
+      <a routerLink="/auth/login">Sign in</a>
+    </p>
+  </nz-card>
+</div>

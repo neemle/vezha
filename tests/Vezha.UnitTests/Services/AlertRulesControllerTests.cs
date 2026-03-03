@@ -2,10 +2,12 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Moq;
 using Vezha.BusinessApi.Controllers;
 using Vezha.BusinessApi.Dtos;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
+using Vezha.Domain.Interfaces;
 using Xunit;
 
 namespace Vezha.UnitTests.Services;
@@ -22,7 +24,7 @@ public class AlertRulesControllerTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options;
         _db = new TestDbContext(options);
-        _controller = new AlertRulesController(_db);
+        _controller = new AlertRulesController(_db, Mock.Of<IAuditService>());
         SetUser(_userId);
     }
 

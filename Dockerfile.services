@@ -1,42 +1,51 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
-ARG SERVICE_NAME
+# syntax=docker/dockerfile:1.7
+
+FROM node:24-alpine AS frontend-build
+
+WORKDIR /src/frontend
+
+COPY frontend/.npmrc frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ ./
+RUN npm run build
+
+
+FROM rust:1.89-alpine AS backend-build
 
 WORKDIR /src
 
-# Copy solution and project files
-COPY Directory.Build.props .
-COPY Vezha.slnx .
-COPY src/Vezha.Proto/Vezha.Proto.csproj src/Vezha.Proto/
-COPY src/Vezha.Domain/Vezha.Domain.csproj src/Vezha.Domain/
-COPY src/Vezha.Infrastructure/Vezha.Infrastructure.csproj src/Vezha.Infrastructure/
-COPY src/Vezha.BusinessApi/Vezha.BusinessApi.csproj src/Vezha.BusinessApi/
-COPY src/Vezha.Enrollment/Vezha.Enrollment.csproj src/Vezha.Enrollment/
-COPY src/Vezha.Ingress/Vezha.Ingress.csproj src/Vezha.Ingress/
-COPY src/Vezha.LiveView/Vezha.LiveView.csproj src/Vezha.LiveView/
-COPY src/Vezha.AlertEvaluator/Vezha.AlertEvaluator.csproj src/Vezha.AlertEvaluator/
-COPY src/Vezha.Notifications/Vezha.Notifications.csproj src/Vezha.Notifications/
-COPY src/Vezha.AuditExport/Vezha.AuditExport.csproj src/Vezha.AuditExport/
-COPY tests/Vezha.UnitTests/Vezha.UnitTests.csproj tests/Vezha.UnitTests/
-COPY tests/Vezha.IntegrationTests/Vezha.IntegrationTests.csproj tests/Vezha.IntegrationTests/
+RUN apk add --no-cache musl-dev pkgconf
 
-# Copy proto files
-COPY proto/ proto/
+COPY rust-backend/ ./rust-backend/
+COPY proto/ ./proto/
 
-# Restore
-RUN dotnet restore
+RUN cargo build \
+      --manifest-path rust-backend/Cargo.toml \
+      -p vezha-backend \
+      --release
 
-# Copy everything and build
-COPY . .
-RUN dotnet publish "src/${SERVICE_NAME}/${SERVICE_NAME}.csproj" -c Release -o /app/publish --no-restore
-RUN echo "${SERVICE_NAME}.dll" > /app/publish/entrypoint.txt
 
-# Runtime
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
+FROM alpine:3.22
+
+RUN apk add --no-cache ca-certificates libgcc \
+    && addgroup -S vezha \
+    && adduser -S vezha -G vezha
+
 WORKDIR /app
-COPY --from=build /app/publish .
 
-ENV ASPNETCORE_URLS=http://+:8080
+COPY --from=backend-build /src/rust-backend/target/release/vezha-backend /app/vezha-backend
+COPY --from=frontend-build /src/frontend/dist/vezha/browser/ /app/wwwroot/
+COPY docker/geoip/*.mmdb /app/geoip/
+
+ENV PORT=8080
+ENV WWWROOT_PATH=/app/wwwroot
+
 EXPOSE 8080
 
-ENTRYPOINT ["sh", "-c", "dotnet $(cat /app/entrypoint.txt)"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=5 \
+    CMD ["/app/vezha-backend", "healthcheck"]
+
+USER vezha
+
+ENTRYPOINT ["/app/vezha-backend"]

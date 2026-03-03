@@ -1,5 +1,4 @@
 using System.Text.Json;
-using MassTransit;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Vezha.Domain.Entities;
@@ -17,7 +16,7 @@ public class NotificationConsumerTests
     private readonly BusinessDbContext _db;
     private readonly Mock<IEmailSender> _mockEmailSender;
     private readonly Mock<ITelegramSender> _mockTelegramSender;
-    private readonly Mock<IPublishEndpoint> _mockPublish;
+    private readonly Mock<IEventBus> _mockPublish;
     private readonly NotificationRequestConsumer _consumer;
 
     public NotificationConsumerTests()
@@ -26,7 +25,7 @@ public class NotificationConsumerTests
         _db = db;
         _mockEmailSender = new Mock<IEmailSender>();
         _mockTelegramSender = new Mock<ITelegramSender>();
-        _mockPublish = new Mock<IPublishEndpoint>();
+        _mockPublish = new Mock<IEventBus>();
 
         _consumer = new NotificationRequestConsumer(
             _mockEmailSender.Object,
@@ -34,14 +33,6 @@ public class NotificationConsumerTests
             scopeFactory.Object,
             _mockPublish.Object,
             Mock.Of<ILogger<NotificationRequestConsumer>>());
-    }
-
-    private static Mock<ConsumeContext<NotificationRequest>> CreateConsumeContext(NotificationRequest message)
-    {
-        var mockContext = new Mock<ConsumeContext<NotificationRequest>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-        return mockContext;
     }
 
     [Fact]
@@ -65,9 +56,7 @@ public class NotificationConsumerTests
             "Alert: CPU High", "Server cpu at 95%",
             null, DateTime.UtcNow);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockEmailSender.Verify(
             e => e.SendAsync(
@@ -78,7 +67,7 @@ public class NotificationConsumerTests
             Times.Once);
 
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<NotificationResult>(r =>
                     r.NotificationId == notificationId &&
                     r.Success == true &&
@@ -102,9 +91,7 @@ public class NotificationConsumerTests
             "Alert: Disk Full", "Server disk at 98%",
             configJson, DateTime.UtcNow);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockTelegramSender.Verify(
             t => t.SendAsync(
@@ -116,7 +103,7 @@ public class NotificationConsumerTests
             Times.Once);
 
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<NotificationResult>(r =>
                     r.NotificationId == notificationId &&
                     r.Success == true),
@@ -145,12 +132,10 @@ public class NotificationConsumerTests
             "Subject", "Body",
             null, DateTime.UtcNow);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<NotificationResult>(r =>
                     r.NotificationId == notificationId &&
                     r.Success == true &&
@@ -170,9 +155,7 @@ public class NotificationConsumerTests
             "Subject", "Body",
             null, DateTime.UtcNow);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         // Should not call any sender
         _mockEmailSender.Verify(
@@ -185,10 +168,103 @@ public class NotificationConsumerTests
         // Should still publish a result (success = false since the TryParse fails and
         // no sending happens, so success stays false)
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<NotificationResult>(r =>
                     r.NotificationId == notificationId &&
                     r.Success == false),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task Consume_EmailChannel_UsesConfiguredEmail()
+    {
+        var userId = Guid.NewGuid();
+        _db.Users.Add(new User
+        {
+            Id = userId,
+            Email = "login@example.com",
+            PasswordHash = "hash",
+            Name = "Test User",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
+
+        var configJson = JsonSerializer.Serialize(new { email = "custom@example.com" });
+        var message = new NotificationRequest(
+            Guid.NewGuid(), userId, "Email",
+            "Alert", "Body",
+            configJson, DateTime.UtcNow);
+
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
+
+        _mockEmailSender.Verify(
+            e => e.SendAsync(
+                "custom@example.com",
+                "Alert", "Body",
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task Consume_EmailChannel_FallsBackToUserEmail_WhenConfigEmpty()
+    {
+        var userId = Guid.NewGuid();
+        _db.Users.Add(new User
+        {
+            Id = userId,
+            Email = "login@example.com",
+            PasswordHash = "hash",
+            Name = "Test User",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
+
+        var configJson = JsonSerializer.Serialize(new { email = "" });
+        var message = new NotificationRequest(
+            Guid.NewGuid(), userId, "Email",
+            "Alert", "Body",
+            configJson, DateTime.UtcNow);
+
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
+
+        _mockEmailSender.Verify(
+            e => e.SendAsync(
+                "login@example.com",
+                "Alert", "Body",
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task Consume_EmailChannel_FallsBackToUserEmail_WhenNoEmailKey()
+    {
+        var userId = Guid.NewGuid();
+        _db.Users.Add(new User
+        {
+            Id = userId,
+            Email = "login@example.com",
+            PasswordHash = "hash",
+            Name = "Test User",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
+
+        var configJson = JsonSerializer.Serialize(new { name = "foo" });
+        var message = new NotificationRequest(
+            Guid.NewGuid(), userId, "Email",
+            "Alert", "Body",
+            configJson, DateTime.UtcNow);
+
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
+
+        _mockEmailSender.Verify(
+            e => e.SendAsync(
+                "login@example.com",
+                "Alert", "Body",
                 It.IsAny<CancellationToken>()),
             Times.Once);
     }

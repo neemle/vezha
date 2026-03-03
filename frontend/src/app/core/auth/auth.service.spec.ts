@@ -256,7 +256,7 @@ describe('AuthService', () => {
     it('should restore user from valid token in localStorage on construction', () => {
       localStorage.setItem('vezha_access_token', validToken);
 
-      const freshService = TestBed.inject(AuthService);
+      TestBed.inject(AuthService);
       // AuthService is root-scoped singleton so re-check currentUser
       // The constructor already ran, so we validate in the beforeEach-created service
       // Instead let's test the decode logic indirectly
@@ -317,7 +317,7 @@ describe('AuthService', () => {
     it('should return true when user is platform admin', () => {
       const adminPayload = {
         ...validPayload,
-        is_platform_admin: 'True',
+        is_platform_admin: 'true',
       };
       const tokenResponse: TokenResponse = {
         accessToken: createValidJwt(adminPayload),

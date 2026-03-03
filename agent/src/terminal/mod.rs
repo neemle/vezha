@@ -60,6 +60,28 @@ impl TerminalManager {
         }
     }
 
+    pub async fn start_docker_exec_session(&self, session_id: &str, container_id: &str) {
+        let tx = self.tx.clone();
+        let sid = session_id.to_string();
+
+        match PtySession::new_docker_exec(&sid, container_id, tx) {
+            Ok(session) => {
+                self.sessions.write().await.insert(sid.clone(), session);
+                tracing::info!("Docker exec session started: {} container={}", sid, container_id);
+            }
+            Err(e) => {
+                tracing::error!("Failed to start docker exec session {}: {}", sid, e);
+                let _ = self.tx.send(AgentToServer {
+                    payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
+                        session_id: sid,
+                        data: format!("Failed to start docker exec: {}\r\n", e).into_bytes(),
+                        action: TerminalAction::Exited.into(),
+                    })),
+                }).await;
+            }
+        }
+    }
+
     pub async fn stop_session(&self, session_id: &str) {
         if let Some(session) = self.sessions.write().await.remove(session_id) {
             session.kill();

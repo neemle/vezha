@@ -1,0 +1,36 @@
+.header-tags {
+  display: flex;
+  gap: 4px;
+}
+
+.detail-card, .events-card {
+  margin-bottom: 24px;
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  opacity: 0.6;
+}
+
+.detail-value { font-size: 16px; }
+.monospace { font-family: monospace; font-size: 14px; }
+
+.event-time {
+  margin-left: 12px;
+  font-size: 12px;
+  opacity: 0.5;
+}

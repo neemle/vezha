@@ -1,0 +1,27 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Remote Desktop: {{ server()!.name || server()!.hostname }}</h1>
+      <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+        {{ connected() ? 'Connected' : 'Disconnected' }}
+      </nz-tag>
+    </div>
+    <nz-card class="vnc-card">
+      <canvas
+        #vncCanvas
+        class="vnc-canvas"
+        tabindex="0"
+        (mousemove)="onMouseMove($event)"
+        (mousedown)="onMouseDown($event)"
+        (mouseup)="onMouseUp($event)"
+        (keydown)="onKeyDown($event)"
+        (keyup)="onKeyUp($event)"
+        (contextmenu)="$event.preventDefault()">
+      </canvas>
+    </nz-card>
+  }
+</div>

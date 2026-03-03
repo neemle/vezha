@@ -1,0 +1,1433 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Vezha Business API",
+    "version": "v1",
+    "description": "Monitoring platform API — cluster management, alert rules, incidents, notifications, and platform admin governance."
+  },
+  "tags": [
+    {"name": "Auth", "description": "OIDC token delegation endpoints"},
+    {"name": "Clusters", "description": "Cluster lifecycle operations"},
+    {"name": "Cluster Members", "description": "Cluster membership and invitations"},
+    {"name": "Servers", "description": "Server inventory and management"},
+    {"name": "Alert Rules", "description": "Alert rule management"},
+    {"name": "Alert Rule Groups", "description": "Grouped alert rule management"},
+    {"name": "Process Favorites", "description": "Process monitoring favorites"},
+    {"name": "Incidents", "description": "Incident listing and details"},
+    {"name": "Notifications", "description": "Notification channel management"},
+    {"name": "Audit", "description": "Audit log access"},
+    {"name": "Platform Admin", "description": "Platform governance endpoints"},
+    {"name": "Licenses", "description": "License lifecycle management (admin)"},
+    {"name": "Prometheus", "description": "Prometheus data endpoints"},
+    {"name": "Live Telemetry", "description": "Real-time telemetry streaming (SSE)"},
+    {"name": "Services", "description": "Linux service monitoring and control"},
+    {"name": "Containers", "description": "Docker/Podman container monitoring and control"},
+    {"name": "Terminal", "description": "Remote terminal sessions (WebSocket)"},
+    {"name": "VNC", "description": "Remote desktop sessions (WebSocket)"}
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {"type": "string"}
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "required": ["email", "password"],
+        "properties": {
+          "email": {"type": "string", "format": "email"},
+          "password": {"type": "string"}
+        }
+      },
+      "RefreshRequest": {
+        "type": "object",
+        "required": ["refreshToken"],
+        "properties": {
+          "refreshToken": {"type": "string"}
+        }
+      },
+      "AuthResponse": {
+        "type": "object",
+        "required": ["accessToken", "refreshToken", "expiresAt"],
+        "properties": {
+          "accessToken": {"type": "string"},
+          "refreshToken": {"type": "string"},
+          "expiresAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "CreateClusterRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string"},
+          "offlineThresholdSeconds": {"type": "integer", "nullable": true}
+        }
+      },
+      "UpdateClusterRequest": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "nullable": true},
+          "offlineThresholdSeconds": {"type": "integer", "nullable": true},
+          "metricWindowConfigJson": {"type": "string", "nullable": true},
+          "selectedCharts": {"type": "array", "items": {"type": "string"}, "nullable": true}
+        }
+      },
+      "ClusterResponse": {
+        "type": "object",
+        "required": ["id", "ownerId", "name", "offlineThresholdSeconds", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "ownerId": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "offlineThresholdSeconds": {"type": "integer"},
+          "selectedCharts": {"type": "array", "items": {"type": "string"}, "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "AddClusterMemberRequest": {
+        "type": "object",
+        "required": ["email", "role"],
+        "properties": {
+          "email": {"type": "string", "format": "email"},
+          "role": {"type": "string", "enum": ["Viewer", "Manager", "Admin"]}
+        }
+      },
+      "ClusterMyRoleResponse": {
+        "type": "object",
+        "required": ["isPlatformAdmin"],
+        "properties": {
+          "role": {"type": "string", "nullable": true, "enum": ["Owner", "Admin", "Manager", "Viewer"]},
+          "isPlatformAdmin": {"type": "boolean"}
+        }
+      },
+      "ClusterMemberResponse": {
+        "type": "object",
+        "required": ["userId", "email", "name", "role", "createdAt"],
+        "properties": {
+          "userId": {"type": "string", "format": "uuid"},
+          "email": {"type": "string"},
+          "name": {"type": "string"},
+          "role": {"type": "string", "enum": ["Owner", "Admin", "Manager", "Viewer"]},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ClusterInvitationResponse": {
+        "type": "object",
+        "required": ["id", "clusterId", "email", "role", "invitedByUserId", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "email": {"type": "string"},
+          "role": {"type": "string"},
+          "invitedByUserId": {"type": "string", "format": "uuid"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "UpdateClusterInvitationRequest": {
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+          "role": {"type": "string", "enum": ["Viewer", "Manager", "Admin"]}
+        }
+      },
+      "UpdateClusterMemberRequest": {
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+          "role": {"type": "string", "enum": ["Viewer", "Manager", "Admin"]}
+        }
+      },
+      "OtpResponse": {
+        "type": "object",
+        "required": ["otp", "expiresAt"],
+        "properties": {
+          "otp": {"type": "string"},
+          "expiresAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ServerLicenseAssignmentResponse": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "serverId": {"type": "string", "format": "uuid"},
+          "licenseId": {"type": "string", "format": "uuid"},
+          "activatesAt": {"type": "string", "format": "date"},
+          "deactivatedAt": {"type": "string", "format": "date", "nullable": true},
+          "level": {"type": "string"},
+          "durationMonths": {"type": "integer"},
+          "endDate": {"type": "string", "format": "date"}
+        }
+      },
+      "AssignLicenseRequest": {
+        "type": "object",
+        "required": ["licenseId"],
+        "properties": {
+          "licenseId": {"type": "string", "format": "uuid"}
+        }
+      },
+      "DailyLicenseLogResponse": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "serverId": {"type": "string", "format": "uuid"},
+          "serverName": {"type": "string"},
+          "licenseId": {"type": "string", "format": "uuid", "nullable": true},
+          "date": {"type": "string", "format": "date"},
+          "level": {"type": "string"}
+        }
+      },
+      "HistoricalMetricsResponse": {
+        "type": "object",
+        "properties": {
+          "from": {"type": "string"},
+          "to": {"type": "string"},
+          "intervalMinutes": {"type": "integer"},
+          "hostMetrics": {"type": "array", "items": {"$ref": "#/components/schemas/MetricBucket"}},
+          "processMetrics": {"type": "array", "items": {"$ref": "#/components/schemas/ProcessMetricBucket"}}
+        }
+      },
+      "MetricBucket": {
+        "type": "object",
+        "properties": {
+          "bucket": {"type": "string", "format": "date-time"},
+          "metricKey": {"type": "string"},
+          "value": {"type": "number", "format": "double"}
+        }
+      },
+      "ProcessMetricBucket": {
+        "type": "object",
+        "properties": {
+          "bucket": {"type": "string", "format": "date-time"},
+          "groupKind": {"type": "string"},
+          "groupId": {"type": "string"},
+          "metricKey": {"type": "string"},
+          "value": {"type": "number", "format": "double"}
+        }
+      },
+      "ServiceInfoDto": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "displayName": {"type": "string"},
+          "status": {"type": "string", "enum": ["running", "stopped", "failed", "inactive"]},
+          "enabled": {"type": "boolean"},
+          "description": {"type": "string"},
+          "isAgent": {"type": "boolean"}
+        }
+      },
+      "ContainerInfoDto": {
+        "type": "object",
+        "properties": {
+          "containerId": {"type": "string"},
+          "name": {"type": "string"},
+          "image": {"type": "string"},
+          "state": {"type": "string", "enum": ["running", "exited", "paused", "restarting", "created", "removing", "dead"]},
+          "status": {"type": "string"},
+          "created": {"type": "integer", "format": "int64"},
+          "stackName": {"type": "string"},
+          "serviceName": {"type": "string"},
+          "ports": {"type": "array", "items": {"$ref": "#/components/schemas/ContainerPortDto"}},
+          "cpuPct": {"type": "number", "format": "double"},
+          "memoryMib": {"type": "number", "format": "double"},
+          "memoryLimitMib": {"type": "number", "format": "double"},
+          "healthStatus": {"type": "string"},
+          "readKibS": {"type": "number", "format": "double"},
+          "writeKibS": {"type": "number", "format": "double"}
+        }
+      },
+      "ContainerPortDto": {
+        "type": "object",
+        "properties": {
+          "privatePort": {"type": "integer"},
+          "publicPort": {"type": "integer"},
+          "protocol": {"type": "string"},
+          "ip": {"type": "string"}
+        }
+      },
+      "CommandResultDto": {
+        "type": "object",
+        "properties": {
+          "success": {"type": "boolean"},
+          "output": {"type": "string", "nullable": true},
+          "error": {"type": "string", "nullable": true}
+        }
+      },
+      "ServerResponse": {
+        "type": "object",
+        "required": ["id", "clusterId", "name", "platformPaused", "ingestMode", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "hostname": {"type": "string", "nullable": true},
+          "os": {"type": "string", "nullable": true},
+          "pinnedIp": {"type": "string", "nullable": true},
+          "platformPaused": {"type": "boolean"},
+          "ingestMode": {"type": "string", "enum": ["Active", "Paused"]},
+          "alias": {"type": "string", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]}
+        }
+      },
+      "UpdateServerRequest": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "nullable": true},
+          "ingestMode": {"type": "string", "nullable": true},
+          "alias": {"type": "string", "nullable": true}
+        }
+      },
+      "PauseServerRequest": {
+        "type": "object",
+        "required": ["platformPaused"],
+        "properties": {
+          "platformPaused": {"type": "boolean"}
+        }
+      },
+      "CreateAlertRuleRequest": {
+        "type": "object",
+        "required": ["clusterId", "metricKey", "comparator", "warnEnabled", "warnThreshold", "critEnabled", "critThreshold"],
+        "properties": {
+          "clusterId": {"type": "string", "format": "uuid"},
+          "metricKey": {"type": "string"},
+          "dimensionFilterJson": {"type": "string", "nullable": true},
+          "comparator": {"type": "string", "enum": ["<", "<=", "=", "!=", ">=", ">"]},
+          "warnEnabled": {"type": "boolean"},
+          "warnThreshold": {"type": "integer"},
+          "critEnabled": {"type": "boolean"},
+          "critThreshold": {"type": "integer"},
+          "cooldownSeconds": {"type": "integer", "nullable": true, "default": 300},
+          "channelsJson": {"type": "string", "nullable": true},
+          "targetUserId": {"type": "string", "format": "uuid", "nullable": true},
+          "groupId": {"type": "string", "format": "uuid", "nullable": true}
+        }
+      },
+      "UpdateAlertRuleRequest": {
+        "type": "object",
+        "properties": {
+          "metricKey": {"type": "string", "nullable": true},
+          "dimensionFilterJson": {"type": "string", "nullable": true},
+          "comparator": {"type": "string", "nullable": true},
+          "warnEnabled": {"type": "boolean", "nullable": true},
+          "warnThreshold": {"type": "integer", "nullable": true},
+          "critEnabled": {"type": "boolean", "nullable": true},
+          "critThreshold": {"type": "integer", "nullable": true},
+          "cooldownSeconds": {"type": "integer", "nullable": true},
+          "channelsJson": {"type": "string", "nullable": true},
+          "groupId": {"type": "string", "format": "uuid", "nullable": true}
+        }
+      },
+      "AlertRuleResponse": {
+        "type": "object",
+        "required": ["id", "userId", "clusterId", "metricKey", "comparator", "warnEnabled", "warnThreshold", "critEnabled", "critThreshold", "cooldownSeconds", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "userId": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "metricKey": {"type": "string"},
+          "dimensionFilterJson": {"type": "string", "nullable": true},
+          "comparator": {"type": "string"},
+          "warnEnabled": {"type": "boolean"},
+          "warnThreshold": {"type": "integer"},
+          "critEnabled": {"type": "boolean"},
+          "critThreshold": {"type": "integer"},
+          "cooldownSeconds": {"type": "integer"},
+          "channelsJson": {"type": "string", "nullable": true},
+          "targetUserId": {"type": "string", "format": "uuid", "nullable": true},
+          "groupId": {"type": "string", "format": "uuid", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "CreateAlertRuleGroupRequest": {
+        "type": "object",
+        "required": ["clusterId", "name"],
+        "properties": {
+          "clusterId": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "cooldownSeconds": {"type": "integer", "nullable": true},
+          "channelsJson": {"type": "string", "nullable": true}
+        }
+      },
+      "UpdateAlertRuleGroupRequest": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "nullable": true},
+          "cooldownSeconds": {"type": "integer", "nullable": true},
+          "channelsJson": {"type": "string", "nullable": true}
+        }
+      },
+      "AlertRuleGroupResponse": {
+        "type": "object",
+        "required": ["id", "userId", "clusterId", "name", "cooldownSeconds", "createdAt", "rules"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "userId": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "cooldownSeconds": {"type": "integer"},
+          "channelsJson": {"type": "string", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "rules": {"type": "array", "items": {"$ref": "#/components/schemas/AlertRuleResponse"}}
+        }
+      },
+      "CreateProcessFavoriteRequest": {
+        "type": "object",
+        "required": ["clusterId", "cmdlinePattern", "displayName"],
+        "properties": {
+          "clusterId": {"type": "string", "format": "uuid"},
+          "cmdlinePattern": {"type": "string"},
+          "displayName": {"type": "string"}
+        }
+      },
+      "ProcessFavoriteResponse": {
+        "type": "object",
+        "required": ["id", "userId", "clusterId", "cmdlinePattern", "displayName", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "userId": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "cmdlinePattern": {"type": "string"},
+          "displayName": {"type": "string"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "IncidentResponse": {
+        "type": "object",
+        "required": ["id", "clusterId", "type", "severity", "isGlobal", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid"},
+          "serverId": {"type": "string", "format": "uuid", "nullable": true},
+          "type": {"type": "string", "enum": ["MetricAlert", "Connectivity", "LicenseExpiry"]},
+          "severity": {"type": "string", "enum": ["Warning", "Critical"]},
+          "isGlobal": {"type": "boolean"},
+          "startedAt": {"type": "string", "format": "date-time", "nullable": true},
+          "endedAt": {"type": "string", "format": "date-time", "nullable": true},
+          "metadataJson": {"type": "string", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "IncidentEventResponse": {
+        "type": "object",
+        "required": ["id", "eventType", "message", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "eventType": {"type": "string"},
+          "message": {"type": "string"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "CreateNotificationChannelRequest": {
+        "type": "object",
+        "required": ["type", "configJson"],
+        "properties": {
+          "type": {"type": "string", "enum": ["telegram", "email"]},
+          "configJson": {"type": "string", "description": "JSON config e.g. {\"email\":\"user@example.com\"} or {}"}
+        }
+      },
+      "NotificationChannelResponse": {
+        "type": "object",
+        "required": ["id", "userId", "type", "configJson", "verified", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "userId": {"type": "string", "format": "uuid"},
+          "type": {"type": "string", "enum": ["telegram", "email"]},
+          "configJson": {"type": "string"},
+          "displayName": {"type": "string", "nullable": true},
+          "verified": {"type": "boolean"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "UpdateChannelDisplayNameRequest": {
+        "type": "object",
+        "required": ["displayName"],
+        "properties": {
+          "displayName": {"type": "string"}
+        }
+      },
+      "TelegramLinkResponse": {
+        "type": "object",
+        "required": ["token", "expiresAt"],
+        "properties": {
+          "token": {"type": "string"},
+          "expiresAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "AuditResponse": {
+        "type": "object",
+        "required": ["total", "page", "pageSize", "items"],
+        "properties": {
+          "total": {"type": "integer"},
+          "page": {"type": "integer"},
+          "pageSize": {"type": "integer"},
+          "items": {"type": "array", "items": {"type": "object"}}
+        }
+      },
+      "AdminUserResponse": {
+        "type": "object",
+        "required": ["id", "name", "licenseLevel", "createdAt", "platformPaused", "ipMismatchPolicy"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "licenseLevel": {"type": "string", "enum": ["360", "720", "Total"]},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "platformPaused": {"type": "boolean"},
+          "ipMismatchPolicy": {"type": "string", "enum": ["Allow", "Warn", "Block"]}
+        }
+      },
+      "AdminClusterDetailResponse": {
+        "type": "object",
+        "required": ["id", "name", "ownerId", "ownerEmail", "customerId", "customerName", "createdAt", "servers"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "ownerId": {"type": "string", "format": "uuid"},
+          "ownerEmail": {"type": "string"},
+          "customerId": {"type": "string", "format": "uuid"},
+          "customerName": {"type": "string"},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "servers": {"type": "array", "items": {"$ref": "#/components/schemas/AdminServerSummaryResponse"}}
+        }
+      },
+      "AdminServerSummaryResponse": {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "hostname": {"type": "string", "nullable": true},
+          "os": {"type": "string", "nullable": true},
+          "lastSeenAt": {"type": "string", "format": "date-time", "nullable": true},
+          "activeLicenseLevel": {"type": "string", "nullable": true},
+          "activeLicenseId": {"type": "string", "format": "uuid", "nullable": true}
+        }
+      },
+      "AdminDashboardSnapshotResponse": {
+        "type": "object",
+        "required": ["totalUsers", "totalCustomers", "totalClusters", "totalServers", "onlineServers", "serversByLicense", "activeTerminalSessions", "activeVncSessions"],
+        "properties": {
+          "totalUsers": {"type": "integer", "format": "int64"},
+          "totalCustomers": {"type": "integer", "format": "int64"},
+          "totalClusters": {"type": "integer", "format": "int64"},
+          "totalServers": {"type": "integer", "format": "int64"},
+          "onlineServers": {"type": "integer", "format": "int64"},
+          "serversByLicense": {"type": "object", "additionalProperties": {"type": "integer", "format": "int64"}},
+          "activeTerminalSessions": {"type": "integer", "format": "int64"},
+          "activeVncSessions": {"type": "integer", "format": "int64"}
+        }
+      },
+      "UpdateLicenseRequest": {
+        "type": "object",
+        "required": ["licenseLevel"],
+        "properties": {
+          "licenseLevel": {"type": "string", "enum": ["360", "720", "Total"]},
+          "licenseExpiresAt": {"type": "string", "format": "date-time", "nullable": true}
+        }
+      },
+      "UpdatePauseRequest": {
+        "type": "object",
+        "required": ["paused"],
+        "properties": {
+          "paused": {"type": "boolean"}
+        }
+      },
+      "UpdateIpPolicyRequest": {
+        "type": "object",
+        "required": ["ipMismatchPolicy"],
+        "properties": {
+          "ipMismatchPolicy": {"type": "string", "enum": ["Allow", "Warn", "Block"]}
+        }
+      },
+      "CreateGeoBlockRequest": {
+        "type": "object",
+        "required": ["userId", "level", "code"],
+        "properties": {
+          "userId": {"type": "string", "format": "uuid"},
+          "level": {"type": "string", "enum": ["Country", "Region", "City"]},
+          "code": {"type": "string"}
+        }
+      },
+      "GeoBlockResponse": {
+        "type": "object",
+        "required": ["id", "customerId", "level", "code", "createdAt"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "customerId": {"type": "string", "format": "uuid"},
+          "level": {"type": "string"},
+          "code": {"type": "string"},
+          "createdAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "CreateLicenseRequest": {
+        "type": "object",
+        "required": ["customerId", "level", "durationMonths"],
+        "properties": {
+          "customerId": {"type": "string", "format": "uuid"},
+          "level": {"type": "string", "enum": ["360", "720", "Total"]},
+          "durationMonths": {"type": "integer"},
+          "startDate": {"type": "string", "format": "date", "nullable": true}
+        }
+      },
+      "PauseLicenseRequest": {
+        "type": "object",
+        "required": ["reason"],
+        "properties": {
+          "reason": {"type": "string"}
+        }
+      },
+      "IssueLicenseToServerRequest": {
+        "type": "object",
+        "required": ["level", "startDate", "endDate"],
+        "properties": {
+          "level": {"type": "string", "enum": ["360", "720", "Total"]},
+          "startDate": {"type": "string", "format": "date"},
+          "endDate": {"type": "string", "format": "date"}
+        }
+      },
+      "LicenseResponse": {
+        "type": "object",
+        "required": ["id", "customerId", "level", "startDate", "durationMonths", "endDate", "createdByUserId", "createdAt", "isActive"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "customerId": {"type": "string", "format": "uuid"},
+          "level": {"type": "string"},
+          "startDate": {"type": "string", "format": "date"},
+          "durationMonths": {"type": "integer"},
+          "endDate": {"type": "string", "format": "date"},
+          "pausedAt": {"type": "string", "format": "date-time", "nullable": true},
+          "pauseReason": {"type": "string", "nullable": true},
+          "createdByUserId": {"type": "string", "format": "uuid"},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "isActive": {"type": "boolean"},
+          "cancelledAt": {"type": "string", "format": "date-time", "nullable": true},
+          "cancelReason": {"type": "string", "nullable": true},
+          "cancelComment": {"type": "string", "nullable": true},
+          "deletedAt": {"type": "string", "format": "date-time", "nullable": true}
+        }
+      }
+    },
+    "parameters": {
+      "clusterId": {"name": "cluster_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "serverId": {"name": "server_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "ruleId": {"name": "rule_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "groupId": {"name": "group_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "favoriteId": {"name": "favorite_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "incidentId": {"name": "incident_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "channelId": {"name": "channel_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "userId": {"name": "user_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "customerId": {"name": "customer_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "licenseId": {"name": "license_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "invitationId": {"name": "invitation_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+      "geoBlockId": {"name": "geo_block_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+    }
+  },
+  "security": [{"bearerAuth": []}],
+  "paths": {
+    "/api/auth/login": {
+      "post": {
+        "summary": "Login via Keycloak token delegation",
+        "tags": ["Auth"],
+        "security": [],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
+        "responses": {
+          "200": {"description": "Authenticated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthResponse"}}}},
+          "401": {"description": "Invalid credentials", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/auth/refresh": {
+      "post": {
+        "summary": "Refresh via Keycloak token delegation",
+        "tags": ["Auth"],
+        "security": [],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RefreshRequest"}}}},
+        "responses": {
+          "200": {"description": "Token refreshed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthResponse"}}}},
+          "401": {"description": "Invalid or expired refresh token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters": {
+      "get": {
+        "summary": "List clusters the current user has access to",
+        "tags": ["Clusters"],
+        "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}, "required": false}],
+        "responses": {
+          "200": {"description": "Cluster list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterResponse"}}}}}
+        }
+      },
+      "post": {
+        "summary": "Create cluster (caller becomes owner)",
+        "tags": ["Clusters"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateClusterRequest"}}}},
+        "responses": {
+          "201": {"description": "Cluster created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterResponse"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}": {
+      "get": {
+        "summary": "Get cluster by ID",
+        "tags": ["Clusters"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Cluster details", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterResponse"}}}},
+          "404": {"description": "Cluster not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "put": {
+        "summary": "Update cluster settings",
+        "tags": ["Clusters"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateClusterRequest"}}}},
+        "responses": {
+          "200": {"description": "Updated cluster", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterResponse"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Delete cluster",
+        "tags": ["Clusters"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "204": {"description": "Cluster deleted"},
+          "403": {"description": "Not cluster owner or admin", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/my-role": {
+      "get": {
+        "summary": "Get current user's role in cluster",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Role information", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterMyRoleResponse"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/members": {
+      "get": {
+        "summary": "List cluster members with roles",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Member list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterMemberResponse"}}}}}
+        }
+      },
+      "post": {
+        "summary": "Add cluster member by email (creates invitation if user not found)",
+        "description": "Requires Owner or Admin role. If user exists, adds as member directly. If user does not exist, creates a pending invitation. Role hierarchy enforced: cannot grant higher role than own.",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AddClusterMemberRequest"}}}},
+        "responses": {
+          "200": {"description": "Member added or invitation created"},
+          "400": {"description": "Invalid role", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Permission denied / role hierarchy violation", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "Already a member or invitation pending", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/members/{user_id}": {
+      "put": {
+        "summary": "Update cluster member role (owner/admin)",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/userId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateClusterMemberRequest"}}}},
+        "responses": {
+          "200": {"description": "Member role updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterMemberResponse"}}}},
+          "400": {"description": "Invalid role", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Permission denied / hierarchy violation", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Member not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Remove cluster member (owner/admin, role hierarchy enforced)",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/userId"}],
+        "responses": {
+          "204": {"description": "Member removed"},
+          "403": {"description": "Permission denied / hierarchy violation", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "Member not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/invitations": {
+      "get": {
+        "summary": "List pending cluster invitations (admin+)",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Invitation list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterInvitationResponse"}}}}}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/invitations/{invitation_id}": {
+      "put": {
+        "summary": "Update invitation role (admin+)",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/invitationId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateClusterInvitationRequest"}}}},
+        "responses": {
+          "200": {"description": "Invitation updated"}
+        }
+      },
+      "delete": {
+        "summary": "Cancel invitation (admin+)",
+        "tags": ["Cluster Members"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/invitationId"}],
+        "responses": {
+          "204": {"description": "Invitation cancelled"}
+        }
+      }
+    },
+    "/api/servers/cluster/{cluster_id}": {
+      "get": {
+        "summary": "List servers in cluster",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Server list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServerResponse"}}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}": {
+      "get": {
+        "summary": "Get server details",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "Server details", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerResponse"}}}},
+          "404": {"description": "Server not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "put": {
+        "summary": "Update server name, alias, or ingest mode",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateServerRequest"}}}},
+        "responses": {
+          "200": {"description": "Updated server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerResponse"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Delete server and cleanup OTPs",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "204": {"description": "Server deleted"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/pause": {
+      "put": {
+        "summary": "Pause or unpause server ingest",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PauseServerRequest"}}}},
+        "responses": {
+          "200": {"description": "Server pause state toggled", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerResponse"}}}}
+        }
+      }
+    },
+    "/api/servers/{cluster_id}/generate-otp": {
+      "post": {
+        "summary": "Generate cluster join OTP for agent enrollment",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "OTP generated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OtpResponse"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/reconnect-otp": {
+      "post": {
+        "summary": "Generate server reconnect OTP",
+        "tags": ["Servers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "Reconnect OTP generated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OtpResponse"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/license-assignments": {
+      "get": {
+        "summary": "List license assignments for a server",
+        "tags": ["Server Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "License assignment list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}}}
+        }
+      },
+      "post": {
+        "summary": "Assign a license to a server (activates tomorrow, deactivates previous)",
+        "tags": ["Server Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssignLicenseRequest"}}}},
+        "responses": {
+          "201": {"description": "Assignment created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ServerLicenseAssignmentResponse"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/license-log": {
+      "get": {
+        "summary": "Get daily license usage log for a server",
+        "tags": ["Server Licenses"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date"}, "description": "Start date (YYYY-MM-DD)"},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date"}, "description": "End date (YYYY-MM-DD)"}
+        ],
+        "responses": {
+          "200": {"description": "License log entries", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/DailyLicenseLogResponse"}}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/historical-metrics": {
+      "get": {
+        "summary": "Query historical server metrics with time-bucket aggregation",
+        "tags": ["Metrics"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "from", "in": "query", "required": true, "schema": {"type": "string", "format": "date-time"}, "description": "Start datetime (RFC3339 or ISO8601)"},
+          {"name": "to", "in": "query", "required": true, "schema": {"type": "string", "format": "date-time"}, "description": "End datetime (RFC3339 or ISO8601)"},
+          {"name": "intervalMinutes", "in": "query", "schema": {"type": "integer", "default": 5, "minimum": 1, "maximum": 60}, "description": "Aggregation interval in minutes"}
+        ],
+        "responses": {
+          "200": {"description": "Historical metrics", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HistoricalMetricsResponse"}}}},
+          "400": {"description": "Invalid parameters", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/alert-rules": {
+      "get": {
+        "summary": "List alert rules owned by the current user",
+        "tags": ["Alert Rules"],
+        "responses": {
+          "200": {"description": "Alert rule list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}}
+        }
+      },
+      "post": {
+        "summary": "Create alert rule",
+        "tags": ["Alert Rules"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleRequest"}}}},
+        "responses": {
+          "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}
+        }
+      }
+    },
+    "/api/alert-rules/{rule_id}": {
+      "put": {
+        "summary": "Update alert rule fields",
+        "tags": ["Alert Rules"],
+        "parameters": [{"$ref": "#/components/parameters/ruleId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleRequest"}}}},
+        "responses": {
+          "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Delete alert rule",
+        "tags": ["Alert Rules"],
+        "parameters": [{"$ref": "#/components/parameters/ruleId"}],
+        "responses": {
+          "204": {"description": "Alert rule deleted"}
+        }
+      }
+    },
+    "/api/alert-rules/cluster/{cluster_id}": {
+      "get": {
+        "summary": "List all alert rules in cluster",
+        "tags": ["Alert Rules"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Alert rules for cluster", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}}
+        }
+      }
+    },
+    "/api/alert-rule-groups": {
+      "post": {
+        "summary": "Create alert rule group (AND-grouped rules)",
+        "tags": ["Alert Rule Groups"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleGroupRequest"}}}},
+        "responses": {
+          "201": {"description": "Group created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+        }
+      }
+    },
+    "/api/alert-rule-groups/{group_id}": {
+      "get": {
+        "summary": "Get alert rule group with nested rules",
+        "tags": ["Alert Rule Groups"],
+        "parameters": [{"$ref": "#/components/parameters/groupId"}],
+        "responses": {
+          "200": {"description": "Group with rules", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}},
+          "404": {"description": "Group not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      },
+      "put": {
+        "summary": "Update alert rule group",
+        "tags": ["Alert Rule Groups"],
+        "parameters": [{"$ref": "#/components/parameters/groupId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleGroupRequest"}}}},
+        "responses": {
+          "200": {"description": "Group updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+        }
+      },
+      "delete": {
+        "summary": "Delete alert rule group (detaches rules first)",
+        "tags": ["Alert Rule Groups"],
+        "parameters": [{"$ref": "#/components/parameters/groupId"}],
+        "responses": {
+          "204": {"description": "Group deleted"}
+        }
+      }
+    },
+    "/api/alert-rule-groups/cluster/{cluster_id}": {
+      "get": {
+        "summary": "List alert rule groups in cluster with nested rules",
+        "tags": ["Alert Rule Groups"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Groups with rules", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}}
+        }
+      }
+    },
+    "/api/process-favorites": {
+      "post": {
+        "summary": "Create process monitoring favorite",
+        "tags": ["Process Favorites"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateProcessFavoriteRequest"}}}},
+        "responses": {
+          "201": {"description": "Favorite created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProcessFavoriteResponse"}}}},
+          "409": {"description": "Duplicate pattern", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/process-favorites/{favorite_id}": {
+      "delete": {
+        "summary": "Delete process favorite",
+        "tags": ["Process Favorites"],
+        "parameters": [{"$ref": "#/components/parameters/favoriteId"}],
+        "responses": {
+          "204": {"description": "Favorite deleted"}
+        }
+      }
+    },
+    "/api/process-favorites/cluster/{cluster_id}": {
+      "get": {
+        "summary": "List process favorites for cluster",
+        "tags": ["Process Favorites"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Favorite list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ProcessFavoriteResponse"}}}}}
+        }
+      }
+    },
+    "/api/incidents/cluster/{cluster_id}": {
+      "get": {
+        "summary": "List incidents in cluster (newest first)",
+        "tags": ["Incidents"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Incident list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/IncidentResponse"}}}}}
+        }
+      }
+    },
+    "/api/incidents/{incident_id}": {
+      "get": {
+        "summary": "Get incident details",
+        "tags": ["Incidents"],
+        "parameters": [{"$ref": "#/components/parameters/incidentId"}],
+        "responses": {
+          "200": {"description": "Incident details", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IncidentResponse"}}}},
+          "404": {"description": "Incident not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/incidents/{incident_id}/events": {
+      "get": {
+        "summary": "List events (alert firings) within an incident",
+        "tags": ["Incidents"],
+        "parameters": [{"$ref": "#/components/parameters/incidentId"}],
+        "responses": {
+          "200": {"description": "Event list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/IncidentEventResponse"}}}}}
+        }
+      }
+    },
+    "/api/notifications/channels": {
+      "get": {
+        "summary": "List notification channels for current user",
+        "tags": ["Notifications"],
+        "responses": {
+          "200": {"description": "Channel list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/NotificationChannelResponse"}}}}}
+        }
+      },
+      "post": {
+        "summary": "Create notification channel (telegram or email)",
+        "tags": ["Notifications"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateNotificationChannelRequest"}}}},
+        "responses": {
+          "200": {"description": "Channel created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NotificationChannelResponse"}}}}
+        }
+      }
+    },
+    "/api/notifications/channels/{channel_id}": {
+      "delete": {
+        "summary": "Delete notification channel",
+        "tags": ["Notifications"],
+        "parameters": [{"$ref": "#/components/parameters/channelId"}],
+        "responses": {
+          "204": {"description": "Channel deleted"}
+        }
+      }
+    },
+    "/api/notifications/channels/{channel_id}/display-name": {
+      "put": {
+        "summary": "Update notification channel display name",
+        "tags": ["Notifications"],
+        "parameters": [{"$ref": "#/components/parameters/channelId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateChannelDisplayNameRequest"}}}},
+        "responses": {
+          "200": {"description": "Display name updated"}
+        }
+      }
+    },
+    "/api/notifications/telegram/link": {
+      "post": {
+        "summary": "Generate Telegram bot linking token",
+        "tags": ["Notifications"],
+        "responses": {
+          "200": {"description": "Link token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TelegramLinkResponse"}}}}
+        }
+      }
+    },
+    "/api/audit/cluster/{cluster_id}": {
+      "get": {
+        "summary": "Get paginated audit logs for cluster",
+        "tags": ["Audit"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"name": "page", "in": "query", "schema": {"type": "integer"}, "required": false},
+          {"name": "pageSize", "in": "query", "schema": {"type": "integer"}, "required": false},
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}, "required": false},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}, "required": false}
+        ],
+        "responses": {
+          "200": {"description": "Audit log page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuditResponse"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/users": {
+      "get": {
+        "summary": "List all platform users (admin only)",
+        "tags": ["Platform Admin"],
+        "responses": {
+          "200": {"description": "User list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AdminUserResponse"}}}}},
+          "403": {"description": "Not a platform admin", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/clusters": {
+      "get": {
+        "summary": "List all clusters with nested server summaries (admin only)",
+        "tags": ["Platform Admin"],
+        "responses": {
+          "200": {"description": "Cluster list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AdminClusterDetailResponse"}}}}}
+        }
+      }
+    },
+    "/api/platform-admin/dashboard": {
+      "get": {
+        "summary": "Admin dashboard snapshot (SSE stream or JSON)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"name": "token", "in": "query", "schema": {"type": "string"}, "required": false, "description": "Bearer token for SSE connections"}],
+        "responses": {
+          "200": {"description": "Dashboard snapshot", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminDashboardSnapshotResponse"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/users/{user_id}/license": {
+      "put": {
+        "summary": "Set user license level and expiry (admin only)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/userId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateLicenseRequest"}}}},
+        "responses": {
+          "200": {"description": "License updated"}
+        }
+      }
+    },
+    "/api/platform-admin/users/{user_id}/pause": {
+      "put": {
+        "summary": "Pause or unpause user (admin only)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/userId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdatePauseRequest"}}}},
+        "responses": {
+          "200": {"description": "Pause state updated"}
+        }
+      }
+    },
+    "/api/platform-admin/users/{user_id}/ip-policy": {
+      "put": {
+        "summary": "Set user IP mismatch policy (admin only)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/userId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateIpPolicyRequest"}}}},
+        "responses": {
+          "200": {"description": "IP policy updated"}
+        }
+      }
+    },
+    "/api/platform-admin/customers/{customer_id}/licenses": {
+      "get": {
+        "summary": "List licenses for a customer (admin only)",
+        "tags": ["Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/customerId"}],
+        "responses": {
+          "200": {"description": "License list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/LicenseResponse"}}}}}
+        }
+      }
+    },
+    "/api/platform-admin/licenses": {
+      "post": {
+        "summary": "Create license for a customer (admin only)",
+        "tags": ["Licenses"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateLicenseRequest"}}}},
+        "responses": {
+          "201": {"description": "License created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LicenseResponse"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/licenses/{license_id}": {
+      "delete": {
+        "summary": "Soft-delete license (admin only)",
+        "tags": ["Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/licenseId"}],
+        "responses": {
+          "204": {"description": "License deleted"}
+        }
+      }
+    },
+    "/api/platform-admin/licenses/{license_id}/pause": {
+      "put": {
+        "summary": "Pause license with reason (admin only)",
+        "tags": ["Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/licenseId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PauseLicenseRequest"}}}},
+        "responses": {
+          "200": {"description": "License paused"}
+        }
+      }
+    },
+    "/api/platform-admin/licenses/{license_id}/unpause": {
+      "put": {
+        "summary": "Unpause license (admin only)",
+        "tags": ["Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/licenseId"}],
+        "responses": {
+          "200": {"description": "License unpaused"}
+        }
+      }
+    },
+    "/api/platform-admin/servers/{server_id}/issue-license": {
+      "post": {
+        "summary": "Issue license directly to server (admin only)",
+        "tags": ["Licenses"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IssueLicenseToServerRequest"}}}},
+        "responses": {
+          "201": {"description": "License issued to server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LicenseResponse"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/geo-blocks/user/{user_id}": {
+      "get": {
+        "summary": "List geo-blocks for user (admin only)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/userId"}],
+        "responses": {
+          "200": {"description": "Geo-block list", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/GeoBlockResponse"}}}}}
+        }
+      }
+    },
+    "/api/platform-admin/geo-blocks/by-user": {
+      "post": {
+        "summary": "Create geo-block for user (admin only)",
+        "tags": ["Platform Admin"],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateGeoBlockRequest"}}}},
+        "responses": {
+          "201": {"description": "Geo-block created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GeoBlockResponse"}}}}
+        }
+      }
+    },
+    "/api/platform-admin/geo-blocks/{geo_block_id}": {
+      "delete": {
+        "summary": "Delete geo-block (admin only)",
+        "tags": ["Platform Admin"],
+        "parameters": [{"$ref": "#/components/parameters/geoBlockId"}],
+        "responses": {
+          "204": {"description": "Geo-block deleted"}
+        }
+      }
+    },
+    "/api/prometheus/user/{user_id}": {
+      "get": {
+        "summary": "Get Prometheus metrics for a user's servers",
+        "tags": ["Prometheus"],
+        "parameters": [{"$ref": "#/components/parameters/userId"}],
+        "responses": {
+          "200": {"description": "Prometheus metrics (text/plain)", "content": {"text/plain": {"schema": {"type": "string"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/live-telemetry": {
+      "get": {
+        "summary": "Stream live telemetry via SSE",
+        "description": "Server-Sent Events endpoint streaming real-time telemetry at 1Hz. Authenticate via ?token= query parameter.",
+        "tags": ["Live Telemetry"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "token", "in": "query", "schema": {"type": "string"}, "description": "JWT token (for EventSource compatibility)"},
+          {"name": "includeServices", "in": "query", "schema": {"type": "boolean"}, "description": "Include service info in events"},
+          {"name": "includeContainers", "in": "query", "schema": {"type": "boolean"}, "description": "Include container info in events"}
+        ],
+        "responses": {
+          "200": {"description": "SSE stream of TelemetryEvent JSON objects"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/services": {
+      "get": {
+        "summary": "List services on a server",
+        "description": "Returns the latest service list from the agent's telemetry. Requires 720+ license.",
+        "tags": ["Services"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "Array of ServiceInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ServiceInfoDto"}}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/services/{service_name}/{action}": {
+      "post": {
+        "summary": "Control a service (start/stop/restart)",
+        "tags": ["Services"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "service_name", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "action", "in": "path", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
+        ],
+        "responses": {
+          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Cannot control agent service (self-protection)"},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/docker/containers": {
+      "get": {
+        "summary": "List Docker/Podman containers on a server",
+        "description": "Returns the latest container list from the agent's telemetry. Requires Total license.",
+        "tags": ["Containers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "Array of ContainerInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ContainerInfoDto"}}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/docker/containers/{container_id}/{action}": {
+      "post": {
+        "summary": "Control a container (start/stop/restart)",
+        "tags": ["Containers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "action", "in": "path", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
+        ],
+        "responses": {
+          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/docker/containers/{container_id}/logs": {
+      "get": {
+        "summary": "Get container logs",
+        "tags": ["Containers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "tail", "in": "query", "schema": {"type": "string", "default": "1000"}, "description": "Number of log lines to return"}
+        ],
+        "responses": {
+          "200": {"description": "Command result with logs in output field", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/docker/containers/{container_id}/exec": {
+      "get": {
+        "summary": "Docker exec terminal session (WebSocket)",
+        "description": "WebSocket endpoint for interactive docker exec. Authenticate via ?token= query parameter.",
+        "tags": ["Containers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "token", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/docker/images/prune": {
+      "post": {
+        "summary": "Prune unused Docker images",
+        "tags": ["Containers"],
+        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "responses": {
+          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/terminal": {
+      "get": {
+        "summary": "Remote terminal session (WebSocket)",
+        "description": "WebSocket endpoint for interactive terminal. Authenticate via ?token= query parameter. Sends binary terminal data; accepts binary input and JSON resize commands.",
+        "tags": ["Terminal"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "token", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+        }
+      }
+    },
+    "/api/servers/{server_id}/vnc": {
+      "get": {
+        "summary": "Remote VNC session (WebSocket)",
+        "description": "WebSocket endpoint for VNC remote desktop. Authenticate via ?token= query parameter. Receives binary JPEG frames; sends JSON mouse/keyboard events.",
+        "tags": ["VNC"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "token", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "101": {"description": "WebSocket upgrade for bidirectional VNC data"}
+        }
+      }
+    }
+  }
+}

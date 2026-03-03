@@ -138,7 +138,7 @@ public class EnumTests
     public void AuditAction_HasExpectedCount()
     {
         var values = Enum.GetValues<AuditAction>();
-        Assert.Equal(32, values.Length);
+        Assert.Equal(53, values.Length);
     }
 
     [Theory]
@@ -146,6 +146,17 @@ public class EnumTests
     [InlineData("Connect", AuditAction.Connect)]
     [InlineData("LicenseChange", AuditAction.LicenseChange)]
     [InlineData("GeoBlockChange", AuditAction.GeoBlockChange)]
+    [InlineData("ServiceStart", AuditAction.ServiceStart)]
+    [InlineData("ServiceStop", AuditAction.ServiceStop)]
+    [InlineData("ServiceRestart", AuditAction.ServiceRestart)]
+    [InlineData("DockerContainerStart", AuditAction.DockerContainerStart)]
+    [InlineData("DockerContainerStop", AuditAction.DockerContainerStop)]
+    [InlineData("DockerContainerRestart", AuditAction.DockerContainerRestart)]
+    [InlineData("DockerContainerLogs", AuditAction.DockerContainerLogs)]
+    [InlineData("DockerExecSessionStarted", AuditAction.DockerExecSessionStarted)]
+    [InlineData("DockerExecSessionEnded", AuditAction.DockerExecSessionEnded)]
+    [InlineData("DockerImagePrune", AuditAction.DockerImagePrune)]
+    [InlineData("LicenseDelete", AuditAction.LicenseDelete)]
     public void AuditAction_ParsesCorrectly(string value, AuditAction expected)
     {
         Assert.True(Enum.TryParse<AuditAction>(value, true, out var result));

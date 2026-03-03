@@ -1,0 +1,101 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server info..." />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>License Required</h2>
+        <p>License Level 720+ required for service management.</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Services: {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <div class="status-tags">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? 'Live' : 'Connecting...' }}
+        </nz-tag>
+        <nz-tag nzColor="blue">{{ services().length }} services</nz-tag>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <nz-input-group nzPrefixIcon="search" class="search-field">
+        <input nz-input
+               placeholder="Filter by name, description..."
+               [(ngModel)]="searchTermValue"
+               (input)="onSearchChange()"
+               name="search" />
+      </nz-input-group>
+    </div>
+
+    <nz-table
+      #svcTable
+      [nzData]="filteredServices()"
+      [nzShowPagination]="filteredServices().length > 100"
+      [nzPageSize]="100"
+      nzSize="small"
+      class="service-table">
+      <thead>
+        <tr>
+          <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
+          <th nzColumnKey="status" [nzSortFn]="sortByStatus">Status</th>
+          <th nzColumnKey="enabled" [nzSortFn]="sortByEnabled">Enabled</th>
+          <th>Description</th>
+          <th nzWidth="200px">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (svc of svcTable.data; track svc.name) {
+          <tr>
+            <td>
+              {{ svc.displayName || svc.name }}
+              @if (svc.isAgent) {
+                <nz-tag nzColor="purple">Agent</nz-tag>
+              }
+            </td>
+            <td>
+              <nz-tag [nzColor]="statusColor(svc.status)">
+                {{ svc.status }}
+              </nz-tag>
+            </td>
+            <td>
+              <nz-tag [nzColor]="svc.enabled ? 'green' : 'default'">
+                {{ svc.enabled ? 'Yes' : 'No' }}
+              </nz-tag>
+            </td>
+            <td>{{ svc.description }}</td>
+            <td>
+              <div class="action-buttons">
+                @if (svc.status !== 'running') {
+                  <button nz-button nzSize="small" nzType="primary"
+                          [nzLoading]="actionLoading() === svc.name + ':start'"
+                          (click)="onStart(svc)">
+                    <span nz-icon nzType="play-circle"></span> Start
+                  </button>
+                }
+                @if (svc.status === 'running') {
+                  <button nz-button nzSize="small" nzDanger
+                          [disabled]="svc.isAgent"
+                          [nz-tooltip]="svc.isAgent ? 'Cannot stop agent service' : ''"
+                          [nzLoading]="actionLoading() === svc.name + ':stop'"
+                          (click)="onStop(svc)">
+                    <span nz-icon nzType="stop"></span> Stop
+                  </button>
+                }
+                <button nz-button nzSize="small"
+                        [nzLoading]="actionLoading() === svc.name + ':restart'"
+                        (click)="onRestart(svc)">
+                  <span nz-icon nzType="reload"></span> Restart
+                </button>
+              </div>
+            </td>
+          </tr>
+        }
+      </tbody>
+    </nz-table>
+  }
+</div>

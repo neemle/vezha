@@ -4,16 +4,38 @@ export function getApiErrorMessage(
   errorBody: unknown,
   fallback: string,
 ): string {
-  if (
-    typeof errorBody === 'object' &&
-    errorBody !== null &&
-    'error' in errorBody
-  ) {
-    const errorValue = (errorBody as Record<string, unknown>)['error'];
-    if (typeof errorValue === 'string') {
-      return errorValue;
+  if (typeof errorBody !== 'object' || errorBody === null) {
+    return fallback;
+  }
+
+  const body = errorBody as Record<string, unknown>;
+
+  if ('error' in body && typeof body['error'] === 'string') {
+    return body['error'];
+  }
+
+  if ('errors' in body && typeof body['errors'] === 'object' && body['errors'] !== null) {
+    const errors = body['errors'] as Record<string, unknown>;
+    const messages: string[] = [];
+    for (const field of Object.keys(errors)) {
+      const fieldErrors = errors[field];
+      if (Array.isArray(fieldErrors)) {
+        for (const msg of fieldErrors) {
+          if (typeof msg === 'string') {
+            messages.push(msg);
+          }
+        }
+      }
+    }
+    if (messages.length > 0) {
+      return messages.join(' ');
     }
   }
+
+  if ('title' in body && typeof body['title'] === 'string') {
+    return body['title'];
+  }
+
   return fallback;
 }
 

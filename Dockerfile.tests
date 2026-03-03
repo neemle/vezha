@@ -1,7 +1,10 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0
+FROM rust:1.89-alpine
 
 WORKDIR /app
-COPY . .
-RUN dotnet restore Vezha.slnx
-RUN dotnet build Vezha.slnx --no-restore
-ENTRYPOINT ["dotnet", "test", "Vezha.slnx", "--no-build", "--logger", "console;verbosity=detailed"]
+
+RUN apk add --no-cache build-base musl-dev pkgconf
+
+COPY rust-backend/ ./rust-backend/
+COPY proto/ ./proto/
+
+ENTRYPOINT ["cargo", "test", "--manifest-path", "rust-backend/Cargo.toml"]

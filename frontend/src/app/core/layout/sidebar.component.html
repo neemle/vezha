@@ -1,0 +1,29 @@
+<ul nz-menu nzMode="inline"
+    [nzTheme]="themeService.resolved() === 'dark' ? 'dark' : 'light'"
+    class="sidebar-menu">
+  @for (item of navItems(); track item.route) {
+    <li nz-menu-item
+        [routerLink]="item.route"
+        routerLinkActive="ant-menu-item-selected"
+        (click)="navItemClicked.emit()">
+      <span nz-icon [nzType]="item.icon" nzTheme="outline"></span>
+      <span>{{ item.label }}</span>
+    </li>
+  }
+
+  @if (authService.isPlatformAdmin()) {
+    @if (navItems().length > 0) {
+      <nz-divider class="sidebar-divider" />
+      <div class="section-label">Admin</div>
+    }
+    @for (item of adminNavItems; track item.route) {
+      <li nz-menu-item
+          [routerLink]="item.route"
+          routerLinkActive="ant-menu-item-selected"
+          (click)="navItemClicked.emit()">
+        <span nz-icon [nzType]="item.icon" nzTheme="outline"></span>
+        <span>{{ item.label }}</span>
+      </li>
+    }
+  }
+</ul>

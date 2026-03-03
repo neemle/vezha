@@ -1,7 +1,7 @@
 import { type APIRequestContext } from '@playwright/test';
 import { test as authTest, type TestUser } from './auth.fixture';
 
-const API_BASE = process.env.API_BASE_URL ?? 'http://localhost:5000';
+const API_BASE = process.env.API_BASE_URL ?? 'http://localhost:5100';
 
 // ---------------------------------------------------------------------------
 // Helper functions to seed test data via API

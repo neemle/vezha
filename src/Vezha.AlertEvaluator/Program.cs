@@ -1,4 +1,3 @@
-using MassTransit;
 using Prometheus;
 using Vezha.AlertEvaluator.Consumers;
 using Vezha.AlertEvaluator.Services;
@@ -8,6 +7,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton<AlertEvaluationService>();
 builder.Services.AddHostedService<OfflineDetectionService>();
+builder.Services.AddHostedService<LicenseActivationService>();
 
 builder.Services.AddVezhaInfrastructure(builder.Configuration, cfg =>
 {

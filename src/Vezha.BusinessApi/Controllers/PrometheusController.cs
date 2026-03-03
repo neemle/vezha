@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text;
+using System.Globalization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -27,11 +28,17 @@ public class PrometheusController : ControllerBase
 
     [HttpGet("user/{userId:guid}")]
     [Produces("text/plain")]
-    public async Task<IActionResult> GetUserMetrics(Guid userId, CancellationToken ct)
+    public async Task<IActionResult> GetUserMetrics(
+        Guid userId, [FromQuery] int minutes = 5, CancellationToken ct = default)
     {
         if (userId != GetUserId() && !IsPlatformAdmin()) return Forbid();
+        if (minutes < 1) minutes = 1;
+        if (minutes > 60) minutes = 60;
 
-        var user = await _db.Users.FindAsync(new object[] { userId }, ct);
+        var since = DateTime.UtcNow.AddMinutes(-minutes);
+
+        var user = await _db.Users.Include(u => u.Customer)
+            .FirstOrDefaultAsync(u => u.Id == userId, ct);
         if (user is null) return NotFound();
 
         var servers = await _db.Servers
@@ -62,7 +69,7 @@ public class PrometheusController : ControllerBase
 
         // Host metrics (plan 360+)
         var serverIds = servers.Select(s => s.Id).ToList();
-        var hostMetrics = await _metricsReader.GetLatestHostMetricsAsync(serverIds, ct);
+        var hostMetrics = await _metricsReader.GetLatestHostMetricsAsync(serverIds, since, ct);
 
         if (hostMetrics.Count > 0)
         {
@@ -76,15 +83,16 @@ public class PrometheusController : ControllerBase
                 foreach (var m in group)
                 {
                     var serverName = EscapeLabel(servers.First(s => s.Id == m.ServerId).Name ?? "");
-                    sb.AppendLine($"vezha_host_{metricName}{{server_id=\"{m.ServerId}\",server_name=\"{serverName}\"}} {m.Value}");
+                    sb.AppendLine($"vezha_host_{metricName}{{server_id=\"{m.ServerId}\",server_name=\"{serverName}\"}} {FormatMetricValue(m.Value)}");
                 }
             }
         }
 
-        // Process metrics (plan 720+)
-        if (user.LicenseLevel >= LicenseLevel.Level720)
+        // Process metrics (plan 720+, license is on the customer/tenant)
+        if (user.Customer is not null
+            && user.Customer.EffectiveLicenseLevel >= LicenseLevel.Level720)
         {
-            var processMetrics = await _metricsReader.GetLatestProcessMetricsAsync(serverIds, ct);
+            var processMetrics = await _metricsReader.GetLatestProcessMetricsAsync(serverIds, since, ct);
 
             if (processMetrics.Count > 0)
             {
@@ -98,7 +106,7 @@ public class PrometheusController : ControllerBase
                     foreach (var m in group)
                     {
                         var serverName = EscapeLabel(servers.First(s => s.Id == m.ServerId).Name ?? "");
-                        sb.AppendLine($"vezha_process_{metricName}{{server_id=\"{m.ServerId}\",server_name=\"{serverName}\",group_kind=\"{EscapeLabel(m.GroupKind)}\",group_id=\"{EscapeLabel(m.GroupId)}\"}} {m.Value}");
+                        sb.AppendLine($"vezha_process_{metricName}{{server_id=\"{m.ServerId}\",server_name=\"{serverName}\",group_kind=\"{EscapeLabel(m.GroupKind)}\",group_id=\"{EscapeLabel(m.GroupId)}\"}} {FormatMetricValue(m.Value)}");
                     }
                 }
             }
@@ -118,5 +126,10 @@ public class PrometheusController : ControllerBase
     private static string SanitizeMetricName(string name)
     {
         return name.Replace('.', '_').Replace('-', '_').Replace('/', '_').ToLowerInvariant();
+    }
+
+    private static string FormatMetricValue(double value)
+    {
+        return value.ToString("G17", CultureInfo.InvariantCulture);
     }
 }

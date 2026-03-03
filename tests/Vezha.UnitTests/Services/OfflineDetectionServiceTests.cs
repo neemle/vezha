@@ -1,4 +1,3 @@
-using MassTransit;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -17,7 +16,7 @@ public class OfflineDetectionServiceTests
 {
     private readonly BusinessDbContext _db;
     private readonly Mock<ISessionLeaseService> _mockLease;
-    private readonly Mock<IPublishEndpoint> _mockPublish;
+    private readonly Mock<IEventBus> _mockPublish;
     private readonly OfflineDetectionService _service;
 
     public OfflineDetectionServiceTests()
@@ -25,17 +24,27 @@ public class OfflineDetectionServiceTests
         var (scopeFactory, db) = TestDbContextHelper.CreateScopeFactory();
         _db = db;
         _mockLease = new Mock<ISessionLeaseService>();
-        _mockPublish = new Mock<IPublishEndpoint>();
+        _mockPublish = new Mock<IEventBus>();
 
         _service = new OfflineDetectionService(
             scopeFactory.Object,
             _mockLease.Object,
             _mockPublish.Object,
+            Mock.Of<IAuditService>(),
             Mock.Of<ILogger<OfflineDetectionService>>());
     }
 
     private async Task<(Guid ClusterId, Guid ServerId)> SeedClusterAndServer()
     {
+        var customerId = Guid.NewGuid();
+        _db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = "Test Customer",
+            LicenseLevel = LicenseLevel.Total,
+            CreatedAt = DateTime.UtcNow
+        });
+
         var ownerId = Guid.NewGuid();
         var owner = new User
         {
@@ -43,8 +52,7 @@ public class OfflineDetectionServiceTests
             Email = $"offline-test-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = "Test Owner",
-            LicenseLevel = LicenseLevel.Total,
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -69,7 +77,7 @@ public class OfflineDetectionServiceTests
             Name = "test-server",
             Hostname = "test-host",
             Os = "linux",
-            CreatedAt = DateTime.UtcNow
+            CreatedAt = DateTime.UtcNow.AddMinutes(-5)
         };
         _db.Servers.Add(server);
         await _db.SaveChangesAsync();
@@ -108,7 +116,7 @@ public class OfflineDetectionServiceTests
         Assert.Null(incident.EndedAt);
 
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<IncidentStarted>(i =>
                     i.ClusterId == clusterId &&
                     i.ServerId == serverId &&
@@ -133,7 +141,7 @@ public class OfflineDetectionServiceTests
         Assert.Empty(incidents);
 
         _mockPublish.Verify(
-            p => p.Publish(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
+            p => p.PublishAsync(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -167,13 +175,22 @@ public class OfflineDetectionServiceTests
         Assert.Single(incidents);
 
         _mockPublish.Verify(
-            p => p.Publish(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
+            p => p.PublishAsync(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
     [Fact]
     public async Task MultipleServers_OnlyOfflineOnesGetIncidents()
     {
+        var customerId = Guid.NewGuid();
+        _db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = "Test Customer",
+            LicenseLevel = LicenseLevel.Total,
+            CreatedAt = DateTime.UtcNow
+        });
+
         var ownerId = Guid.NewGuid();
         _db.Users.Add(new User
         {
@@ -181,8 +198,7 @@ public class OfflineDetectionServiceTests
             Email = $"offline-multi-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = "Test Owner",
-            LicenseLevel = LicenseLevel.Total,
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -201,9 +217,9 @@ public class OfflineDetectionServiceTests
         var offlineServer1Id = Guid.NewGuid();
         var offlineServer2Id = Guid.NewGuid();
 
-        _db.Servers.Add(new Server { Id = onlineServerId, ClusterId = clusterId, Name = "online", Hostname = "h1", CreatedAt = DateTime.UtcNow });
-        _db.Servers.Add(new Server { Id = offlineServer1Id, ClusterId = clusterId, Name = "offline1", Hostname = "h2", CreatedAt = DateTime.UtcNow });
-        _db.Servers.Add(new Server { Id = offlineServer2Id, ClusterId = clusterId, Name = "offline2", Hostname = "h3", CreatedAt = DateTime.UtcNow });
+        _db.Servers.Add(new Server { Id = onlineServerId, ClusterId = clusterId, Name = "online", Hostname = "h1", CreatedAt = DateTime.UtcNow.AddMinutes(-5) });
+        _db.Servers.Add(new Server { Id = offlineServer1Id, ClusterId = clusterId, Name = "offline1", Hostname = "h2", CreatedAt = DateTime.UtcNow.AddMinutes(-5) });
+        _db.Servers.Add(new Server { Id = offlineServer2Id, ClusterId = clusterId, Name = "offline2", Hostname = "h3", CreatedAt = DateTime.UtcNow.AddMinutes(-5) });
         await _db.SaveChangesAsync();
 
         _mockLease
@@ -228,7 +244,7 @@ public class OfflineDetectionServiceTests
         Assert.DoesNotContain(onlineServerId, serverIds);
 
         _mockPublish.Verify(
-            p => p.Publish(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
+            p => p.PublishAsync(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
             Times.Exactly(2));
     }
 
@@ -266,7 +282,7 @@ public class OfflineDetectionServiceTests
         Assert.Equal(serverId, openIncidents[0].ServerId);
 
         _mockPublish.Verify(
-            p => p.Publish(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
+            p => p.PublishAsync(It.IsAny<IncidentStarted>(), It.IsAny<CancellationToken>()),
             Times.Once);
     }
 }

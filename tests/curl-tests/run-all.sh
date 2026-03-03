@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # run-all.sh - Main test runner for curl-based API tests.
 # Runs all test scripts in order and reports pass/fail counts.
 set -e
@@ -6,10 +6,10 @@ set -e
 BASE_URL="${BASE_URL:-http://localhost:5100}"
 export BASE_URL
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Source helper functions
-source "${SCRIPT_DIR}/helpers.sh"
+. "${SCRIPT_DIR}/helpers.sh"
 
 echo "========================================"
 echo "  Vezha Curl Tests"
@@ -17,15 +17,15 @@ echo "  Target: ${BASE_URL}"
 echo "========================================"
 
 # Run test scripts in order
-source "${SCRIPT_DIR}/test-auth.sh"
-source "${SCRIPT_DIR}/test-clusters.sh"
-source "${SCRIPT_DIR}/test-servers.sh"
-source "${SCRIPT_DIR}/test-alertrules.sh"
-source "${SCRIPT_DIR}/test-incidents.sh"
-source "${SCRIPT_DIR}/test-notifications.sh"
-source "${SCRIPT_DIR}/test-audit.sh"
-source "${SCRIPT_DIR}/test-platform-admin.sh"
-source "${SCRIPT_DIR}/test-prometheus.sh"
+. "${SCRIPT_DIR}/test-auth.sh"
+. "${SCRIPT_DIR}/test-clusters.sh"
+. "${SCRIPT_DIR}/test-servers.sh"
+. "${SCRIPT_DIR}/test-alertrules.sh"
+. "${SCRIPT_DIR}/test-incidents.sh"
+. "${SCRIPT_DIR}/test-notifications.sh"
+. "${SCRIPT_DIR}/test-audit.sh"
+. "${SCRIPT_DIR}/test-platform-admin.sh"
+. "${SCRIPT_DIR}/test-prometheus.sh"
 
 # Print summary
 print_summary

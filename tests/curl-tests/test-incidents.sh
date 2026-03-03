@@ -55,22 +55,7 @@ GET_EVENTS_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/incide
 GET_EVENTS_BODY=$(echo "${GET_EVENTS_RESPONSE}" | sed '$d')
 GET_EVENTS_STATUS=$(echo "${GET_EVENTS_RESPONSE}" | tail -1)
 
-assert_status "200" "${GET_EVENTS_STATUS}" "Get incident events (non-existent incident returns empty)"
-
-# Verify response is an empty JSON array
-EVENTS_IS_ARRAY=$(echo "${GET_EVENTS_BODY}" | jq 'type' 2>/dev/null)
-if [ "${EVENTS_IS_ARRAY}" = '"array"' ]; then
-    pass "Get incident events (response is JSON array)"
-else
-    fail "Get incident events (expected JSON array, got '${EVENTS_IS_ARRAY}')"
-fi
-
-EVENTS_LENGTH=$(echo "${GET_EVENTS_BODY}" | jq 'length' 2>/dev/null)
-if [ "${EVENTS_LENGTH}" = "0" ]; then
-    pass "Get incident events (empty array for non-existent incident)"
-else
-    fail "Get incident events (expected empty array, got length '${EVENTS_LENGTH}')"
-fi
+assert_status "404" "${GET_EVENTS_STATUS}" "Get incident events for non-existent incident"
 
 # -------------------------------------------------------
 # Unauthenticated access to incidents (expect 401)

@@ -19,8 +19,16 @@ public class RedisLiveViewPublisherTests
             .Setup(s => s.PublishAsync(expectedChannel, It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
             .ReturnsAsync(1);
 
+        var mockDb = new Mock<IDatabase>();
+        mockDb.Setup(d => d.StringSetAsync(
+            It.IsAny<RedisKey>(), It.IsAny<RedisValue>(),
+            It.IsAny<TimeSpan?>(), It.IsAny<bool>(),
+            It.IsAny<When>(), It.IsAny<CommandFlags>()))
+            .ReturnsAsync(true);
+
         var mockRedis = new Mock<IConnectionMultiplexer>();
         mockRedis.Setup(r => r.GetSubscriber(It.IsAny<object>())).Returns(mockSubscriber.Object);
+        mockRedis.Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(mockDb.Object);
 
         var publisher = new RedisLiveViewPublisher(mockRedis.Object);
 
@@ -32,6 +40,56 @@ public class RedisLiveViewPublisherTests
                 It.Is<RedisValue>(v => ((byte[])v!).SequenceEqual(sampleBytes)),
                 It.IsAny<CommandFlags>()),
             Times.Once);
+
+        mockDb.Verify(
+            d => d.StringSetAsync(
+                (RedisKey)$"live:latest:{serverId}",
+                It.Is<RedisValue>(v => ((byte[])v!).SequenceEqual(sampleBytes)),
+                It.IsAny<TimeSpan?>(), It.IsAny<bool>(),
+                It.IsAny<When>(), It.IsAny<CommandFlags>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task GetLatestSample_ReturnsCachedBytes()
+    {
+        var serverId = Guid.NewGuid();
+        var sampleBytes = new byte[] { 5, 6, 7 };
+
+        var mockDb = new Mock<IDatabase>();
+        mockDb.Setup(d => d.StringGetAsync(
+            (RedisKey)$"live:latest:{serverId}", It.IsAny<CommandFlags>()))
+            .ReturnsAsync((RedisValue)sampleBytes);
+
+        var mockRedis = new Mock<IConnectionMultiplexer>();
+        mockRedis.Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(mockDb.Object);
+
+        var publisher = new RedisLiveViewPublisher(mockRedis.Object);
+
+        var result = await publisher.GetLatestSampleAsync(serverId);
+
+        Assert.NotNull(result);
+        Assert.Equal(sampleBytes, result);
+    }
+
+    [Fact]
+    public async Task GetLatestSample_ReturnsNullWhenNoCache()
+    {
+        var serverId = Guid.NewGuid();
+
+        var mockDb = new Mock<IDatabase>();
+        mockDb.Setup(d => d.StringGetAsync(
+            (RedisKey)$"live:latest:{serverId}", It.IsAny<CommandFlags>()))
+            .ReturnsAsync(RedisValue.Null);
+
+        var mockRedis = new Mock<IConnectionMultiplexer>();
+        mockRedis.Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(mockDb.Object);
+
+        var publisher = new RedisLiveViewPublisher(mockRedis.Object);
+
+        var result = await publisher.GetLatestSampleAsync(serverId);
+
+        Assert.Null(result);
     }
 
     [Fact]

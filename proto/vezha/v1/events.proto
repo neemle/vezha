@@ -57,6 +57,55 @@ message HeartbeatEvent {
   google.protobuf.Timestamp timestamp = 4;
 }
 
+// Docker/Podman container states
+enum ContainerState {
+  CONTAINER_STATE_UNSPECIFIED = 0;
+  CONTAINER_STATE_RUNNING = 1;
+  CONTAINER_STATE_EXITED = 2;
+  CONTAINER_STATE_PAUSED = 3;
+  CONTAINER_STATE_RESTARTING = 4;
+  CONTAINER_STATE_CREATED = 5;
+  CONTAINER_STATE_REMOVING = 6;
+  CONTAINER_STATE_DEAD = 7;
+}
+
+// Docker/Podman container port mapping
+message ContainerPort {
+  uint32 private_port = 1;
+  uint32 public_port = 2;
+  string protocol = 3;
+  string ip = 4;
+}
+
+// Docker/Podman container info with metrics
+message ContainerInfo {
+  string container_id = 1;
+  string name = 2;
+  string image = 3;
+  ContainerState state = 4;
+  string status = 5;              // human-readable e.g. "Up 2 hours", "Exited (1) 5 min ago"
+  int64 created = 6;              // unix timestamp
+  string stack_name = 7;          // com.docker.compose.project
+  string service_name = 8;        // com.docker.compose.service
+  repeated ContainerPort ports = 9;
+  double cpu_pct = 10;
+  double memory_mib = 11;
+  double memory_limit_mib = 12;
+  string health_status = 13;      // "healthy", "unhealthy", "none", ""
+  double read_kib_s = 14;
+  double write_kib_s = 15;
+}
+
+// Linux service/daemon info (init.d / systemd)
+message ServiceInfo {
+  string name = 1;           // unit name, e.g. "nginx.service"
+  string display_name = 2;   // human-friendly name
+  string status = 3;         // "running", "stopped", "failed", "inactive"
+  bool enabled = 4;          // starts on boot
+  string description = 5;    // unit description
+  bool is_agent = 6;         // true if this is the vezha agent's own service
+}
+
 // A single telemetry sample (1Hz when ACTIVE)
 message TelemetrySample {
   string server_id = 1;
@@ -65,6 +114,27 @@ message TelemetrySample {
   google.protobuf.Timestamp timestamp = 4;
   repeated MetricPoint metrics = 5;
   repeated ProcessGroupSample process_groups = 6;
+  repeated ProcessEntry process_entries = 7;
+  repeated ServiceInfo services = 8;
+  repeated ContainerInfo containers = 9;
+}
+
+// Individual process entry (license >= 720, for process list view)
+message ProcessEntry {
+  uint32 pid = 1;
+  uint32 ppid = 2;
+  string name = 3;
+  string exe = 4;
+  string cmdline = 5;
+  string status = 6;
+  string user = 7;
+  double cpu_pct = 8;
+  double rss_mib = 9;
+  double virt_mib = 10;
+  double read_bytes_sec = 11;
+  double write_bytes_sec = 12;
+  uint64 start_time = 13;
+  uint64 iowait_ticks = 14;    // cumulative I/O wait ticks from /proc/<pid>/stat (Linux only)
 }
 
 // Single metric data point

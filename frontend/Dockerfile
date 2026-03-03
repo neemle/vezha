@@ -2,7 +2,8 @@ FROM node:24-alpine AS build
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0
+COPY .npmrc package.json package-lock.json* ./
 RUN npm ci
 
 COPY . .

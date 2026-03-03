@@ -21,6 +21,7 @@ public class VncController : ControllerBase
     private readonly IRemoteSessionPublisher _remoteSession;
     private readonly ICommandPublisher _commandPublisher;
     private readonly IAuditService _audit;
+    private readonly IActiveSessionTracker _sessionTracker;
     private readonly ILogger<VncController> _logger;
 
     public VncController(
@@ -28,12 +29,14 @@ public class VncController : ControllerBase
         IRemoteSessionPublisher remoteSession,
         ICommandPublisher commandPublisher,
         IAuditService audit,
+        IActiveSessionTracker sessionTracker,
         ILogger<VncController> logger)
     {
         _db = db;
         _remoteSession = remoteSession;
         _commandPublisher = commandPublisher;
         _audit = audit;
+        _sessionTracker = sessionTracker;
         _logger = logger;
     }
 
@@ -47,7 +50,7 @@ public class VncController : ControllerBase
         var isPlatformAdmin = User.FindFirstValue("is_platform_admin") == "true";
 
         var server = await _db.Servers
-            .Include(s => s.Cluster).ThenInclude(c => c.Owner)
+            .Include(s => s.Cluster).ThenInclude(c => c.Owner).ThenInclude(u => u.Customer)
             .FirstOrDefaultAsync(s => s.Id == serverId, ct);
         if (server is null) return NotFound();
 
@@ -60,14 +63,16 @@ public class VncController : ControllerBase
                 return Forbid();
         }
 
-        // License check: >= 720
-        var ownerLicense = server.Cluster.Owner.LicenseLevel;
-        if (ownerLicense < Domain.Enums.LicenseLevel.Level720)
+        // License check: per-server assignment first, fallback to customer level
+        var effectiveLevel = await GetEffectiveLicenseLevelAsync(serverId, server, ct);
+        if (effectiveLevel < Domain.Enums.LicenseLevel.Level720)
             return StatusCode(403, new { error = "License level 720+ required for VNC access" });
 
         var ws = await HttpContext.WebSockets.AcceptWebSocketAsync();
         var sessionId = Guid.NewGuid().ToString();
         var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
+
+        await _sessionTracker.TrackStartAsync("vnc", sessionId, ct);
 
         await _audit.AppendAsync(server.ClusterId, ActorType.User, userId.ToString(),
             AuditAction.VncSessionStarted, "Server", serverId.ToString(),
@@ -154,6 +159,8 @@ public class VncController : ControllerBase
         }
         finally
         {
+            await _sessionTracker.TrackEndAsync("vnc", sessionId);
+
             // Send VNC stop command
             var stopCmd = new ServerToAgent
             {
@@ -177,5 +184,29 @@ public class VncController : ControllerBase
         }
 
         return new EmptyResult();
+    }
+
+    private async Task<Domain.Enums.LicenseLevel> GetEffectiveLicenseLevelAsync(
+        Guid serverId, Domain.Entities.Server server, CancellationToken ct)
+    {
+        try
+        {
+            var assignment = await _db.ServerLicenseAssignments
+                .Include(a => a.License)
+                .FirstOrDefaultAsync(a =>
+                    a.ServerId == serverId
+                    && !a.IsPending
+                    && a.DeactivatedAt == null
+                    && a.License.PausedAt == null, ct);
+
+            if (assignment is not null && assignment.License.IsActive)
+                return assignment.License.Level;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to query license assignments for server {ServerId}, falling back to customer level", serverId);
+        }
+
+        return server.Cluster.Owner.Customer.EffectiveLicenseLevel;
     }
 }

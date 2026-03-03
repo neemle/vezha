@@ -32,4 +32,9 @@ public class InMemoryAlertWindowService : IAlertWindowService
     {
         return Task.FromResult(10);
     }
+
+    public Task SyncMetricWindowConfigAsync(Guid clusterId, string? metricWindowConfigJson, CancellationToken ct = default)
+    {
+        return Task.CompletedTask;
+    }
 }

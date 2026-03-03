@@ -12,13 +12,13 @@ export class LoginPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.cardTitle = page.locator('mat-card-title', { hasText: 'Sign in to Vezha' });
-    this.emailInput = page.getByLabel('Email');
-    this.passwordInput = page.getByLabel('Password');
+    this.cardTitle = page.locator('.auth-card .ant-card-head-title', { hasText: 'Sign in to Vezha' });
+    this.emailInput = page.getByPlaceholder('Email');
+    this.passwordInput = page.getByPlaceholder('Password');
     this.submitButton = page.getByRole('button', { name: 'Sign In' });
     this.errorMessage = page.locator('.error-message');
     this.registerLink = page.getByRole('link', { name: 'Register' });
-    this.passwordToggle = page.locator('button[matsuffix]');
+    this.passwordToggle = page.locator('.toggle-pw');
   }
 
   async goto(): Promise<void> {

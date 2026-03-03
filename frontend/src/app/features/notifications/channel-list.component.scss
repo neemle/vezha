@@ -1,0 +1,84 @@
+.header-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.telegram-card {
+  margin-bottom: 24px;
+  border: 1px solid #29b6f6;
+}
+
+.telegram-command {
+  font-family: monospace;
+  font-size: 18px;
+  background-color: rgba(41, 182, 246, 0.1);
+  padding: 12px 16px;
+  border-radius: 4px;
+  margin: 8px 0;
+}
+
+.token-expiry {
+  font-size: 13px;
+  opacity: 0.6;
+}
+
+.card-actions {
+  text-align: right;
+  margin-top: 12px;
+}
+
+.create-form-card {
+  margin-bottom: 24px;
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.channel-header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.channel-icon {
+  font-size: 24px;
+  color: var(--vzh-accent);
+}
+
+.channel-info {
+  display: flex;
+  flex-direction: column;
+}
+
+.channel-type {
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.channel-subtype {
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.config-text {
+  font-family: monospace;
+  font-size: 13px;
+  opacity: 0.7;
+  word-break: break-all;
+}
+
+.channel-tags {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.channel-actions {
+  margin-top: 8px;
+  border-top: 1px solid var(--vzh-border-subtle);
+  padding-top: 8px;
+}

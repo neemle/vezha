@@ -1,0 +1,132 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Servers</h1>
+    <button nz-button nzType="primary" (click)="generateJoinOtp()">
+      <span nz-icon nzType="plus"></span>
+      Generate Join OTP
+    </button>
+  </div>
+
+  @if (otpResult()) {
+    <nz-card nzTitle="Join OTP" class="otp-card">
+      <div class="otp-display">{{ otpResult()!.otp }}</div>
+      <p class="otp-expiry">Expires: {{ otpResult()!.expiresAt }}</p>
+      <div class="card-actions">
+        <button nz-button (click)="otpResult.set(null)">Dismiss</button>
+      </div>
+    </nz-card>
+  }
+
+  <nz-input-group nzPrefixIcon="search" class="search-field">
+    <input nz-input
+           placeholder="Search servers"
+           [(ngModel)]="searchTerm"
+           (input)="onSearch()"
+           name="search" />
+  </nz-input-group>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading servers..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (servers().length === 0) {
+    <app-empty-state
+      icon="database"
+      title="No servers"
+      message="Generate a join OTP and install the agent on a server to get started." />
+  } @else {
+    <nz-table
+      #serverTable
+      [nzData]="servers()"
+      [nzShowPagination]="false"
+      nzSize="middle"
+      class="data-table">
+      <thead>
+        <tr>
+          <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
+          <th nzColumnKey="hostname" [nzSortFn]="sortByHostname">Hostname</th>
+          <th nzColumnKey="os" [nzSortFn]="sortByOs">OS</th>
+          <th>IP</th>
+          <th nzColumnKey="ingestMode" [nzSortFn]="sortByIngestMode">Ingest Mode</th>
+          <th>Status</th>
+          <th nzColumnKey="createdAt" [nzSortFn]="sortByCreatedAt">Created</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (server of serverTable.data; track server.id) {
+          <tr class="clickable-row server-card" (click)="navigateToDetail(server.id)">
+            <td>{{ server.name || server.hostname }}</td>
+            <td>{{ server.hostname }}</td>
+            <td>{{ server.os }}</td>
+            <td>{{ server.pinnedIp ?? 'N/A' }}</td>
+            <td>
+              <span [class.active-mode]="server.ingestMode === 'Active'"
+                    [class.ignore-mode]="server.ingestMode !== 'Active'">
+                {{ server.ingestMode }}
+              </span>
+            </td>
+            <td>
+              @if (server.platformPaused) {
+                <nz-tag nzColor="red">Paused</nz-tag>
+              } @else {
+                <nz-tag nzColor="green">Running</nz-tag>
+              }
+            </td>
+            <td>{{ server.createdAt | relativeTime }}</td>
+            <td (click)="$event.stopPropagation()">
+              <button nz-button nzType="text" nzSize="small"
+                      nz-dropdown [nzDropdownMenu]="actionMenu"
+                      nzTrigger="click">
+                <span nz-icon nzType="ellipsis"></span>
+              </button>
+              <nz-dropdown-menu #actionMenu="nzDropdownMenu">
+                <ul nz-menu>
+                  <li nz-menu-item (click)="togglePause(server)">
+                    <span nz-icon [nzType]="server.platformPaused ? 'caret-right' : 'pause-circle'"></span>
+                    {{ server.platformPaused ? 'Unpause' : 'Pause' }}
+                  </li>
+                  <li nz-menu-item (click)="navigateToLiveView(server.id)">
+                    <span nz-icon nzType="line-chart"></span>
+                    Live View
+                  </li>
+                  <li nz-menu-item (click)="onGatedAction(server, 'processes')">
+                    <span nz-icon nzType="bar-chart"></span>
+                    Processes
+                    @if (!hasLicense720(server)) {
+                      <span nz-icon nzType="warning" class="license-warn"></span>
+                    }
+                  </li>
+                  <li nz-menu-item (click)="onGatedAction(server, 'terminal')">
+                    <span nz-icon nzType="code"></span>
+                    Terminal
+                    @if (!hasLicense720(server)) {
+                      <span nz-icon nzType="warning" class="license-warn"></span>
+                    }
+                  </li>
+                  <li nz-menu-item (click)="onGatedAction(server, 'vnc')">
+                    <span nz-icon nzType="desktop"></span>
+                    Remote Desktop
+                    @if (!hasLicense720(server)) {
+                      <span nz-icon nzType="warning" class="license-warn"></span>
+                    }
+                  </li>
+                  <li nz-menu-divider></li>
+                  <li nz-menu-item (click)="generateReconnectOtp(server.id)">
+                    <span nz-icon nzType="sync"></span>
+                    Reconnect OTP
+                  </li>
+                  <li nz-menu-divider></li>
+                  <li nz-menu-item nzDanger (click)="confirmDelete(server)">
+                    <span nz-icon nzType="delete"></span>
+                    Delete
+                  </li>
+                </ul>
+              </nz-dropdown-menu>
+            </td>
+          </tr>
+        }
+      </tbody>
+    </nz-table>
+  }
+</div>

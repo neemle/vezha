@@ -1,0 +1,98 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Platform Dashboard</h1>
+    <nz-tag [nzColor]="connected() ? 'green' : 'red'">
+      {{ connected() ? 'Live' : 'Disconnected' }}
+    </nz-tag>
+  </div>
+
+  @if (snapshot(); as snap) {
+    <div nz-row [nzGutter]="[16, 16]">
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic nzTitle="Total Users" [nzValue]="snap.totalUsers">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="team" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic nzTitle="Admins" [nzValue]="snap.totalAdmins">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="crown" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic nzTitle="Customers" [nzValue]="snap.totalCustomers">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="shop" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic nzTitle="Clusters" [nzValue]="snap.totalClusters">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="cluster" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic
+            nzTitle="Servers"
+            [nzValue]="snap.onlineServers + ' / ' + snap.totalServers">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="cloud-server" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic
+            nzTitle="Terminal Sessions"
+            [nzValue]="snap.activeTerminalSessions">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="code" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+        <nz-card>
+          <nz-statistic
+            nzTitle="VNC Sessions"
+            [nzValue]="snap.activeVncSessions">
+            <ng-template #nzPrefix>
+              <span nz-icon nzType="desktop" nzTheme="outline"></span>
+            </ng-template>
+          </nz-statistic>
+        </nz-card>
+      </div>
+      @for (entry of snap.serversByLicense | keyvalue; track entry.key) {
+        <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
+          <nz-card>
+            <nz-statistic
+              [nzTitle]="'License: ' + entry.key"
+              [nzValue]="entry.value">
+              <ng-template #nzPrefix>
+                <span nz-icon nzType="safety-certificate"
+                      nzTheme="outline"></span>
+              </ng-template>
+            </nz-statistic>
+          </nz-card>
+        </div>
+      }
+    </div>
+  } @else {
+    <p>Connecting to dashboard...</p>
+  }
+</div>

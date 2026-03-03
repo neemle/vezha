@@ -88,7 +88,7 @@ test.describe('Alert Rules', () => {
     await alertRules.goto();
     await alertRules.openCreateForm();
 
-    await expect(page.getByText('Create Alert Rule')).toBeVisible();
+    await expect(page.locator('.create-form-card .ant-card-head-title', { hasText: 'Create Alert Rule' })).toBeVisible();
   });
 
   test('should create a new alert rule', async ({ authenticatedPage }) => {
@@ -346,7 +346,7 @@ test.describe('Alert Rules', () => {
     });
     await alertRules.submitCreateForm();
 
-    await alertRules.expectSnackbar('Failed to create rule');
+    await alertRules.expectSnackbar('Forbidden');
   });
 
   test('should create rule with both warn and crit thresholds', async ({ authenticatedPage }) => {

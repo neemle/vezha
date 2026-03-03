@@ -107,25 +107,25 @@ fi
 # Add member to cluster (POST /api/clusters/{id}/members)
 # -------------------------------------------------------
 echo ""
-echo "-- Register second user for member test --"
-MEMBER_REGISTER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/register" \
+echo "-- Login seeded member user for member test --"
+MEMBER_EMAIL="${MEMBER_EMAIL:-member@user.user}"
+MEMBER_PASSWORD="${MEMBER_PASSWORD:-Member12345!}"
+MEMBER_LOGIN_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/login" \
     -H "Content-Type: application/json" \
-    -d '{"email":"member-test@example.com","password":"TestPass123!","name":"Member Test User"}')
+    -d "{\"email\":\"${MEMBER_EMAIL}\",\"password\":\"${MEMBER_PASSWORD}\"}")
 
-MEMBER_REGISTER_BODY=$(echo "${MEMBER_REGISTER_RESPONSE}" | sed '$d')
-MEMBER_REGISTER_STATUS=$(echo "${MEMBER_REGISTER_RESPONSE}" | tail -1)
+MEMBER_LOGIN_BODY=$(echo "${MEMBER_LOGIN_RESPONSE}" | sed '$d')
+MEMBER_LOGIN_STATUS=$(echo "${MEMBER_LOGIN_RESPONSE}" | tail -1)
+assert_status "200" "${MEMBER_LOGIN_STATUS}" "Login seeded member user"
+assert_json_field "${MEMBER_LOGIN_BODY}" "accessToken" "Member login response"
 
-# Extract the second user's ID from their JWT token
-MEMBER_TOKEN=$(echo "${MEMBER_REGISTER_BODY}" | jq -r '.accessToken')
+MEMBER_USER_LOOKUP_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/users" \
+    -H "Authorization: Bearer ${ADMIN_TOKEN}")
+MEMBER_USER_LOOKUP_BODY=$(echo "${MEMBER_USER_LOOKUP_RESPONSE}" | sed '$d')
+MEMBER_USER_LOOKUP_STATUS=$(echo "${MEMBER_USER_LOOKUP_RESPONSE}" | tail -1)
+assert_status "200" "${MEMBER_USER_LOOKUP_STATUS}" "Lookup member in admin users list"
 
-# Decode JWT to get user ID (JWT payload is base64url encoded, second part)
-MEMBER_USER_ID=""
-if [ -n "${MEMBER_TOKEN}" ] && [ "${MEMBER_TOKEN}" != "null" ]; then
-    JWT_PAYLOAD=$(echo "${MEMBER_TOKEN}" | cut -d'.' -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || echo "${MEMBER_TOKEN}" | cut -d'.' -f2 | tr '_-' '/+' | base64 --decode 2>/dev/null || echo "")
-    if [ -n "${JWT_PAYLOAD}" ]; then
-        MEMBER_USER_ID=$(echo "${JWT_PAYLOAD}" | jq -r '.["http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"] // .sub // .nameid // empty' 2>/dev/null)
-    fi
-fi
+MEMBER_USER_ID=$(echo "${MEMBER_USER_LOOKUP_BODY}" | jq -r --arg email "${MEMBER_EMAIL}" '.[] | select(.email == $email) | .id' | head -n 1)
 
 if [ -n "${MEMBER_USER_ID}" ] && [ "${MEMBER_USER_ID}" != "null" ]; then
     echo ""
@@ -133,7 +133,7 @@ if [ -n "${MEMBER_USER_ID}" ] && [ "${MEMBER_USER_ID}" != "null" ]; then
     ADD_MEMBER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/clusters/${CLUSTER_ID}/members" \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer ${TOKEN}" \
-        -d "{\"userId\":\"${MEMBER_USER_ID}\",\"role\":\"Viewer\"}")
+        -d "{\"email\":\"${MEMBER_EMAIL}\",\"role\":\"Viewer\"}")
 
     ADD_MEMBER_STATUS=$(echo "${ADD_MEMBER_RESPONSE}" | tail -1)
 
@@ -147,7 +147,7 @@ if [ -n "${MEMBER_USER_ID}" ] && [ "${MEMBER_USER_ID}" != "null" ]; then
     DUP_MEMBER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/clusters/${CLUSTER_ID}/members" \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer ${TOKEN}" \
-        -d "{\"userId\":\"${MEMBER_USER_ID}\",\"role\":\"Viewer\"}")
+        -d "{\"email\":\"${MEMBER_EMAIL}\",\"role\":\"Viewer\"}")
 
     DUP_MEMBER_STATUS=$(echo "${DUP_MEMBER_RESPONSE}" | tail -1)
 
@@ -192,7 +192,7 @@ FAKE_CLUSTER_ID="00000000-0000-0000-0000-000000000000"
 ADD_MEMBER_BAD_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/clusters/${FAKE_CLUSTER_ID}/members" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${TOKEN}" \
-    -d '{"userId":"00000000-0000-0000-0000-000000000001","role":"Viewer"}')
+    -d '{"email":"nobody@example.com","role":"Viewer"}')
 
 ADD_MEMBER_BAD_STATUS=$(echo "${ADD_MEMBER_BAD_RESPONSE}" | tail -1)
 
@@ -206,7 +206,7 @@ echo "-- Add member with invalid role --"
 ADD_MEMBER_BADROLE_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/clusters/${CLUSTER_ID}/members" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${TOKEN}" \
-    -d '{"userId":"00000000-0000-0000-0000-000000000002","role":"InvalidRole"}')
+    -d '{"email":"nobody@example.com","role":"InvalidRole"}')
 
 ADD_MEMBER_BADROLE_STATUS=$(echo "${ADD_MEMBER_BADROLE_RESPONSE}" | tail -1)
 
@@ -222,7 +222,7 @@ GET_NONEXIST_CLUSTER_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/
 
 GET_NONEXIST_CLUSTER_STATUS=$(echo "${GET_NONEXIST_CLUSTER_RESPONSE}" | tail -1)
 
-assert_status "404" "${GET_NONEXIST_CLUSTER_STATUS}" "Get non-existent cluster"
+assert_status "403" "${GET_NONEXIST_CLUSTER_STATUS}" "Get non-existent cluster"
 
 # -------------------------------------------------------
 # Unauthenticated access to clusters (expect 401)

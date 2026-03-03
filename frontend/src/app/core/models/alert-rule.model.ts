@@ -12,6 +12,8 @@ export interface AlertRule {
   cooldownSeconds: number;
   channelsJson: string | null;
   createdAt: string;
+  targetUserId?: string | null;
+  groupId?: string | null;
 }
 
 export interface CreateAlertRuleDto {
@@ -25,6 +27,8 @@ export interface CreateAlertRuleDto {
   critThreshold?: number;
   cooldownSeconds?: number;
   channelsJson?: string;
+  groupId?: string;
+  targetUserId?: string;
 }
 
 export interface UpdateAlertRuleDto {
@@ -37,4 +41,44 @@ export interface UpdateAlertRuleDto {
   critThreshold?: number;
   cooldownSeconds?: number;
   channelsJson?: string;
+  groupId?: string;
+}
+
+export interface AlertRuleGroup {
+  id: string;
+  userId: string;
+  clusterId: string;
+  name: string;
+  cooldownSeconds: number;
+  channelsJson: string | null;
+  createdAt: string;
+  rules: AlertRule[];
+}
+
+export interface CreateAlertRuleGroupDto {
+  clusterId: string;
+  name: string;
+  cooldownSeconds?: number;
+  channelsJson?: string;
+}
+
+export interface UpdateAlertRuleGroupDto {
+  name?: string;
+  cooldownSeconds?: number;
+  channelsJson?: string;
+}
+
+export interface ProcessFavorite {
+  id: string;
+  userId: string;
+  clusterId: string;
+  cmdlinePattern: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface CreateProcessFavoriteDto {
+  clusterId: string;
+  cmdlinePattern: string;
+  displayName: string;
 }

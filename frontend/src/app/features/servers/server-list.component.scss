@@ -1,0 +1,47 @@
+.otp-card {
+  margin-bottom: 24px;
+  border: 1px solid #4dd0e1;
+}
+
+.otp-display {
+  font-size: 48px;
+  font-weight: 300;
+  text-align: center;
+  color: #4dd0e1;
+  letter-spacing: 8px;
+  padding: 16px 0;
+}
+
+.otp-expiry {
+  text-align: center;
+  font-size: 14px;
+  opacity: 0.7;
+}
+
+.card-actions {
+  text-align: right;
+  margin-top: 12px;
+}
+
+.search-field {
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.data-table {
+  width: 100%;
+}
+
+.active-mode {
+  color: #4caf50;
+}
+
+.ignore-mode {
+  color: #ff9800;
+}
+
+.license-warn {
+  color: #faad14;
+  margin-left: 6px;
+  font-size: 12px;
+}

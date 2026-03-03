@@ -1,0 +1,37 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server info..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Live View: {{ server()!.name || server()!.hostname }}</h1>
+      <div class="status-tags">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? 'Live' : 'Connecting...' }}
+        </nz-tag>
+        <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
+          {{ server()!.ingestMode }}
+        </nz-tag>
+      </div>
+    </div>
+
+    @if (server()!.ingestMode !== 'Active') {
+      <app-empty-state
+        icon="pause-circle"
+        title="Ingest is not active"
+        message="This server is not actively ingesting telemetry. Live view data is unavailable." />
+    } @else {
+      <div class="charts-grid">
+        @for (group of activeGroups(); track group.id) {
+          <nz-card [nzTitle]="group.title" class="chart-card">
+            <div class="chart-container">
+              <canvas [attr.data-chart-id]="group.id" #chartCanvas></canvas>
+            </div>
+          </nz-card>
+        }
+      </div>
+      <p class="live-note">Charts update in real time as telemetry arrives.</p>
+    }
+  }
+</div>

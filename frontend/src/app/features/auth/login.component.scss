@@ -1,0 +1,36 @@
+.auth-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+  background-color: var(--vzh-bg-body);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 420px;
+}
+
+.submit-button {
+  margin-top: 8px;
+  height: 44px;
+}
+
+.auth-link {
+  text-align: center;
+  margin-top: 16px;
+  font-size: 14px;
+}
+
+.error-message {
+  color: #ff4d4f;
+  background-color: rgba(255, 77, 79, 0.1);
+  padding: 12px;
+  border-radius: 4px;
+  margin-bottom: 16px;
+  font-size: 14px;
+}
+
+.toggle-pw {
+  cursor: pointer;
+}

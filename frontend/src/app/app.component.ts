@@ -7,15 +7,8 @@ import { AuthService } from './core/auth/auth.service';
   selector: 'app-root',
   standalone: true,
   imports: [RouterOutlet, LayoutComponent],
-  template: `
-    @if (authService.isAuthenticated()) {
-      <app-layout>
-        <router-outlet />
-      </app-layout>
-    } @else {
-      <router-outlet />
-    }
-  `,
+  templateUrl: './app.component.html',
+  styleUrl: './app.component.scss',
 })
 export class AppComponent {
   protected readonly authService = inject(AuthService);

@@ -3,13 +3,13 @@ services:
   postgres:
     image: postgres:18
     environment:
-      POSTGRES_USER: vezha
-      POSTGRES_PASSWORD: vezha_dev_password
-      POSTGRES_DB: vezha_business
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - ./data/db/business:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vezha -d vezha_business"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -17,13 +17,13 @@ services:
   timescaledb:
     image: timescale/timescaledb:latest-pg18
     environment:
-      POSTGRES_USER: vezha
-      POSTGRES_PASSWORD: vezha_dev_password
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: vezha_metrics
     volumes:
-      - ./data/db/timescale:/var/lib/postgresql/data
+      - ./data/db/timescale:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vezha -d vezha_metrics"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d vezha_metrics"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -38,22 +38,23 @@ services:
       timeout: 5s
       retries: 10
 
-  rabbitmq:
-    image: rabbitmq:4-management-alpine
+  nats:
+    image: nats:2-alpine
+    command: ["--jetstream", "--store_dir", "/data", "-m", "8222"]
     volumes:
-      - ./data/queue/rabbitmq:/var/lib/rabbitmq
+      - ./data/queue/nats:/data
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
-      interval: 10s
-      timeout: 10s
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 5s
       retries: 10
 
   minio:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
     volumes:
       - ./data/storage/minio:/data
     healthcheck:
@@ -69,24 +70,64 @@ services:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
-      mc alias set local http://minio:9000 minioadmin minioadmin;
-      mc mb local/vezha-audit --ignore-existing;
+      mc alias set local http://minio:9000 ${S3_ACCESS_KEY} ${S3_SECRET_KEY};
+      mc mb local/${S3_AUDIT_BUCKET} --ignore-existing;
       exit 0;
       "
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    ports:
+      - "${KEYCLOAK_PORT:-5180}:8080"
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_HEALTH_ENABLED: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_HTTPS: "false"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/keycloak/bin/kc.sh start-dev --http-port=8080 --import-realm &
+        KC_PID=$$!
+        until /opt/keycloak/bin/kcadm.sh config credentials --server http://localhost:8080 --realm master --user "$$KEYCLOAK_ADMIN" --password "$$KEYCLOAK_ADMIN_PASSWORD" 2>/dev/null; do sleep 2; done
+        /opt/keycloak/bin/kcadm.sh update realms/master -s sslRequired=NONE
+        /opt/keycloak/bin/kcadm.sh update realms/vezha -s sslRequired=NONE 2>/dev/null || true
+        wait $$KC_PID
+    volumes:
+      - ./docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
 
   # ── Application Services ──
   business-api:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.BusinessApi
     ports:
       - "5100:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: business-api
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-http://keycloak:8080/realms/vezha}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-vezha-api}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_TOKEN_URL: ${OIDC_TOKEN_URL:-}
+      OIDC_USERINFO_URL: ${OIDC_USERINFO_URL:-}
+      OIDC_SCOPE: ${OIDC_SCOPE:-openid profile email}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      PRODUCTION: ${PRODUCTION:-false}
+      PRODUNCTION: ${PRODUNCTION:-}
+      produnction: ${produnction:-}
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/app/geoip/GeoLite2-Country.mmdb}
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,81 +135,79 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
+        condition: service_healthy
+      keycloak:
         condition: service_healthy
 
   enrollment:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.Enrollment
     ports:
       - "5101:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: enrollment
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
       Kestrel__EndpointDefaults__Protocols: Http2
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
 
   ingress:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.Ingress
     ports:
       - "5102:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: ingress
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
       Kestrel__EndpointDefaults__Protocols: Http2
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
 
   live-view:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.LiveView
     ports:
       - "5103:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: live-view
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
     depends_on:
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
 
   alert-evaluator:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.AlertEvaluator
     ports:
       - "5104:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: alert-evaluator
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
     depends_on:
       postgres:
         condition: service_healthy
@@ -176,84 +215,94 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
 
   notifications:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.Notifications
     ports:
       - "5105:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: notifications
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
 
   audit-export:
     build:
       context: .
       dockerfile: Dockerfile.services
-      args:
-        SERVICE_NAME: Vezha.AuditExport
     ports:
       - "5106:8080"
     env_file: .env
     environment:
-      ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha_business;Username=vezha;Password=vezha_dev_password"
-      ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=vezha_dev_password"
+      MODE: audit-export
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rabbitmq:
+      nats:
         condition: service_healthy
       minio:
         condition: service_healthy
 
-  # ── Frontend ──
-  frontend:
+  db-migrator:
     build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    ports:
-      - "4200:80"
+      context: .
+      dockerfile: Dockerfile.services
+    env_file: .env
+    environment:
+      MODE: db-migrator
+      ConnectionStrings__BusinessDb: ${BUSINESS_DB_CONNECTION}
+      ConnectionStrings__MetricsDb: ${METRICS_DB_CONNECTION}
     depends_on:
-      - business-api
-    restart: unless-stopped
+      postgres:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    profiles:
+      - tools
 
   # ── Test Services ──
   test-runner:
     build:
       context: .
-      dockerfile: Dockerfile.services
-    command: ["dotnet", "test", "Vezha.slnx", "--no-build", "--logger", "console;verbosity=detailed"]
+      dockerfile: Dockerfile.tests
     depends_on:
       - postgres
       - redis
-      - rabbitmq
+      - nats
     profiles:
       - test
 
   curl-tests:
-    image: curlimages/curl:latest
+    image: alpine:3.22
     volumes:
       - ./tests/curl-tests:/tests:ro
-    entrypoint: ["/bin/sh", "/tests/run-all.sh"]
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        "apk add --no-cache curl jq >/dev/null && /tests/run-all.sh",
+      ]
     environment:
       BASE_URL: http://business-api:8080
     depends_on:
       business-api:
+        condition: service_healthy
+      keycloak:
         condition: service_healthy
     profiles:
       - test
@@ -263,9 +312,9 @@ services:
       context: ./tests/e2e
       dockerfile: Dockerfile
     environment:
-      BASE_URL: http://frontend:80
+      BASE_URL: http://business-api:8080
+      API_BASE_URL: http://business-api:8080
     depends_on:
-      - frontend
       - business-api
     profiles:
       - test

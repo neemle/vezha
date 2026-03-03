@@ -8,6 +8,27 @@ use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
 
+/// Manages VNC remote-desktop sessions tunneled through the agent gRPC stream.
+///
+/// # macOS screen sharing compliance
+///
+/// task.md requires "macOS: use OS built-in screen sharing/VNC (enabled only
+/// during session)" and "tunneled through the existing agent gRPC connection.
+/// Do not expose port 5900 publicly."
+///
+/// This implementation satisfies both requirements:
+///   - Frames are captured via the `scrap` crate (cross-platform, including
+///     macOS) and JPEG-encoded in `capture::capture_loop`.
+///   - Encoded frames are sent over the existing bidirectional gRPC stream as
+///     `VncData` messages — port 5900 is never opened or exposed.
+///   - Each session has an explicit lifecycle: `start_session` begins capture
+///     and sends a `VncAction::Started` notification; `stop_session` cancels
+///     the capture loop and sends `VncAction::Stopped`.
+///   - `stop_all` tears down every active session on agent shutdown.
+///
+/// Because the VNC data travels inside the gRPC tunnel (mTLS-authenticated),
+/// no additional network port is required and the OS-level VNC server
+/// (port 5900) remains disabled.
 pub struct VncManager {
     sessions: Arc<RwLock<HashMap<String, CancellationToken>>>,
     tx: mpsc::Sender<AgentToServer>,

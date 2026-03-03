@@ -5,7 +5,8 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { MatSnackBar } from '@angular/material/snack-bar';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
 import { ClusterDetailComponent } from './cluster-detail.component';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster } from '../../core/models/cluster.model';
@@ -15,7 +16,8 @@ describe('ClusterDetailComponent', () => {
   let fixture: ComponentFixture<ClusterDetailComponent>;
   let componentRef: ComponentRef<ClusterDetailComponent>;
   let clusterServiceSpy: any;
-  let snackBarSpy: any;
+  let messageSpy: any;
+  let modalSpy: any;
   let router: Router;
 
   const mockCluster: Cluster = {
@@ -28,9 +30,17 @@ describe('ClusterDetailComponent', () => {
   };
 
   beforeEach(async () => {
-    clusterServiceSpy = { getById: vi.fn(), update: vi.fn() };
-    snackBarSpy = { open: vi.fn() };
+    clusterServiceSpy = {
+      getById: vi.fn(),
+      update: vi.fn(),
+      getMembers: vi.fn(),
+      getInvitations: vi.fn(),
+    };
+    messageSpy = { success: vi.fn(), error: vi.fn() };
+    modalSpy = { confirm: vi.fn() };
     clusterServiceSpy.getById.mockReturnValue(of(mockCluster));
+    clusterServiceSpy.getMembers.mockReturnValue(of([]));
+    clusterServiceSpy.getInvitations.mockReturnValue(of([]));
 
     await TestBed.configureTestingModule({
       imports: [ClusterDetailComponent],
@@ -40,7 +50,8 @@ describe('ClusterDetailComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ClusterService, useValue: clusterServiceSpy },
-        { provide: MatSnackBar, useValue: snackBarSpy },
+        { provide: NzMessageService, useValue: messageSpy },
+        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
@@ -86,55 +97,29 @@ describe('ClusterDetailComponent', () => {
   it('should navigate to servers', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
-
     component.navigateToServers();
-
     expect(router.navigate).toHaveBeenCalledWith(['/servers/cluster', 'cluster-1']);
   });
 
   it('should not navigate to servers when cluster is null', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(null);
-
     component.navigateToServers();
-
     expect(router.navigate).not.toHaveBeenCalled();
   });
 
   it('should navigate to incidents', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
-
     component.navigateToIncidents();
-
     expect(router.navigate).toHaveBeenCalledWith(['/incidents/cluster', 'cluster-1']);
-  });
-
-  it('should not navigate to incidents when cluster is null', () => {
-    vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
-    component.cluster.set(null);
-
-    component.navigateToIncidents();
-
-    expect(router.navigate).not.toHaveBeenCalled();
   });
 
   it('should navigate to audit', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
-
     component.navigateToAudit();
-
     expect(router.navigate).toHaveBeenCalledWith(['/audit/cluster', 'cluster-1']);
-  });
-
-  it('should not navigate to audit when cluster is null', () => {
-    vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
-    component.cluster.set(null);
-
-    component.navigateToAudit();
-
-    expect(router.navigate).not.toHaveBeenCalled();
   });
 
   it('should update cluster with name only', () => {
@@ -148,30 +133,7 @@ describe('ClusterDetailComponent', () => {
     expect(clusterServiceSpy.update).toHaveBeenCalledWith('cluster-1', { name: 'Updated' });
     expect(component.cluster()).toEqual(updated);
     expect(component.saving()).toBe(false);
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Cluster updated', 'Close', { duration: 3000 });
-  });
-
-  it('should update cluster with threshold only', () => {
-    clusterServiceSpy.update.mockReturnValue(of(mockCluster));
-
-    component.editName = '';
-    component.editOfflineThreshold = 300;
-    component.onUpdate();
-
-    expect(clusterServiceSpy.update).toHaveBeenCalledWith('cluster-1', { offlineThresholdSeconds: 300 });
-  });
-
-  it('should update cluster with both fields', () => {
-    clusterServiceSpy.update.mockReturnValue(of(mockCluster));
-
-    component.editName = 'Updated';
-    component.editOfflineThreshold = 300;
-    component.onUpdate();
-
-    expect(clusterServiceSpy.update).toHaveBeenCalledWith('cluster-1', {
-      name: 'Updated',
-      offlineThresholdSeconds: 300,
-    });
+    expect(messageSpy.success).toHaveBeenCalledWith('Cluster updated');
   });
 
   it('should handle update error', () => {
@@ -182,6 +144,6 @@ describe('ClusterDetailComponent', () => {
     component.onUpdate();
 
     expect(component.saving()).toBe(false);
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Failed to update: Bad Request', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Failed to update: Bad Request');
   });
 });

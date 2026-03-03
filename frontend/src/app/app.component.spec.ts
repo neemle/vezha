@@ -7,11 +7,7 @@ import { AppComponent } from './app.component';
 import { AuthService } from './core/auth/auth.service';
 
 describe('AppComponent', () => {
-  let component: AppComponent;
-  let fixture: ComponentFixture<AppComponent>;
-  let mockAuthService: any;
-
-  function createMockAuthService(authenticated: boolean): any {
+  function createMockAuthService(authenticated: boolean): AuthService {
     const currentUser = signal(
       authenticated ? { id: '1', email: 'a@b.com', name: 'Test', isPlatformAdmin: false } : null,
     );
@@ -28,11 +24,14 @@ describe('AppComponent', () => {
       currentUser,
       isAuthenticated,
       isPlatformAdmin,
-    };
+    } as unknown as AuthService;
   }
 
-  beforeEach(async () => {
-    mockAuthService = createMockAuthService(false);
+  async function setup(authenticated: boolean): Promise<{
+    fixture: ComponentFixture<AppComponent>;
+    component: AppComponent;
+  }> {
+    const mockAuthService = createMockAuthService(authenticated);
 
     await TestBed.configureTestingModule({
       imports: [AppComponent],
@@ -45,15 +44,22 @@ describe('AppComponent', () => {
       ],
     }).compileComponents();
 
-    fixture = TestBed.createComponent(AppComponent);
-    component = fixture.componentInstance;
+    const fixture = TestBed.createComponent(AppComponent);
+    const component = fixture.componentInstance;
+    return { fixture, component };
+  }
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
   });
 
-  it('should create', () => {
+  it('should create', async () => {
+    const { component } = await setup(false);
     expect(component).toBeTruthy();
   });
 
-  it('should render router-outlet when not authenticated', () => {
+  it('should render router-outlet when not authenticated', async () => {
+    const { fixture } = await setup(false);
     fixture.detectChanges();
     const compiled = fixture.nativeElement as HTMLElement;
     expect(compiled.querySelector('router-outlet')).toBeTruthy();
@@ -61,13 +67,8 @@ describe('AppComponent', () => {
   });
 
   it('should render layout with router-outlet when authenticated', async () => {
-    mockAuthService = createMockAuthService(true);
-    TestBed.overrideProvider(AuthService, { useValue: mockAuthService });
-
-    fixture = TestBed.createComponent(AppComponent);
+    const { fixture } = await setup(true);
     fixture.detectChanges();
-    await fixture.whenStable();
-
     const compiled = fixture.nativeElement as HTMLElement;
     expect(compiled.querySelector('app-layout')).toBeTruthy();
     expect(compiled.querySelector('router-outlet')).toBeTruthy();

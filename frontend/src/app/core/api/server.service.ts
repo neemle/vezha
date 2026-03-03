@@ -8,6 +8,19 @@ import {
   UpdateServerDto,
   PauseServerDto,
 } from '../models/server.model';
+import {
+  ServerLicenseAssignment,
+  DailyLicenseLog,
+} from '../models/platform-admin.model';
+import {
+  ServiceInfo,
+  ServiceActionResult,
+} from '../models/service.model';
+import {
+  ContainerInfo,
+  ContainerActionResult,
+} from '../models/container.model';
+import { HistoricalMetricsResponse } from '../models/historical-metrics.model';
 
 @Injectable({ providedIn: 'root' })
 export class ServerService {
@@ -56,6 +69,111 @@ export class ServerService {
     return this.api.post<OtpResponse>(
       `${this.basePath}/${serverId}/reconnect-otp`,
       {},
+    );
+  }
+
+  getLicenseAssignments(
+    serverId: string,
+  ): Observable<ServerLicenseAssignment[]> {
+    return this.api.get<ServerLicenseAssignment[]>(
+      `${this.basePath}/${serverId}/license-assignments`,
+    );
+  }
+
+  assignLicense(
+    serverId: string,
+    licenseId: string,
+  ): Observable<ServerLicenseAssignment> {
+    return this.api.post<ServerLicenseAssignment>(
+      `${this.basePath}/${serverId}/license-assignments`,
+      { licenseId },
+    );
+  }
+
+  getLicenseLog(
+    serverId: string,
+    from?: string,
+    to?: string,
+  ): Observable<DailyLicenseLog[]> {
+    let params = new HttpParams();
+    if (from) {
+      params = params.set('from', from);
+    }
+    if (to) {
+      params = params.set('to', to);
+    }
+    return this.api.get<DailyLicenseLog[]>(
+      `${this.basePath}/${serverId}/license-log`,
+      params,
+    );
+  }
+
+  getServices(serverId: string): Observable<ServiceInfo[]> {
+    return this.api.get<ServiceInfo[]>(
+      `${this.basePath}/${serverId}/services`,
+    );
+  }
+
+  controlService(
+    serverId: string,
+    serviceName: string,
+    action: 'start' | 'stop' | 'restart',
+  ): Observable<ServiceActionResult> {
+    return this.api.post<ServiceActionResult>(
+      `${this.basePath}/${serverId}/services/${encodeURIComponent(serviceName)}/${action}`,
+      {},
+    );
+  }
+
+  getContainers(serverId: string): Observable<ContainerInfo[]> {
+    return this.api.get<ContainerInfo[]>(
+      `${this.basePath}/${serverId}/docker/containers`,
+    );
+  }
+
+  controlContainer(
+    serverId: string,
+    containerId: string,
+    action: 'start' | 'stop' | 'restart',
+  ): Observable<ContainerActionResult> {
+    return this.api.post<ContainerActionResult>(
+      `${this.basePath}/${serverId}/docker/containers/${encodeURIComponent(containerId)}/${action}`,
+      {},
+    );
+  }
+
+  getContainerLogs(
+    serverId: string,
+    containerId: string,
+    tail = 1000,
+  ): Observable<ContainerActionResult> {
+    let params = new HttpParams().set('tail', tail.toString());
+    return this.api.get<ContainerActionResult>(
+      `${this.basePath}/${serverId}/docker/containers/${encodeURIComponent(containerId)}/logs`,
+      params,
+    );
+  }
+
+  pruneDockerImages(serverId: string): Observable<ContainerActionResult> {
+    return this.api.post<ContainerActionResult>(
+      `${this.basePath}/${serverId}/docker/images/prune`,
+      {},
+    );
+  }
+
+  getHistoricalMetrics(
+    serverId: string,
+    from: string,
+    to: string,
+    intervalMinutes = 5,
+  ): Observable<HistoricalMetricsResponse> {
+    const params = new HttpParams()
+      .set('from', from)
+      .set('to', to)
+      .set('intervalMinutes', intervalMinutes.toString());
+    return this.api.get<HistoricalMetricsResponse>(
+      `${this.basePath}/${serverId}/historical-metrics`,
+      params,
     );
   }
 }

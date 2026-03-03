@@ -12,7 +12,7 @@ echo "-- Create alert rule --"
 CREATE_RULE_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/alert-rules" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${TOKEN}" \
-    -d "{\"clusterId\":\"${CLUSTER_ID}\",\"metricKey\":\"cpu.total_pct\",\"comparator\":\"GreaterThan\",\"warnEnabled\":true,\"warnThreshold\":80,\"critEnabled\":true,\"critThreshold\":95}")
+    -d "{\"clusterId\":\"${CLUSTER_ID}\",\"metricKey\":\"cpu.total_pct\",\"comparator\":\"Above\",\"warnEnabled\":true,\"warnThreshold\":80,\"critEnabled\":true,\"critThreshold\":95}")
 
 CREATE_RULE_BODY=$(echo "${CREATE_RULE_RESPONSE}" | sed '$d')
 CREATE_RULE_STATUS=$(echo "${CREATE_RULE_RESPONSE}" | tail -1)
@@ -89,7 +89,7 @@ echo "-- Create alert rule with body validation --"
 CREATE_RULE2_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/alert-rules" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${TOKEN}" \
-    -d "{\"clusterId\":\"${CLUSTER_ID}\",\"metricKey\":\"mem.ram_used_mib\",\"comparator\":\"GreaterThan\",\"warnEnabled\":true,\"warnThreshold\":70,\"critEnabled\":false,\"critThreshold\":90}")
+    -d "{\"clusterId\":\"${CLUSTER_ID}\",\"metricKey\":\"mem.ram_used_mib\",\"comparator\":\"Above\",\"warnEnabled\":true,\"warnThreshold\":70,\"critEnabled\":false,\"critThreshold\":90}")
 
 CREATE_RULE2_BODY=$(echo "${CREATE_RULE2_RESPONSE}" | sed '$d')
 CREATE_RULE2_STATUS=$(echo "${CREATE_RULE2_RESPONSE}" | tail -1)

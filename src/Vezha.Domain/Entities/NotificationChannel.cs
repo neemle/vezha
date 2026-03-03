@@ -8,6 +8,7 @@ public class NotificationChannel
     public Guid UserId { get; set; }
     public NotificationChannelType Type { get; set; }
     public string? ConfigJson { get; set; }
+    public string? DisplayName { get; set; }
     public bool Verified { get; set; }
 
     public User User { get; set; } = null!;

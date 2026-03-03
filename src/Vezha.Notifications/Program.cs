@@ -1,4 +1,3 @@
-using MassTransit;
 using Prometheus;
 using Vezha.Domain.Interfaces;
 using Vezha.Notifications.Consumers;

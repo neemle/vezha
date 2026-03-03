@@ -13,9 +13,9 @@ export class ServersPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'Servers' });
+    this.heading = page.locator('.page-header h1');
     this.generateJoinOtpButton = page.getByRole('button', { name: 'Generate Join OTP' });
-    this.serverCards = page.locator('.server-card');
+    this.serverCards = page.locator('.server-card, .data-table tbody tr.clickable-row');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
     this.otpCard = page.locator('.otp-card');
@@ -51,21 +51,23 @@ export class ServersPage {
   }
 
   async clickServerCard(name: string): Promise<void> {
-    await this.page.locator('.server-card', { hasText: name }).click();
+    await this.page.locator('.server-card, .data-table tbody tr.clickable-row', { hasText: name }).first().click();
   }
 
   async clickReconnectOtp(serverName: string): Promise<void> {
-    const card = this.page.locator('.server-card', { hasText: serverName });
-    await card.getByRole('button', { name: 'Reconnect OTP' }).click();
+    const row = this.page.locator('.server-card, .data-table tbody tr.clickable-row', { hasText: serverName }).first();
+    await row.locator('td').last().locator('button').first().click();
+    await this.page.getByRole('menuitem', { name: 'Reconnect OTP' }).click();
   }
 
   async clickLiveView(serverName: string): Promise<void> {
-    const card = this.page.locator('.server-card', { hasText: serverName });
-    await card.getByRole('button', { name: 'Live View' }).click();
+    const row = this.page.locator('.server-card, .data-table tbody tr.clickable-row', { hasText: serverName }).first();
+    await row.locator('td').last().locator('button').first().click();
+    await this.page.getByRole('menuitem', { name: 'Live View' }).click();
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }
 
@@ -97,7 +99,14 @@ export class ServerDetailPage {
   }
 
   async expectDetailValue(label: string, value: string): Promise<void> {
-    const detailItem = this.page.locator('.detail-item', { hasText: label });
+    const detailItem = this.page
+      .locator('.detail-item')
+      .filter({
+        has: this.page.locator('.detail-label', {
+          hasText: new RegExp(`^${label}$`),
+        }),
+      })
+      .first();
     await expect(detailItem.locator('.detail-value')).toContainText(value);
   }
 

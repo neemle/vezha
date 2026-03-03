@@ -14,7 +14,7 @@ export class AuditPage {
     this.page = page;
     this.heading = page.getByRole('heading', { name: 'Audit Log' });
     this.table = page.locator('.audit-table');
-    this.tableRows = page.locator('.audit-table tr[mat-row]');
+    this.tableRows = page.locator('.audit-table tbody tr');
     this.headerCells = page.locator('.audit-table th');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
@@ -53,10 +53,10 @@ export class AuditPage {
   }
 
   async clickNextPage(): Promise<void> {
-    await this.paginator.getByRole('button', { name: /next/i }).click();
+    await this.paginator.locator('.ant-pagination-next button').click();
   }
 
   async clickPreviousPage(): Promise<void> {
-    await this.paginator.getByRole('button', { name: /previous/i }).click();
+    await this.paginator.locator('.ant-pagination-prev button').click();
   }
 }

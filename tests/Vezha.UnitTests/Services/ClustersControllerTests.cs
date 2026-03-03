@@ -2,10 +2,12 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Moq;
 using Vezha.BusinessApi.Controllers;
 using Vezha.BusinessApi.Dtos;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
+using Vezha.Domain.Interfaces;
 using Xunit;
 
 namespace Vezha.UnitTests.Services;
@@ -22,7 +24,7 @@ public class ClustersControllerTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options;
         _db = new TestDbContext(options);
-        _controller = new ClustersController(_db);
+        _controller = new ClustersController(_db, Mock.Of<IAuditService>(), Mock.Of<IAlertWindowService>());
         SetUser(_userId);
     }
 
@@ -52,12 +54,20 @@ public class ClustersControllerTests
 
     private async Task<User> SeedUser(string? email = null)
     {
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = "Test Customer",
+            LicenseLevel = LicenseLevel.Level360,
+            CreatedAt = DateTime.UtcNow
+        };
+        _db.Customers.Add(customer);
+
         var user = new User
         {
             Id = Guid.NewGuid(), Name = "Test User", Email = email ?? $"user-{Guid.NewGuid():N}@test.com",
             PasswordHash = "not-a-real-hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
+            CustomerId = customer.Id, CreatedAt = DateTime.UtcNow
         };
         _db.Users.Add(user);
         await _db.SaveChangesAsync();
@@ -590,6 +600,22 @@ public class ClustersControllerTests
     public async Task GetMembers_ReturnsMembers()
     {
         var owner = await SeedUser();
+
+        // Ensure _userId has a User record so the Join in GetMembers includes it
+        var callerCustomer = new Customer
+        {
+            Id = Guid.NewGuid(), Name = "Caller Customer",
+            LicenseLevel = LicenseLevel.Level360, CreatedAt = DateTime.UtcNow
+        };
+        _db.Customers.Add(callerCustomer);
+        _db.Users.Add(new User
+        {
+            Id = _userId, Name = "Caller", Email = $"caller-{_userId:N}@test.com",
+            PasswordHash = "not-a-real-hash",
+            CustomerId = callerCustomer.Id, CreatedAt = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
+
         var cluster = new Cluster
         {
             Id = Guid.NewGuid(), OwnerId = owner.Id, Name = "Test",

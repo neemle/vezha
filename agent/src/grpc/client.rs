@@ -13,9 +13,7 @@ pub async fn join_with_otp(
     cluster_id: &str,
     otp: &str,
 ) -> Result<JoinWithOtpResponse, Box<dyn std::error::Error>> {
-    let channel = Channel::from_shared(config.endpoint.clone())?
-        .connect()
-        .await?;
+    let channel = build_enrollment_channel(config).await?;
 
     let mut client = EnrollmentClient::new(channel);
 
@@ -38,9 +36,7 @@ pub async fn reconnect_with_otp(
     server_id: &str,
     otp: &str,
 ) -> Result<ReconnectWithOtpResponse, Box<dyn std::error::Error>> {
-    let channel = Channel::from_shared(config.endpoint.clone())?
-        .connect()
-        .await?;
+    let channel = build_enrollment_channel(config).await?;
 
     let mut client = EnrollmentClient::new(channel);
 
@@ -58,9 +54,7 @@ pub async fn mint_cert(
     config: &AgentConfig,
     bootstrap_token: &str,
 ) -> Result<MintCertResponse, Box<dyn std::error::Error>> {
-    let channel = Channel::from_shared(config.endpoint.clone())?
-        .connect()
-        .await?;
+    let channel = build_enrollment_channel(config).await?;
 
     let mut client = EnrollmentClient::new(channel);
 
@@ -81,4 +75,22 @@ fn gethostname() -> String {
 
 fn get_os_version() -> String {
     sysinfo::System::long_os_version().unwrap_or_else(|| "unknown".to_string())
+}
+
+async fn build_enrollment_channel(
+    config: &AgentConfig,
+) -> Result<Channel, Box<dyn std::error::Error>> {
+    let mut endpoint = Channel::from_shared(config.endpoint.clone())?;
+
+    if !config.tls.custom_ca_path.is_empty() {
+        if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
+            let tls = tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(
+                    tonic::transport::Certificate::from_pem(&custom_ca),
+                );
+            endpoint = endpoint.tls_config(tls)?;
+        }
+    }
+
+    Ok(endpoint.connect().await?)
 }

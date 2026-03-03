@@ -75,7 +75,7 @@ describe('App Routes', () => {
   });
 
   it('should have admin routes with double guards', () => {
-    const adminRoute = routes.find((r) => r.path === 'admin');
+    const adminRoute = routes.find((r) => r.path === 'admin/clusters');
     const geoBlocksRoute = routes.find((r) => r.path === 'admin/geo-blocks');
     expect(adminRoute?.canActivate?.length).toBe(2);
     expect(geoBlocksRoute?.canActivate?.length).toBe(2);
@@ -97,6 +97,6 @@ describe('App Routes', () => {
     const lazyRoutes = routes.filter(
       (r) => r.loadComponent !== undefined,
     );
-    expect(lazyRoutes.length).toBe(16);
+    expect(lazyRoutes.length).toBe(24);
   });
 });

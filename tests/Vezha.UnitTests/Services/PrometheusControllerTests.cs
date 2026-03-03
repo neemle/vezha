@@ -45,10 +45,39 @@ public class PrometheusControllerTests
         };
     }
 
+    private User CreateUserWithCustomer(
+        Guid? userId = null,
+        string name = "Acme",
+        LicenseLevel licenseLevel = LicenseLevel.Level360)
+    {
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = $"{name}-Customer",
+            LicenseLevel = licenseLevel,
+            CreatedAt = DateTime.UtcNow.AddDays(-31)
+        };
+        _db.Customers.Add(customer);
+
+        var id = userId ?? Guid.NewGuid();
+        var user = new User
+        {
+            Id = id,
+            Name = name,
+            Email = $"{name.ToLower()}-{id:N}@test.com",
+            PasswordHash = "hash",
+            CustomerId = customer.Id,
+            CreatedAt = DateTime.UtcNow
+        };
+        _db.Users.Add(user);
+        return user;
+    }
+
     [Fact]
     public async Task GetUserMetrics_ReturnsNotFound_WhenUserNotExists()
     {
-        var result = await _controller.GetUserMetrics(Guid.NewGuid(), CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            Guid.NewGuid(), ct: CancellationToken.None);
 
         Assert.IsType<NotFoundResult>(result);
     }
@@ -56,17 +85,11 @@ public class PrometheusControllerTests
     [Fact]
     public async Task GetUserMetrics_ReturnsNoServersMessage_WhenNoServers()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Empty", Email = $"empty-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer(name: "Empty");
         await _db.SaveChangesAsync();
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("No servers found", contentResult.Content!);
@@ -76,14 +99,7 @@ public class PrometheusControllerTests
     [Fact]
     public async Task GetUserMetrics_ReturnsServerInfo_WhenServersExist()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Acme", Email = $"acme-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer();
 
         var cluster = new Cluster
         {
@@ -102,10 +118,13 @@ public class PrometheusControllerTests
         await _db.SaveChangesAsync();
 
         _metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestHostMetric>());
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("vezha_server_info", contentResult.Content!);
@@ -116,14 +135,7 @@ public class PrometheusControllerTests
     [Fact]
     public async Task GetUserMetrics_IncludesHostMetrics()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Acme", Email = $"acme-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer();
 
         var cluster = new Cluster
         {
@@ -142,33 +154,31 @@ public class PrometheusControllerTests
         await _db.SaveChangesAsync();
 
         _metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestHostMetric>
             {
                 new(serverId, "cpu.total_pct", 42.5, DateTime.UtcNow),
                 new(serverId, "mem.ram_used_mib", 8192, DateTime.UtcNow)
             });
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("vezha_host_cpu_total_pct", contentResult.Content!);
         Assert.Contains("42.5", contentResult.Content!);
-        Assert.Contains("vezha_host_mem_ram_used_mib", contentResult.Content!);
+        Assert.Contains(
+            "vezha_host_mem_ram_used_mib", contentResult.Content!);
         Assert.Contains("8192", contentResult.Content!);
     }
 
     [Fact]
     public async Task GetUserMetrics_IncludesProcessMetrics_WhenLevel720()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Pro", Email = $"pro-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level720,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer(
+            name: "Pro", licenseLevel: LicenseLevel.Level720);
 
         var cluster = new Cluster
         {
@@ -187,20 +197,27 @@ public class PrometheusControllerTests
         await _db.SaveChangesAsync();
 
         _metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestHostMetric>());
 
         _metricsReader.Setup(m => m.GetLatestProcessMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestProcessMetric>
             {
-                new(serverId, "host", "nginx", "proc.cpu_pct", 12.3, DateTime.UtcNow)
+                new(serverId, "host", "nginx",
+                    "proc.cpu_pct", 12.3, DateTime.UtcNow)
             });
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
-        Assert.Contains("vezha_process_proc_cpu_pct", contentResult.Content!);
+        Assert.Contains(
+            "vezha_process_proc_cpu_pct", contentResult.Content!);
         Assert.Contains("nginx", contentResult.Content!);
         Assert.Contains("12.3", contentResult.Content!);
     }
@@ -208,14 +225,8 @@ public class PrometheusControllerTests
     [Fact]
     public async Task GetUserMetrics_ExcludesProcessMetrics_WhenLevel360()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Basic", Email = $"basic-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer(
+            name: "Basic", licenseLevel: LicenseLevel.Level360);
 
         var cluster = new Cluster
         {
@@ -233,32 +244,31 @@ public class PrometheusControllerTests
         await _db.SaveChangesAsync();
 
         _metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestHostMetric>());
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.DoesNotContain("vezha_process_", contentResult.Content!);
         _metricsReader.Verify(m => m.GetLatestProcessMetricsAsync(
-            It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<IEnumerable<Guid>>(),
+            It.IsAny<DateTime>(),
+            It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
     public async Task GetUserMetrics_EscapesLabels()
     {
-        var user = new User
-        {
-            Id = Guid.NewGuid(), Name = "Acme", Email = $"acme-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer();
 
         var cluster = new Cluster
         {
-            Id = Guid.NewGuid(), OwnerId = user.Id, Name = "Prod\"Cluster",
+            Id = Guid.NewGuid(), OwnerId = user.Id,
+            Name = "Prod\"Cluster",
             CreatedAt = DateTime.UtcNow
         };
         _db.Clusters.Add(cluster);
@@ -272,10 +282,13 @@ public class PrometheusControllerTests
         await _db.SaveChangesAsync();
 
         _metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
-                It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IEnumerable<Guid>>(),
+                It.IsAny<DateTime>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<LatestHostMetric>());
 
-        var result = await _controller.GetUserMetrics(user.Id, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            user.Id, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("srv\\\\01", contentResult.Content!);
@@ -286,19 +299,14 @@ public class PrometheusControllerTests
     [Fact]
     public async Task GetUserMetrics_SelfAccess_Succeeds()
     {
-        var user = new User
-        {
-            Id = _currentUserId, Name = "Self", Email = $"self-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        var user = CreateUserWithCustomer(
+            userId: _currentUserId, name: "Self");
         await _db.SaveChangesAsync();
 
         SetUser(_currentUserId, isPlatformAdmin: false);
 
-        var result = await _controller.GetUserMetrics(_currentUserId, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            _currentUserId, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("No servers found", contentResult.Content!);
@@ -309,7 +317,8 @@ public class PrometheusControllerTests
     {
         SetUser(Guid.NewGuid(), isPlatformAdmin: false);
 
-        var result = await _controller.GetUserMetrics(Guid.NewGuid(), CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            Guid.NewGuid(), ct: CancellationToken.None);
 
         Assert.IsType<ForbidResult>(result);
     }
@@ -318,19 +327,13 @@ public class PrometheusControllerTests
     public async Task GetUserMetrics_PlatformAdmin_OtherUser_Succeeds()
     {
         var otherUserId = Guid.NewGuid();
-        var user = new User
-        {
-            Id = otherUserId, Name = "Other", Email = $"other-{Guid.NewGuid():N}@test.com",
-            PasswordHash = "hash",
-            LicenseLevel = LicenseLevel.Level360,
-            IpMismatchPolicy = IpMismatchPolicy.Reject, CreatedAt = DateTime.UtcNow
-        };
-        _db.Users.Add(user);
+        CreateUserWithCustomer(userId: otherUserId, name: "Other");
         await _db.SaveChangesAsync();
 
         SetUser(Guid.NewGuid(), isPlatformAdmin: true);
 
-        var result = await _controller.GetUserMetrics(otherUserId, CancellationToken.None);
+        var result = await _controller.GetUserMetrics(
+            otherUserId, ct: CancellationToken.None);
 
         var contentResult = Assert.IsType<ContentResult>(result);
         Assert.Contains("No servers found", contentResult.Content!);

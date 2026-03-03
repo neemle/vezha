@@ -1,0 +1,11 @@
+<div class="paginator-container">
+  <nz-pagination
+    [nzTotal]="totalItems()"
+    [nzPageSize]="pageSize()"
+    [nzPageIndex]="pageIndex() + 1"
+    [nzPageSizeOptions]="pageSizeOptions()"
+    [nzShowSizeChanger]="true"
+    [nzShowQuickJumper]="true"
+    (nzPageIndexChange)="onPageIndex($event)"
+    (nzPageSizeChange)="onPageSize($event)" />
+</div>

@@ -4,37 +4,48 @@
 echo ""
 echo "=== Platform Admin Endpoint Tests ==="
 
+if [ -z "${ADMIN_TOKEN}" ]; then
+    fail "Platform admin token is missing"
+fi
+
+if [ -z "${USER_ID}" ]; then
+    fail "User ID is missing"
+fi
+
+ADMIN_AUTH_HEADER="Authorization: Bearer ${ADMIN_TOKEN}"
+
 # -------------------------------------------------------
-# Get all geo blocks
+# Get geo blocks by user
 # -------------------------------------------------------
 echo ""
-echo "-- Get all geo blocks --"
-GET_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/${USER_ID}" \
-    -H "Authorization: Bearer ${TOKEN}")
+echo "-- Get geo blocks by user --"
+GET_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/user/${USER_ID}" \
+    -H "${ADMIN_AUTH_HEADER}")
 
 GET_GEO_STATUS=$(echo "${GET_GEO_RESPONSE}" | tail -1)
 
-assert_status "200" "${GET_GEO_STATUS}" "Get all geo blocks"
+assert_status "200" "${GET_GEO_STATUS}" "Get geo blocks by user"
 
 # -------------------------------------------------------
-# Create geo block
+# Create geo block by user
 # -------------------------------------------------------
 echo ""
-echo "-- Create geo block --"
-CREATE_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks" \
+echo "-- Create geo block by user --"
+CREATE_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks/by-user" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d "{\"userId\":\"${USER_ID}\",\"level\":\"Country\",\"code\":\"XX\"}")
 
 CREATE_GEO_BODY=$(echo "${CREATE_GEO_RESPONSE}" | sed '$d')
 CREATE_GEO_STATUS=$(echo "${CREATE_GEO_RESPONSE}" | tail -1)
 
-# Accept either 201 or 200 as valid
 if [ "${CREATE_GEO_STATUS}" = "201" ] || [ "${CREATE_GEO_STATUS}" = "200" ]; then
-    pass "Create geo block (status ${CREATE_GEO_STATUS})"
+    pass "Create geo block by user (status ${CREATE_GEO_STATUS})"
 else
-    fail "Create geo block (expected status 201 or 200, got ${CREATE_GEO_STATUS})"
+    fail "Create geo block by user (expected status 201 or 200, got ${CREATE_GEO_STATUS})"
 fi
+
+GEO_BLOCK_ID=$(echo "${CREATE_GEO_BODY}" | jq -r '.id // empty' 2>/dev/null)
 
 # -------------------------------------------------------
 # Update user license
@@ -43,7 +54,7 @@ echo ""
 echo "-- Update user license --"
 UPDATE_LICENSE_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/license" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"licenseLevel":"Total","licenseExpiresAt":"2027-01-01T00:00:00Z"}')
 
 UPDATE_LICENSE_STATUS=$(echo "${UPDATE_LICENSE_RESPONSE}" | tail -1)
@@ -57,7 +68,7 @@ echo ""
 echo "-- Toggle platform pause --"
 PAUSE_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/pause" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"paused":true}')
 
 PAUSE_STATUS=$(echo "${PAUSE_RESPONSE}" | tail -1)
@@ -82,13 +93,13 @@ else
 fi
 
 # -------------------------------------------------------
-# Unpause the user
+# Unpause user
 # -------------------------------------------------------
 echo ""
 echo "-- Unpause user --"
 UNPAUSE_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/pause" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"paused":false}')
 
 UNPAUSE_BODY=$(echo "${UNPAUSE_RESPONSE}" | sed '$d')
@@ -110,7 +121,7 @@ echo ""
 echo "-- Update IP mismatch policy --"
 IP_POLICY_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/ip-policy" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"ipMismatchPolicy":"Allow"}')
 
 IP_POLICY_BODY=$(echo "${IP_POLICY_RESPONSE}" | sed '$d')
@@ -133,7 +144,7 @@ echo ""
 echo "-- Update IP mismatch policy with invalid value --"
 BAD_IP_POLICY_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/ip-policy" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"ipMismatchPolicy":"InvalidPolicy"}')
 
 BAD_IP_POLICY_STATUS=$(echo "${BAD_IP_POLICY_RESPONSE}" | tail -1)
@@ -148,7 +159,7 @@ echo "-- Update license for non-existent user --"
 FAKE_USER_ID="00000000-0000-0000-0000-000000000000"
 UPDATE_LICENSE_BAD_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${FAKE_USER_ID}/license" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"licenseLevel":"Total","licenseExpiresAt":"2027-01-01T00:00:00Z"}')
 
 UPDATE_LICENSE_BAD_STATUS=$(echo "${UPDATE_LICENSE_BAD_RESPONSE}" | tail -1)
@@ -162,7 +173,7 @@ echo ""
 echo "-- Update license with invalid level --"
 BAD_LICENSE_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/license" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"licenseLevel":"InvalidLevel"}')
 
 BAD_LICENSE_STATUS=$(echo "${BAD_LICENSE_RESPONSE}" | tail -1)
@@ -170,13 +181,13 @@ BAD_LICENSE_STATUS=$(echo "${BAD_LICENSE_RESPONSE}" | tail -1)
 assert_status "400" "${BAD_LICENSE_STATUS}" "Update license with invalid level"
 
 # -------------------------------------------------------
-# Verify license response body fields
+# Verify license response body
 # -------------------------------------------------------
 echo ""
 echo "-- Verify license response body --"
 LICENSE_CHECK_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT "${BASE_URL}/api/platform-admin/users/${USER_ID}/license" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d '{"licenseLevel":"Level360","licenseExpiresAt":"2028-06-15T00:00:00Z"}')
 
 LICENSE_CHECK_BODY=$(echo "${LICENSE_CHECK_RESPONSE}" | sed '$d')
@@ -193,8 +204,8 @@ assert_json_field "${LICENSE_CHECK_BODY}" "createdAt" "License response body"
 # -------------------------------------------------------
 echo ""
 echo "-- Verify geo blocks response body --"
-GEO_CHECK_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/${USER_ID}" \
-    -H "Authorization: Bearer ${TOKEN}")
+GEO_CHECK_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/user/${USER_ID}" \
+    -H "${ADMIN_AUTH_HEADER}")
 
 GEO_CHECK_BODY=$(echo "${GEO_CHECK_RESPONSE}" | sed '$d')
 
@@ -205,9 +216,6 @@ else
     fail "Geo blocks response body (expected JSON array, got '${GEO_IS_ARRAY}')"
 fi
 
-# Extract a geo block ID for deletion test (from the one created earlier)
-GEO_BLOCK_ID=$(echo "${GEO_CHECK_BODY}" | jq -r '.[0].id // empty' 2>/dev/null)
-
 # -------------------------------------------------------
 # Delete geo block
 # -------------------------------------------------------
@@ -215,34 +223,21 @@ if [ -n "${GEO_BLOCK_ID}" ] && [ "${GEO_BLOCK_ID}" != "null" ]; then
     echo ""
     echo "-- Delete geo block --"
     DELETE_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X DELETE "${BASE_URL}/api/platform-admin/geo-blocks/${GEO_BLOCK_ID}" \
-        -H "Authorization: Bearer ${TOKEN}")
+        -H "${ADMIN_AUTH_HEADER}")
 
     DELETE_GEO_STATUS=$(echo "${DELETE_GEO_RESPONSE}" | tail -1)
 
     assert_status "204" "${DELETE_GEO_STATUS}" "Delete geo block"
 
-    # -------------------------------------------------------
-    # Delete same geo block again (expect 404)
-    # -------------------------------------------------------
     echo ""
     echo "-- Delete already-deleted geo block --"
     DELETE_GEO_AGAIN_RESPONSE=$(curl -s -w "\n%{http_code}" -X DELETE "${BASE_URL}/api/platform-admin/geo-blocks/${GEO_BLOCK_ID}" \
-        -H "Authorization: Bearer ${TOKEN}")
+        -H "${ADMIN_AUTH_HEADER}")
 
     DELETE_GEO_AGAIN_STATUS=$(echo "${DELETE_GEO_AGAIN_RESPONSE}" | tail -1)
 
     assert_status "404" "${DELETE_GEO_AGAIN_STATUS}" "Delete already-deleted geo block"
 else
-    # If no geo block was created, test deletion with a fake ID
-    echo ""
-    echo "-- Delete non-existent geo block --"
-    FAKE_GEO_ID="00000000-0000-0000-0000-000000000000"
-    DELETE_GEO_FAKE_RESPONSE=$(curl -s -w "\n%{http_code}" -X DELETE "${BASE_URL}/api/platform-admin/geo-blocks/${FAKE_GEO_ID}" \
-        -H "Authorization: Bearer ${TOKEN}")
-
-    DELETE_GEO_FAKE_STATUS=$(echo "${DELETE_GEO_FAKE_RESPONSE}" | tail -1)
-
-    assert_status "404" "${DELETE_GEO_FAKE_STATUS}" "Delete non-existent geo block"
     fail "Delete geo block (no geo block ID available to test deletion)"
 fi
 
@@ -251,9 +246,9 @@ fi
 # -------------------------------------------------------
 echo ""
 echo "-- Create geo block with invalid level --"
-BAD_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks" \
+BAD_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks/by-user" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d "{\"userId\":\"${USER_ID}\",\"level\":\"InvalidLevel\",\"code\":\"YY\"}")
 
 BAD_GEO_STATUS=$(echo "${BAD_GEO_RESPONSE}" | tail -1)
@@ -265,9 +260,9 @@ assert_status "400" "${BAD_GEO_STATUS}" "Create geo block with invalid level"
 # -------------------------------------------------------
 echo ""
 echo "-- Create geo block with non-existent user --"
-BAD_GEO_USER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks" \
+BAD_GEO_USER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks/by-user" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d "{\"userId\":\"${FAKE_USER_ID}\",\"level\":\"Country\",\"code\":\"ZZ\"}")
 
 BAD_GEO_USER_STATUS=$(echo "${BAD_GEO_USER_RESPONSE}" | tail -1)
@@ -279,15 +274,14 @@ assert_status "400" "${BAD_GEO_USER_STATUS}" "Create geo block with non-existent
 # -------------------------------------------------------
 echo ""
 echo "-- Create geo block with body validation --"
-CREATE_GEO2_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks" \
+CREATE_GEO2_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/platform-admin/geo-blocks/by-user" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -H "${ADMIN_AUTH_HEADER}" \
     -d "{\"userId\":\"${USER_ID}\",\"level\":\"Country\",\"code\":\"AB\"}")
 
 CREATE_GEO2_BODY=$(echo "${CREATE_GEO2_RESPONSE}" | sed '$d')
 CREATE_GEO2_STATUS=$(echo "${CREATE_GEO2_RESPONSE}" | tail -1)
 
-# Accept either 201 or 200
 if [ "${CREATE_GEO2_STATUS}" = "201" ] || [ "${CREATE_GEO2_STATUS}" = "200" ]; then
     pass "Create geo block for body validation (status ${CREATE_GEO2_STATUS})"
 else
@@ -295,7 +289,7 @@ else
 fi
 
 assert_json_field "${CREATE_GEO2_BODY}" "id" "Geo block response body"
-assert_json_field "${CREATE_GEO2_BODY}" "userId" "Geo block response body"
+assert_json_field "${CREATE_GEO2_BODY}" "customerId" "Geo block response body"
 assert_json_field "${CREATE_GEO2_BODY}" "level" "Geo block response body"
 assert_json_field "${CREATE_GEO2_BODY}" "code" "Geo block response body"
 assert_json_field "${CREATE_GEO2_BODY}" "createdAt" "Geo block response body"
@@ -308,10 +302,10 @@ else
 fi
 
 # Clean up geo block
-GEO2_ID=$(echo "${CREATE_GEO2_BODY}" | jq -r '.id')
+GEO2_ID=$(echo "${CREATE_GEO2_BODY}" | jq -r '.id // empty')
 if [ -n "${GEO2_ID}" ] && [ "${GEO2_ID}" != "null" ]; then
     curl -s -X DELETE "${BASE_URL}/api/platform-admin/geo-blocks/${GEO2_ID}" \
-        -H "Authorization: Bearer ${TOKEN}" > /dev/null 2>&1
+        -H "${ADMIN_AUTH_HEADER}" > /dev/null 2>&1
 fi
 
 # -------------------------------------------------------
@@ -319,7 +313,7 @@ fi
 # -------------------------------------------------------
 echo ""
 echo "-- Unauthenticated access to geo blocks --"
-UNAUTH_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/${USER_ID}")
+UNAUTH_GEO_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/geo-blocks/user/${USER_ID}")
 
 UNAUTH_GEO_STATUS=$(echo "${UNAUTH_GEO_RESPONSE}" | tail -1)
 

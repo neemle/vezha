@@ -1,0 +1,6 @@
+<div class="spinner-container">
+  <nz-spin [nzSize]="size()" nzSimple />
+  @if (message()) {
+    <p class="spinner-message">{{ message() }}</p>
+  }
+</div>

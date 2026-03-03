@@ -1,0 +1,148 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server info..." />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>License Required</h2>
+        <p>Total license required for Docker container management.</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Containers: {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <div class="header-actions">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? 'Live' : 'Connecting...' }}
+        </nz-tag>
+        <nz-tag nzColor="blue">{{ containers().length }} containers</nz-tag>
+        <button nz-button nzType="default"
+                [nzLoading]="pruneLoading()"
+                (click)="onPruneImages()">
+          <span nz-icon nzType="delete"></span> Prune Unused Images
+        </button>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <nz-input-group nzPrefixIcon="search" class="search-field">
+        <input nz-input
+               placeholder="Filter by name, image, stack..."
+               [(ngModel)]="searchTermValue"
+               (input)="onSearchChange()"
+               name="search" />
+      </nz-input-group>
+    </div>
+
+    @for (group of groupedContainers(); track group.stackName) {
+      <nz-collapse class="stack-group">
+        <nz-collapse-panel
+          [nzHeader]="group.stackName || 'Standalone'"
+          [nzActive]="true"
+          [nzExtra]="groupExtra">
+          <ng-template #groupExtra>
+            <nz-tag nzColor="blue">{{ group.containers.length }}</nz-tag>
+          </ng-template>
+          <nz-table
+            #ctrTable
+            [nzData]="group.containers"
+            [nzShowPagination]="false"
+            nzSize="small"
+            class="container-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Image</th>
+                <th>State</th>
+                <th>Status</th>
+                <th>CPU%</th>
+                <th>Memory</th>
+                <th>Ports</th>
+                <th>Health</th>
+                <th nzWidth="240px">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (c of ctrTable.data; track c.containerId) {
+                <tr>
+                  <td>{{ c.name }}</td>
+                  <td class="image-cell">{{ shortenImage(c.image) }}</td>
+                  <td>
+                    <nz-tag [nzColor]="stateColor(c.state)">
+                      {{ c.state }}
+                    </nz-tag>
+                  </td>
+                  <td>{{ c.status }}</td>
+                  <td>{{ c.cpuPct | number:'1.1-1' }}%</td>
+                  <td>
+                    {{ c.memoryMib | number:'1.0-0' }}
+                    @if (c.memoryLimitMib > 0) {
+                      / {{ c.memoryLimitMib | number:'1.0-0' }}
+                    } MiB
+                  </td>
+                  <td>{{ formatPorts(c.ports) }}</td>
+                  <td>
+                    @if (c.healthStatus) {
+                      <nz-tag [nzColor]="c.healthStatus === 'healthy' ? 'green' : 'red'">
+                        {{ c.healthStatus }}
+                      </nz-tag>
+                    }
+                  </td>
+                  <td>
+                    <div class="action-buttons">
+                      @if (c.state !== 'running') {
+                        <button nz-button nzSize="small" nzType="primary"
+                                [nzLoading]="actionLoading() === c.containerId + ':start'"
+                                (click)="onStart(c)">Start</button>
+                      }
+                      @if (c.state === 'running') {
+                        <button nz-button nzSize="small" nzDanger
+                                [nzLoading]="actionLoading() === c.containerId + ':stop'"
+                                (click)="onStop(c)">Stop</button>
+                      }
+                      <button nz-button nzSize="small"
+                              [nzLoading]="actionLoading() === c.containerId + ':restart'"
+                              (click)="onRestart(c)">Restart</button>
+                      <button nz-button nzSize="small"
+                              (click)="onViewLogs(c)">Logs</button>
+                      @if (c.state === 'running') {
+                        <button nz-button nzSize="small" nzType="primary"
+                                (click)="onExec(c)">Exec</button>
+                      }
+                    </div>
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </nz-table>
+        </nz-collapse-panel>
+      </nz-collapse>
+    }
+
+    <nz-drawer
+      [nzVisible]="logsVisible()"
+      [nzTitle]="'Logs: ' + (logsContainerName() || '')"
+      nzPlacement="right"
+      [nzWidth]="720"
+      (nzOnClose)="closeLogs()">
+      <ng-container *nzDrawerContent>
+        @if (logsLoading()) {
+          <app-loading-spinner message="Loading logs..." />
+        } @else {
+          <div class="logs-toolbar">
+            <button nz-button nzSize="small" (click)="refreshLogs()">
+              <span nz-icon nzType="reload"></span> Refresh
+            </button>
+            <button nz-button nzSize="small" (click)="copyLogs()">
+              <span nz-icon nzType="copy"></span> Copy
+            </button>
+          </div>
+          <pre class="logs-output">{{ logsContent() }}</pre>
+        }
+      </ng-container>
+    </nz-drawer>
+  }
+</div>

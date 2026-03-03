@@ -1,0 +1,60 @@
+<nz-header class="header-toolbar">
+  <div class="header-content">
+    <button nz-button nzType="text" class="trigger"
+            (click)="toggleSidenav.emit()">
+      <span nz-icon
+            [nzType]="collapsed() ? 'menu-unfold' : 'menu-fold'">
+      </span>
+    </button>
+    <span class="brand">Vezha</span>
+    <span class="spacer"></span>
+    <button nz-button nzType="text"
+            nz-dropdown [nzDropdownMenu]="themeMenu"
+            class="theme-btn">
+      <span nz-icon nzType="bg-colors" nzTheme="outline"></span>
+    </button>
+    <nz-dropdown-menu #themeMenu="nzDropdownMenu">
+      <ul nz-menu>
+        <li nz-menu-item (click)="onThemeSelect('system')">
+          @if (themeService.choice() === 'system') {
+            <span nz-icon nzType="check"></span>
+          }
+          System
+        </li>
+        <li nz-menu-item (click)="onThemeSelect('light')">
+          @if (themeService.choice() === 'light') {
+            <span nz-icon nzType="check"></span>
+          }
+          <span nz-icon nzType="sun" nzTheme="outline"></span>
+          Light
+        </li>
+        <li nz-menu-item (click)="onThemeSelect('dark')">
+          @if (themeService.choice() === 'dark') {
+            <span nz-icon nzType="check"></span>
+          }
+          <span nz-icon nzType="moon" nzTheme="outline"></span>
+          Dark
+        </li>
+      </ul>
+    </nz-dropdown-menu>
+    <button nz-button nzType="text"
+            nz-dropdown [nzDropdownMenu]="userMenu"
+            class="user-btn">
+      <span nz-icon nzType="user" nzTheme="outline"></span>
+    </button>
+    <nz-dropdown-menu #userMenu="nzDropdownMenu">
+      <ul nz-menu>
+        <li nz-menu-item disabled>
+          <span class="user-email">
+            {{ authService.currentUser()?.email }}
+          </span>
+        </li>
+        <li nz-menu-divider></li>
+        <li nz-menu-item (click)="authService.logout()">
+          <span nz-icon nzType="logout"></span>
+          Logout
+        </li>
+      </ul>
+    </nz-dropdown-menu>
+  </div>
+</nz-header>

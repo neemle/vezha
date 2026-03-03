@@ -23,7 +23,7 @@ export class NotificationsPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'Notification Channels' });
+    this.heading = page.locator('.page-header h1');
     this.addChannelButton = page.getByRole('button', { name: 'Add Channel' });
     this.linkTelegramButton = page.getByRole('button', { name: 'Link Telegram' });
     this.channelCards = page.locator('.channel-card');
@@ -35,7 +35,7 @@ export class NotificationsPage {
     this.telegramDismissButton = page.locator('.telegram-card').getByRole('button', { name: 'Dismiss' });
 
     this.createFormCard = page.locator('.create-form-card');
-    this.channelTypeSelect = page.locator('.create-form-card mat-select[name="type"]');
+    this.channelTypeSelect = page.locator('.create-form-card nz-select[name="type"]');
     this.configInput = page.locator('.create-form-card textarea[name="config"]');
     this.createSubmitButton = page.locator('.create-form-card button[type="submit"]');
     this.cancelButton = page.locator('.create-form-card button', { hasText: 'Cancel' });
@@ -56,7 +56,10 @@ export class NotificationsPage {
 
   async fillCreateForm(type: string, config?: string): Promise<void> {
     await this.channelTypeSelect.click();
-    await this.page.getByRole('option', { name: type }).click();
+    await this.page
+      .locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: type })
+      .first()
+      .click();
 
     if (config) {
       await this.configInput.fill(config);
@@ -81,11 +84,11 @@ export class NotificationsPage {
   }
 
   async confirmDelete(): Promise<void> {
-    await this.page.getByRole('button', { name: 'Delete' }).last().click();
+    await this.page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
   }
 
   async cancelDelete(): Promise<void> {
-    await this.page.getByRole('button', { name: 'Cancel' }).last().click();
+    await this.page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   }
 
   async clickLinkTelegram(): Promise<void> {
@@ -103,6 +106,6 @@ export class NotificationsPage {
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }

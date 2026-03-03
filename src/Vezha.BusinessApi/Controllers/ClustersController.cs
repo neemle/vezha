@@ -17,14 +17,19 @@ public class ClustersController : ControllerBase
 {
     private static readonly HashSet<string> ValidChartIds = new(StringComparer.Ordinal)
     {
-        "cpu", "cpu_cores", "cpu_iowait", "mem", "net", "disk_throughput", "disk_iops", "fs"
+        "cpu", "cpu_cores", "cpu_iowait", "mem", "mem_pct", "net",
+        "disk_throughput", "disk_iops", "fs", "fs_pct", "ssl", "license"
     };
 
     private readonly IBusinessDbContext _db;
+    private readonly IAuditService _audit;
+    private readonly IAlertWindowService _alertWindowService;
 
-    public ClustersController(IBusinessDbContext db)
+    public ClustersController(IBusinessDbContext db, IAuditService audit, IAlertWindowService alertWindowService)
     {
         _db = db;
+        _audit = audit;
+        _alertWindowService = alertWindowService;
     }
 
     private Guid GetUserId() => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -33,6 +38,9 @@ public class ClustersController : ControllerBase
     private async Task<ClusterRole?> GetClusterRoleAsync(Guid clusterId, CancellationToken ct)
     {
         var userId = GetUserId();
+        var isOwner = await _db.Clusters.AnyAsync(c => c.Id == clusterId && c.OwnerId == userId, ct);
+        if (isOwner) return ClusterRole.Owner;
+
         var grant = await _db.ClusterAccessGrants
             .FirstOrDefaultAsync(g => g.ClusterId == clusterId && g.UserId == userId, ct);
         return grant?.Role;
@@ -117,6 +125,11 @@ public class ClustersController : ControllerBase
         _db.ClusterAccessGrants.Add(grant);
         await _db.SaveChangesAsync(ct);
 
+        await _audit.AppendAsync(
+            cluster.Id, ActorType.User, userId.ToString(),
+            AuditAction.ClusterCreate, "Cluster", cluster.Id.ToString(),
+            ct: ct);
+
         return CreatedAtAction(nameof(GetById), new { id = cluster.Id },
             new ClusterResponse(cluster.Id, cluster.OwnerId, cluster.Name, cluster.OfflineThresholdSeconds, cluster.CreatedAt, DeserializeCharts(cluster.SelectedChartsJson)));
     }
@@ -144,6 +157,14 @@ public class ClustersController : ControllerBase
         }
 
         await _db.SaveChangesAsync(ct);
+
+        if (request.MetricWindowConfigJson is not null)
+            await _alertWindowService.SyncMetricWindowConfigAsync(id, cluster.MetricWindowConfigJson, ct);
+
+        await _audit.AppendAsync(
+            id, ActorType.User, GetUserId().ToString(),
+            AuditAction.ClusterUpdate, "Cluster", id.ToString(),
+            ct: ct);
 
         return Ok(new ClusterResponse(cluster.Id, cluster.OwnerId, cluster.Name, cluster.OfflineThresholdSeconds, cluster.CreatedAt, DeserializeCharts(cluster.SelectedChartsJson)));
     }
@@ -179,6 +200,11 @@ public class ClustersController : ControllerBase
 
         _db.Clusters.Remove(cluster);
         await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            id, ActorType.User, GetUserId().ToString(),
+            AuditAction.ConfigChange, "Cluster", id.ToString(),
+            ct: ct);
 
         return NoContent();
     }
@@ -218,6 +244,12 @@ public class ClustersController : ControllerBase
 
             _db.ClusterAccessGrants.Add(grant);
             await _db.SaveChangesAsync(ct);
+
+            await _audit.AppendAsync(
+                id, ActorType.User, GetUserId().ToString(),
+                AuditAction.ClusterUpdate, "ClusterAccessGrant",
+                user.Id.ToString(), ct: ct);
+
             return Ok();
         }
         else
@@ -239,6 +271,12 @@ public class ClustersController : ControllerBase
 
             _db.ClusterInvitations.Add(invitation);
             await _db.SaveChangesAsync(ct);
+
+            await _audit.AppendAsync(
+                id, ActorType.User, GetUserId().ToString(),
+                AuditAction.ClusterUpdate, "ClusterInvitation",
+                invitation.Id.ToString(), ct: ct);
+
             return Ok(new { invited = true });
         }
     }
@@ -288,6 +326,41 @@ public class ClustersController : ControllerBase
         return NoContent();
     }
 
+    [HttpPut("{id:guid}/invitations/{invitationId:guid}")]
+    public async Task<ActionResult<ClusterInvitationResponse>> UpdateInvitation(
+        Guid id, Guid invitationId,
+        [FromBody] UpdateClusterInvitationRequest request,
+        CancellationToken ct)
+    {
+        var callerRole = await GetClusterRoleAsync(id, ct);
+        if (callerRole is null || callerRole > ClusterRole.Admin)
+            return Forbid();
+
+        if (!Enum.TryParse<ClusterRole>(request.Role, true, out var newRole))
+            return BadRequest(new { error = "Invalid role" });
+
+        if (newRole < callerRole)
+            return Forbid();
+
+        var invitation = await _db.ClusterInvitations
+            .FirstOrDefaultAsync(
+                i => i.Id == invitationId && i.ClusterId == id, ct);
+        if (invitation is null) return NotFound();
+
+        invitation.Role = newRole;
+        await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            id, ActorType.User, GetUserId().ToString(),
+            AuditAction.ClusterUpdate, "ClusterInvitation",
+            invitationId.ToString(), ct: ct);
+
+        return Ok(new ClusterInvitationResponse(
+            invitation.Id, invitation.ClusterId,
+            invitation.Email, invitation.Role.ToString(),
+            invitation.InvitedByUserId, invitation.CreatedAt));
+    }
+
     [HttpDelete("{id:guid}/members/{userId:guid}")]
     public async Task<IActionResult> RemoveMember(Guid id, Guid userId, CancellationToken ct)
     {
@@ -306,6 +379,11 @@ public class ClustersController : ControllerBase
 
         _db.ClusterAccessGrants.Remove(grant);
         await _db.SaveChangesAsync(ct);
+
+        await _audit.AppendAsync(
+            id, ActorType.User, GetUserId().ToString(),
+            AuditAction.ClusterUpdate, "ClusterAccessGrant",
+            userId.ToString(), ct: ct);
 
         return NoContent();
     }

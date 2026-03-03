@@ -1,0 +1,10451 @@
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::env;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{OriginalUri, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use base64::Engine;
+use chrono::{Datelike, DateTime, Duration, NaiveDate, Utc};
+use futures_util::{SinkExt, StreamExt, stream};
+use pbkdf2::pbkdf2_hmac;
+use reqwest::Client as HttpClient;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, mpsc};
+use tokio_postgres::NoTls;
+use tokio_postgres::error::SqlState;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+mod grpc_modes;
+mod proto;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceMode {
+    BusinessApi,
+    Enrollment,
+    Ingress,
+    LiveView,
+    AlertEvaluator,
+    Notifications,
+    AuditExport,
+    DbMigrator,
+}
+
+#[derive(Clone)]
+struct AuxModeState {
+    mode: &'static str,
+    description: &'static str,
+    startup_checks: Vec<AuxModeCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuxModeCheck {
+    name: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuxModeInfoResponse {
+    mode: &'static str,
+    description: &'static str,
+    startup_checks: Vec<AuxModeCheck>,
+}
+
+#[derive(Clone, Copy)]
+struct AuxModeProfile {
+    description: &'static str,
+    requires_business_db: bool,
+    requires_metrics_db: bool,
+    required_env: &'static [&'static str],
+}
+
+#[derive(Clone)]
+struct AppState {
+    web_root: PathBuf,
+    oidc: Arc<OidcConfig>,
+    business_db: Option<Arc<tokio_postgres::Client>>,
+    store: Arc<RwLock<Store>>,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    redis_conn: Option<redis::aio::MultiplexedConnection>,
+    nats_client: Option<async_nats::Client>,
+}
+
+#[derive(Clone)]
+struct OidcConfig {
+    issuer_url: String,
+    token_url: String,
+    userinfo_url: String,
+    client_id: String,
+    client_secret: Option<String>,
+    scope: String,
+    http_client: HttpClient,
+    admin_base_url: String,
+    admin_username: String,
+    admin_password: String,
+    realm: String,
+}
+
+#[derive(Default)]
+struct Store {
+    users: HashMap<Uuid, User>,
+    users_by_email: HashMap<String, Uuid>,
+    refresh_tokens: HashMap<String, RefreshSession>,
+    clusters: HashMap<Uuid, Cluster>,
+    cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
+    servers: HashMap<Uuid, Server>,
+    cluster_join_otps: HashMap<Uuid, OtpRecord>,
+    server_reconnect_otps: HashMap<Uuid, OtpRecord>,
+    alert_rules: HashMap<Uuid, AlertRule>,
+    incidents: HashMap<Uuid, Incident>,
+    notification_channels: HashMap<Uuid, NotificationChannel>,
+    geo_blocks: HashMap<Uuid, GeoBlock>,
+    global_geo_blocks: HashMap<Uuid, GlobalGeoBlock>,
+}
+
+#[derive(Clone)]
+struct User {
+    id: Uuid,
+    email: String,
+    password: String,
+    name: String,
+    is_admin: bool,
+    created_at: DateTime<Utc>,
+    license_level: String,
+    license_expires_at: Option<DateTime<Utc>>,
+    platform_paused: bool,
+    ip_mismatch_policy: String,
+}
+
+#[derive(Clone)]
+struct Cluster {
+    id: Uuid,
+    owner_id: Uuid,
+    name: String,
+    offline_threshold_seconds: i32,
+    metric_window_config_json: Option<String>,
+    selected_charts_json: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct Server {
+    id: Uuid,
+    cluster_id: Uuid,
+    name: String,
+    hostname: Option<String>,
+    os: Option<String>,
+    pinned_ip: Option<String>,
+    platform_paused: bool,
+    ingest_mode: String,
+    alias: Option<String>,
+    ip_stick_mode: bool,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct AlertRule {
+    id: Uuid,
+    user_id: Uuid,
+    cluster_id: Uuid,
+    metric_key: String,
+    dimension_filter_json: Option<String>,
+    comparator: String,
+    warn_enabled: bool,
+    warn_threshold: i32,
+    crit_enabled: bool,
+    crit_threshold: i32,
+    cooldown_seconds: i32,
+    channels_json: Option<String>,
+    target_user_id: Option<Uuid>,
+    group_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct Incident {
+    id: Uuid,
+    cluster_id: Uuid,
+    server_id: Option<Uuid>,
+    #[allow(dead_code)]
+    title: String,
+    incident_type: String,
+    severity: String,
+    is_global: bool,
+    started_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+    metadata_json: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct NotificationChannel {
+    id: Uuid,
+    user_id: Uuid,
+    channel_type: String,
+    config_json: String,
+    display_name: Option<String>,
+    verified: bool,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct GeoBlock {
+    id: Uuid,
+    customer_id: Uuid,
+    level: String,
+    code: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct GlobalGeoBlock {
+    id: Uuid,
+    level: String,
+    code: String,
+    block_type: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct RefreshSession {
+    user_id: Uuid,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct OtpRecord {
+    otp: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Clone)]
+struct AuthContext {
+    user_id: Uuid,
+    is_admin: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterRequest {
+    email: String,
+    password: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshRequest {
+    refresh_token: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthResponse {
+    access_token: String,
+    refresh_token: String,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthMeResponse {
+    id: String,
+    email: String,
+    name: String,
+    is_platform_admin: bool,
+}
+
+#[derive(Deserialize)]
+struct OidcTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    expires_in: i64,
+}
+
+#[derive(Deserialize)]
+struct OidcUserInfoResponse {
+    sub: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateClusterRequest {
+    name: String,
+    offline_threshold_seconds: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateClusterRequest {
+    name: Option<String>,
+    offline_threshold_seconds: Option<i32>,
+    metric_window_config_json: Option<String>,
+    selected_charts: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterResponse {
+    id: String,
+    owner_id: String,
+    name: String,
+    offline_threshold_seconds: i32,
+    selected_charts: Option<Vec<String>>,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct ClusterListQuery {
+    search: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AddClusterMemberRequest {
+    email: String,
+    role: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtpResponse {
+    otp: String,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerResponse {
+    id: String,
+    cluster_id: String,
+    name: String,
+    hostname: Option<String>,
+    os: Option<String>,
+    pinned_ip: Option<String>,
+    platform_paused: bool,
+    ingest_mode: String,
+    alias: Option<String>,
+    ip_stick_mode: bool,
+    created_at: String,
+    effective_license_level: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateServerRequest {
+    name: Option<String>,
+    ingest_mode: Option<String>,
+    alias: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PauseServerRequest {
+    platform_paused: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IpStickModeRequest {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelLicenseRequest {
+    reason: Option<String>,
+    comment: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterMemberResponse {
+    user_id: String,
+    email: String,
+    name: String,
+    role: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterMyRoleResponse {
+    role: Option<String>,
+    is_platform_admin: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterInvitationResponse {
+    id: String,
+    cluster_id: String,
+    email: String,
+    role: String,
+    invited_by_user_id: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateClusterInvitationRequest {
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateClusterMemberRequest {
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateChannelDisplayNameRequest {
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateAlertRuleGroupRequest {
+    cluster_id: String,
+    name: String,
+    cooldown_seconds: Option<i32>,
+    channels_json: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateAlertRuleGroupRequest {
+    name: Option<String>,
+    cooldown_seconds: Option<i32>,
+    channels_json: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertRuleGroupResponse {
+    id: String,
+    user_id: String,
+    cluster_id: String,
+    name: String,
+    cooldown_seconds: i32,
+    channels_json: Option<String>,
+    created_at: String,
+    rules: Vec<AlertRuleResponse>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProcessFavoriteRequest {
+    cluster_id: String,
+    cmdline_pattern: String,
+    display_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessFavoriteResponse {
+    id: String,
+    user_id: String,
+    cluster_id: String,
+    cmdline_pattern: String,
+    display_name: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLicenseRequest {
+    customer_id: String,
+    level: String,
+    duration_months: i32,
+    start_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PauseLicenseRequest {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueLicenseToServerRequest {
+    level: String,
+    start_date: String,
+    end_date: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateAlertRuleRequest {
+    cluster_id: String,
+    metric_key: String,
+    dimension_filter_json: Option<String>,
+    comparator: String,
+    warn_enabled: bool,
+    warn_threshold: i32,
+    crit_enabled: bool,
+    crit_threshold: i32,
+    cooldown_seconds: Option<i32>,
+    channels_json: Option<String>,
+    target_user_id: Option<String>,
+    group_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateAlertRuleRequest {
+    metric_key: Option<String>,
+    dimension_filter_json: Option<String>,
+    comparator: Option<String>,
+    warn_enabled: Option<bool>,
+    warn_threshold: Option<i32>,
+    crit_enabled: Option<bool>,
+    crit_threshold: Option<i32>,
+    cooldown_seconds: Option<i32>,
+    channels_json: Option<String>,
+    group_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertRuleResponse {
+    id: String,
+    user_id: String,
+    cluster_id: String,
+    metric_key: String,
+    dimension_filter_json: Option<String>,
+    comparator: String,
+    warn_enabled: bool,
+    warn_threshold: i32,
+    crit_enabled: bool,
+    crit_threshold: i32,
+    cooldown_seconds: i32,
+    channels_json: Option<String>,
+    target_user_id: Option<String>,
+    group_id: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncidentResponse {
+    id: String,
+    cluster_id: String,
+    server_id: Option<String>,
+    #[serde(rename = "type")]
+    incident_type: String,
+    severity: String,
+    is_global: bool,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    metadata_json: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncidentEventResponse {
+    id: String,
+    event_type: String,
+    message: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateNotificationChannelRequest {
+    #[serde(rename = "type")]
+    channel_type: String,
+    config_json: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationChannelResponse {
+    id: String,
+    user_id: String,
+    #[serde(rename = "type")]
+    channel_type: String,
+    config_json: String,
+    display_name: Option<String>,
+    verified: bool,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelegramLinkResponse {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditQuery {
+    page: Option<u32>,
+    #[serde(rename = "pageSize")]
+    page_size: Option<u32>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditResponse {
+    total: u32,
+    page: u32,
+    page_size: u32,
+    items: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomerListQuery {
+    page: Option<u32>,
+    #[serde(rename = "pageSize")]
+    page_size: Option<u32>,
+    search: Option<String>,
+    #[serde(rename = "sortField")]
+    sort_field: Option<String>,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomerListResponse {
+    total: u32,
+    page: u32,
+    page_size: u32,
+    items: Vec<CustomerRowResponse>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomerRowResponse {
+    id: String,
+    email: String,
+    name: String,
+    is_platform_admin: bool,
+    created_at: String,
+    cluster_count: i64,
+    server_count: i64,
+    license_count: i64,
+    active_ssh_sessions: i64,
+    active_vnc_sessions: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGeoBlockRequest {
+    user_id: String,
+    level: String,
+    code: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeoBlockResponse {
+    id: String,
+    customer_id: String,
+    level: String,
+    code: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalGeoBlockResponse {
+    id: String,
+    level: String,
+    code: String,
+    block_type: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGlobalGeoBlockRequest {
+    level: String,
+    code: String,
+    block_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateLicenseRequest {
+    license_level: String,
+    license_expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdatePauseRequest {
+    paused: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateIpPolicyRequest {
+    ip_mismatch_policy: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateUserRoleRequest {
+    is_platform_admin: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminUserResponse {
+    id: String,
+    name: String,
+    is_platform_admin: bool,
+    license_level: String,
+    created_at: String,
+    platform_paused: bool,
+    ip_mismatch_policy: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserLicenseResponse {
+    id: String,
+    email: String,
+    name: String,
+    is_platform_admin: bool,
+    license_level: String,
+    license_expires_at: Option<String>,
+    platform_paused: bool,
+    ip_mismatch_policy: String,
+    created_at: String,
+    is_in_grace_period: bool,
+    effective_license_level: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminServerSummaryResponse {
+    id: String,
+    name: String,
+    hostname: Option<String>,
+    os: Option<String>,
+    last_seen_at: Option<String>,
+    active_license_level: Option<String>,
+    active_license_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminClusterDetailResponse {
+    id: String,
+    name: String,
+    owner_id: String,
+    owner_email: String,
+    customer_id: String,
+    customer_name: String,
+    created_at: String,
+    servers: Vec<AdminServerSummaryResponse>,
+    selected_charts: Vec<String>,
+    server_count: i64,
+    active_license_count: i64,
+    alert_count: i64,
+    last_incident_title: Option<String>,
+    last_incident_started_at: Option<String>,
+    last_incident_ended_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminClusterQuery {
+    owner_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminServerQuery {
+    owner_id: Option<String>,
+    cluster_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminServerRow {
+    id: String,
+    name: String,
+    alias: Option<String>,
+    hostname: Option<String>,
+    os: Option<String>,
+    cluster_id: String,
+    cluster_name: String,
+    owner_id: String,
+    owner_email: String,
+    platform_paused: bool,
+    ip_stick_mode: bool,
+    ingest_mode: String,
+    active_license_level: Option<String>,
+    active_license_id: Option<String>,
+    license_days_remaining: Option<i64>,
+    active_ssh_session: bool,
+    active_vnc_session: bool,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminDashboardSnapshotResponse {
+    total_users: i64,
+    total_admins: i64,
+    total_customers: i64,
+    total_clusters: i64,
+    total_servers: i64,
+    online_servers: i64,
+    servers_by_license: HashMap<String, i64>,
+    active_terminal_sessions: i64,
+    active_vnc_sessions: i64,
+}
+
+#[derive(Deserialize)]
+struct DashboardTokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenseResponse {
+    id: String,
+    customer_id: String,
+    level: String,
+    start_date: String,
+    duration_months: i32,
+    end_date: String,
+    paused_at: Option<String>,
+    pause_reason: Option<String>,
+    created_by_user_id: String,
+    created_at: String,
+    is_active: bool,
+    cancelled_at: Option<String>,
+    cancel_reason: Option<String>,
+    cancel_comment: Option<String>,
+    deleted_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerLicenseAssignmentResponse {
+    id: String,
+    server_id: String,
+    license_id: String,
+    activates_at: String,
+    deactivated_at: Option<String>,
+    is_pending: bool,
+    level: String,
+    duration_months: i32,
+    end_date: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignLicenseRequest {
+    license_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyLicenseLogResponse {
+    id: String,
+    server_id: String,
+    server_name: String,
+    license_id: Option<String>,
+    date: String,
+    level: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalMetricsQuery {
+    from: String,
+    to: String,
+    #[serde(default = "default_interval_minutes")]
+    interval_minutes: i32,
+}
+
+fn default_interval_minutes() -> i32 {
+    5
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalMetricsResponse {
+    from: String,
+    to: String,
+    interval_minutes: i32,
+    host_metrics: Vec<MetricBucket>,
+    process_metrics: Vec<ProcessMetricBucket>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricBucket {
+    bucket: String,
+    metric_key: String,
+    value: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessMetricBucket {
+    bucket: String,
+    group_kind: String,
+    group_id: String,
+    metric_key: String,
+    value: f64,
+}
+
+const LEGACY_PASSWORD_PREFIX: u8 = 0x01;
+const LEGACY_PASSWORD_SALT_LEN: usize = 16;
+const LEGACY_PASSWORD_HASH_LEN: usize = 32;
+const LEGACY_PASSWORD_TOTAL_LEN: usize = 1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
+const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
+const VALID_CHART_IDS: [&str; 12] = [
+    "cpu",
+    "cpu_cores",
+    "cpu_iowait",
+    "mem",
+    "mem_pct",
+    "net",
+    "disk_throughput",
+    "disk_iops",
+    "fs",
+    "fs_pct",
+    "ssl",
+    "license",
+];
+const SWAGGER_SPEC_JSON: &str = include_str!("swagger.json");
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
+
+    if run_utility_command().await? {
+        return Ok(());
+    }
+
+    let mode = ServiceMode::from_env()?;
+    if let Err(err) = run_mode(mode).await {
+        error!(?err, "service startup failed");
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn run_mode(mode: ServiceMode) -> Result<()> {
+    match mode {
+        ServiceMode::BusinessApi => run_business_api().await,
+        ServiceMode::Enrollment => run_enrollment_mode().await,
+        ServiceMode::Ingress => run_ingress_mode().await,
+        ServiceMode::DbMigrator => run_db_migrator_mode().await,
+        _ => run_aux_mode(mode).await,
+    }
+}
+
+async fn run_utility_command() -> Result<bool> {
+    let mut args = env::args().skip(1);
+    let Some(command) = args.next() else {
+        return Ok(false);
+    };
+
+    match command.as_str() {
+        "healthcheck" => {
+            run_healthcheck()?;
+            Ok(true)
+        }
+        "migrate" => {
+            run_migrate(args.collect()).await?;
+            Ok(true)
+        }
+        "seed" => {
+            run_seed().await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn run_healthcheck() -> Result<()> {
+    let port = resolve_port().context("failed to resolve healthcheck port")?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, StdDuration::from_secs(2))
+        .with_context(|| format!("healthcheck tcp connect failed for {addr}"))?;
+    Ok(())
+}
+
+async fn run_migrate(args: Vec<String>) -> Result<()> {
+    validate_migrate_args(&args)?;
+
+    let business_conn = required_business_connection_string()?;
+    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+
+    if let Some(metrics_conn) = optional_metrics_connection_string() {
+        apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
+    } else {
+        warn!("metrics DB connection string is missing; skipping metrics migration");
+    }
+
+    info!("migrate command completed");
+    Ok(())
+}
+
+async fn run_seed() -> Result<()> {
+    let business_conn = required_business_connection_string()?;
+    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+    info!("seed command completed (admin seeding removed — use Keycloak realm roles)");
+    Ok(())
+}
+
+async fn run_db_migrator_mode() -> Result<()> {
+    run_migrate(vec!["up".to_string()]).await
+}
+
+async fn run_enrollment_mode() -> Result<()> {
+    let bind_addr = resolve_bind_addr()?;
+    let state = build_grpc_runtime_state().await?;
+    grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
+}
+
+async fn run_ingress_mode() -> Result<()> {
+    let bind_addr = resolve_bind_addr()?;
+    let state = build_grpc_runtime_state().await?;
+    grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
+}
+
+async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
+    let business_conn = required_business_connection_string()?;
+    apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+    let client = connect_postgres(&business_conn, "business").await?;
+    let agent_hub = grpc_modes::AgentHub::new();
+    let geoip_reader = load_geoip_reader();
+    let redis_conn = connect_redis().await;
+    let nats_client = connect_nats().await;
+    Ok(Arc::new(grpc_modes::GrpcRuntimeState::new(
+        Arc::new(client),
+        agent_hub,
+        geoip_reader,
+        redis_conn,
+        nats_client,
+    )))
+}
+
+async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::AgentHub>) {
+    let Some(db) = state.business_db.clone() else {
+        warn!("no business DB; embedded gRPC ingress disabled");
+        return;
+    };
+    let grpc_port: u16 = env::var("VEZHA_GRPC_PORT")
+        .unwrap_or_else(|_| "5002".to_string())
+        .parse()
+        .unwrap_or(5002);
+    let grpc_addr = SocketAddr::from(([0, 0, 0, 0], grpc_port));
+    let grpc_state = Arc::new(grpc_modes::GrpcRuntimeState::new(
+        db,
+        agent_hub,
+        state.geoip_reader.clone(),
+        state.redis_conn.clone(),
+        state.nats_client.clone(),
+    ));
+    tokio::spawn(async move {
+        if let Err(e) = grpc_modes::run_ingress_server(
+            grpc_addr,
+            grpc_state,
+            shutdown_signal(),
+        )
+        .await
+        {
+            error!(?e, "embedded gRPC ingress server failed");
+        }
+    });
+    info!(%grpc_addr, "embedded gRPC ingress server started");
+}
+
+fn validate_migrate_args(args: &[String]) -> Result<()> {
+    if args.is_empty() || args[0] == "up" {
+        return Ok(());
+    }
+
+    bail!(
+        "unsupported migrate command {:?}; only `migrate up` is supported",
+        args
+    );
+}
+
+fn required_business_connection_string() -> Result<String> {
+    first_present_env(&["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"]).ok_or_else(|| {
+        anyhow!(
+            "missing business DB connection string; set ConnectionStrings__BusinessDb or BUSINESS_DB_CONNECTION"
+        )
+    })
+}
+
+fn required_metrics_connection_string() -> Result<String> {
+    first_present_env(&["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"]).ok_or_else(|| {
+        anyhow!(
+            "missing metrics DB connection string; set ConnectionStrings__MetricsDb or METRICS_DB_CONNECTION"
+        )
+    })
+}
+
+fn optional_business_connection_string() -> Option<String> {
+    first_present_env(&["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"])
+}
+
+fn optional_metrics_connection_string() -> Option<String> {
+    first_present_env(&["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"])
+}
+
+fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
+    if let Some(idx) = issuer.find("/realms/") {
+        let base = issuer[..idx].to_string();
+        let realm = issuer[idx + 8..].to_string();
+        (base, realm)
+    } else {
+        (issuer.to_string(), "vezha".to_string())
+    }
+}
+
+async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
+    let token_url = format!(
+        "{}/realms/master/protocol/openid-connect/token",
+        oidc.admin_base_url,
+    );
+    let response = oidc
+        .http_client
+        .post(&token_url)
+        .form(&[
+            ("grant_type", "password"),
+            ("client_id", "admin-cli"),
+            ("username", &oidc.admin_username),
+            ("password", &oidc.admin_password),
+        ])
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to obtain Keycloak admin token");
+            ApiError::internal("identity provider unavailable")
+        })?;
+    if !response.status().is_success() {
+        return Err(ApiError::internal("failed to authenticate with identity provider admin"));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|err| {
+        error!(?err, "failed to parse Keycloak admin token response");
+        ApiError::internal("identity provider unavailable")
+    })?;
+    body.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ApiError::internal("identity provider admin token missing"))
+}
+
+async fn create_keycloak_user(
+    oidc: &OidcConfig,
+    admin_token: &str,
+    email: &str,
+    password: &str,
+    name: &str,
+) -> Result<(), ApiError> {
+    let parts: Vec<&str> = name.splitn(2, ' ').collect();
+    let first = parts.first().copied().unwrap_or(name);
+    let last = if parts.len() > 1 && !parts[1].is_empty() {
+        parts[1]
+    } else {
+        first
+    };
+
+    let user_payload = serde_json::json!({
+        "username": email,
+        "email": email,
+        "emailVerified": true,
+        "enabled": true,
+        "firstName": first,
+        "lastName": last,
+    });
+
+    let users_url = format!(
+        "{}/admin/realms/{}/users",
+        oidc.admin_base_url, oidc.realm,
+    );
+    let response = oidc
+        .http_client
+        .post(&users_url)
+        .bearer_auth(admin_token)
+        .json(&user_payload)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to create user in Keycloak");
+            ApiError::internal("identity provider unavailable")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::CONFLICT {
+        return Err(ApiError::conflict("user with this email already exists"));
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(status = %status.as_u16(), body = %body, "Keycloak user creation failed");
+        return Err(ApiError::internal("failed to create user in identity provider"));
+    }
+
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let kc_user_id = location
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if kc_user_id.is_empty() {
+        return Err(ApiError::internal("identity provider did not return user id"));
+    }
+
+    let pwd_url = format!(
+        "{}/admin/realms/{}/users/{}/reset-password",
+        oidc.admin_base_url, oidc.realm, kc_user_id,
+    );
+    let pwd_payload = serde_json::json!({
+        "type": "password",
+        "value": password,
+        "temporary": false,
+    });
+    let pwd_response = oidc
+        .http_client
+        .put(&pwd_url)
+        .bearer_auth(admin_token)
+        .json(&pwd_payload)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to set password in Keycloak");
+            ApiError::internal("identity provider unavailable")
+        })?;
+    if !pwd_response.status().is_success() {
+        let body = pwd_response.text().await.unwrap_or_default();
+        error!(body = %body, "Keycloak password reset failed");
+        return Err(ApiError::internal("failed to set password in identity provider"));
+    }
+
+    Ok(())
+}
+
+fn build_oidc_config() -> Result<Arc<OidcConfig>> {
+    let issuer_url = first_present_env(&["OIDC_ISSUER_URL"])
+        .ok_or_else(|| anyhow!("missing OIDC_ISSUER_URL (Keycloak issuer URL)"))?;
+    let client_id =
+        first_present_env(&["OIDC_CLIENT_ID"]).ok_or_else(|| anyhow!("missing OIDC_CLIENT_ID"))?;
+    let client_secret = first_present_env(&["OIDC_CLIENT_SECRET"]);
+    let scope =
+        first_present_env(&["OIDC_SCOPE"]).unwrap_or_else(|| "openid profile email".to_string());
+
+    let issuer = issuer_url.trim_end_matches('/');
+    let token_url = first_present_env(&["OIDC_TOKEN_URL"])
+        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
+    let userinfo_url = first_present_env(&["OIDC_USERINFO_URL"])
+        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
+    let http_client = HttpClient::builder()
+        .timeout(StdDuration::from_secs(10))
+        .build()
+        .context("failed to build OIDC HTTP client")?;
+
+    let admin_username = first_present_env(&["KEYCLOAK_ADMIN"])
+        .ok_or_else(|| anyhow!("missing KEYCLOAK_ADMIN"))?;
+    let admin_password = first_present_env(&["KEYCLOAK_ADMIN_PASSWORD"])
+        .ok_or_else(|| anyhow!("missing KEYCLOAK_ADMIN_PASSWORD"))?;
+
+    let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
+
+    Ok(Arc::new(OidcConfig {
+        issuer_url: issuer.to_string(),
+        token_url,
+        userinfo_url,
+        client_id,
+        client_secret,
+        scope,
+        http_client,
+        admin_base_url,
+        admin_username,
+        admin_password,
+        realm,
+    }))
+}
+
+fn first_present_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(value) = env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()> {
+    let client = connect_postgres(connection, label).await?;
+    client
+        .batch_execute(sql)
+        .await
+        .with_context(|| format!("failed to apply {label} database migration"))?;
+    Ok(())
+}
+
+async fn connect_postgres(connection: &str, label: &str) -> Result<tokio_postgres::Client> {
+    let normalized = normalize_pg_connection_string(connection)?;
+    let (client, task) = tokio_postgres::connect(&normalized, NoTls)
+        .await
+        .with_context(|| format!("failed to connect to {label} database"))?;
+
+    tokio::spawn(async move {
+        if let Err(err) = task.await {
+            error!(?err, "postgres connection task ended with error");
+        }
+    });
+
+    Ok(client)
+}
+
+async fn connect_redis() -> Option<redis::aio::MultiplexedConnection> {
+    let addr = env::var("REDIS_CONNECTION").ok()?;
+    let url = if addr.starts_with("redis://") {
+        addr.clone()
+    } else {
+        format!("redis://{addr}")
+    };
+    let client = redis::Client::open(url).ok()?;
+    match client.get_multiplexed_tokio_connection().await {
+        Ok(conn) => {
+            info!(%addr, "connected to Redis");
+            Some(conn)
+        }
+        Err(e) => {
+            warn!(?e, "failed to connect to Redis; telemetry relay disabled");
+            None
+        }
+    }
+}
+
+async fn connect_nats() -> Option<async_nats::Client> {
+    let url = env::var("NATS_URL").ok()?;
+    match async_nats::connect(&url).await {
+        Ok(client) => {
+            info!(%url, "connected to NATS");
+            Some(client)
+        }
+        Err(e) => {
+            warn!(?e, "failed to connect to NATS; command relay disabled");
+            None
+        }
+    }
+}
+
+fn normalize_pg_connection_string(raw: &str) -> Result<String> {
+    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        return Ok(raw.to_string());
+    }
+
+    let kv = parse_dotnet_connection_string(raw)?;
+    let host = required_connection_value(&kv, "host")?;
+    let port = kv
+        .get("port")
+        .cloned()
+        .unwrap_or_else(|| "5432".to_string());
+    let dbname = kv
+        .get("database")
+        .or_else(|| kv.get("dbname"))
+        .cloned()
+        .ok_or_else(|| anyhow!("missing database in connection string"))?;
+    let user = kv
+        .get("username")
+        .or_else(|| kv.get("user"))
+        .cloned()
+        .ok_or_else(|| anyhow!("missing username in connection string"))?;
+
+    let mut parts = vec![
+        format!("host={}", quote_pg_value(&host)),
+        format!("port={}", quote_pg_value(&port)),
+        format!("dbname={}", quote_pg_value(&dbname)),
+        format!("user={}", quote_pg_value(&user)),
+    ];
+
+    if let Some(password) = kv.get("password") {
+        parts.push(format!("password={}", quote_pg_value(password)));
+    }
+
+    parts.push("sslmode=disable".to_string());
+    Ok(parts.join(" "))
+}
+
+fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+
+    for segment in raw.split(';') {
+        let part = segment.trim();
+        if part.is_empty() {
+            continue;
+        }
+
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid connection string segment: {part}"))?;
+        values.insert(key.trim().to_lowercase(), value.trim().to_string());
+    }
+
+    Ok(values)
+}
+
+fn required_connection_value(map: &BTreeMap<String, String>, key: &str) -> Result<String> {
+    map.get(key)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing {key} in connection string"))
+}
+
+fn quote_pg_value(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{escaped}'")
+}
+
+const BUSINESS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS app_users (
+    id UUID PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password TEXT NOT NULL,
+    name TEXT NOT NULL,
+    is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    license_level TEXT NOT NULL DEFAULT 'Total',
+    license_expires_at TIMESTAMPTZ NULL,
+    platform_paused BOOLEAN NOT NULL DEFAULT FALSE,
+    ip_mismatch_policy TEXT NOT NULL DEFAULT 'Allow'
+);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clusters (
+    id UUID PRIMARY KEY,
+    owner_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    offline_threshold_seconds INTEGER NOT NULL,
+    metric_window_config_json TEXT NULL,
+    selected_charts_json TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE clusters ADD COLUMN IF NOT EXISTS metric_window_config_json TEXT NULL;
+ALTER TABLE clusters ADD COLUMN IF NOT EXISTS selected_charts_json TEXT NULL;
+
+CREATE TABLE IF NOT EXISTS cluster_members (
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS servers (
+    id UUID PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cluster_join_otps (
+    cluster_id UUID PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,
+    otp TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_reconnect_otps (
+    server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+    otp TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    metric_key TEXT NOT NULL,
+    comparator TEXT NOT NULL,
+    warn_enabled BOOLEAN NOT NULL,
+    warn_threshold INTEGER NOT NULL,
+    crit_enabled BOOLEAN NOT NULL,
+    crit_threshold INTEGER NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    id UUID PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS geo_blocks (
+    id UUID PRIMARY KEY,
+    customer_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    level TEXT NOT NULL,
+    code TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS global_geo_blocks (
+    id UUID PRIMARY KEY,
+    level TEXT NOT NULL,
+    code TEXT NOT NULL,
+    block_type TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (level, code, block_type)
+);
+
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS hostname TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS os TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS pinned_ip TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS platform_paused BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS ingest_mode TEXT NOT NULL DEFAULT 'Active';
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS alias TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS ip_stick_mode BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS dimension_filter_json TEXT NULL;
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS cooldown_seconds INTEGER NOT NULL DEFAULT 300;
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS channels_json TEXT NULL;
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS target_user_id UUID NULL;
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS group_id UUID NULL;
+
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS server_id UUID NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'MetricAlert';
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'Warning';
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS is_global BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS metadata_json TEXT NULL;
+
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS display_name TEXT NULL;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS incident_events (
+    id UUID PRIMARY KEY,
+    incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cluster_invitations (
+    id UUID PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL,
+    invited_by_user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS alert_rule_groups (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 300,
+    channels_json TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS process_favorites (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    cmdline_pattern TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS licenses (
+    id UUID PRIMARY KEY,
+    customer_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    level TEXT NOT NULL,
+    start_date DATE NOT NULL,
+    duration_months INTEGER NOT NULL,
+    end_date DATE NOT NULL,
+    paused_at TIMESTAMPTZ NULL,
+    pause_reason TEXT NULL,
+    created_by_user_id UUID NOT NULL REFERENCES app_users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    cancelled_at TIMESTAMPTZ NULL,
+    cancel_reason TEXT NULL,
+    cancel_comment TEXT NULL,
+    deleted_at TIMESTAMPTZ NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_license_assignments (
+    id UUID PRIMARY KEY,
+    server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    license_id UUID NOT NULL REFERENCES licenses(id) ON DELETE CASCADE,
+    activates_at DATE NOT NULL,
+    deactivated_at DATE NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"#;
+
+const METRICS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS metric_samples (
+    id BIGSERIAL PRIMARY KEY,
+    server_id TEXT NOT NULL,
+    metric_key TEXT NOT NULL,
+    metric_value DOUBLE PRECISION NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"#;
+
+async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
+    let bind_addr = resolve_bind_addr()?;
+    let aux_state = Arc::new(build_aux_mode_state(mode).await?);
+    let mode_name = aux_state.mode;
+
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(aux_mode_readyz))
+        .route("/metrics", get(metrics_stub))
+        .route("/", get(aux_mode_info))
+        .with_state(aux_state.clone());
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+
+    info!(mode = mode_name, %bind_addr, checks = ?aux_state.startup_checks, "auxiliary mode started");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .with_context(|| format!("auxiliary mode {mode_name} terminated with error"))
+}
+
+async fn aux_mode_readyz() -> &'static str {
+    "ready"
+}
+
+async fn aux_mode_info(State(state): State<Arc<AuxModeState>>) -> Json<AuxModeInfoResponse> {
+    Json(AuxModeInfoResponse {
+        mode: state.mode,
+        description: state.description,
+        startup_checks: state.startup_checks.clone(),
+    })
+}
+
+async fn build_aux_mode_state(mode: ServiceMode) -> Result<AuxModeState> {
+    let profile = aux_mode_profile(mode)?;
+    let mut startup_checks = Vec::new();
+
+    for key in profile.required_env {
+        let _ = required_env_var(key)?;
+        startup_checks.push(AuxModeCheck {
+            name: format!("env:{key}"),
+            status: "configured".to_string(),
+        });
+    }
+
+    if profile.requires_business_db {
+        let business_conn = required_business_connection_string()?;
+        apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
+        startup_checks.push(AuxModeCheck {
+            name: "business-db".to_string(),
+            status: "ready".to_string(),
+        });
+    }
+
+    if profile.requires_metrics_db {
+        let metrics_conn = required_metrics_connection_string()?;
+        apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
+        startup_checks.push(AuxModeCheck {
+            name: "metrics-db".to_string(),
+            status: "ready".to_string(),
+        });
+    }
+
+    Ok(AuxModeState {
+        mode: mode.as_env_value(),
+        description: profile.description,
+        startup_checks,
+    })
+}
+
+fn aux_mode_profile(mode: ServiceMode) -> Result<AuxModeProfile> {
+    let profile = match mode {
+        ServiceMode::Enrollment => AuxModeProfile {
+            description: "OTP enrollment and reconnect gateway",
+            requires_business_db: true,
+            requires_metrics_db: false,
+            required_env: &[],
+        },
+        ServiceMode::Ingress => AuxModeProfile {
+            description: "Agent ingress and telemetry forwarder",
+            requires_business_db: true,
+            requires_metrics_db: false,
+            required_env: &["REDIS_CONNECTION", "NATS_URL"],
+        },
+        ServiceMode::LiveView => AuxModeProfile {
+            description: "Live-view stream aggregator",
+            requires_business_db: true,
+            requires_metrics_db: false,
+            required_env: &["REDIS_CONNECTION"],
+        },
+        ServiceMode::AlertEvaluator => AuxModeProfile {
+            description: "Alert evaluation worker",
+            requires_business_db: true,
+            requires_metrics_db: true,
+            required_env: &["REDIS_CONNECTION", "NATS_URL"],
+        },
+        ServiceMode::Notifications => AuxModeProfile {
+            description: "Notification dispatch worker",
+            requires_business_db: true,
+            requires_metrics_db: false,
+            required_env: &["NATS_URL"],
+        },
+        ServiceMode::AuditExport => AuxModeProfile {
+            description: "Audit export worker",
+            requires_business_db: true,
+            requires_metrics_db: false,
+            required_env: &[
+                "NATS_URL",
+                "S3_ENDPOINT",
+                "S3_ACCESS_KEY",
+                "S3_SECRET_KEY",
+                "S3_AUDIT_BUCKET",
+            ],
+        },
+        _ => bail!("unsupported auxiliary mode {}", mode.as_env_value()),
+    };
+
+    Ok(profile)
+}
+
+fn required_env_var(name: &str) -> Result<String> {
+    let value = env::var(name)
+        .with_context(|| format!("missing required environment variable {name}"))?
+        .trim()
+        .to_string();
+
+    if value.is_empty() {
+        bail!("required environment variable {name} is empty");
+    }
+
+    Ok(value)
+}
+
+async fn run_business_api() -> Result<()> {
+    let bind_addr = resolve_bind_addr()?;
+    let web_root = resolve_web_root();
+    let agent_hub = grpc_modes::AgentHub::new();
+    let state = build_app_state(web_root, agent_hub.clone()).await?;
+    start_embedded_grpc(&state, agent_hub).await;
+    let expose_swagger = should_expose_swagger_ui();
+
+    let mut app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_stub))
+        .route("/api/auth/register", post(register))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/refresh", post(refresh))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/clusters", post(create_cluster).get(list_clusters))
+        .route(
+            "/api/clusters/{cluster_id}",
+            get(get_cluster).put(update_cluster).delete(delete_cluster),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/my-role",
+            get(get_cluster_my_role),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/members",
+            get(list_cluster_members).post(add_cluster_member),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/members/{user_id}",
+            put(update_member_role).delete(remove_cluster_member),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/invitations",
+            get(list_cluster_invitations),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/invitations/{invitation_id}",
+            put(update_cluster_invitation).delete(cancel_cluster_invitation),
+        )
+        .route(
+            "/api/servers/cluster/{cluster_id}",
+            get(list_servers_by_cluster),
+        )
+        .route(
+            "/api/servers/{server_id}",
+            get(get_server).put(update_server).delete(delete_server),
+        )
+        .route("/api/servers/{server_id}/pause", put(pause_server))
+        .route(
+            "/api/servers/{cluster_id}/generate-otp",
+            post(generate_join_otp),
+        )
+        .route(
+            "/api/servers/{server_id}/reconnect-otp",
+            post(generate_reconnect_otp),
+        )
+        .route(
+            "/api/servers/{server_id}/license-assignments",
+            get(list_server_license_assignments)
+                .post(assign_license_to_server),
+        )
+        .route(
+            "/api/servers/{server_id}/license-log",
+            get(get_server_license_log),
+        )
+        .route(
+            "/api/servers/{server_id}/historical-metrics",
+            get(get_historical_metrics),
+        )
+        .route(
+            "/api/alert-rules",
+            post(create_alert_rule).get(list_my_alert_rules),
+        )
+        .route(
+            "/api/alert-rules/{rule_id}",
+            put(update_alert_rule).delete(delete_alert_rule),
+        )
+        .route(
+            "/api/alert-rules/cluster/{cluster_id}",
+            get(list_alert_rules_by_cluster),
+        )
+        .route(
+            "/api/alert-rule-groups",
+            post(create_alert_rule_group),
+        )
+        .route(
+            "/api/alert-rule-groups/{group_id}",
+            get(get_alert_rule_group)
+                .put(update_alert_rule_group)
+                .delete(delete_alert_rule_group),
+        )
+        .route(
+            "/api/alert-rule-groups/cluster/{cluster_id}",
+            get(list_alert_rule_groups),
+        )
+        .route(
+            "/api/process-favorites",
+            post(create_process_favorite),
+        )
+        .route(
+            "/api/process-favorites/{favorite_id}",
+            delete(delete_process_favorite),
+        )
+        .route(
+            "/api/process-favorites/cluster/{cluster_id}",
+            get(list_process_favorites),
+        )
+        .route(
+            "/api/incidents/cluster/{cluster_id}",
+            get(list_incidents_by_cluster),
+        )
+        .route("/api/incidents/{incident_id}", get(get_incident))
+        .route(
+            "/api/incidents/{incident_id}/events",
+            get(get_incident_events),
+        )
+        .route(
+            "/api/notifications/channels",
+            post(create_notification_channel).get(list_notification_channels),
+        )
+        .route(
+            "/api/notifications/channels/{channel_id}",
+            delete(delete_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/{channel_id}/display-name",
+            put(update_channel_display_name),
+        )
+        .route(
+            "/api/notifications/telegram/link",
+            post(create_telegram_link),
+        )
+        .route("/api/audit/cluster/{cluster_id}", get(get_audit_by_cluster))
+        .route("/api/platform-admin/users", get(list_admin_users))
+        .route("/api/platform-admin/clusters", get(list_admin_clusters))
+        .route("/api/platform-admin/servers", get(list_admin_servers))
+        .route("/api/platform-admin/customers", get(list_admin_customers))
+        .route("/api/platform-admin/dashboard", get(stream_admin_dashboard))
+        .route(
+            "/api/platform-admin/customers/{customer_id}/licenses",
+            get(list_customer_licenses),
+        )
+        .route(
+            "/api/platform-admin/geo-blocks/user/{user_id}",
+            get(get_geo_blocks_by_user),
+        )
+        .route(
+            "/api/platform-admin/geo-blocks/by-user",
+            post(create_geo_block_by_user),
+        )
+        .route(
+            "/api/platform-admin/geo-blocks/{geo_block_id}",
+            delete(delete_geo_block),
+        )
+        .route(
+            "/api/platform-admin/global-geo-blocks",
+            get(list_global_geo_blocks).post(create_global_geo_block),
+        )
+        .route(
+            "/api/platform-admin/global-geo-blocks/{id}",
+            delete(delete_global_geo_block),
+        )
+        .route(
+            "/api/platform-admin/licenses",
+            post(create_license),
+        )
+        .route(
+            "/api/platform-admin/licenses/{license_id}/pause",
+            put(pause_license),
+        )
+        .route(
+            "/api/platform-admin/licenses/{license_id}/unpause",
+            put(unpause_license),
+        )
+        .route(
+            "/api/platform-admin/licenses/{license_id}",
+            delete(delete_license),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/issue-license",
+            post(issue_license_to_server),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/block",
+            put(admin_block_server),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/unblock",
+            put(admin_unblock_server),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/ip-stick-mode",
+            put(admin_set_ip_stick_mode),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/license-assignments",
+            get(admin_list_server_license_assignments),
+        )
+        .route(
+            "/api/platform-admin/licenses/{license_id}/cancel",
+            put(cancel_license),
+        )
+        .route(
+            "/api/platform-admin/users/{user_id}/license",
+            put(update_user_license),
+        )
+        .route(
+            "/api/platform-admin/users/{user_id}/pause",
+            put(update_user_pause),
+        )
+        .route(
+            "/api/platform-admin/users/{user_id}/ip-policy",
+            put(update_user_ip_policy),
+        )
+        .route(
+            "/api/platform-admin/users/{user_id}/role",
+            put(update_user_role),
+        )
+        .route(
+            "/api/prometheus/user/{user_id}",
+            get(get_prometheus_user_metrics),
+        )
+        .route(
+            "/api/servers/{server_id}/live-telemetry",
+            get(stream_live_telemetry),
+        )
+        .route("/api/servers/{server_id}/services", get(list_services))
+        .route(
+            "/api/servers/{server_id}/services/{service_name}/{action}",
+            post(control_service),
+        )
+        .route(
+            "/api/servers/{server_id}/docker/containers",
+            get(list_containers),
+        )
+        .route(
+            "/api/servers/{server_id}/docker/containers/{container_id}/{action}",
+            post(control_container),
+        )
+        .route(
+            "/api/servers/{server_id}/docker/containers/{container_id}/logs",
+            get(get_container_logs),
+        )
+        .route(
+            "/api/servers/{server_id}/docker/containers/{container_id}/exec",
+            get(ws_docker_exec),
+        )
+        .route(
+            "/api/servers/{server_id}/docker/images/prune",
+            post(prune_docker_images),
+        )
+        .route("/api/servers/{server_id}/terminal", get(ws_terminal))
+        .route("/api/servers/{server_id}/vnc", get(ws_vnc))
+        .fallback(spa_fallback);
+
+    if expose_swagger {
+        app = app
+            .route("/swagger", get(swagger_ui))
+            .route("/swagger/", get(swagger_ui))
+            .route("/swagger/index.html", get(swagger_ui))
+            .route("/swagger/v1/swagger.json", get(swagger_spec));
+    }
+
+    let app = app.with_state(state);
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+
+    info!(%bind_addr, "business-api mode started");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("business-api server terminated with error")
+}
+
+async fn build_app_state(
+    web_root: PathBuf,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+) -> Result<Arc<AppState>> {
+    let oidc = build_oidc_config()?;
+    info!(
+        issuer = %oidc.issuer_url,
+        client_id = %oidc.client_id,
+        "OIDC authentication enabled (local auth disabled)"
+    );
+
+    let mut store = Store::default();
+    let business_db = if let Some(connection) = optional_business_connection_string() {
+        let mut client = connect_postgres(&connection, "business").await?;
+        client
+            .batch_execute(BUSINESS_SCHEMA_SQL)
+            .await
+            .context("failed to ensure business database schema for business-api mode")?;
+
+        sync_legacy_users_into_app_users(&mut client).await?;
+        hydrate_store_from_business_db(&client, &mut store).await?;
+        Some(Arc::new(client))
+    } else {
+        warn!("business DB connection string is missing; using in-memory persistence");
+        None
+    };
+
+    let geoip_reader = load_geoip_reader();
+    let redis_conn = connect_redis().await;
+    let nats_client = connect_nats().await;
+
+    Ok(Arc::new(AppState {
+        web_root,
+        oidc,
+        business_db,
+        store: Arc::new(RwLock::new(store)),
+        agent_hub,
+        geoip_reader,
+        redis_conn,
+        nats_client,
+    }))
+}
+
+async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -> Result<()> {
+    let has_users = startup_table_exists(client, "users").await?;
+    let has_customers = startup_table_exists(client, "customers").await?;
+    if !has_users || !has_customers {
+        return Ok(());
+    }
+
+    let remapped = reconcile_colliding_legacy_users(client).await?;
+    let imported = import_missing_legacy_users(client).await?;
+    if remapped > 0 || imported > 0 {
+        info!(
+            remapped,
+            imported, "synchronized legacy users into app_users"
+        );
+    }
+
+    Ok(())
+}
+
+async fn startup_table_exists(client: &tokio_postgres::Client, table_name: &str) -> Result<bool> {
+    let qualified = format!("public.{table_name}");
+    let row = client
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&qualified])
+        .await
+        .context("failed to inspect startup schema")?;
+    Ok(row.get::<_, bool>(0))
+}
+
+async fn reconcile_colliding_legacy_users(client: &tokio_postgres::Client) -> Result<u64> {
+    let rows = client
+        .query(
+            "SELECT au.id AS app_user_id, u.id AS legacy_user_id \
+             FROM users u \
+             JOIN app_users au ON LOWER(au.email) = LOWER(u.email) \
+             WHERE au.id <> u.id \
+             AND NOT EXISTS (SELECT 1 FROM app_users existing WHERE existing.id = u.id)",
+            &[],
+        )
+        .await
+        .context("failed to load colliding legacy users")?;
+
+    let mut remapped = 0_u64;
+    for row in rows {
+        let app_user_id: Uuid = row.get("app_user_id");
+        let legacy_user_id: Uuid = row.get("legacy_user_id");
+        remap_app_user_id(client, app_user_id, legacy_user_id).await?;
+        remapped += 1;
+    }
+
+    Ok(remapped)
+}
+
+async fn remap_app_user_id(
+    client: &tokio_postgres::Client,
+    app_user_id: Uuid,
+    legacy_user_id: Uuid,
+) -> Result<()> {
+    let member_rows = client
+        .query(
+            "SELECT cluster_id, role FROM cluster_members WHERE user_id = $1",
+            &[&app_user_id],
+        )
+        .await
+        .context("failed to load old cluster memberships")?;
+
+    client
+        .execute(
+            "DELETE FROM refresh_tokens WHERE user_id = $1",
+            &[&app_user_id],
+        )
+        .await
+        .context("failed to clear stale refresh tokens for remapped user")?;
+
+    client
+        .execute(
+            "DELETE FROM cluster_members WHERE user_id = $1",
+            &[&app_user_id],
+        )
+        .await
+        .context("failed to clear old cluster memberships")?;
+
+    let updated = client
+        .execute(
+            "UPDATE app_users au \
+             SET id = $2, \
+                 email = LOWER(u.email), \
+                 password = u.password_hash, \
+                 name = u.name, \
+                 is_admin = u.is_platform_admin, \
+                 created_at = u.created_at, \
+                 license_level = c.license_level, \
+                 license_expires_at = c.license_expires_at, \
+                 platform_paused = c.platform_paused \
+             FROM users u \
+             JOIN customers c ON c.id = u.customer_id \
+             WHERE au.id = $1 AND u.id = $2",
+            &[&app_user_id, &legacy_user_id],
+        )
+        .await
+        .context("failed to remap app user id to legacy user id")?;
+    if updated == 0 {
+        bail!("expected app_users row while remapping {app_user_id}");
+    }
+
+    for row in member_rows {
+        let cluster_id: Uuid = row.get("cluster_id");
+        let role: String = row.get("role");
+        client
+            .execute(
+                "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ($1, $2, $3) \
+                 ON CONFLICT (cluster_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+                &[&cluster_id, &legacy_user_id, &role],
+            )
+            .await
+            .context("failed to restore remapped cluster membership")?;
+    }
+
+    Ok(())
+}
+
+async fn import_missing_legacy_users(client: &tokio_postgres::Client) -> Result<u64> {
+    client
+        .execute(
+            "INSERT INTO app_users \
+             (id, email, password, name, is_admin, created_at, license_level, \
+              license_expires_at, platform_paused, ip_mismatch_policy) \
+             SELECT u.id, LOWER(u.email), u.password_hash, u.name, u.is_platform_admin, \
+                    u.created_at, c.license_level, c.license_expires_at, c.platform_paused, 'Allow' \
+             FROM users u \
+             JOIN customers c ON c.id = u.customer_id \
+             WHERE NOT EXISTS (SELECT 1 FROM app_users au WHERE au.id = u.id) \
+             ON CONFLICT DO NOTHING",
+            &[],
+        )
+        .await
+        .context("failed to import missing legacy users into app_users")
+}
+
+async fn hydrate_store_from_business_db(
+    client: &tokio_postgres::Client,
+    store: &mut Store,
+) -> Result<()> {
+    store.users.clear();
+    store.users_by_email.clear();
+    store.refresh_tokens.clear();
+    store.clusters.clear();
+    store.cluster_members.clear();
+    store.servers.clear();
+    store.cluster_join_otps.clear();
+    store.server_reconnect_otps.clear();
+
+    let users = client
+        .query(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy FROM app_users",
+            &[],
+        )
+        .await
+        .context("failed to load users from database")?;
+
+    for row in users {
+        let user = User {
+            id: row.get("id"),
+            email: row.get("email"),
+            password: row.get("password"),
+            name: row.get("name"),
+            is_admin: row.get("is_admin"),
+            created_at: row.get("created_at"),
+            license_level: row.get("license_level"),
+            license_expires_at: row.get("license_expires_at"),
+            platform_paused: row.get("platform_paused"),
+            ip_mismatch_policy: row.get("ip_mismatch_policy"),
+        };
+
+        store.users_by_email.insert(user.email.clone(), user.id);
+        store.users.insert(user.id, user);
+    }
+
+    let refresh_tokens = client
+        .query("SELECT token, user_id, expires_at FROM refresh_tokens", &[])
+        .await
+        .context("failed to load refresh tokens from database")?;
+    for row in refresh_tokens {
+        let token: String = row.get("token");
+        let session = RefreshSession {
+            user_id: row.get("user_id"),
+            expires_at: row.get("expires_at"),
+        };
+        store.refresh_tokens.insert(token, session);
+    }
+
+    let clusters = client
+        .query(
+            "SELECT id, owner_id, name, offline_threshold_seconds, \
+                    metric_window_config_json, selected_charts_json, created_at \
+             FROM clusters",
+            &[],
+        )
+        .await
+        .context("failed to load clusters from database")?;
+    for row in clusters {
+        let cluster = cluster_from_row(&row);
+        store.clusters.insert(cluster.id, cluster);
+    }
+
+    let cluster_members = client
+        .query("SELECT cluster_id, user_id, role FROM cluster_members", &[])
+        .await
+        .context("failed to load cluster members from database")?;
+    for row in cluster_members {
+        let cluster_id: Uuid = row.get("cluster_id");
+        let user_id: Uuid = row.get("user_id");
+        let role: String = row.get("role");
+
+        store
+            .cluster_members
+            .entry(cluster_id)
+            .or_default()
+            .insert(user_id, role);
+    }
+
+    let servers = client
+        .query("SELECT * FROM servers", &[])
+        .await
+        .context("failed to load servers from database")?;
+    for row in servers {
+        let server = server_from_row(&row);
+        store.servers.insert(server.id, server);
+    }
+
+    let cluster_otps = client
+        .query(
+            "SELECT cluster_id, otp, expires_at FROM cluster_join_otps",
+            &[],
+        )
+        .await
+        .context("failed to load cluster OTPs from database")?;
+    for row in cluster_otps {
+        let cluster_id: Uuid = row.get("cluster_id");
+        let record = OtpRecord {
+            otp: row.get("otp"),
+            expires_at: row.get("expires_at"),
+        };
+        store.cluster_join_otps.insert(cluster_id, record);
+    }
+
+    let reconnect_otps = client
+        .query(
+            "SELECT server_id, otp, expires_at FROM server_reconnect_otps",
+            &[],
+        )
+        .await
+        .context("failed to load reconnect OTPs from database")?;
+    for row in reconnect_otps {
+        let server_id: Uuid = row.get("server_id");
+        let record = OtpRecord {
+            otp: row.get("otp"),
+            expires_at: row.get("expires_at"),
+        };
+        store.server_reconnect_otps.insert(server_id, record);
+    }
+
+    let global_blocks = client
+        .query(
+            "SELECT id, level, code, block_type, created_at \
+             FROM global_geo_blocks",
+            &[],
+        )
+        .await
+        .context("failed to load global geo blocks from database")?;
+    for row in global_blocks {
+        let block = global_geo_block_from_row(&row);
+        store.global_geo_blocks.insert(block.id, block);
+    }
+
+    Ok(())
+}
+
+fn resolve_web_root() -> PathBuf {
+    let web_root = env::var("WWWROOT_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./wwwroot"));
+
+    if !web_root.exists() {
+        warn!(path=%web_root.display(), "web root path is missing");
+    }
+
+    web_root
+}
+
+fn resolve_bind_addr() -> Result<SocketAddr> {
+    let port = resolve_port().context("failed to resolve HTTP port")?;
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    Ok(addr)
+}
+
+fn resolve_port() -> Result<u16> {
+    if let Ok(port) = env::var("PORT") {
+        return parse_port(&port);
+    }
+
+    if let Ok(urls) = env::var("ASPNETCORE_URLS") {
+        if let Some(port) = parse_port_from_urls(&urls)? {
+            return Ok(port);
+        }
+    }
+
+    Ok(8080)
+}
+
+fn parse_port_from_urls(urls: &str) -> Result<Option<u16>> {
+    for raw in urls.split(';') {
+        let candidate = raw.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+
+        let port_text = candidate
+            .rsplit(':')
+            .next()
+            .ok_or_else(|| anyhow!("invalid ASPNETCORE_URLS entry: {candidate}"))?;
+
+        if let Ok(port) = parse_port(port_text) {
+            return Ok(Some(port));
+        }
+    }
+
+    Ok(None)
+}
+
+fn parse_port(value: &str) -> Result<u16> {
+    value
+        .parse::<u16>()
+        .with_context(|| format!("invalid port: {value}"))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn metrics_stub() -> (StatusCode, &'static str) {
+    (StatusCode::NOT_IMPLEMENTED, "metrics not implemented")
+}
+
+fn should_expose_swagger_ui() -> bool {
+    let value = first_present_env(&["produnction", "production", "PRODUNCTION", "PRODUCTION"])
+        .unwrap_or_default();
+    !is_truthy_env_flag(&value)
+}
+
+fn is_truthy_env_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+async fn swagger_ui() -> Html<String> {
+    Html(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vezha API Swagger UI</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.onload = function () {
+      window.ui = SwaggerUIBundle({
+        url: '/swagger/v1/swagger.json',
+        dom_id: '#swagger-ui',
+        deepLinking: true,
+        presets: [SwaggerUIBundle.presets.apis]
+      });
+    };
+  </script>
+</body>
+</html>"#
+            .to_string(),
+    )
+}
+
+async fn swagger_spec() -> Response {
+    let mut response = SWAGGER_SPEC_JSON.to_string().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+}
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RegisterRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let email = payload.email.trim().to_lowercase();
+    let password = payload.password.trim();
+    let name = payload.name.trim();
+
+    if email.is_empty() || password.is_empty() || name.is_empty() {
+        return Err(ApiError::bad_request(
+            "email, password and name are required",
+        ));
+    }
+    if password.len() < 8 {
+        return Err(ApiError::bad_request(
+            "password must be at least 8 characters",
+        ));
+    }
+
+    let oidc = &state.oidc;
+    let admin_token = get_keycloak_admin_token(oidc).await?;
+    create_keycloak_user(oidc, &admin_token, &email, password, name).await?;
+
+    let login_req = LoginRequest {
+        email: email.clone(),
+        password: password.to_string(),
+    };
+    let response = login_oidc(&state, &login_req).await?;
+    Ok(Json(response))
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<LoginRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let response = login_oidc(&state, &payload).await?;
+    Ok(Json(response))
+}
+
+async fn refresh(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RefreshRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let response = refresh_oidc(&state, &payload).await?;
+    Ok(Json(response))
+}
+
+async fn auth_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuthMeResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let store = state.store.read().await;
+    let user = store
+        .users
+        .get(&auth.user_id)
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    Ok(Json(AuthMeResponse {
+        id: user.id.to_string(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        is_platform_admin: user.is_admin,
+    }))
+}
+
+async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
+    let email = payload.email.trim().to_lowercase();
+    if email.is_empty() || payload.password.trim().is_empty() {
+        return Err(ApiError::bad_request("email and password are required"));
+    }
+
+    let oidc = &state.oidc;
+    let mut form = vec![
+        ("grant_type".to_string(), "password".to_string()),
+        ("username".to_string(), email),
+        ("password".to_string(), payload.password.clone()),
+        ("scope".to_string(), oidc.scope.clone()),
+    ];
+    let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
+    ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    Ok(oidc_token_to_auth_response(token_response))
+}
+
+async fn refresh_oidc(
+    state: &AppState,
+    payload: &RefreshRequest,
+) -> Result<AuthResponse, ApiError> {
+    if payload.refresh_token.trim().is_empty() {
+        return Err(ApiError::unauthorized("invalid refresh token"));
+    }
+
+    let oidc = &state.oidc;
+    let mut form = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        (
+            "refresh_token".to_string(),
+            payload.refresh_token.trim().to_string(),
+        ),
+    ];
+    let token_response = exchange_oidc_token(oidc, &mut form, "invalid refresh token").await?;
+    ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    Ok(oidc_token_to_auth_response(token_response))
+}
+
+async fn exchange_oidc_token(
+    oidc: &OidcConfig,
+    form: &mut Vec<(String, String)>,
+    invalid_message: &str,
+) -> Result<OidcTokenResponse, ApiError> {
+    form.push(("client_id".to_string(), oidc.client_id.clone()));
+    if let Some(secret) = &oidc.client_secret {
+        form.push(("client_secret".to_string(), secret.clone()));
+    }
+
+    let response = oidc
+        .http_client
+        .post(&oidc.token_url)
+        .form(form)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to call OIDC token endpoint");
+            ApiError::internal("identity provider token exchange failed")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ApiError::unauthorized(invalid_message));
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            status = %status.as_u16(),
+            body = %body,
+            "OIDC token endpoint returned non-success"
+        );
+        return Err(ApiError::internal(
+            "identity provider token exchange failed",
+        ));
+    }
+
+    let token_response = response.json::<OidcTokenResponse>().await.map_err(|err| {
+        error!(?err, "failed to parse OIDC token response");
+        ApiError::internal("identity provider token payload is invalid")
+    })?;
+
+    if token_response.access_token.trim().is_empty()
+        || token_response.refresh_token.trim().is_empty()
+    {
+        return Err(ApiError::internal(
+            "identity provider returned incomplete token payload",
+        ));
+    }
+
+    Ok(token_response)
+}
+
+fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> AuthResponse {
+    let expires_in = token_response.expires_in.max(0);
+    let expires_at = Utc::now() + Duration::seconds(expires_in);
+    AuthResponse {
+        access_token: token_response.access_token,
+        refresh_token: token_response.refresh_token,
+        expires_at: to_rfc3339(expires_at),
+    }
+}
+
+async fn ensure_oidc_user_for_access_token(
+    state: &AppState,
+    token: &str,
+) -> Result<User, ApiError> {
+    let oidc = &state.oidc;
+    let profile = fetch_oidc_profile(oidc, token).await?;
+
+    let user = if let Some(client) = state.business_db.as_deref() {
+        ensure_oidc_user_db(client, &profile, token).await?
+    } else {
+        ensure_oidc_user_in_memory(state, &profile, token).await?
+    };
+
+    let mut store = state.store.write().await;
+    store.users_by_email.insert(user.email.clone(), user.id);
+    store.users.insert(user.id, user.clone());
+    drop(store);
+
+    Ok(user)
+}
+
+async fn fetch_oidc_profile(
+    oidc: &OidcConfig,
+    token: &str,
+) -> Result<OidcUserInfoResponse, ApiError> {
+    let response = oidc
+        .http_client
+        .get(&oidc.userinfo_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to call OIDC userinfo endpoint");
+            ApiError::unauthorized("invalid access token")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(ApiError::unauthorized("invalid access token"));
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            status = %status.as_u16(),
+            body = %body,
+            "OIDC userinfo endpoint returned non-success"
+        );
+        return Err(ApiError::unauthorized("invalid access token"));
+    }
+
+    let mut profile = response
+        .json::<OidcUserInfoResponse>()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to parse OIDC userinfo response");
+            ApiError::unauthorized("invalid access token")
+        })?;
+    profile.email = profile.email.trim().to_lowercase();
+
+    if profile.email.is_empty() {
+        return Err(ApiError::unauthorized(
+            "access token email claim is required",
+        ));
+    }
+
+    Ok(profile)
+}
+
+async fn ensure_oidc_user_db(
+    client: &tokio_postgres::Client,
+    profile: &OidcUserInfoResponse,
+    token: &str,
+) -> Result<User, ApiError> {
+    if let Some(mut user) = load_user_by_email(client, &profile.email).await? {
+        let kc_admin = has_keycloak_admin_role(token);
+        if user.is_admin != kc_admin {
+            client
+                .execute(
+                    "UPDATE app_users SET is_admin = $2 WHERE id = $1",
+                    &[&user.id, &kc_admin],
+                )
+                .await
+                .map_err(|e| db_error("sync admin role", e))?;
+            user.is_admin = kc_admin;
+        }
+        return Ok(user);
+    }
+
+    let user = if let Some(legacy_user) = load_legacy_user_by_email(client, &profile.email).await? {
+        legacy_user
+    } else {
+        User {
+            id: Uuid::new_v4(),
+            email: profile.email.clone(),
+            password: format!("oidc:{}", profile.sub),
+            name: oidc_display_name(profile),
+            is_admin: has_keycloak_admin_role(token),
+            created_at: Utc::now(),
+            license_level: "Total".to_string(),
+            license_expires_at: None,
+            platform_paused: false,
+            ip_mismatch_policy: "Allow".to_string(),
+        }
+    };
+
+    client
+        .execute(
+            "INSERT INTO app_users \
+             (id, email, password, name, is_admin, created_at, license_level, \
+              license_expires_at, platform_paused, ip_mismatch_policy) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (email) DO UPDATE SET \
+             name = EXCLUDED.name",
+            &[
+                &user.id,
+                &user.email,
+                &user.password,
+                &user.name,
+                &user.is_admin,
+                &user.created_at,
+                &user.license_level,
+                &user.license_expires_at,
+                &user.platform_paused,
+                &user.ip_mismatch_policy,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to upsert OIDC user", err))?;
+
+    load_user_by_email(client, &profile.email)
+        .await?
+        .ok_or_else(|| ApiError::internal("failed to load OIDC user after upsert"))
+}
+
+async fn load_legacy_user_by_email(
+    client: &tokio_postgres::Client,
+    email: &str,
+) -> Result<Option<User>, ApiError> {
+    let row = match client
+        .query_opt(
+            "SELECT u.id AS id, LOWER(u.email) AS email, u.password_hash AS password, \
+                    u.name AS name, u.is_platform_admin AS is_admin, u.created_at AS created_at, \
+                    c.license_level AS license_level, c.license_expires_at AS license_expires_at, \
+                    c.platform_paused AS platform_paused, 'Allow'::TEXT AS ip_mismatch_policy \
+             FROM users u \
+             JOIN customers c ON c.id = u.customer_id \
+             WHERE LOWER(u.email) = LOWER($1)",
+            &[&email],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(err) if is_undefined_table(&err) => return Ok(None),
+        Err(err) => return Err(db_error("failed to load legacy user by email", err)),
+    };
+
+    Ok(row.map(|value| user_from_row(&value)))
+}
+
+async fn ensure_oidc_user_in_memory(
+    state: &AppState,
+    profile: &OidcUserInfoResponse,
+    token: &str,
+) -> Result<User, ApiError> {
+    let mut store = state.store.write().await;
+    if let Some(user_id) = store.users_by_email.get(&profile.email).copied() {
+        if let Some(user) = store.users.get_mut(&user_id) {
+            let kc_admin = has_keycloak_admin_role(token);
+            if user.is_admin != kc_admin {
+                user.is_admin = kc_admin;
+            }
+            return Ok(user.clone());
+        }
+    }
+
+    let user = User {
+        id: Uuid::new_v4(),
+        email: profile.email.clone(),
+        password: format!("oidc:{}", profile.sub),
+        name: oidc_display_name(profile),
+        is_admin: has_keycloak_admin_role(token),
+        created_at: Utc::now(),
+        license_level: "Total".to_string(),
+        license_expires_at: None,
+        platform_paused: false,
+        ip_mismatch_policy: "Allow".to_string(),
+    };
+    store.users_by_email.insert(user.email.clone(), user.id);
+    store.users.insert(user.id, user.clone());
+    Ok(user)
+}
+
+fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
+    if !profile.name.trim().is_empty() {
+        return profile.name.trim().to_string();
+    }
+
+    profile.email.clone()
+}
+
+fn has_keycloak_admin_role(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let payload_bytes = match engine.decode(parts[1]) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&payload_bytes) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    value
+        .get("realm_access")
+        .and_then(|ra| ra.get("roles"))
+        .and_then(|roles| roles.as_array())
+        .map(|arr| arr.iter().any(|r| r.as_str() == Some("platform-admin")))
+        .unwrap_or(false)
+}
+
+async fn create_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateClusterRequest>,
+) -> Result<(StatusCode, Json<ClusterResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster = Cluster {
+            id: Uuid::new_v4(),
+            owner_id: auth.user_id,
+            name: payload.name,
+            offline_threshold_seconds: payload.offline_threshold_seconds.unwrap_or(120),
+            metric_window_config_json: None,
+            selected_charts_json: None,
+            created_at: Utc::now(),
+        };
+
+        ensure_legacy_user_row(client, auth.user_id).await?;
+        client
+            .execute(
+                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds, created_at) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &cluster.id,
+                    &cluster.owner_id,
+                    &cluster.name,
+                    &cluster.offline_threshold_seconds,
+                    &cluster.created_at,
+                ],
+            )
+            .await
+            .map_err(|err| db_error("failed to create cluster", err))?;
+
+        let mut store = state.store.write().await;
+        store.clusters.insert(cluster.id, cluster.clone());
+        drop(store);
+
+        let response = cluster_to_response(&cluster);
+        return Ok((StatusCode::CREATED, Json(response)));
+    }
+
+    let cluster = Cluster {
+        id: Uuid::new_v4(),
+        owner_id: auth.user_id,
+        name: payload.name,
+        offline_threshold_seconds: payload.offline_threshold_seconds.unwrap_or(120),
+        metric_window_config_json: None,
+        selected_charts_json: None,
+        created_at: Utc::now(),
+    };
+
+    let response = cluster_to_response(&cluster);
+    let mut store = state.store.write().await;
+    store.clusters.insert(cluster.id, cluster);
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn list_clusters(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ClusterListQuery>,
+) -> Result<Json<Vec<ClusterResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let search_term = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = match client
+            .query(
+                "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                        c.metric_window_config_json, c.selected_charts_json, c.created_at \
+                 FROM clusters c \
+                 LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
+                 LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $1 \
+                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL \
+                    OR cag.user_id IS NOT NULL) \
+                    AND ($3::TEXT IS NULL OR c.name ILIKE '%' || $3 || '%') \
+                 ORDER BY c.created_at ASC",
+                &[&auth.user_id, &auth.is_admin, &search_term],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) if is_undefined_table(&err) => client
+                .query(
+                    "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                            c.metric_window_config_json, c.selected_charts_json, c.created_at \
+                     FROM clusters c \
+                     LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
+                     WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL) \
+                     AND ($3::TEXT IS NULL OR c.name ILIKE '%' || $3 || '%') \
+                     ORDER BY c.created_at ASC",
+                    &[&auth.user_id, &auth.is_admin, &search_term],
+                )
+                .await
+                .map_err(|fallback_err| db_error("failed to list clusters", fallback_err))?,
+            Err(err) => return Err(db_error("failed to list clusters", err)),
+        };
+
+        let clusters = rows
+            .iter()
+            .map(cluster_from_row)
+            .map(|cluster| cluster_to_response(&cluster))
+            .collect();
+        return Ok(Json(clusters));
+    }
+
+    let store = state.store.read().await;
+    let lowered_search = search_term.as_ref().map(|value| value.to_ascii_lowercase());
+
+    let mut clusters = Vec::new();
+    for cluster in store.clusters.values() {
+        let matches_search = lowered_search
+            .as_ref()
+            .is_none_or(|term| cluster.name.to_ascii_lowercase().contains(term));
+        if has_cluster_access(&store, cluster, &auth) && matches_search {
+            clusters.push(cluster_to_response(cluster));
+        }
+    }
+
+    Ok(Json(clusters))
+}
+
+async fn get_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<ClusterResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = match client
+            .query_opt(
+                "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                        c.metric_window_config_json, c.selected_charts_json, c.created_at \
+                 FROM clusters c \
+                 LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
+                 LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $2 \
+                 WHERE c.id = $1 AND \
+                     ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL OR cag.user_id IS NOT NULL)",
+                &[&cluster_id, &auth.user_id, &auth.is_admin],
+            )
+            .await
+        {
+            Ok(row) => row,
+            Err(err) if is_undefined_table(&err) => client
+                .query_opt(
+                    "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
+                            c.metric_window_config_json, c.selected_charts_json, c.created_at \
+                     FROM clusters c \
+                     LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $2 \
+                     WHERE c.id = $1 AND ($3::BOOLEAN OR c.owner_id = $2 OR cm.user_id IS NOT NULL)",
+                    &[&cluster_id, &auth.user_id, &auth.is_admin],
+                )
+                .await
+                .map_err(|fallback_err| db_error("failed to load cluster", fallback_err))?,
+            Err(err) => return Err(db_error("failed to load cluster", err)),
+        };
+
+        let cluster = row.ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+        let cluster = cluster_from_row(&cluster);
+        return Ok(Json(cluster_to_response(&cluster)));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    Ok(Json(cluster_to_response(cluster)))
+}
+
+async fn update_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+    Json(payload): Json<UpdateClusterRequest>,
+) -> Result<Json<ClusterResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let UpdateClusterRequest {
+        name,
+        offline_threshold_seconds,
+        metric_window_config_json,
+        selected_charts,
+    } = payload;
+    let invalid_chart_ids = selected_charts
+        .as_deref()
+        .map(find_invalid_chart_ids)
+        .unwrap_or_default();
+    if !invalid_chart_ids.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "Invalid chart ids: {}",
+            invalid_chart_ids.join(", ")
+        )));
+    }
+    let selected_charts_json = selected_charts
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("failed to serialize selected charts: {err}")))?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let owner_row = client
+            .query_opt(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster owner", err))?;
+        let owner_id = owner_row
+            .map(|row| row.get::<_, Uuid>("owner_id"))
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+        if owner_id != auth.user_id && !auth.is_admin {
+            return Err(ApiError::forbidden("cluster update denied"));
+        }
+
+        let row = client
+            .query_one(
+                "UPDATE clusters \
+                 SET name = COALESCE($2, name), \
+                     offline_threshold_seconds = COALESCE($3, offline_threshold_seconds), \
+                     metric_window_config_json = COALESCE($4, metric_window_config_json), \
+                     selected_charts_json = COALESCE($5, selected_charts_json) \
+                 WHERE id = $1 \
+                 RETURNING id, owner_id, name, offline_threshold_seconds, \
+                           metric_window_config_json, selected_charts_json, created_at",
+                &[
+                    &cluster_id,
+                    &name,
+                    &offline_threshold_seconds,
+                    &metric_window_config_json,
+                    &selected_charts_json,
+                ],
+            )
+            .await
+            .map_err(|err| db_error("failed to update cluster", err))?;
+
+        let cluster = cluster_from_row(&row);
+        let mut store = state.store.write().await;
+        store.clusters.insert(cluster.id, cluster.clone());
+        drop(store);
+
+        return Ok(Json(cluster_to_response(&cluster)));
+    }
+
+    let mut store = state.store.write().await;
+    let cluster = store
+        .clusters
+        .get_mut(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if cluster.owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden("cluster update denied"));
+    }
+
+    if let Some(name) = name {
+        cluster.name = name;
+    }
+
+    if let Some(value) = offline_threshold_seconds {
+        cluster.offline_threshold_seconds = value;
+    }
+
+    if let Some(metric_window_config_json) = metric_window_config_json {
+        cluster.metric_window_config_json = Some(metric_window_config_json);
+    }
+
+    if let Some(selected_charts_json) = selected_charts_json {
+        cluster.selected_charts_json = Some(selected_charts_json);
+    }
+
+    Ok(Json(cluster_to_response(cluster)))
+}
+
+async fn delete_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let owner_row = client
+            .query_opt(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster owner for delete", err))?;
+        let owner_id = owner_row
+            .map(|row| row.get::<_, Uuid>("owner_id"))
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        if owner_id != auth.user_id {
+            return Err(ApiError::forbidden("cluster delete denied"));
+        }
+
+        let has_server = client
+            .query_opt(
+                "SELECT 1 FROM servers WHERE cluster_id = $1 LIMIT 1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to check cluster servers for delete", err))?
+            .is_some();
+        if has_server {
+            return Err(ApiError::conflict(
+                "Cannot delete cluster with existing servers. Remove all servers first.",
+            ));
+        }
+
+        client
+            .execute("DELETE FROM clusters WHERE id = $1", &[&cluster_id])
+            .await
+            .map_err(|err| db_error("failed to delete cluster", err))?;
+
+        let mut store = state.store.write().await;
+        store.clusters.remove(&cluster_id);
+        store.cluster_members.remove(&cluster_id);
+        store.cluster_join_otps.remove(&cluster_id);
+        store
+            .alert_rules
+            .retain(|_, rule| rule.cluster_id != cluster_id);
+        store
+            .incidents
+            .retain(|_, incident| incident.cluster_id != cluster_id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    let owner_id = store
+        .clusters
+        .get(&cluster_id)
+        .map(|cluster| cluster.owner_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if owner_id != auth.user_id {
+        return Err(ApiError::forbidden("cluster delete denied"));
+    }
+
+    let has_server = store
+        .servers
+        .values()
+        .any(|server| server.cluster_id == cluster_id);
+    if has_server {
+        return Err(ApiError::conflict(
+            "Cannot delete cluster with existing servers. Remove all servers first.",
+        ));
+    }
+
+    store.clusters.remove(&cluster_id);
+    store.cluster_members.remove(&cluster_id);
+    store.cluster_join_otps.remove(&cluster_id);
+    store
+        .alert_rules
+        .retain(|_, rule| rule.cluster_id != cluster_id);
+    store
+        .incidents
+        .retain(|_, incident| incident.cluster_id != cluster_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_cluster_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+    Json(payload): Json<AddClusterMemberRequest>,
+) -> Result<Response, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if !is_valid_cluster_role(&payload.role) {
+        return Err(ApiError::bad_request("invalid cluster role"));
+    }
+
+    let requested_rank = cluster_role_rank(&payload.role);
+
+    if let Some(client) = state.business_db.as_deref() {
+        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+            .await?
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        if caller_rank > cluster_role_rank("Admin") {
+            return Err(ApiError::forbidden(
+                "cluster membership change denied",
+            ));
+        }
+        if requested_rank < caller_rank {
+            return Err(ApiError::forbidden(
+                "cannot grant role higher than own",
+            ));
+        }
+
+        let email = payload.email.trim().to_lowercase();
+        let member_row = client
+            .query_opt(
+                "SELECT id FROM app_users WHERE email = $1",
+                &[&email],
+            )
+            .await
+            .map_err(|e| db_error("failed to load member user", e))?;
+
+        if let Some(row) = member_row {
+            let member_id: Uuid = row.get("id");
+            let insert = client
+                .execute(
+                    "INSERT INTO cluster_members \
+                     (cluster_id, user_id, role) VALUES ($1, $2, $3)",
+                    &[&cluster_id, &member_id, &payload.role],
+                )
+                .await;
+            match insert {
+                Ok(_) => {
+                    let mut store = state.store.write().await;
+                    store
+                        .cluster_members
+                        .entry(cluster_id)
+                        .or_default()
+                        .insert(member_id, payload.role);
+                    return Ok(StatusCode::OK.into_response());
+                }
+                Err(err) if is_unique_violation(&err) => {
+                    return Err(ApiError::conflict("member already exists"));
+                }
+                Err(err) => {
+                    return Err(db_error("failed to add cluster member", err));
+                }
+            }
+        }
+
+        // User doesn't exist — create invitation
+        let inv_id = Uuid::new_v4();
+        let insert = client
+            .execute(
+                "INSERT INTO cluster_invitations \
+                 (id, cluster_id, email, role, invited_by_user_id) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &inv_id,
+                    &cluster_id,
+                    &email,
+                    &payload.role,
+                    &auth.user_id,
+                ],
+            )
+            .await;
+        match insert {
+            Ok(_) => {
+                return Ok(Json(serde_json::json!({ "invited": true }))
+                    .into_response());
+            }
+            Err(err) if is_unique_violation(&err) => {
+                return Err(ApiError::conflict(
+                    "invitation already pending for this email",
+                ));
+            }
+            Err(err) => {
+                return Err(db_error("failed to create invitation", err));
+            }
+        }
+    }
+
+    // In-memory fallback path
+    let mut store = state.store.write().await;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden(
+            "cluster membership change denied",
+        ));
+    }
+    if requested_rank < caller_rank {
+        return Err(ApiError::forbidden(
+            "cannot grant role higher than own",
+        ));
+    }
+
+    let email = payload.email.trim().to_lowercase();
+    let member_id = store
+        .users_by_email
+        .get(&email)
+        .copied()
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+
+    let members = store.cluster_members.entry(cluster_id).or_default();
+    if members.contains_key(&member_id) {
+        return Err(ApiError::conflict("member already exists"));
+    }
+
+    members.insert(member_id, payload.role);
+    Ok(StatusCode::OK.into_response())
+}
+
+async fn remove_cluster_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((cluster_id, user_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+            .await?
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        if caller_rank > cluster_role_rank("Admin") {
+            return Err(ApiError::forbidden(
+                "cluster membership change denied",
+            ));
+        }
+
+        // Check if target is the owner
+        let owner_id: Uuid = client
+            .query_one(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load cluster owner", e))?
+            .get("owner_id");
+        if user_id == owner_id {
+            return Err(ApiError::forbidden(
+                "owner cannot be removed",
+            ));
+        }
+
+        // Check target role — cannot remove equal or higher role
+        let target_row = client
+            .query_opt(
+                "SELECT role FROM cluster_members \
+                 WHERE cluster_id = $1 AND user_id = $2",
+                &[&cluster_id, &user_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load target member role", e))?;
+        let target_row = target_row
+            .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+        let target_role: String = target_row.get("role");
+        let target_rank = cluster_role_rank(&target_role);
+        if target_rank <= caller_rank && user_id != auth.user_id {
+            return Err(ApiError::forbidden(
+                "cannot remove member with equal or higher role",
+            ));
+        }
+
+        client
+            .execute(
+                "DELETE FROM cluster_members \
+                 WHERE cluster_id = $1 AND user_id = $2",
+                &[&cluster_id, &user_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to remove cluster member", e))?;
+
+        let mut store = state.store.write().await;
+        if let Some(members) = store.cluster_members.get_mut(&cluster_id) {
+            members.remove(&user_id);
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    // In-memory fallback
+    let mut store = state.store.write().await;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden(
+            "cluster membership change denied",
+        ));
+    }
+
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if user_id == cluster.owner_id {
+        return Err(ApiError::forbidden("owner cannot be removed"));
+    }
+
+    let members = store.cluster_members.entry(cluster_id).or_default();
+    let target_role = members
+        .get(&user_id)
+        .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+    let target_rank = cluster_role_rank(target_role);
+    if target_rank <= caller_rank && user_id != auth.user_id {
+        return Err(ApiError::forbidden(
+            "cannot remove member with equal or higher role",
+        ));
+    }
+
+    members.remove(&user_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── TASK-028-D: Update member role ──────────────────────────────
+
+async fn update_member_role(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((cluster_id, user_id)): AxumPath<(String, String)>,
+    Json(payload): Json<UpdateClusterMemberRequest>,
+) -> Result<Json<ClusterMemberResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if !is_valid_cluster_role(&payload.role) {
+        return Err(ApiError::bad_request("invalid cluster role"));
+    }
+    let new_rank = cluster_role_rank(&payload.role);
+
+    if let Some(client) = state.business_db.as_deref() {
+        let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+            .await?
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        if caller_rank > cluster_role_rank("Admin") {
+            return Err(ApiError::forbidden(
+                "cluster membership change denied",
+            ));
+        }
+
+        // Cannot change the owner's role
+        let owner_id: Uuid = client
+            .query_one(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load cluster owner", e))?
+            .get("owner_id");
+        if user_id == owner_id {
+            return Err(ApiError::forbidden(
+                "cannot change owner role",
+            ));
+        }
+
+        // Cannot assign role higher than own
+        if new_rank < caller_rank {
+            return Err(ApiError::forbidden(
+                "cannot assign role higher than own",
+            ));
+        }
+
+        let row = client
+            .query_opt(
+                "UPDATE cluster_members SET role = $3 \
+                 WHERE cluster_id = $1 AND user_id = $2 \
+                 RETURNING user_id",
+                &[&cluster_id, &user_id, &payload.role],
+            )
+            .await
+            .map_err(|e| db_error("failed to update member role", e))?
+            .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+        let member_id: Uuid = row.get("user_id");
+
+        let user = load_user_by_id(client, member_id)
+            .await?
+            .ok_or_else(|| ApiError::internal("member user missing"))?;
+
+        let mut store = state.store.write().await;
+        if let Some(members) = store.cluster_members.get_mut(&cluster_id) {
+            members.insert(member_id, payload.role.clone());
+        }
+
+        return Ok(Json(ClusterMemberResponse {
+            user_id: user.id.to_string(),
+            email: user.email,
+            name: user.name,
+            role: payload.role,
+            created_at: to_rfc3339(user.created_at),
+        }));
+    }
+
+    // In-memory fallback
+    let mut store = state.store.write().await;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden(
+            "cluster membership change denied",
+        ));
+    }
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if user_id == cluster.owner_id {
+        return Err(ApiError::forbidden("cannot change owner role"));
+    }
+    if new_rank < caller_rank {
+        return Err(ApiError::forbidden(
+            "cannot assign role higher than own",
+        ));
+    }
+
+    let members = store.cluster_members.entry(cluster_id).or_default();
+    if !members.contains_key(&user_id) {
+        return Err(ApiError::not_found("cluster member not found"));
+    }
+    members.insert(user_id, payload.role.clone());
+
+    let user = store
+        .users
+        .get(&user_id)
+        .ok_or_else(|| ApiError::internal("member user missing"))?;
+    Ok(Json(ClusterMemberResponse {
+        user_id: user.id.to_string(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        role: payload.role,
+        created_at: to_rfc3339(user.created_at),
+    }))
+}
+
+async fn list_servers_by_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<ServerResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for server list", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let rows = client
+            .query(
+                "SELECT * FROM servers WHERE cluster_id = $1 ORDER BY created_at ASC",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list servers", err))?;
+
+        let mut servers = Vec::new();
+        for row in &rows {
+            let server = server_from_row(row);
+            let mut resp = server_to_response(&server);
+            resp.effective_license_level =
+                resolve_effective_license_level(client, server.id).await;
+            servers.push(resp);
+        }
+        return Ok(Json(servers));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let mut servers = Vec::new();
+    for server in store.servers.values() {
+        if server.cluster_id == cluster_id {
+            servers.push(server_to_response(server));
+        }
+    }
+
+    Ok(Json(servers))
+}
+
+async fn get_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<Json<ServerResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let server_row = client
+            .query_opt(
+                "SELECT * FROM servers WHERE id = $1",
+                &[&server_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load server", err))?;
+        let Some(server_row) = server_row else {
+            return Err(ApiError::not_found("server not found"));
+        };
+        let server = server_from_row(&server_row);
+
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&server.cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load server cluster", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("server cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("server access denied"));
+        }
+
+        let mut resp = server_to_response(&server);
+        resp.effective_license_level = resolve_effective_license_level(client, server_id).await;
+        return Ok(Json(resp));
+    }
+
+    let store = state.store.read().await;
+    let server = store
+        .servers
+        .get(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+
+    let cluster = store
+        .clusters
+        .get(&server.cluster_id)
+        .ok_or_else(|| ApiError::not_found("server cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+
+    Ok(Json(server_to_response(server)))
+}
+
+async fn generate_join_otp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<OtpResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for join OTP", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let otp = generate_numeric_otp();
+        let expires_at = Utc::now() + Duration::minutes(10);
+        client
+            .execute(
+                "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                &[&cluster_id, &otp, &expires_at],
+            )
+            .await
+            .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
+
+        let mut store = state.store.write().await;
+        store.cluster_join_otps.insert(
+            cluster_id,
+            OtpRecord {
+                otp: otp.clone(),
+                expires_at,
+            },
+        );
+
+        return Ok(Json(OtpResponse {
+            otp,
+            expires_at: to_rfc3339(expires_at),
+        }));
+    }
+
+    let mut store = state.store.write().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let otp = generate_numeric_otp();
+    let expires_at = Utc::now() + Duration::minutes(10);
+    store.cluster_join_otps.insert(
+        cluster_id,
+        OtpRecord {
+            otp: otp.clone(),
+            expires_at,
+        },
+    );
+
+    Ok(Json(OtpResponse {
+        otp,
+        expires_at: to_rfc3339(expires_at),
+    }))
+}
+
+async fn generate_reconnect_otp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<Json<OtpResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let server_row = client
+            .query_opt(
+                "SELECT * FROM servers WHERE id = $1",
+                &[&server_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
+        let Some(server_row) = server_row else {
+            return Err(ApiError::not_found("server not found"));
+        };
+        let server = server_from_row(&server_row);
+
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&server.cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for reconnect OTP", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("server access denied"));
+        }
+
+        let otp = generate_numeric_otp();
+        let expires_at = Utc::now() + Duration::minutes(10);
+        client
+            .execute(
+                "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                &[&server_id, &otp, &expires_at],
+            )
+            .await
+            .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
+
+        let mut store = state.store.write().await;
+        store.server_reconnect_otps.insert(
+            server_id,
+            OtpRecord {
+                otp: otp.clone(),
+                expires_at,
+            },
+        );
+
+        return Ok(Json(OtpResponse {
+            otp,
+            expires_at: to_rfc3339(expires_at),
+        }));
+    }
+
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?
+        .clone();
+
+    let cluster = store
+        .clusters
+        .get(&server.cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+
+    let otp = generate_numeric_otp();
+    let expires_at = Utc::now() + Duration::minutes(10);
+    store.server_reconnect_otps.insert(
+        server_id,
+        OtpRecord {
+            otp: otp.clone(),
+            expires_at,
+        },
+    );
+
+    Ok(Json(OtpResponse {
+        otp,
+        expires_at: to_rfc3339(expires_at),
+    }))
+}
+
+async fn create_alert_rule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateAlertRuleRequest>,
+) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&payload.cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for alert rule", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        ensure_legacy_user_row(client, auth.user_id).await?;
+        let target_user_id = payload
+            .target_user_id
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?;
+        let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+        let rule = AlertRule {
+            id: Uuid::new_v4(),
+            user_id: auth.user_id,
+            cluster_id,
+            metric_key: payload.metric_key,
+            dimension_filter_json: payload.dimension_filter_json,
+            comparator: payload.comparator,
+            warn_enabled: payload.warn_enabled,
+            warn_threshold: payload.warn_threshold,
+            crit_enabled: payload.crit_enabled,
+            crit_threshold: payload.crit_threshold,
+            cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
+            channels_json: payload.channels_json,
+            target_user_id,
+            group_id,
+            created_at: Utc::now(),
+        };
+        let warn_threshold_text = rule.warn_threshold.to_string();
+        let crit_threshold_text = rule.crit_threshold.to_string();
+
+        client
+            .execute(
+                "INSERT INTO alert_rules \
+                 (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, \
+                  warn_enabled, warn_threshold, crit_enabled, crit_threshold, \
+                  cooldown_seconds, channels_json, target_user_id, group_id, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, ($8::TEXT)::NUMERIC, $9, \
+                         ($10::TEXT)::NUMERIC, $11, $12, $13, $14, $15)",
+                &[
+                    &rule.id,
+                    &rule.user_id,
+                    &rule.cluster_id,
+                    &rule.metric_key,
+                    &rule.dimension_filter_json,
+                    &rule.comparator,
+                    &rule.warn_enabled,
+                    &warn_threshold_text,
+                    &rule.crit_enabled,
+                    &crit_threshold_text,
+                    &rule.cooldown_seconds,
+                    &rule.channels_json,
+                    &rule.target_user_id,
+                    &rule.group_id,
+                    &rule.created_at,
+                ],
+            )
+            .await
+            .map_err(|err| db_error("failed to create alert rule", err))?;
+
+        let mut store = state.store.write().await;
+        store.alert_rules.insert(rule.id, rule.clone());
+        drop(store);
+
+        let response = alert_rule_to_response(&rule);
+        return Ok((StatusCode::CREATED, Json(response)));
+    }
+
+    let mut store = state.store.write().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let target_user_id = payload
+        .target_user_id
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?;
+    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
+    let rule = AlertRule {
+        id: Uuid::new_v4(),
+        user_id: auth.user_id,
+        cluster_id,
+        metric_key: payload.metric_key,
+        dimension_filter_json: payload.dimension_filter_json,
+        comparator: payload.comparator,
+        warn_enabled: payload.warn_enabled,
+        warn_threshold: payload.warn_threshold,
+        crit_enabled: payload.crit_enabled,
+        crit_threshold: payload.crit_threshold,
+        cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
+        channels_json: payload.channels_json,
+        target_user_id,
+        group_id,
+        created_at: Utc::now(),
+    };
+
+    let response = alert_rule_to_response(&rule);
+    store.alert_rules.insert(rule.id, rule);
+
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn list_my_alert_rules(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AlertRuleResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = client
+            .query(
+                "SELECT * FROM alert_rules WHERE user_id = $1 ORDER BY created_at ASC",
+                &[&auth.user_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list alert rules", err))?;
+
+        let rules = rows
+            .iter()
+            .map(alert_rule_from_row)
+            .map(|rule| alert_rule_to_response(&rule))
+            .collect();
+        return Ok(Json(rules));
+    }
+
+    let store = state.store.read().await;
+
+    let mut rules = Vec::new();
+    for rule in store.alert_rules.values() {
+        if rule.user_id == auth.user_id {
+            rules.push(alert_rule_to_response(rule));
+        }
+    }
+
+    Ok(Json(rules))
+}
+
+async fn update_alert_rule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(rule_id): AxumPath<String>,
+    Json(payload): Json<UpdateAlertRuleRequest>,
+) -> Result<Json<AlertRuleResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let rule_id = parse_uuid(&rule_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let existing = client
+            .query_opt(
+                "SELECT * FROM alert_rules WHERE id = $1",
+                &[&rule_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load alert rule", err))?;
+        let Some(existing) = existing else {
+            return Err(ApiError::not_found("alert rule not found"));
+        };
+        let existing_rule = alert_rule_from_row(&existing);
+
+        if existing_rule.user_id != auth.user_id && !auth.is_admin {
+            return Err(ApiError::forbidden("alert rule update denied"));
+        }
+
+        let mut set_clauses = Vec::new();
+        let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
+            vec![Box::new(rule_id)];
+        let mut idx = 2u32;
+
+        if let Some(ref v) = payload.metric_key {
+            set_clauses.push(format!("metric_key = ${idx}"));
+            params.push(Box::new(v.clone()));
+            idx += 1;
+        }
+        if let Some(ref v) = payload.dimension_filter_json {
+            set_clauses.push(format!("dimension_filter_json = ${idx}"));
+            params.push(Box::new(v.clone()));
+            idx += 1;
+        }
+        if let Some(ref v) = payload.comparator {
+            set_clauses.push(format!("comparator = ${idx}"));
+            params.push(Box::new(v.clone()));
+            idx += 1;
+        }
+        if let Some(v) = payload.warn_enabled {
+            set_clauses.push(format!("warn_enabled = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = payload.warn_threshold {
+            set_clauses.push(format!("warn_threshold = (${idx}::TEXT)::NUMERIC"));
+            params.push(Box::new(v.to_string()));
+            idx += 1;
+        }
+        if let Some(v) = payload.crit_enabled {
+            set_clauses.push(format!("crit_enabled = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = payload.crit_threshold {
+            set_clauses.push(format!("crit_threshold = (${idx}::TEXT)::NUMERIC"));
+            params.push(Box::new(v.to_string()));
+            idx += 1;
+        }
+        if let Some(v) = payload.cooldown_seconds {
+            set_clauses.push(format!("cooldown_seconds = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(ref v) = payload.channels_json {
+            set_clauses.push(format!("channels_json = ${idx}"));
+            params.push(Box::new(v.clone()));
+            idx += 1;
+        }
+        if let Some(ref v) = payload.group_id {
+            let gid = parse_uuid(v)?;
+            set_clauses.push(format!("group_id = ${idx}"));
+            params.push(Box::new(gid));
+            idx += 1;
+        }
+        let _ = idx;
+
+        if !set_clauses.is_empty() {
+            let sql = format!(
+                "UPDATE alert_rules SET {} WHERE id = $1",
+                set_clauses.join(", ")
+            );
+            let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                params.iter().map(|p| p.as_ref() as _).collect();
+            client
+                .execute(&sql, &param_refs)
+                .await
+                .map_err(|err| db_error("failed to update alert rule", err))?;
+        }
+
+        let updated_row = client
+            .query_one("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
+            .await
+            .map_err(|err| db_error("failed to load updated alert rule", err))?;
+        let updated_rule = alert_rule_from_row(&updated_row);
+
+        let mut store = state.store.write().await;
+        store
+            .alert_rules
+            .insert(updated_rule.id, updated_rule.clone());
+        drop(store);
+
+        return Ok(Json(alert_rule_to_response(&updated_rule)));
+    }
+
+    let mut store = state.store.write().await;
+    let rule = store
+        .alert_rules
+        .get_mut(&rule_id)
+        .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+
+    if rule.user_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden("alert rule update denied"));
+    }
+
+    if let Some(v) = payload.metric_key {
+        rule.metric_key = v;
+    }
+    if let Some(v) = payload.dimension_filter_json {
+        rule.dimension_filter_json = Some(v);
+    }
+    if let Some(v) = payload.comparator {
+        rule.comparator = v;
+    }
+    if let Some(v) = payload.warn_enabled {
+        rule.warn_enabled = v;
+    }
+    if let Some(v) = payload.warn_threshold {
+        rule.warn_threshold = v;
+    }
+    if let Some(v) = payload.crit_enabled {
+        rule.crit_enabled = v;
+    }
+    if let Some(v) = payload.crit_threshold {
+        rule.crit_threshold = v;
+    }
+    if let Some(v) = payload.cooldown_seconds {
+        rule.cooldown_seconds = v;
+    }
+    if let Some(v) = payload.channels_json {
+        rule.channels_json = Some(v);
+    }
+    if let Some(ref v) = payload.group_id {
+        rule.group_id = Some(parse_uuid(v)?);
+    }
+
+    Ok(Json(alert_rule_to_response(rule)))
+}
+
+async fn delete_alert_rule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(rule_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let rule_id = parse_uuid(&rule_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let owner_row = client
+            .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
+            .await
+            .map_err(|err| db_error("failed to load alert rule owner", err))?;
+        let owner_id = owner_row
+            .map(|row| row.get::<_, Uuid>("user_id"))
+            .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+
+        if owner_id != auth.user_id && !auth.is_admin {
+            return Err(ApiError::forbidden("alert rule delete denied"));
+        }
+
+        client
+            .execute("DELETE FROM alert_rules WHERE id = $1", &[&rule_id])
+            .await
+            .map_err(|err| db_error("failed to delete alert rule", err))?;
+
+        let mut store = state.store.write().await;
+        store.alert_rules.remove(&rule_id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    let owner_id = store
+        .alert_rules
+        .get(&rule_id)
+        .map(|rule| rule.user_id)
+        .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+
+    if owner_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden("alert rule delete denied"));
+    }
+
+    store.alert_rules.remove(&rule_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_alert_rules_by_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<AlertRuleResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for alert rules", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let rows = client
+            .query(
+                "SELECT * FROM alert_rules WHERE cluster_id = $1 ORDER BY created_at ASC",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list cluster alert rules", err))?;
+
+        let rules = rows
+            .iter()
+            .map(alert_rule_from_row)
+            .map(|rule| alert_rule_to_response(&rule))
+            .collect();
+        return Ok(Json(rules));
+    }
+
+    let store = state.store.read().await;
+
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let mut rules = Vec::new();
+    for rule in store.alert_rules.values() {
+        if rule.cluster_id == cluster_id {
+            rules.push(alert_rule_to_response(rule));
+        }
+    }
+
+    Ok(Json(rules))
+}
+
+async fn list_incidents_by_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<IncidentResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for incidents", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let rows = client
+            .query(
+                "SELECT * FROM incidents WHERE cluster_id = $1 ORDER BY created_at DESC",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list incidents", err))?;
+
+        let incidents = rows
+            .iter()
+            .map(incident_from_row)
+            .map(|incident| incident_to_response(&incident))
+            .collect();
+        return Ok(Json(incidents));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let mut incidents = Vec::new();
+    for incident in store.incidents.values() {
+        if incident.cluster_id == cluster_id {
+            incidents.push(incident_to_response(incident));
+        }
+    }
+
+    Ok(Json(incidents))
+}
+
+async fn get_incident(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(incident_id): AxumPath<String>,
+) -> Result<Json<IncidentResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let incident_id = parse_uuid(&incident_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let incident_row = client
+            .query_opt(
+                "SELECT * FROM incidents WHERE id = $1",
+                &[&incident_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident", err))?;
+        let Some(incident_row) = incident_row else {
+            return Err(ApiError::not_found("incident not found"));
+        };
+        let incident = incident_from_row(&incident_row);
+
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&incident.cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident cluster", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("incident cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("incident access denied"));
+        }
+
+        return Ok(Json(incident_to_response(&incident)));
+    }
+
+    let store = state.store.read().await;
+    let incident = store
+        .incidents
+        .get(&incident_id)
+        .ok_or_else(|| ApiError::not_found("incident not found"))?;
+
+    let cluster = store
+        .clusters
+        .get(&incident.cluster_id)
+        .ok_or_else(|| ApiError::not_found("incident cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("incident access denied"));
+    }
+
+    Ok(Json(incident_to_response(incident)))
+}
+
+async fn get_incident_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(incident_id): AxumPath<String>,
+) -> Result<Json<Vec<IncidentEventResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let incident_id = parse_uuid(&incident_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let incident_row = client
+            .query_opt(
+                "SELECT * FROM incidents WHERE id = $1",
+                &[&incident_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident for events", err))?;
+        let Some(incident_row) = incident_row else {
+            return Err(ApiError::not_found("incident not found"));
+        };
+        let incident = incident_from_row(&incident_row);
+
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&incident.cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident cluster for events", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("incident cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("incident access denied"));
+        }
+
+        let event_rows = client
+            .query(
+                "SELECT id, event_type, message, created_at FROM incident_events \
+                 WHERE incident_id = $1 ORDER BY created_at ASC",
+                &[&incident_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list incident events", err))?;
+
+        let events: Vec<IncidentEventResponse> = event_rows
+            .iter()
+            .map(|row| IncidentEventResponse {
+                id: row.get::<_, Uuid>("id").to_string(),
+                event_type: row.get("event_type"),
+                message: row.get("message"),
+                created_at: to_rfc3339(row.get("created_at")),
+            })
+            .collect();
+
+        return Ok(Json(events));
+    }
+
+    let store = state.store.read().await;
+    let incident = store
+        .incidents
+        .get(&incident_id)
+        .ok_or_else(|| ApiError::not_found("incident not found"))?;
+
+    let cluster = store
+        .clusters
+        .get(&incident.cluster_id)
+        .ok_or_else(|| ApiError::not_found("incident cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("incident access denied"));
+    }
+
+    Ok(Json(Vec::new()))
+}
+
+async fn create_notification_channel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateNotificationChannelRequest>,
+) -> Result<Json<NotificationChannelResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+
+    if !is_valid_channel_type(&payload.channel_type) {
+        return Err(ApiError::bad_request("invalid notification channel type"));
+    }
+
+    if let Some(client) = state.business_db.as_deref() {
+        ensure_legacy_user_row(client, auth.user_id).await?;
+        let channel = NotificationChannel {
+            id: Uuid::new_v4(),
+            user_id: auth.user_id,
+            channel_type: payload.channel_type,
+            config_json: payload.config_json,
+            display_name: None,
+            verified: false,
+            created_at: Utc::now(),
+        };
+        let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
+        let has_verified = column_exists(client, "notification_channels", "verified").await?;
+
+        if column_exists(client, "notification_channels", "config_json").await? {
+            if has_created_at && has_verified {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config_json, verified, created_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &false,
+                            &channel.created_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else if has_created_at {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config_json, created_at) \
+                         VALUES ($1, $2, $3, $4, $5)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &channel.created_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else if has_verified {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config_json, verified) \
+                         VALUES ($1, $2, $3, $4, $5)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &false,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config_json) \
+                         VALUES ($1, $2, $3, $4)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            }
+        } else if column_exists(client, "notification_channels", "config").await? {
+            if has_created_at && has_verified {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config, verified, created_at) \
+                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5, $6)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &false,
+                            &channel.created_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else if has_created_at {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config, created_at) \
+                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &channel.created_at,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else if has_verified {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config, verified) \
+                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                            &false,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            } else {
+                client
+                    .execute(
+                        "INSERT INTO notification_channels \
+                         (id, user_id, type, config) \
+                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB)",
+                        &[
+                            &channel.id,
+                            &channel.user_id,
+                            &channel.channel_type,
+                            &channel.config_json,
+                        ],
+                    )
+                    .await
+                    .map_err(|err| db_error("failed to create notification channel", err))?;
+            }
+        } else {
+            return Err(ApiError::internal(
+                "notification_channels table is missing config/config_json column",
+            ));
+        }
+
+        let mut store = state.store.write().await;
+        store
+            .notification_channels
+            .insert(channel.id, channel.clone());
+        drop(store);
+
+        let response = notification_channel_to_response(&channel);
+        return Ok(Json(response));
+    }
+
+    let channel = NotificationChannel {
+        id: Uuid::new_v4(),
+        user_id: auth.user_id,
+        channel_type: payload.channel_type,
+        config_json: payload.config_json,
+        display_name: None,
+        verified: false,
+        created_at: Utc::now(),
+    };
+
+    let response = notification_channel_to_response(&channel);
+    let mut store = state.store.write().await;
+    store.notification_channels.insert(channel.id, channel);
+
+    Ok(Json(response))
+}
+
+async fn list_notification_channels(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<NotificationChannelResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = client
+            .query(
+                "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
+                &[&auth.user_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list notification channels", err))?;
+
+        let channels = rows
+            .iter()
+            .map(notification_channel_from_row)
+            .map(|channel| notification_channel_to_response(&channel))
+            .collect();
+        return Ok(Json(channels));
+    }
+
+    let store = state.store.read().await;
+
+    let mut channels = Vec::new();
+    for channel in store.notification_channels.values() {
+        if channel.user_id == auth.user_id {
+            channels.push(notification_channel_to_response(channel));
+        }
+    }
+
+    Ok(Json(channels))
+}
+
+async fn delete_notification_channel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(channel_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let channel_id = parse_uuid(&channel_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let owner_row = client
+            .query_opt(
+                "SELECT user_id FROM notification_channels WHERE id = $1",
+                &[&channel_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load channel owner", err))?;
+        let owner_id = owner_row
+            .map(|row| row.get::<_, Uuid>("user_id"))
+            .ok_or_else(|| ApiError::not_found("channel not found"))?;
+
+        if owner_id != auth.user_id && !auth.is_admin {
+            return Err(ApiError::forbidden("channel delete denied"));
+        }
+
+        client
+            .execute(
+                "DELETE FROM notification_channels WHERE id = $1",
+                &[&channel_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to delete notification channel", err))?;
+
+        let mut store = state.store.write().await;
+        store.notification_channels.remove(&channel_id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    let channel = store
+        .notification_channels
+        .get(&channel_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("channel not found"))?;
+
+    if channel.user_id != auth.user_id && !auth.is_admin {
+        return Err(ApiError::forbidden("channel delete denied"));
+    }
+
+    store.notification_channels.remove(&channel_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_telegram_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<TelegramLinkResponse>, ApiError> {
+    let _ = require_user(&headers, &state).await?;
+
+    let expires_at = Utc::now() + Duration::minutes(15);
+    let token = Uuid::new_v4().simple().to_string();
+
+    Ok(Json(TelegramLinkResponse {
+        token,
+        expires_at: to_rfc3339(expires_at),
+    }))
+}
+
+async fn get_audit_by_cluster(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for audit", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found("cluster not found"));
+        };
+        let cluster = cluster_from_row(&cluster_row);
+
+        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(50).max(1);
+        let from = parse_optional_datetime(query.from.as_deref())?;
+        let to = parse_optional_datetime(query.to.as_deref())?;
+
+        if !table_exists(client, "audit_log").await? {
+            let response = AuditResponse {
+                total: 0,
+                page,
+                page_size,
+                items: Vec::new(),
+            };
+            return Ok(Json(response));
+        }
+
+        let total_row = client
+            .query_one(
+                "SELECT COUNT(*)::BIGINT AS total \
+                 FROM audit_log \
+                 WHERE cluster_id = $1 \
+                 AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
+                 AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)",
+                &[&cluster_id, &from, &to],
+            )
+            .await
+            .map_err(|err| db_error("failed to count audit entries", err))?;
+        let total_count = total_row.get::<_, i64>("total");
+        let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
+        let limit = i64::from(page_size);
+        let offset = i64::from(page.saturating_sub(1)) * limit;
+
+        let rows = client
+            .query(
+                "SELECT id::TEXT AS id, actor_type, actor_id::TEXT AS actor_id, action, \
+                 resource_type, resource_id::TEXT AS resource_id, \
+                 COALESCE(metadata::TEXT, '{}') AS metadata, ip, created_at \
+                 FROM audit_log \
+                 WHERE cluster_id = $1 \
+                 AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
+                 AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3) \
+                 ORDER BY created_at DESC \
+                 LIMIT $4 OFFSET $5",
+                &[&cluster_id, &from, &to, &limit, &offset],
+            )
+            .await
+            .map_err(|err| db_error("failed to list audit entries", err))?;
+
+        let items = rows
+            .iter()
+            .map(|row| {
+                let metadata_raw: String = row.get("metadata");
+                let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+                    .unwrap_or(serde_json::Value::Null);
+                serde_json::json!({
+                    "id": row.get::<_, String>("id"),
+                    "actorType": row.get::<_, Option<String>>("actor_type"),
+                    "actorId": row.get::<_, Option<String>>("actor_id"),
+                    "action": row.get::<_, String>("action"),
+                    "resourceType": row.get::<_, Option<String>>("resource_type"),
+                    "resourceId": row.get::<_, Option<String>>("resource_id"),
+                    "metadata": metadata,
+                    "ip": row.get::<_, Option<String>>("ip"),
+                    "createdAt": to_rfc3339(row.get::<_, DateTime<Utc>>("created_at")),
+                })
+            })
+            .collect();
+
+        let response = AuditResponse {
+            total,
+            page,
+            page_size,
+            items,
+        };
+        return Ok(Json(response));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let _ = (&query.from, &query.to);
+    let response = AuditResponse {
+        total: 0,
+        page: query.page.unwrap_or(1),
+        page_size: query.page_size.unwrap_or(50),
+        items: Vec::new(),
+    };
+
+    Ok(Json(response))
+}
+
+async fn list_admin_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserLicenseResponse>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = client
+            .query(
+                "SELECT id, email, password, name, is_admin, created_at, license_level, \
+                 license_expires_at, platform_paused, ip_mismatch_policy \
+                 FROM app_users ORDER BY created_at ASC",
+                &[],
+            )
+            .await
+            .map_err(|err| db_error("failed to list platform-admin users", err))?;
+
+        let users = rows
+            .iter()
+            .map(user_from_row)
+            .map(|user| user_license_to_response(&user))
+            .collect();
+        return Ok(Json(users));
+    }
+
+    let store = state.store.read().await;
+    let mut users: Vec<_> = store.users.values().map(user_license_to_response).collect();
+    users.sort_by(|left, right| left.email.cmp(&right.email));
+    Ok(Json(users))
+}
+
+async fn list_admin_clusters(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AdminClusterQuery>,
+) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    let owner_id = query.owner_id.as_deref();
+
+    if let Some(client) = state.business_db.as_deref() {
+        return list_admin_clusters_db(client, owner_id).await;
+    }
+
+    list_admin_clusters_in_memory(state, owner_id).await
+}
+
+async fn list_admin_clusters_db(
+    client: &tokio_postgres::Client,
+    owner_id: Option<&str>,
+) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
+    let owner_uuid = match owner_id {
+        Some(id) => Some(
+            Uuid::parse_str(id)
+                .map_err(|_| ApiError::bad_request("invalid ownerId"))?,
+        ),
+        None => None,
+    };
+
+    let cluster_rows = if let Some(uid) = &owner_uuid {
+        client
+            .query(
+                "SELECT c.id, c.owner_id, c.name, \
+                 c.offline_threshold_seconds, c.created_at, \
+                 c.selected_charts_json, \
+                 u.email AS owner_email, \
+                 u.name AS customer_name, \
+                 (SELECT COUNT(*) FROM servers s \
+                  WHERE s.cluster_id = c.id) AS server_count, \
+                 (SELECT COUNT(*) FROM licenses l \
+                  WHERE l.customer_id = c.owner_id \
+                  AND l.is_active = true \
+                  AND l.deleted_at IS NULL) \
+                  AS active_license_count, \
+                 (SELECT COUNT(*) FROM alert_rules ar \
+                  WHERE ar.cluster_id = c.id) AS alert_count \
+                 FROM clusters c \
+                 JOIN app_users u ON u.id = c.owner_id \
+                 WHERE c.owner_id = $1 \
+                 ORDER BY c.name ASC",
+                &[uid],
+            )
+            .await
+    } else {
+        client
+            .query(
+                "SELECT c.id, c.owner_id, c.name, \
+                 c.offline_threshold_seconds, c.created_at, \
+                 c.selected_charts_json, \
+                 u.email AS owner_email, \
+                 u.name AS customer_name, \
+                 (SELECT COUNT(*) FROM servers s \
+                  WHERE s.cluster_id = c.id) AS server_count, \
+                 (SELECT COUNT(*) FROM licenses l \
+                  WHERE l.customer_id = c.owner_id \
+                  AND l.is_active = true \
+                  AND l.deleted_at IS NULL) \
+                  AS active_license_count, \
+                 (SELECT COUNT(*) FROM alert_rules ar \
+                  WHERE ar.cluster_id = c.id) AS alert_count \
+                 FROM clusters c \
+                 JOIN app_users u ON u.id = c.owner_id \
+                 ORDER BY c.name ASC",
+                &[],
+            )
+            .await
+    }
+    .map_err(|e| db_error("failed to list admin clusters", e))?;
+
+    let cluster_ids: Vec<Uuid> =
+        cluster_rows.iter().map(|r| r.get::<_, Uuid>("id")).collect();
+
+    let incident_map =
+        load_latest_incidents(client, &cluster_ids).await?;
+
+    let mut clusters = Vec::with_capacity(cluster_rows.len());
+    let mut indices = HashMap::with_capacity(cluster_rows.len());
+    for row in &cluster_rows {
+        let cid: Uuid = row.get("id");
+        let charts_json: Option<String> =
+            row.try_get("selected_charts_json").ok().flatten();
+        let charts = deserialize_selected_charts(
+            charts_json.as_deref(),
+        )
+        .unwrap_or_default();
+
+        let (inc_title, inc_started, inc_ended) =
+            match incident_map.get(&cid) {
+                Some(inc) => (
+                    Some(inc.0.clone()),
+                    Some(inc.1.clone()),
+                    inc.2.clone(),
+                ),
+                None => (None, None, None),
+            };
+
+        let index = clusters.len();
+        indices.insert(cid, index);
+
+        clusters.push(AdminClusterDetailResponse {
+            id: cid.to_string(),
+            name: row.get::<_, String>("name"),
+            owner_id: row.get::<_, Uuid>("owner_id").to_string(),
+            owner_email: row.get::<_, String>("owner_email"),
+            customer_id: row.get::<_, Uuid>("owner_id").to_string(),
+            customer_name: row.get::<_, String>("customer_name"),
+            created_at: to_rfc3339(row.get("created_at")),
+            servers: Vec::new(),
+            selected_charts: charts,
+            server_count: row.get::<_, i64>("server_count"),
+            active_license_count: row
+                .get::<_, i64>("active_license_count"),
+            alert_count: row.get::<_, i64>("alert_count"),
+            last_incident_title: inc_title,
+            last_incident_started_at: inc_started,
+            last_incident_ended_at: inc_ended,
+        });
+    }
+
+    let server_rows = client
+        .query("SELECT * FROM servers ORDER BY name ASC", &[])
+        .await
+        .map_err(|e| {
+            db_error("failed to list admin cluster servers", e)
+        })?;
+
+    for row in &server_rows {
+        let server = server_from_row(row);
+        if let Some(index) = indices.get(&server.cluster_id) {
+            clusters[*index]
+                .servers
+                .push(admin_server_summary_to_response(&server));
+        }
+    }
+
+    Ok(Json(clusters))
+}
+
+async fn load_latest_incidents(
+    client: &tokio_postgres::Client,
+    cluster_ids: &[Uuid],
+) -> Result<
+    HashMap<Uuid, (String, String, Option<String>)>,
+    ApiError,
+> {
+    if cluster_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT DISTINCT ON (cluster_id) \
+             cluster_id, title, started_at, ended_at \
+             FROM incidents \
+             WHERE cluster_id = ANY($1) \
+             ORDER BY cluster_id, created_at DESC",
+            &[&cluster_ids],
+        )
+        .await
+        .map_err(|e| {
+            db_error("failed to load latest incidents", e)
+        })?;
+
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let cid: Uuid = row.get("cluster_id");
+        let title: String = row.get("title");
+        let started_at: Option<DateTime<Utc>> =
+            row.try_get("started_at").ok().flatten();
+        let ended_at: Option<DateTime<Utc>> =
+            row.try_get("ended_at").ok().flatten();
+        map.insert(
+            cid,
+            (
+                title,
+                started_at
+                    .map(to_rfc3339)
+                    .unwrap_or_default(),
+                ended_at.map(to_rfc3339),
+            ),
+        );
+    }
+    Ok(map)
+}
+
+async fn list_admin_clusters_in_memory(
+    state: Arc<AppState>,
+    owner_id: Option<&str>,
+) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
+    let owner_uuid = match owner_id {
+        Some(id) => Some(
+            Uuid::parse_str(id)
+                .map_err(|_| ApiError::bad_request("invalid ownerId"))?,
+        ),
+        None => None,
+    };
+
+    let store = state.store.read().await;
+    let mut cluster_refs: Vec<_> = store
+        .clusters
+        .values()
+        .filter(|c| match owner_uuid {
+            Some(uid) => c.owner_id == uid,
+            None => true,
+        })
+        .collect();
+    cluster_refs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut clusters = Vec::with_capacity(cluster_refs.len());
+    for cluster in cluster_refs {
+        let owner = store.users.get(&cluster.owner_id);
+        let owner_email = owner
+            .map(|u| u.email.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let customer_name = owner
+            .map(|u| u.name.clone())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let mut servers: Vec<_> = store
+            .servers
+            .values()
+            .filter(|s| s.cluster_id == cluster.id)
+            .map(admin_server_summary_to_response)
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let server_count = servers.len() as i64;
+        let alert_count = store
+            .alert_rules
+            .values()
+            .filter(|r| r.cluster_id == cluster.id)
+            .count() as i64;
+
+        let charts = deserialize_selected_charts(
+            cluster.selected_charts_json.as_deref(),
+        )
+        .unwrap_or_default();
+
+        let latest_incident = store
+            .incidents
+            .values()
+            .filter(|i| i.cluster_id == cluster.id)
+            .max_by_key(|i| i.created_at);
+
+        let (inc_title, inc_started, inc_ended) =
+            match latest_incident {
+                Some(inc) => (
+                    Some(inc.title.clone()),
+                    inc.started_at.map(to_rfc3339),
+                    inc.ended_at.map(to_rfc3339),
+                ),
+                None => (None, None, None),
+            };
+
+        clusters.push(AdminClusterDetailResponse {
+            id: cluster.id.to_string(),
+            name: cluster.name.clone(),
+            owner_id: cluster.owner_id.to_string(),
+            owner_email,
+            customer_id: cluster.owner_id.to_string(),
+            customer_name,
+            created_at: to_rfc3339(cluster.created_at),
+            servers,
+            selected_charts: charts,
+            server_count,
+            active_license_count: 0,
+            alert_count,
+            last_incident_title: inc_title,
+            last_incident_started_at: inc_started,
+            last_incident_ended_at: inc_ended,
+        });
+    }
+
+    Ok(Json(clusters))
+}
+
+// ── Admin Servers List ───────────────────────────────────
+
+async fn list_admin_servers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AdminServerQuery>,
+) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    let owner_id = query.owner_id.as_deref();
+    let cluster_id = query.cluster_id.as_deref();
+
+    if let Some(client) = state.business_db.as_deref() {
+        return list_admin_servers_db(
+            client, owner_id, cluster_id,
+        )
+        .await;
+    }
+
+    list_admin_servers_in_memory(
+        state, owner_id, cluster_id,
+    )
+    .await
+}
+
+async fn list_admin_servers_db(
+    client: &tokio_postgres::Client,
+    owner_id: Option<&str>,
+    cluster_id: Option<&str>,
+) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
+    let owner_uuid = parse_optional_uuid(owner_id)?;
+    let cluster_uuid = parse_optional_uuid(cluster_id)?;
+
+    let (where_clause, params) =
+        build_admin_server_where(
+            &owner_uuid, &cluster_uuid,
+        );
+
+    let sql = format!(
+        "SELECT s.id, s.name, s.alias, s.hostname, s.os, \
+         s.cluster_id, s.platform_paused, s.ip_stick_mode, \
+         s.ingest_mode, s.created_at, \
+         c.name AS cluster_name, \
+         c.owner_id, \
+         u.email AS owner_email, \
+         (\
+           SELECT l.level FROM server_license_assignments sla \
+           JOIN licenses l ON l.id = sla.license_id \
+           WHERE sla.server_id = s.id \
+             AND sla.deactivated_at IS NULL \
+             AND l.is_active = true \
+             AND l.deleted_at IS NULL \
+           ORDER BY sla.activates_at DESC LIMIT 1\
+         ) AS active_license_level, \
+         (\
+           SELECT sla.license_id \
+           FROM server_license_assignments sla \
+           JOIN licenses l ON l.id = sla.license_id \
+           WHERE sla.server_id = s.id \
+             AND sla.deactivated_at IS NULL \
+             AND l.is_active = true \
+             AND l.deleted_at IS NULL \
+           ORDER BY sla.activates_at DESC LIMIT 1\
+         ) AS active_license_id, \
+         (\
+           SELECT (l.end_date - CURRENT_DATE)::BIGINT \
+           FROM server_license_assignments sla \
+           JOIN licenses l ON l.id = sla.license_id \
+           WHERE sla.server_id = s.id \
+             AND sla.deactivated_at IS NULL \
+             AND l.is_active = true \
+             AND l.deleted_at IS NULL \
+           ORDER BY sla.activates_at DESC LIMIT 1\
+         ) AS license_days_remaining \
+         FROM servers s \
+         JOIN clusters c ON c.id = s.cluster_id \
+         JOIN app_users u ON u.id = c.owner_id \
+         {} \
+         ORDER BY s.name ASC",
+        where_clause
+    );
+
+    let rows = client
+        .query(&sql, &params)
+        .await
+        .map_err(|e| {
+            db_error("failed to list admin servers", e)
+        })?;
+
+    let results = rows
+        .iter()
+        .map(|row| admin_server_row_from_db(row))
+        .collect();
+    Ok(Json(results))
+}
+
+fn admin_server_row_from_db(
+    row: &tokio_postgres::Row,
+) -> AdminServerRow {
+    AdminServerRow {
+        id: row.get::<_, Uuid>("id").to_string(),
+        name: row.get::<_, String>("name"),
+        alias: row
+            .try_get::<_, String>("alias")
+            .ok(),
+        hostname: row
+            .try_get::<_, String>("hostname")
+            .ok(),
+        os: row.try_get::<_, String>("os").ok(),
+        cluster_id: row
+            .get::<_, Uuid>("cluster_id")
+            .to_string(),
+        cluster_name: row.get("cluster_name"),
+        owner_id: row
+            .get::<_, Uuid>("owner_id")
+            .to_string(),
+        owner_email: row.get("owner_email"),
+        platform_paused: row
+            .try_get("platform_paused")
+            .unwrap_or(false),
+        ip_stick_mode: row
+            .try_get("ip_stick_mode")
+            .unwrap_or(true),
+        ingest_mode: row
+            .try_get("ingest_mode")
+            .unwrap_or_else(|_| "Active".to_string()),
+        active_license_level: row
+            .try_get("active_license_level")
+            .ok()
+            .flatten(),
+        active_license_id: row
+            .try_get::<_, Uuid>("active_license_id")
+            .ok()
+            .map(|id| id.to_string()),
+        license_days_remaining: row
+            .try_get("license_days_remaining")
+            .ok()
+            .flatten(),
+        active_ssh_session: false,
+        active_vnc_session: false,
+        created_at: to_rfc3339(row.get("created_at")),
+    }
+}
+
+fn parse_optional_uuid(
+    value: Option<&str>,
+) -> Result<Option<Uuid>, ApiError> {
+    match value {
+        Some(v) => Ok(Some(
+            Uuid::parse_str(v)
+                .map_err(|_| ApiError::bad_request(
+                    "invalid UUID parameter",
+                ))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn build_admin_server_where<'a>(
+    owner_uuid: &'a Option<Uuid>,
+    cluster_uuid: &'a Option<Uuid>,
+) -> (
+    String,
+    Vec<&'a (dyn tokio_postgres::types::ToSql + Sync)>,
+) {
+    let mut clauses = Vec::new();
+    let mut params: Vec<
+        &(dyn tokio_postgres::types::ToSql + Sync),
+    > = Vec::new();
+
+    if let Some(uid) = owner_uuid {
+        params.push(uid);
+        clauses.push(format!(
+            "c.owner_id = ${}",
+            params.len()
+        ));
+    }
+    if let Some(cid) = cluster_uuid {
+        params.push(cid);
+        clauses.push(format!(
+            "s.cluster_id = ${}",
+            params.len()
+        ));
+    }
+
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+
+    (where_clause, params)
+}
+
+async fn list_admin_servers_in_memory(
+    state: Arc<AppState>,
+    owner_id: Option<&str>,
+    cluster_id: Option<&str>,
+) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
+    let owner_uuid = parse_optional_uuid(owner_id)?;
+    let cluster_uuid = parse_optional_uuid(cluster_id)?;
+
+    let store = state.store.read().await;
+    let mut rows = Vec::new();
+
+    for server in store.servers.values() {
+        if let Some(cid) = cluster_uuid {
+            if server.cluster_id != cid {
+                continue;
+            }
+        }
+        let cluster =
+            store.clusters.get(&server.cluster_id);
+        let cluster = match cluster {
+            Some(c) => c,
+            None => continue,
+        };
+        if let Some(uid) = owner_uuid {
+            if cluster.owner_id != uid {
+                continue;
+            }
+        }
+        let owner = store.users.get(&cluster.owner_id);
+        let owner_email = owner
+            .map(|u| u.email.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        rows.push(AdminServerRow {
+            id: server.id.to_string(),
+            name: server.name.clone(),
+            alias: server.alias.clone(),
+            hostname: server.hostname.clone(),
+            os: server.os.clone(),
+            cluster_id: server.cluster_id.to_string(),
+            cluster_name: cluster.name.clone(),
+            owner_id: cluster.owner_id.to_string(),
+            owner_email,
+            platform_paused: server.platform_paused,
+            ip_stick_mode: server.ip_stick_mode,
+            ingest_mode: server.ingest_mode.clone(),
+            active_license_level: None,
+            active_license_id: None,
+            license_days_remaining: None,
+            active_ssh_session: false,
+            active_vnc_session: false,
+            created_at: to_rfc3339(server.created_at),
+        });
+    }
+
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(rows))
+}
+
+// ── Admin Server Actions ─────────────────────────────────
+
+async fn admin_block_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+    set_server_platform_paused(&state, server_id, true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_unblock_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+    set_server_platform_paused(&state, server_id, false).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_server_platform_paused(
+    state: &AppState,
+    server_id: Uuid,
+    paused: bool,
+) -> Result<(), ApiError> {
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE servers SET platform_paused = $2 \
+                 WHERE id = $1 \
+                 RETURNING id",
+                &[&server_id, &paused],
+            )
+            .await
+            .map_err(|e| {
+                db_error("failed to update server", e)
+            })?;
+        if row.is_none() {
+            return Err(ApiError::not_found("server not found"));
+        }
+        let mut store = state.store.write().await;
+        if let Some(s) = store.servers.get_mut(&server_id) {
+            s.platform_paused = paused;
+        }
+        return Ok(());
+    }
+
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get_mut(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    server.platform_paused = paused;
+    Ok(())
+}
+
+async fn admin_set_ip_stick_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Json(payload): Json<IpStickModeRequest>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE servers SET ip_stick_mode = $2 \
+                 WHERE id = $1 RETURNING id",
+                &[&server_id, &payload.enabled],
+            )
+            .await
+            .map_err(|e| {
+                db_error("failed to set ip stick mode", e)
+            })?;
+        if row.is_none() {
+            return Err(ApiError::not_found("server not found"));
+        }
+        let mut store = state.store.write().await;
+        if let Some(s) = store.servers.get_mut(&server_id) {
+            s.ip_stick_mode = payload.enabled;
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get_mut(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    server.ip_stick_mode = payload.enabled;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_list_server_license_assignments(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError>
+{
+    let _ = require_admin(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    let rows = client
+        .query(
+            "SELECT sla.id, sla.server_id, sla.license_id, \
+                    sla.activates_at, sla.deactivated_at, \
+                    l.level, l.duration_months, l.end_date \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = $1 \
+             ORDER BY sla.activates_at DESC",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| {
+            db_error("failed to list license assignments", e)
+        })?;
+
+    let today = Utc::now().date_naive();
+    let results = rows
+        .iter()
+        .map(|row| {
+            let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
+            let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+            let is_pending = deactivated_at.is_none() && activates_at > today;
+            ServerLicenseAssignmentResponse {
+                id: row.get::<_, Uuid>("id").to_string(),
+                server_id: row.get::<_, Uuid>("server_id").to_string(),
+                license_id: row.get::<_, Uuid>("license_id").to_string(),
+                activates_at: activates_at.to_string(),
+                deactivated_at: deactivated_at.map(|d| d.to_string()),
+                is_pending,
+                level: row.get("level"),
+                duration_months: row.get("duration_months"),
+                end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+            }
+        })
+        .collect();
+    Ok(Json(results))
+}
+
+async fn cancel_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(license_id): AxumPath<String>,
+    Json(payload): Json<CancelLicenseRequest>,
+) -> Result<Json<LicenseResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let license_id = parse_uuid(&license_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::bad_request(
+            "cancel requires database mode",
+        ));
+    };
+
+    let existing = client
+        .query_opt(
+            "SELECT cancelled_at FROM licenses WHERE id = $1 \
+             AND deleted_at IS NULL",
+            &[&license_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to look up license", e))?
+        .ok_or_else(|| {
+            ApiError::not_found("license not found")
+        })?;
+
+    let already: Option<DateTime<Utc>> =
+        existing.try_get("cancelled_at").ok().flatten();
+    if already.is_some() {
+        return Err(ApiError::conflict(
+            "license already cancelled",
+        ));
+    }
+
+    let reason = payload
+        .reason
+        .unwrap_or_else(|| "Cancelled by admin".to_string());
+    let comment = payload.comment;
+
+    let row = client
+        .query_one(
+            "UPDATE licenses \
+             SET cancelled_at = NOW(), \
+                 cancel_reason = $2, \
+                 cancel_comment = $3, \
+                 is_active = false \
+             WHERE id = $1 \
+             RETURNING *",
+            &[&license_id, &reason, &comment],
+        )
+        .await
+        .map_err(|e| db_error("failed to cancel license", e))?;
+
+    client
+        .execute(
+            "UPDATE server_license_assignments \
+             SET deactivated_at = CURRENT_DATE \
+             WHERE license_id = $1 \
+               AND deactivated_at IS NULL",
+            &[&license_id],
+        )
+        .await
+        .map_err(|e| {
+            db_error("failed to deactivate assignments", e)
+        })?;
+
+    let today = Utc::now().date_naive();
+    Ok(Json(license_response_from_row(&row, today)))
+}
+
+fn validate_customer_sort_col(field: &str) -> &'static str {
+    match field {
+        "email" => "u.email",
+        "name" => "u.name",
+        "createdAt" | "created_at" => "u.created_at",
+        "clusterCount" | "cluster_count" => "cluster_count",
+        "serverCount" | "server_count" => "server_count",
+        "licenseCount" | "license_count" => "license_count",
+        _ => "u.created_at",
+    }
+}
+
+fn validate_sort_dir(order: &str) -> &'static str {
+    match order.to_uppercase().as_str() {
+        "ASC" | "ASCEND" => "ASC",
+        "DESC" | "DESCEND" => "DESC",
+        _ => "DESC",
+    }
+}
+
+async fn list_admin_customers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CustomerListQuery>,
+) -> Result<Json<CustomerListResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        return list_admin_customers_db(client, &query).await;
+    }
+
+    list_admin_customers_mem(&state, &query).await
+}
+
+async fn list_admin_customers_db(
+    client: &tokio_postgres::Client,
+    query: &CustomerListQuery,
+) -> Result<Json<CustomerListResponse>, ApiError> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
+    let limit = i64::from(page_size);
+    let offset = i64::from(page.saturating_sub(1)) * limit;
+    let search = query.search.as_deref().filter(|s| !s.is_empty());
+    let from: Option<DateTime<Utc>> = query
+        .from
+        .as_deref()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let to: Option<DateTime<Utc>> = query
+        .to
+        .as_deref()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+
+    let col = query
+        .sort_field
+        .as_deref()
+        .map(validate_customer_sort_col)
+        .unwrap_or("u.created_at");
+    let dir = query
+        .sort_order
+        .as_deref()
+        .map(validate_sort_dir)
+        .unwrap_or("DESC");
+
+    let has_licenses = table_exists(client, "licenses").await?;
+    let license_join = if has_licenses {
+        "LEFT JOIN (\
+             SELECT customer_id, COUNT(*)::BIGINT AS cnt \
+             FROM licenses WHERE deleted_at IS NULL \
+             GROUP BY customer_id\
+         ) lc ON lc.customer_id = u.id"
+    } else {
+        ""
+    };
+    let license_col = if has_licenses {
+        "COALESCE(lc.cnt, 0)"
+    } else {
+        "0::BIGINT"
+    };
+
+    let count_sql = format!(
+        "SELECT COUNT(*)::BIGINT AS total FROM app_users u \
+         WHERE ($1::TEXT IS NULL \
+                OR u.email ILIKE '%' || $1 || '%' \
+                OR u.name ILIKE '%' || $1 || '%') \
+           AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
+           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)"
+    );
+    let total_row = client
+        .query_one(&count_sql, &[&search, &from, &to])
+        .await
+        .map_err(|e| db_error("failed to count customers", e))?;
+    let total_i64: i64 = total_row.get("total");
+    let total = total_i64.clamp(0, i64::from(u32::MAX)) as u32;
+
+    let data_sql = format!(
+        "SELECT u.id, u.email, u.name, u.is_admin, u.created_at, \
+                COALESCE(cc.cnt, 0) AS cluster_count, \
+                COALESCE(sc.cnt, 0) AS server_count, \
+                {license_col} AS license_count, \
+                0::BIGINT AS active_ssh_sessions, \
+                0::BIGINT AS active_vnc_sessions \
+         FROM app_users u \
+         LEFT JOIN (\
+             SELECT owner_id, COUNT(*)::BIGINT AS cnt \
+             FROM clusters GROUP BY owner_id\
+         ) cc ON cc.owner_id = u.id \
+         LEFT JOIN (\
+             SELECT cl.owner_id, COUNT(*)::BIGINT AS cnt \
+             FROM servers sv \
+             JOIN clusters cl ON cl.id = sv.cluster_id \
+             GROUP BY cl.owner_id\
+         ) sc ON sc.owner_id = u.id \
+         {license_join} \
+         WHERE ($1::TEXT IS NULL \
+                OR u.email ILIKE '%' || $1 || '%' \
+                OR u.name ILIKE '%' || $1 || '%') \
+           AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
+           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3) \
+         ORDER BY {col} {dir} \
+         LIMIT $4 OFFSET $5"
+    );
+    let rows = client
+        .query(&data_sql, &[&search, &from, &to, &limit, &offset])
+        .await
+        .map_err(|e| db_error("failed to list customers", e))?;
+
+    let items = rows
+        .iter()
+        .map(|row| CustomerRowResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            email: row.get("email"),
+            name: row.get("name"),
+            is_platform_admin: row.get("is_admin"),
+            created_at: to_rfc3339(row.get("created_at")),
+            cluster_count: row.get("cluster_count"),
+            server_count: row.get("server_count"),
+            license_count: row.get("license_count"),
+            active_ssh_sessions: row.get("active_ssh_sessions"),
+            active_vnc_sessions: row.get("active_vnc_sessions"),
+        })
+        .collect();
+
+    Ok(Json(CustomerListResponse {
+        total,
+        page,
+        page_size,
+        items,
+    }))
+}
+
+async fn list_admin_customers_mem(
+    state: &AppState,
+    query: &CustomerListQuery,
+) -> Result<Json<CustomerListResponse>, ApiError> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).max(1).min(200);
+    let search_lower = query
+        .search
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let from: Option<DateTime<Utc>> = query
+        .from
+        .as_deref()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let to: Option<DateTime<Utc>> = query
+        .to
+        .as_deref()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+
+    let store = state.store.read().await;
+    let mut users: Vec<&User> = store
+        .users
+        .values()
+        .filter(|u| {
+            if let Some(ref term) = search_lower {
+                u.email.to_lowercase().contains(term)
+                    || u.name.to_lowercase().contains(term)
+            } else {
+                true
+            }
+        })
+        .filter(|u| from.map_or(true, |f| u.created_at >= f))
+        .filter(|u| to.map_or(true, |t| u.created_at <= t))
+        .collect();
+
+    let sort_field = query.sort_field.as_deref().unwrap_or("createdAt");
+    let ascending = query
+        .sort_order
+        .as_deref()
+        .map(|o| matches!(o.to_uppercase().as_str(), "ASC" | "ASCEND"))
+        .unwrap_or(false);
+
+    users.sort_by(|a, b| {
+        let cmp = match sort_field {
+            "email" => a.email.cmp(&b.email),
+            "name" => a.name.cmp(&b.name),
+            _ => a.created_at.cmp(&b.created_at),
+        };
+        if ascending { cmp } else { cmp.reverse() }
+    });
+
+    let total = users.len() as u32;
+    let skip = ((page - 1) * page_size) as usize;
+    let page_users: Vec<&User> =
+        users.into_iter().skip(skip).take(page_size as usize).collect();
+
+    let items = page_users
+        .into_iter()
+        .map(|u| {
+            let cluster_count = store
+                .clusters
+                .values()
+                .filter(|c| c.owner_id == u.id)
+                .count() as i64;
+            let owned_cluster_ids: Vec<Uuid> = store
+                .clusters
+                .values()
+                .filter(|c| c.owner_id == u.id)
+                .map(|c| c.id)
+                .collect();
+            let server_count = store
+                .servers
+                .values()
+                .filter(|s| owned_cluster_ids.contains(&s.cluster_id))
+                .count() as i64;
+            CustomerRowResponse {
+                id: u.id.to_string(),
+                email: u.email.clone(),
+                name: u.name.clone(),
+                is_platform_admin: u.is_admin,
+                created_at: to_rfc3339(u.created_at),
+                cluster_count,
+                server_count,
+                license_count: 0,
+                active_ssh_sessions: 0,
+                active_vnc_sessions: 0,
+            }
+        })
+        .collect();
+
+    Ok(Json(CustomerListResponse {
+        total,
+        page,
+        page_size,
+        items,
+    }))
+}
+
+async fn list_customer_licenses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(customer_id): AxumPath<String>,
+) -> Result<Json<Vec<LicenseResponse>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let customer_id = parse_uuid(&customer_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        if !table_exists(client, "licenses").await? {
+            return Ok(Json(Vec::new()));
+        }
+
+        let rows = client
+            .query(
+                "SELECT id, customer_id, level, start_date, duration_months, end_date, \
+                 paused_at, pause_reason, created_by_user_id, created_at, \
+                 cancelled_at, cancel_reason, cancel_comment, deleted_at \
+                 FROM licenses \
+                 WHERE customer_id = $1 AND deleted_at IS NULL \
+                 ORDER BY created_at DESC",
+                &[&customer_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list customer licenses", err))?;
+
+        let today = Utc::now().date_naive();
+        let mut licenses = Vec::with_capacity(rows.len());
+        for row in &rows {
+            licenses.push(license_response_from_row(row, today));
+        }
+        return Ok(Json(licenses));
+    }
+
+    Ok(Json(Vec::new()))
+}
+
+async fn stream_admin_dashboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<DashboardTokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let token = extract_dashboard_token(&headers, &query)
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    if !auth.is_admin {
+        return Err(ApiError::forbidden("platform admin role is required"));
+    }
+
+    let app_state = state.clone();
+    Ok(ws
+        .on_upgrade(move |socket| stream_admin_dashboard_socket(socket, app_state))
+        .into_response())
+}
+
+fn extract_dashboard_token<'a>(
+    headers: &'a HeaderMap,
+    query: &'a DashboardTokenQuery,
+) -> Option<&'a str> {
+    if let Some(token) = extract_bearer_token(headers) {
+        return Some(token);
+    }
+
+    query
+        .token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+}
+
+async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppState>) {
+    loop {
+        let snapshot = match build_admin_dashboard_snapshot(&state).await {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                error!(?err, "failed to build admin dashboard snapshot");
+                break;
+            }
+        };
+
+        let payload = match serde_json::to_string(&snapshot) {
+            Ok(payload) => payload,
+            Err(err) => {
+                error!(?err, "failed to serialize admin dashboard snapshot");
+                break;
+            }
+        };
+
+        if socket.send(Message::Text(payload.into())).await.is_err() {
+            break;
+        }
+
+        let sleep = tokio::time::sleep(StdDuration::from_secs(3));
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => {}
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn build_admin_dashboard_snapshot(
+    state: &AppState,
+) -> Result<AdminDashboardSnapshotResponse, ApiError> {
+    if let Some(client) = state.business_db.as_deref() {
+        return build_admin_dashboard_snapshot_db(client).await;
+    }
+
+    let store = state.store.read().await;
+    let total_users = usize_to_i64(store.users.len());
+    let total_admins = usize_to_i64(
+        store.users.values().filter(|u| u.is_admin).count(),
+    );
+    let total_clusters = usize_to_i64(store.clusters.len());
+    let total_servers = usize_to_i64(store.servers.len());
+    let mut servers_by_license: HashMap<String, i64> = HashMap::new();
+
+    for server in store.servers.values() {
+        let Some(cluster) = store.clusters.get(&server.cluster_id) else {
+            continue;
+        };
+
+        let license_level = store
+            .users
+            .get(&cluster.owner_id)
+            .map(|user| user.license_level.clone())
+            .unwrap_or_else(|| "Free".to_string());
+        let entry = servers_by_license.entry(license_level).or_insert(0);
+        *entry += 1;
+    }
+
+    Ok(AdminDashboardSnapshotResponse {
+        total_users,
+        total_admins,
+        total_customers: total_users - total_admins,
+        total_clusters,
+        total_servers,
+        online_servers: 0,
+        servers_by_license,
+        active_terminal_sessions: 0,
+        active_vnc_sessions: 0,
+    })
+}
+
+async fn build_admin_dashboard_snapshot_db(
+    client: &tokio_postgres::Client,
+) -> Result<AdminDashboardSnapshotResponse, ApiError> {
+    let total_users = query_count(
+        client,
+        "SELECT COUNT(*)::BIGINT FROM app_users",
+    )
+    .await?;
+    let total_admins = query_count(
+        client,
+        "SELECT COUNT(*)::BIGINT FROM app_users WHERE is_admin = TRUE",
+    )
+    .await?;
+    let total_clusters = query_count(
+        client,
+        "SELECT COUNT(*)::BIGINT FROM clusters",
+    )
+    .await?;
+    let total_servers = query_count(
+        client,
+        "SELECT COUNT(*)::BIGINT FROM servers",
+    )
+    .await?;
+    let total_customers = total_users - total_admins;
+
+    let rows = client
+        .query(
+            "SELECT COALESCE(u.license_level, 'Free') AS license_level, \
+             COUNT(s.id)::BIGINT AS server_count \
+             FROM servers s \
+             JOIN clusters c ON c.id = s.cluster_id \
+             JOIN app_users u ON u.id = c.owner_id \
+             GROUP BY COALESCE(u.license_level, 'Free')",
+            &[],
+        )
+        .await
+        .map_err(|err| db_error("failed to build servers-by-license snapshot", err))?;
+
+    let mut servers_by_license = HashMap::new();
+    for row in &rows {
+        servers_by_license.insert(
+            row.get::<_, String>("license_level"),
+            row.get::<_, i64>("server_count"),
+        );
+    }
+
+    Ok(AdminDashboardSnapshotResponse {
+        total_users,
+        total_admins,
+        total_customers,
+        total_clusters,
+        total_servers,
+        online_servers: 0,
+        servers_by_license,
+        active_terminal_sessions: 0,
+        active_vnc_sessions: 0,
+    })
+}
+
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+async fn query_count(client: &tokio_postgres::Client, sql: &str) -> Result<i64, ApiError> {
+    let row = client
+        .query_one(sql, &[])
+        .await
+        .map_err(|err| db_error("failed to query dashboard count", err))?;
+    Ok(row.get::<_, i64>(0))
+}
+
+async fn get_geo_blocks_by_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+) -> Result<Json<Vec<GeoBlockResponse>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = client
+            .query(
+                "SELECT id, customer_id, level, code, created_at \
+                 FROM geo_blocks \
+                 WHERE customer_id = $1 \
+                 ORDER BY created_at ASC",
+                &[&user_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to list geo blocks", err))?;
+
+        let geo_blocks = rows
+            .iter()
+            .map(geo_block_from_row)
+            .map(|block| geo_block_to_response(&block))
+            .collect();
+        return Ok(Json(geo_blocks));
+    }
+
+    let store = state.store.read().await;
+
+    let mut geo_blocks = Vec::new();
+    for block in store.geo_blocks.values() {
+        if block.customer_id == user_id {
+            geo_blocks.push(geo_block_to_response(block));
+        }
+    }
+
+    Ok(Json(geo_blocks))
+}
+
+async fn create_geo_block_by_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateGeoBlockRequest>,
+) -> Result<(StatusCode, Json<GeoBlockResponse>), ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&payload.user_id)?;
+
+    if !is_valid_geo_level(&payload.level) {
+        return Err(ApiError::bad_request("invalid geo block level"));
+    }
+
+    if let Some(client) = state.business_db.as_deref() {
+        let user_exists = client
+            .query_opt("SELECT 1 FROM app_users WHERE id = $1", &[&user_id])
+            .await
+            .map_err(|err| db_error("failed to check geo block user", err))?;
+        if user_exists.is_none() {
+            return Err(ApiError::bad_request("user for geo block was not found"));
+        }
+
+        ensure_legacy_user_row(client, user_id).await?;
+        let block = GeoBlock {
+            id: Uuid::new_v4(),
+            customer_id: user_id,
+            level: payload.level,
+            code: payload.code,
+            created_at: Utc::now(),
+        };
+
+        client
+            .execute(
+                "INSERT INTO geo_blocks (id, customer_id, level, code, created_at) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &block.id,
+                    &block.customer_id,
+                    &block.level,
+                    &block.code,
+                    &block.created_at,
+                ],
+            )
+            .await
+            .map_err(|err| db_error("failed to create geo block", err))?;
+
+        let mut store = state.store.write().await;
+        store.geo_blocks.insert(block.id, block.clone());
+        drop(store);
+
+        let response = geo_block_to_response(&block);
+        return Ok((StatusCode::CREATED, Json(response)));
+    }
+
+    let mut store = state.store.write().await;
+    if !store.users.contains_key(&user_id) {
+        return Err(ApiError::bad_request("user for geo block was not found"));
+    }
+
+    let block = GeoBlock {
+        id: Uuid::new_v4(),
+        customer_id: user_id,
+        level: payload.level,
+        code: payload.code,
+        created_at: Utc::now(),
+    };
+
+    let response = geo_block_to_response(&block);
+    store.geo_blocks.insert(block.id, block);
+
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn delete_geo_block(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(geo_block_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let geo_block_id = parse_uuid(&geo_block_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let removed = client
+            .execute("DELETE FROM geo_blocks WHERE id = $1", &[&geo_block_id])
+            .await
+            .map_err(|err| db_error("failed to delete geo block", err))?;
+        if removed == 0 {
+            return Err(ApiError::not_found("geo block not found"));
+        }
+
+        let mut store = state.store.write().await;
+        store.geo_blocks.remove(&geo_block_id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    if store.geo_blocks.remove(&geo_block_id).is_none() {
+        return Err(ApiError::not_found("geo block not found"));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_global_geo_blocks(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<GlobalGeoBlockResponse>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let rows = client
+            .query(
+                "SELECT id, level, code, block_type, created_at \
+                 FROM global_geo_blocks ORDER BY created_at ASC",
+                &[],
+            )
+            .await
+            .map_err(|e| db_error("failed to list global geo blocks", e))?;
+
+        let items: Vec<GlobalGeoBlockResponse> = rows
+            .iter()
+            .map(global_geo_block_from_row)
+            .map(|b| global_geo_block_to_response(&b))
+            .collect();
+        return Ok(Json(items));
+    }
+
+    let store = state.store.read().await;
+    let items: Vec<GlobalGeoBlockResponse> = store
+        .global_geo_blocks
+        .values()
+        .map(global_geo_block_to_response)
+        .collect();
+    Ok(Json(items))
+}
+
+async fn create_global_geo_block(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateGlobalGeoBlockRequest>,
+) -> Result<(StatusCode, Json<GlobalGeoBlockResponse>), ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    if !is_valid_geo_level(&payload.level) {
+        return Err(ApiError::bad_request("invalid geo block level"));
+    }
+    if !is_valid_global_block_type(&payload.block_type) {
+        return Err(ApiError::bad_request("invalid block type"));
+    }
+
+    let block = GlobalGeoBlock {
+        id: Uuid::new_v4(),
+        level: payload.level,
+        code: payload.code,
+        block_type: payload.block_type,
+        created_at: Utc::now(),
+    };
+
+    if let Some(client) = state.business_db.as_deref() {
+        client
+            .execute(
+                "INSERT INTO global_geo_blocks \
+                 (id, level, code, block_type, created_at) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &block.id,
+                    &block.level,
+                    &block.code,
+                    &block.block_type,
+                    &block.created_at,
+                ],
+            )
+            .await
+            .map_err(|e| db_error("failed to create global geo block", e))?;
+
+        let mut store = state.store.write().await;
+        store.global_geo_blocks.insert(block.id, block.clone());
+        drop(store);
+
+        let resp = global_geo_block_to_response(&block);
+        return Ok((StatusCode::CREATED, Json(resp)));
+    }
+
+    let resp = global_geo_block_to_response(&block);
+    let mut store = state.store.write().await;
+    store.global_geo_blocks.insert(block.id, block);
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn delete_global_geo_block(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let id = parse_uuid(&id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let removed = client
+            .execute(
+                "DELETE FROM global_geo_blocks WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .map_err(|e| db_error("failed to delete global geo block", e))?;
+        if removed == 0 {
+            return Err(ApiError::not_found("global geo block not found"));
+        }
+
+        let mut store = state.store.write().await;
+        store.global_geo_blocks.remove(&id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let mut store = state.store.write().await;
+    if store.global_geo_blocks.remove(&id).is_none() {
+        return Err(ApiError::not_found("global geo block not found"));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_user_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+    Json(payload): Json<UpdateLicenseRequest>,
+) -> Result<Json<AdminUserResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if !is_valid_license_level(&payload.license_level) {
+        return Err(ApiError::bad_request("invalid license level"));
+    }
+
+    let license_expires_at = parse_optional_datetime(payload.license_expires_at.as_deref())?;
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE app_users \
+                 SET license_level = $2, license_expires_at = $3 \
+                 WHERE id = $1 \
+                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                           license_expires_at, platform_paused, ip_mismatch_policy",
+                &[&user_id, &payload.license_level, &license_expires_at],
+            )
+            .await
+            .map_err(|err| db_error("failed to update user license", err))?;
+        let Some(row) = row else {
+            return Err(ApiError::not_found("user not found"));
+        };
+        let user = user_from_row(&row);
+        ensure_legacy_user_row(client, user_id).await?;
+
+        let mut store = state.store.write().await;
+        store.users.insert(user.id, user.clone());
+        drop(store);
+
+        return Ok(Json(admin_user_to_response(&user)));
+    }
+
+    let mut store = state.store.write().await;
+    let user = store
+        .users
+        .get_mut(&user_id)
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+
+    user.license_level = payload.license_level;
+    user.license_expires_at = license_expires_at;
+
+    Ok(Json(admin_user_to_response(user)))
+}
+
+async fn update_user_pause(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+    Json(payload): Json<UpdatePauseRequest>,
+) -> Result<Json<AdminUserResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE app_users \
+                 SET platform_paused = $2 \
+                 WHERE id = $1 \
+                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                           license_expires_at, platform_paused, ip_mismatch_policy",
+                &[&user_id, &payload.paused],
+            )
+            .await
+            .map_err(|err| db_error("failed to update user pause state", err))?;
+        let Some(row) = row else {
+            return Err(ApiError::not_found("user not found"));
+        };
+        let user = user_from_row(&row);
+        ensure_legacy_user_row(client, user_id).await?;
+
+        let mut store = state.store.write().await;
+        store.users.insert(user.id, user.clone());
+        drop(store);
+
+        return Ok(Json(admin_user_to_response(&user)));
+    }
+
+    let mut store = state.store.write().await;
+    let user = store
+        .users
+        .get_mut(&user_id)
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+
+    user.platform_paused = payload.paused;
+    Ok(Json(admin_user_to_response(user)))
+}
+
+async fn update_user_ip_policy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+    Json(payload): Json<UpdateIpPolicyRequest>,
+) -> Result<Json<AdminUserResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if !is_valid_ip_policy(&payload.ip_mismatch_policy) {
+        return Err(ApiError::bad_request("invalid ip mismatch policy"));
+    }
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE app_users \
+                 SET ip_mismatch_policy = $2 \
+                 WHERE id = $1 \
+                 RETURNING id, email, password, name, is_admin, created_at, license_level, \
+                           license_expires_at, platform_paused, ip_mismatch_policy",
+                &[&user_id, &payload.ip_mismatch_policy],
+            )
+            .await
+            .map_err(|err| db_error("failed to update user IP policy", err))?;
+        let Some(row) = row else {
+            return Err(ApiError::not_found("user not found"));
+        };
+        let user = user_from_row(&row);
+        ensure_legacy_user_row(client, user_id).await?;
+
+        let mut store = state.store.write().await;
+        store.users.insert(user.id, user.clone());
+        drop(store);
+
+        return Ok(Json(admin_user_to_response(&user)));
+    }
+
+    let mut store = state.store.write().await;
+    let user = store
+        .users
+        .get_mut(&user_id)
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+
+    user.ip_mismatch_policy = payload.ip_mismatch_policy;
+    Ok(Json(admin_user_to_response(user)))
+}
+
+async fn update_user_role(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+    Json(payload): Json<UpdateUserRoleRequest>,
+) -> Result<Json<AdminUserResponse>, ApiError> {
+    let auth = require_admin(&headers, &state).await?;
+    let user_id = parse_uuid(&user_id)?;
+
+    if auth.user_id == user_id && !payload.is_platform_admin {
+        return Err(ApiError::bad_request("cannot demote yourself"));
+    }
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE app_users SET is_admin = $2 \
+                 WHERE id = $1 \
+                 RETURNING id, email, password, name, is_admin, \
+                           created_at, license_level, \
+                           license_expires_at, platform_paused, \
+                           ip_mismatch_policy",
+                &[&user_id, &payload.is_platform_admin],
+            )
+            .await
+            .map_err(|e| db_error("failed to update user role", e))?;
+        let Some(row) = row else {
+            return Err(ApiError::not_found("user not found"));
+        };
+        let user = user_from_row(&row);
+
+        let mut store = state.store.write().await;
+        store.users.insert(user.id, user.clone());
+        drop(store);
+
+        return Ok(Json(admin_user_to_response(&user)));
+    }
+
+    let mut store = state.store.write().await;
+    let user = store
+        .users
+        .get_mut(&user_id)
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+
+    user.is_admin = payload.is_platform_admin;
+    Ok(Json(admin_user_to_response(user)))
+}
+
+async fn get_prometheus_user_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let target_user_id = parse_uuid(&user_id)?;
+
+    if auth.user_id != target_user_id && !auth.is_admin {
+        return Err(ApiError::forbidden("prometheus access denied"));
+    }
+
+    let body = "# HELP vezha_dummy Dummy metric\n# TYPE vezha_dummy gauge\nvezha_dummy 1\n";
+
+    let mut response = body.to_string().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+
+    Ok(response)
+}
+
+// ── TASK-029-A: Cluster membership parity ────────────────────────
+
+async fn get_cluster_my_role(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<ClusterMyRoleResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+            .await
+            .map_err(|e| db_error("failed to load cluster", e))?;
+        let owner_id = cluster_row
+            .map(|r| r.get::<_, Uuid>("owner_id"))
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+
+        if owner_id == auth.user_id {
+            return Ok(Json(ClusterMyRoleResponse {
+                role: Some("Owner".to_string()),
+                is_platform_admin: auth.is_admin,
+            }));
+        }
+        let member_row = client
+            .query_opt(
+                "SELECT role FROM cluster_members \
+                 WHERE cluster_id = $1 AND user_id = $2",
+                &[&cluster_id, &auth.user_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load member role", e))?;
+        let role = member_row.map(|r| r.get::<_, String>("role"));
+        if role.is_none() && !auth.is_admin {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+        return Ok(Json(ClusterMyRoleResponse {
+            role,
+            is_platform_admin: auth.is_admin,
+        }));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if cluster.owner_id == auth.user_id {
+        return Ok(Json(ClusterMyRoleResponse {
+            role: Some("Owner".to_string()),
+            is_platform_admin: auth.is_admin,
+        }));
+    }
+    let role = store
+        .cluster_members
+        .get(&cluster_id)
+        .and_then(|m| m.get(&auth.user_id))
+        .cloned();
+    if role.is_none() && !auth.is_admin {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+    Ok(Json(ClusterMyRoleResponse {
+        role,
+        is_platform_admin: auth.is_admin,
+    }))
+}
+
+async fn list_cluster_members(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<ClusterMemberResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let cluster_row = client
+            .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+            .await
+            .map_err(|e| db_error("failed to load cluster", e))?;
+        let owner_id = cluster_row
+            .map(|r| r.get::<_, Uuid>("owner_id"))
+            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        let has_access =
+            has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+        if !has_access {
+            return Err(ApiError::forbidden("cluster access denied"));
+        }
+
+        let mut members = Vec::new();
+        let owner = load_user_by_id(client, owner_id).await?;
+        if let Some(owner) = owner {
+            members.push(ClusterMemberResponse {
+                user_id: owner.id.to_string(),
+                email: owner.email,
+                name: owner.name,
+                role: "Owner".to_string(),
+                created_at: to_rfc3339(owner.created_at),
+            });
+        }
+        let rows = client
+            .query(
+                "SELECT cm.user_id, cm.role, u.email, u.name, u.created_at \
+                 FROM cluster_members cm \
+                 JOIN app_users u ON u.id = cm.user_id \
+                 WHERE cm.cluster_id = $1 \
+                 ORDER BY u.name ASC",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to list cluster members", e))?;
+        for row in &rows {
+            members.push(ClusterMemberResponse {
+                user_id: row.get::<_, Uuid>("user_id").to_string(),
+                email: row.get("email"),
+                name: row.get("name"),
+                role: row.get("role"),
+                created_at: to_rfc3339(row.get("created_at")),
+            });
+        }
+        return Ok(Json(members));
+    }
+
+    let store = state.store.read().await;
+    let cluster = store
+        .clusters
+        .get(&cluster_id)
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if !has_cluster_access(&store, cluster, &auth) {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+    let mut members = Vec::new();
+    if let Some(owner) = store.users.get(&cluster.owner_id) {
+        members.push(ClusterMemberResponse {
+            user_id: owner.id.to_string(),
+            email: owner.email.clone(),
+            name: owner.name.clone(),
+            role: "Owner".to_string(),
+            created_at: to_rfc3339(owner.created_at),
+        });
+    }
+    if let Some(cluster_members) = store.cluster_members.get(&cluster_id) {
+        for (uid, role) in cluster_members {
+            if let Some(user) = store.users.get(uid) {
+                members.push(ClusterMemberResponse {
+                    user_id: user.id.to_string(),
+                    email: user.email.clone(),
+                    name: user.name.clone(),
+                    role: role.clone(),
+                    created_at: to_rfc3339(user.created_at),
+                });
+            }
+        }
+    }
+    Ok(Json(members))
+}
+
+async fn list_cluster_invitations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<ClusterInvitationResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("admin access required"));
+    }
+
+    let rows = client
+        .query(
+            "SELECT id, cluster_id, email, role, invited_by_user_id, created_at \
+             FROM cluster_invitations WHERE cluster_id = $1 \
+             ORDER BY created_at ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list invitations", e))?;
+
+    let invitations = rows
+        .iter()
+        .map(|row| ClusterInvitationResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+            email: row.get("email"),
+            role: row.get("role"),
+            invited_by_user_id: row.get::<_, Uuid>("invited_by_user_id").to_string(),
+            created_at: to_rfc3339(row.get("created_at")),
+        })
+        .collect();
+    Ok(Json(invitations))
+}
+
+async fn update_cluster_invitation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((cluster_id, invitation_id)): AxumPath<(String, String)>,
+    Json(payload): Json<UpdateClusterInvitationRequest>,
+) -> Result<Json<ClusterInvitationResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let invitation_id = parse_uuid(&invitation_id)?;
+
+    if !is_valid_cluster_role(&payload.role) {
+        return Err(ApiError::bad_request("invalid cluster role"));
+    }
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("invitations not supported"));
+    };
+
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("admin access required"));
+    }
+    let new_rank = cluster_role_rank(&payload.role);
+    if new_rank < caller_rank {
+        return Err(ApiError::forbidden(
+            "cannot assign role higher than own",
+        ));
+    }
+
+    let row = client
+        .query_opt(
+            "UPDATE cluster_invitations SET role = $3 \
+             WHERE id = $1 AND cluster_id = $2 \
+             RETURNING id, cluster_id, email, role, invited_by_user_id, created_at",
+            &[&invitation_id, &cluster_id, &payload.role],
+        )
+        .await
+        .map_err(|e| db_error("failed to update invitation", e))?
+        .ok_or_else(|| ApiError::not_found("invitation not found"))?;
+
+    Ok(Json(ClusterInvitationResponse {
+        id: row.get::<_, Uuid>("id").to_string(),
+        cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+        email: row.get("email"),
+        role: row.get("role"),
+        invited_by_user_id: row.get::<_, Uuid>("invited_by_user_id").to_string(),
+        created_at: to_rfc3339(row.get("created_at")),
+    }))
+}
+
+async fn cancel_cluster_invitation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((cluster_id, invitation_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let invitation_id = parse_uuid(&invitation_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("invitations not supported"));
+    };
+
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("admin access required"));
+    }
+
+    let removed = client
+        .execute(
+            "DELETE FROM cluster_invitations WHERE id = $1 AND cluster_id = $2",
+            &[&invitation_id, &cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to cancel invitation", e))?;
+    if removed == 0 {
+        return Err(ApiError::not_found("invitation not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── TASK-029-B: Server CRUD parity ──────────────────────────────
+
+async fn update_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Json(payload): Json<UpdateServerRequest>,
+) -> Result<Json<ServerResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(ref mode) = payload.ingest_mode {
+        if !is_valid_ingest_mode(mode) {
+            return Err(ApiError::bad_request("invalid ingest mode"));
+        }
+    }
+
+    // Normalize empty alias to None
+    let alias_value: Option<Option<String>> = payload.alias.map(|a| {
+        if a.is_empty() { None } else { Some(a) }
+    });
+
+    if let Some(client) = state.business_db.as_deref() {
+        require_server_cluster_admin_db(client, server_id, &auth).await?;
+
+        // Build nullable alias for SQL
+        let alias_param: Option<&str> = match &alias_value {
+            Some(Some(a)) => Some(a.as_str()),
+            Some(None) => None,  // explicit null
+            None => None,        // no change
+        };
+        let set_alias_null = matches!(&alias_value, Some(None));
+
+        let sql = if set_alias_null {
+            "UPDATE servers SET \
+                 name = COALESCE($2, name), \
+                 ingest_mode = COALESCE($3, ingest_mode), \
+                 alias = NULL \
+             WHERE id = $1 \
+             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at"
+        } else {
+            "UPDATE servers SET \
+                 name = COALESCE($2, name), \
+                 ingest_mode = COALESCE($3, ingest_mode), \
+                 alias = COALESCE($4, alias) \
+             WHERE id = $1 \
+             RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at"
+        };
+
+        let updated = client
+            .query_one(
+                sql,
+                &[
+                    &server_id,
+                    &payload.name,
+                    &payload.ingest_mode,
+                    &alias_param,
+                ],
+            )
+            .await
+            .map_err(|e| db_error("failed to update server", e))?;
+        let server = server_from_row(&updated);
+        let mut store = state.store.write().await;
+        store.servers.insert(server.id, server.clone());
+        return Ok(Json(server_to_response(&server)));
+    }
+
+    // In-memory fallback
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    let cluster_id = server.cluster_id;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+    let server = store.servers.get_mut(&server_id).unwrap();
+    if let Some(name) = payload.name {
+        server.name = name;
+    }
+    if let Some(mode) = payload.ingest_mode {
+        server.ingest_mode = mode;
+    }
+    match alias_value {
+        Some(v) => server.alias = v,
+        None => {}
+    }
+    Ok(Json(server_to_response(server)))
+}
+
+async fn pause_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Json(payload): Json<PauseServerRequest>,
+) -> Result<Json<ServerResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        require_server_cluster_admin_db(client, server_id, &auth).await?;
+        let row = client
+            .query_one(
+                "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
+                 RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
+                           platform_paused, ingest_mode, alias, ip_stick_mode, created_at",
+                &[&server_id, &payload.platform_paused],
+            )
+            .await
+            .map_err(|e| db_error("failed to pause server", e))?;
+        let server = server_from_row(&row);
+        let mut store = state.store.write().await;
+        store.servers.insert(server.id, server.clone());
+        return Ok(Json(server_to_response(&server)));
+    }
+
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    let cluster_id = server.cluster_id;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+    let server = store.servers.get_mut(&server_id).unwrap();
+    server.platform_paused = payload.platform_paused;
+    Ok(Json(server_to_response(server)))
+}
+
+async fn delete_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        require_server_cluster_admin_db(client, server_id, &auth).await?;
+
+        // Cascade: delete dependent rows before server
+        let incident_ids: Vec<Uuid> = client
+            .query(
+                "SELECT id FROM incidents WHERE server_id = $1",
+                &[&server_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to list incidents for cascade", e))?
+            .iter()
+            .map(|r| r.get("id"))
+            .collect();
+        if !incident_ids.is_empty() {
+            client
+                .execute(
+                    "DELETE FROM incident_events \
+                     WHERE incident_id = ANY($1)",
+                    &[&incident_ids],
+                )
+                .await
+                .map_err(|e| {
+                    db_error("failed to cascade delete incident events", e)
+                })?;
+            client
+                .execute(
+                    "DELETE FROM incidents WHERE server_id = $1",
+                    &[&server_id],
+                )
+                .await
+                .map_err(|e| {
+                    db_error("failed to cascade delete incidents", e)
+                })?;
+        }
+        // Ignore errors for optional tables (may not exist)
+        let _ = client
+            .execute(
+                "DELETE FROM enrollment_otps WHERE server_id = $1",
+                &[&server_id],
+            )
+            .await;
+        let _ = client
+            .execute(
+                "DELETE FROM server_certificates WHERE server_id = $1",
+                &[&server_id],
+            )
+            .await;
+
+        client
+            .execute("DELETE FROM servers WHERE id = $1", &[&server_id])
+            .await
+            .map_err(|e| db_error("failed to delete server", e))?;
+
+        let mut store = state.store.write().await;
+        store.servers.remove(&server_id);
+        store.server_reconnect_otps.remove(&server_id);
+        store
+            .incidents
+            .retain(|_, inc| inc.server_id != Some(server_id));
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    // In-memory fallback
+    let mut store = state.store.write().await;
+    let server = store
+        .servers
+        .get(&server_id)
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    let cluster_id = server.cluster_id;
+    let caller_rank =
+        get_caller_cluster_role_mem(&store, cluster_id, &auth)
+            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+    store.servers.remove(&server_id);
+    store.server_reconnect_otps.remove(&server_id);
+    store
+        .incidents
+        .retain(|_, inc| inc.server_id != Some(server_id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── TASK-029-E: Notification channel display-name ───────────────
+
+async fn update_channel_display_name(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(channel_id): AxumPath<String>,
+    Json(payload): Json<UpdateChannelDisplayNameRequest>,
+) -> Result<Json<NotificationChannelResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let channel_id = parse_uuid(&channel_id)?;
+
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt(
+                "UPDATE notification_channels SET display_name = $3 \
+                 WHERE id = $1 AND user_id = $2 \
+                 RETURNING id, user_id, type, config_json, display_name, \
+                           verified, created_at",
+                &[&channel_id, &auth.user_id, &payload.display_name],
+            )
+            .await
+            .map_err(|e| db_error("failed to update channel", e))?
+            .ok_or_else(|| ApiError::not_found("channel not found"))?;
+        let channel = notification_channel_from_row(&row);
+        let mut store = state.store.write().await;
+        store
+            .notification_channels
+            .insert(channel.id, channel.clone());
+        return Ok(Json(notification_channel_to_response(&channel)));
+    }
+
+    let mut store = state.store.write().await;
+    let channel = store
+        .notification_channels
+        .get_mut(&channel_id)
+        .ok_or_else(|| ApiError::not_found("channel not found"))?;
+    if channel.user_id != auth.user_id {
+        return Err(ApiError::not_found("channel not found"));
+    }
+    channel.display_name = Some(payload.display_name);
+    Ok(Json(notification_channel_to_response(channel)))
+}
+
+// ── TASK-029-D: Alert rule groups CRUD ──────────────────────────
+
+async fn list_alert_rule_groups(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<AlertRuleGroupResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    let cluster_row = client
+        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = cluster_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    let has_access =
+        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, name, cooldown_seconds, \
+                    channels_json, created_at \
+             FROM alert_rule_groups WHERE cluster_id = $1 \
+             ORDER BY created_at ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list alert rule groups", e))?;
+
+    let mut groups = Vec::new();
+    for row in &rows {
+        let group_id: Uuid = row.get("id");
+        let rule_rows = client
+            .query(
+                "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
+                        comparator, warn_enabled, warn_threshold, crit_enabled, \
+                        crit_threshold, cooldown_seconds, channels_json, \
+                        target_user_id, group_id, created_at \
+                 FROM alert_rules WHERE group_id = $1 \
+                 ORDER BY created_at ASC",
+                &[&group_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to list group rules", e))?;
+        let rules: Vec<AlertRuleResponse> = rule_rows
+            .iter()
+            .map(alert_rule_from_row)
+            .map(|r| alert_rule_to_response(&r))
+            .collect();
+
+        groups.push(AlertRuleGroupResponse {
+            id: group_id.to_string(),
+            user_id: row.get::<_, Uuid>("user_id").to_string(),
+            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+            name: row.get("name"),
+            cooldown_seconds: row.get("cooldown_seconds"),
+            channels_json: row.try_get("channels_json").ok().flatten(),
+            created_at: to_rfc3339(row.get("created_at")),
+            rules,
+        });
+    }
+    Ok(Json(groups))
+}
+
+async fn get_alert_rule_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let group_id = parse_uuid(&group_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("group not found"));
+    };
+
+    let row = client
+        .query_opt(
+            "SELECT g.id, g.user_id, g.cluster_id, g.name, g.cooldown_seconds, \
+                    g.channels_json, g.created_at, c.owner_id \
+             FROM alert_rule_groups g \
+             JOIN clusters c ON c.id = g.cluster_id \
+             WHERE g.id = $1",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load group", e))?
+        .ok_or_else(|| ApiError::not_found("group not found"))?;
+
+    let owner_id: Uuid = row.get("owner_id");
+    let cluster_id: Uuid = row.get("cluster_id");
+    let has_access =
+        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let rule_rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, metric_key, dimension_filter_json, \
+                    comparator, warn_enabled, warn_threshold, crit_enabled, \
+                    crit_threshold, cooldown_seconds, channels_json, \
+                    target_user_id, group_id, created_at \
+             FROM alert_rules WHERE group_id = $1 ORDER BY created_at ASC",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list group rules", e))?;
+
+    let rules: Vec<AlertRuleResponse> = rule_rows
+        .iter()
+        .map(alert_rule_from_row)
+        .map(|r| alert_rule_to_response(&r))
+        .collect();
+
+    Ok(Json(AlertRuleGroupResponse {
+        id: row.get::<_, Uuid>("id").to_string(),
+        user_id: row.get::<_, Uuid>("user_id").to_string(),
+        cluster_id: cluster_id.to_string(),
+        name: row.get("name"),
+        cooldown_seconds: row.get("cooldown_seconds"),
+        channels_json: row.try_get("channels_json").ok().flatten(),
+        created_at: to_rfc3339(row.get("created_at")),
+        rules,
+    }))
+}
+
+async fn create_alert_rule_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateAlertRuleGroupRequest>,
+) -> Result<(StatusCode, Json<AlertRuleGroupResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&payload.cluster_id)?;
+    let cooldown = payload.cooldown_seconds.unwrap_or(300);
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required for groups"));
+    };
+
+    let owner_row = client
+        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = owner_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    let has_access =
+        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO alert_rule_groups \
+             (id, user_id, cluster_id, name, cooldown_seconds, channels_json) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &id,
+                &auth.user_id,
+                &cluster_id,
+                &payload.name,
+                &cooldown,
+                &payload.channels_json,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to create group", e))?;
+
+    let row = client
+        .query_one(
+            "SELECT id, user_id, cluster_id, name, cooldown_seconds, \
+                    channels_json, created_at \
+             FROM alert_rule_groups WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load created group", e))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AlertRuleGroupResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            user_id: row.get::<_, Uuid>("user_id").to_string(),
+            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+            name: row.get("name"),
+            cooldown_seconds: row.get("cooldown_seconds"),
+            channels_json: row.try_get("channels_json").ok().flatten(),
+            created_at: to_rfc3339(row.get("created_at")),
+            rules: vec![],
+        }),
+    ))
+}
+
+async fn update_alert_rule_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+    Json(payload): Json<UpdateAlertRuleGroupRequest>,
+) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let group_id = parse_uuid(&group_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("group not found"));
+    };
+
+    let meta = client
+        .query_opt(
+            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+             JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load group", e))?
+        .ok_or_else(|| ApiError::not_found("group not found"))?;
+
+    let group_user_id: Uuid = meta.get("user_id");
+    let owner_id: Uuid = meta.get("owner_id");
+    if group_user_id != auth.user_id
+        && owner_id != auth.user_id
+        && !auth.is_admin
+    {
+        return Err(ApiError::forbidden("group update denied"));
+    }
+
+    let row = client
+        .query_one(
+            "UPDATE alert_rule_groups SET \
+                 name = COALESCE($2, name), \
+                 cooldown_seconds = COALESCE($3, cooldown_seconds), \
+                 channels_json = COALESCE($4, channels_json) \
+             WHERE id = $1 \
+             RETURNING id, user_id, cluster_id, name, cooldown_seconds, \
+                       channels_json, created_at",
+            &[
+                &group_id,
+                &payload.name,
+                &payload.cooldown_seconds,
+                &payload.channels_json,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to update group", e))?;
+
+    Ok(Json(AlertRuleGroupResponse {
+        id: row.get::<_, Uuid>("id").to_string(),
+        user_id: row.get::<_, Uuid>("user_id").to_string(),
+        cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+        name: row.get("name"),
+        cooldown_seconds: row.get("cooldown_seconds"),
+        channels_json: row.try_get("channels_json").ok().flatten(),
+        created_at: to_rfc3339(row.get("created_at")),
+        rules: vec![],
+    }))
+}
+
+async fn delete_alert_rule_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(group_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let group_id = parse_uuid(&group_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("group not found"));
+    };
+
+    let meta = client
+        .query_opt(
+            "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
+             JOIN clusters c ON c.id = g.cluster_id WHERE g.id = $1",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load group", e))?
+        .ok_or_else(|| ApiError::not_found("group not found"))?;
+
+    let group_user_id: Uuid = meta.get("user_id");
+    let owner_id: Uuid = meta.get("owner_id");
+    if group_user_id != auth.user_id
+        && owner_id != auth.user_id
+        && !auth.is_admin
+    {
+        return Err(ApiError::forbidden("group delete denied"));
+    }
+
+    client
+        .execute(
+            "UPDATE alert_rules SET group_id = NULL WHERE group_id = $1",
+            &[&group_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to detach rules from group", e))?;
+    client
+        .execute("DELETE FROM alert_rule_groups WHERE id = $1", &[&group_id])
+        .await
+        .map_err(|e| db_error("failed to delete group", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── TASK-029-D: Process favorites CRUD ──────────────────────────
+
+async fn list_process_favorites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<Vec<ProcessFavoriteResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    let cluster_row = client
+        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = cluster_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    let has_access =
+        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let rows = client
+        .query(
+            "SELECT id, user_id, cluster_id, cmdline_pattern, display_name, \
+                    created_at \
+             FROM process_favorites WHERE cluster_id = $1 \
+             ORDER BY created_at ASC",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list favorites", e))?;
+
+    let favorites = rows
+        .iter()
+        .map(|row| ProcessFavoriteResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            user_id: row.get::<_, Uuid>("user_id").to_string(),
+            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+            cmdline_pattern: row.get("cmdline_pattern"),
+            display_name: row.get("display_name"),
+            created_at: to_rfc3339(row.get("created_at")),
+        })
+        .collect();
+    Ok(Json(favorites))
+}
+
+async fn create_process_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateProcessFavoriteRequest>,
+) -> Result<(StatusCode, Json<ProcessFavoriteResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&payload.cluster_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required for favorites"));
+    };
+
+    let owner_row = client
+        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .await
+        .map_err(|e| db_error("failed to load cluster", e))?;
+    let owner_id = owner_row
+        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+    let has_access =
+        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let existing = client
+        .query_opt(
+            "SELECT id FROM process_favorites \
+             WHERE cluster_id = $1 AND cmdline_pattern = $2",
+            &[&cluster_id, &payload.cmdline_pattern],
+        )
+        .await
+        .map_err(|e| db_error("failed to check duplicate", e))?;
+    if existing.is_some() {
+        return Err(ApiError::conflict("duplicate cmdline pattern"));
+    }
+
+    let id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO process_favorites \
+             (id, user_id, cluster_id, cmdline_pattern, display_name) \
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &id,
+                &auth.user_id,
+                &cluster_id,
+                &payload.cmdline_pattern,
+                &payload.display_name,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to create favorite", e))?;
+
+    let row = client
+        .query_one(
+            "SELECT id, user_id, cluster_id, cmdline_pattern, display_name, \
+                    created_at \
+             FROM process_favorites WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load favorite", e))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ProcessFavoriteResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            user_id: row.get::<_, Uuid>("user_id").to_string(),
+            cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
+            cmdline_pattern: row.get("cmdline_pattern"),
+            display_name: row.get("display_name"),
+            created_at: to_rfc3339(row.get("created_at")),
+        }),
+    ))
+}
+
+async fn delete_process_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(favorite_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let favorite_id = parse_uuid(&favorite_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::not_found("favorite not found"));
+    };
+
+    let meta = client
+        .query_opt(
+            "SELECT pf.user_id, c.owner_id \
+             FROM process_favorites pf \
+             JOIN clusters c ON c.id = pf.cluster_id \
+             WHERE pf.id = $1",
+            &[&favorite_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load favorite", e))?
+        .ok_or_else(|| ApiError::not_found("favorite not found"))?;
+
+    let fav_user_id: Uuid = meta.get("user_id");
+    let owner_id: Uuid = meta.get("owner_id");
+    if fav_user_id != auth.user_id
+        && owner_id != auth.user_id
+        && !auth.is_admin
+    {
+        return Err(ApiError::forbidden("favorite delete denied"));
+    }
+
+    client
+        .execute(
+            "DELETE FROM process_favorites WHERE id = $1",
+            &[&favorite_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to delete favorite", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── TASK-029-F: Platform admin license lifecycle ────────────────
+
+async fn create_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateLicenseRequest>,
+) -> Result<(StatusCode, Json<LicenseResponse>), ApiError> {
+    let auth = require_admin(&headers, &state).await?;
+    let customer_id = parse_uuid(&payload.customer_id)?;
+
+    if !is_valid_license_level(&payload.level) {
+        return Err(ApiError::bad_request("invalid license level"));
+    }
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required"));
+    };
+
+    let start_date = if let Some(ref sd) = payload.start_date {
+        NaiveDate::parse_from_str(sd, "%Y-%m-%d")
+            .map_err(|_| ApiError::bad_request("invalid start_date"))?
+    } else {
+        (Utc::now() + Duration::days(1)).date_naive()
+    };
+    let end_date = start_date + chrono::Months::new(payload.duration_months as u32);
+
+    let id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO licenses \
+             (id, customer_id, level, start_date, duration_months, end_date, \
+              created_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &id,
+                &customer_id,
+                &payload.level,
+                &start_date,
+                &payload.duration_months,
+                &end_date,
+                &auth.user_id,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to create license", e))?;
+
+    let row = client
+        .query_one(
+            "SELECT id, customer_id, level, start_date, duration_months, \
+                    end_date, paused_at, pause_reason, created_by_user_id, \
+                    created_at, is_active, cancelled_at, cancel_reason, \
+                    cancel_comment, deleted_at \
+             FROM licenses WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load license", e))?;
+
+    let today = Utc::now().date_naive();
+    Ok((StatusCode::CREATED, Json(license_response_from_row(&row, today))))
+}
+
+async fn pause_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(license_id): AxumPath<String>,
+    Json(payload): Json<PauseLicenseRequest>,
+) -> Result<Json<LicenseResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let license_id = parse_uuid(&license_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required"));
+    };
+
+    let row = client
+        .query_opt(
+            "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
+             WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
+             RETURNING id, customer_id, level, start_date, duration_months, \
+                       end_date, paused_at, pause_reason, created_by_user_id, \
+                       created_at, is_active, cancelled_at, cancel_reason, \
+                       cancel_comment, deleted_at",
+            &[&license_id, &payload.reason],
+        )
+        .await
+        .map_err(|e| db_error("failed to pause license", e))?
+        .ok_or_else(|| ApiError::not_found("license not found or already paused"))?;
+
+    let today = Utc::now().date_naive();
+    Ok(Json(license_response_from_row(&row, today)))
+}
+
+async fn unpause_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(license_id): AxumPath<String>,
+) -> Result<Json<LicenseResponse>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let license_id = parse_uuid(&license_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required"));
+    };
+
+    let row = client
+        .query_opt(
+            "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
+             WHERE id = $1 AND paused_at IS NOT NULL AND deleted_at IS NULL \
+             RETURNING id, customer_id, level, start_date, duration_months, \
+                       end_date, paused_at, pause_reason, created_by_user_id, \
+                       created_at, is_active, cancelled_at, cancel_reason, \
+                       cancel_comment, deleted_at",
+            &[&license_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to unpause license", e))?
+        .ok_or_else(|| ApiError::not_found("license not found or not paused"))?;
+
+    let today = Utc::now().date_naive();
+    Ok(Json(license_response_from_row(&row, today)))
+}
+
+async fn delete_license(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(license_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let license_id = parse_uuid(&license_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required"));
+    };
+
+    let updated = client
+        .execute(
+            "UPDATE licenses SET deleted_at = NOW() \
+             WHERE id = $1 AND deleted_at IS NULL",
+            &[&license_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to delete license", e))?;
+    if updated == 0 {
+        return Err(ApiError::not_found("license not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn issue_license_to_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Json(payload): Json<IssueLicenseToServerRequest>,
+) -> Result<(StatusCode, Json<LicenseResponse>), ApiError> {
+    let auth = require_admin(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::internal("DB required"));
+    };
+
+    let server_meta = client
+        .query_opt(
+            "SELECT s.cluster_id, c.owner_id FROM servers s \
+             JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load server", e))?
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    let customer_id: Uuid = server_meta.get("owner_id");
+
+    let start_date = NaiveDate::parse_from_str(&payload.start_date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("invalid start_date"))?;
+    let end_date = NaiveDate::parse_from_str(&payload.end_date, "%Y-%m-%d")
+        .map_err(|_| ApiError::bad_request("invalid end_date"))?;
+    let duration_months =
+        ((end_date.year() - start_date.year()) * 12
+            + (end_date.month() as i32 - start_date.month() as i32))
+            .max(0);
+
+    let license_id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO licenses \
+             (id, customer_id, level, start_date, duration_months, end_date, \
+              created_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &license_id,
+                &customer_id,
+                &payload.level,
+                &start_date,
+                &duration_months,
+                &end_date,
+                &auth.user_id,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to create license", e))?;
+
+    let assignment_id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO server_license_assignments \
+             (id, server_id, license_id, activates_at) \
+             VALUES ($1, $2, $3, $4)",
+            &[&assignment_id, &server_id, &license_id, &start_date],
+        )
+        .await
+        .map_err(|e| db_error("failed to assign license to server", e))?;
+
+    // Activate ingestion when a license is issued
+    client
+        .execute(
+            "UPDATE servers SET ingest_mode = 'Active' WHERE id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to activate server ingest mode", e))?;
+
+    let row = client
+        .query_one(
+            "SELECT id, customer_id, level, start_date, duration_months, \
+                    end_date, paused_at, pause_reason, created_by_user_id, \
+                    created_at, is_active, cancelled_at, cancel_reason, \
+                    cancel_comment, deleted_at \
+             FROM licenses WHERE id = $1",
+            &[&license_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load license", e))?;
+
+    let today = Utc::now().date_naive();
+    Ok((StatusCode::CREATED, Json(license_response_from_row(&row, today))))
+}
+
+// ── TASK-029-C: Server license assignments + log ────────────────
+
+async fn list_server_license_assignments(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    require_server_cluster_admin_db(client, server_id, &auth).await?;
+
+    let rows = client
+        .query(
+            "SELECT sla.id, sla.server_id, sla.license_id, \
+                    sla.activates_at, sla.deactivated_at, \
+                    l.level, l.duration_months, l.end_date \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = $1 \
+             ORDER BY sla.activates_at DESC",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to list license assignments", e))?;
+
+    let today = Utc::now().date_naive();
+    let results = rows
+        .iter()
+        .map(|row| {
+            let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
+            let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+            let is_pending = deactivated_at.is_none() && activates_at > today;
+            ServerLicenseAssignmentResponse {
+                id: row.get::<_, Uuid>("id").to_string(),
+                server_id: row.get::<_, Uuid>("server_id").to_string(),
+                license_id: row.get::<_, Uuid>("license_id").to_string(),
+                activates_at: activates_at.to_string(),
+                deactivated_at: deactivated_at.map(|d| d.to_string()),
+                is_pending,
+                level: row.get("level"),
+                duration_months: row.get("duration_months"),
+                end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+            }
+        })
+        .collect();
+    Ok(Json(results))
+}
+
+async fn assign_license_to_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Json(payload): Json<AssignLicenseRequest>,
+) -> Result<(StatusCode, Json<ServerLicenseAssignmentResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+    let license_id = parse_uuid(&payload.license_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Err(ApiError::bad_request(
+            "license assignments require database",
+        ));
+    };
+
+    require_server_cluster_admin_db(client, server_id, &auth).await?;
+
+    // Deactivate existing pending assignments
+    let tomorrow = (Utc::now() + chrono::Duration::days(1))
+        .date_naive();
+    client
+        .execute(
+            "UPDATE server_license_assignments \
+             SET deactivated_at = CURRENT_DATE \
+             WHERE server_id = $1 AND deactivated_at IS NULL",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| {
+            db_error("failed to deactivate pending assignments", e)
+        })?;
+
+    // Create new assignment
+    let assignment_id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO server_license_assignments \
+             (id, server_id, license_id, activates_at) \
+             VALUES ($1, $2, $3, $4)",
+            &[&assignment_id, &server_id, &license_id, &tomorrow],
+        )
+        .await
+        .map_err(|e| db_error("failed to create license assignment", e))?;
+
+    let row = client
+        .query_one(
+            "SELECT sla.id, sla.server_id, sla.license_id, \
+                    sla.activates_at, sla.deactivated_at, \
+                    l.level, l.duration_months, l.end_date \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.id = $1",
+            &[&assignment_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load new assignment", e))?;
+
+    let today = Utc::now().date_naive();
+    let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
+    let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+    let is_pending = deactivated_at.is_none() && activates_at > today;
+    Ok((
+        StatusCode::CREATED,
+        Json(ServerLicenseAssignmentResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            server_id: row.get::<_, Uuid>("server_id").to_string(),
+            license_id: row.get::<_, Uuid>("license_id").to_string(),
+            activates_at: activates_at.to_string(),
+            deactivated_at: deactivated_at.map(|d| d.to_string()),
+            is_pending,
+            level: row.get("level"),
+            duration_months: row.get("duration_months"),
+            end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+        }),
+    ))
+}
+
+async fn get_server_license_log(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<DailyLicenseLogResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(vec![]));
+    };
+
+    require_server_cluster_admin_db(client, server_id, &auth).await?;
+
+    // Check if daily_license_logs table exists
+    if !table_exists(client, "daily_license_logs").await? {
+        return Ok(Json(vec![]));
+    }
+
+    let from_date = params
+        .get("from")
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let to_date = params
+        .get("to")
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
+    let rows = match (from_date, to_date) {
+        (Some(f), Some(t)) => {
+            client
+                .query(
+                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
+                            dll.license_id, dll.date, dll.level \
+                     FROM daily_license_logs dll \
+                     JOIN servers s ON s.id = dll.server_id \
+                     WHERE dll.server_id = $1 \
+                       AND dll.date >= $2 AND dll.date <= $3 \
+                     ORDER BY dll.date DESC",
+                    &[&server_id, &f, &t],
+                )
+                .await
+        }
+        (Some(f), None) => {
+            client
+                .query(
+                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
+                            dll.license_id, dll.date, dll.level \
+                     FROM daily_license_logs dll \
+                     JOIN servers s ON s.id = dll.server_id \
+                     WHERE dll.server_id = $1 AND dll.date >= $2 \
+                     ORDER BY dll.date DESC",
+                    &[&server_id, &f],
+                )
+                .await
+        }
+        _ => {
+            client
+                .query(
+                    "SELECT dll.id, dll.server_id, s.name AS server_name, \
+                            dll.license_id, dll.date, dll.level \
+                     FROM daily_license_logs dll \
+                     JOIN servers s ON s.id = dll.server_id \
+                     WHERE dll.server_id = $1 \
+                     ORDER BY dll.date DESC \
+                     LIMIT 90",
+                    &[&server_id],
+                )
+                .await
+        }
+    }
+    .map_err(|e| db_error("failed to load license log", e))?;
+
+    let results = rows
+        .iter()
+        .map(|row| DailyLicenseLogResponse {
+            id: row.get::<_, Uuid>("id").to_string(),
+            server_id: row.get::<_, Uuid>("server_id").to_string(),
+            server_name: row.get("server_name"),
+            license_id: row
+                .get::<_, Option<Uuid>>("license_id")
+                .map(|u| u.to_string()),
+            date: row
+                .get::<_, chrono::NaiveDate>("date")
+                .to_string(),
+            level: row.get("level"),
+        })
+        .collect();
+    Ok(Json(results))
+}
+
+// ── TASK-029-I: Historical metrics ──────────────────────────────
+
+async fn get_historical_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Query(params): Query<HistoricalMetricsQuery>,
+) -> Result<Json<HistoricalMetricsResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id_str = server_id.clone();
+    let _server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(HistoricalMetricsResponse {
+            from: params.from.clone(),
+            to: params.to.clone(),
+            interval_minutes: params.interval_minutes,
+            host_metrics: vec![],
+            process_metrics: vec![],
+        }));
+    };
+
+    require_server_cluster_admin_db(client, _server_id, &auth).await?;
+
+    let from_dt = chrono::DateTime::parse_from_rfc3339(&params.from)
+        .map(|d| d.with_timezone(&Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&params.from, "%Y-%m-%dT%H:%M:%S")
+                .map(|d| d.and_utc())
+        })
+        .map_err(|_| ApiError::bad_request("invalid 'from' datetime"))?;
+    let to_dt = chrono::DateTime::parse_from_rfc3339(&params.to)
+        .map(|d| d.with_timezone(&Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&params.to, "%Y-%m-%dT%H:%M:%S")
+                .map(|d| d.and_utc())
+        })
+        .map_err(|_| ApiError::bad_request("invalid 'to' datetime"))?;
+
+    let interval = params.interval_minutes.clamp(1, 60);
+    let max_range = chrono::Duration::days(7);
+    if to_dt - from_dt > max_range {
+        return Err(ApiError::bad_request(
+            "date range must not exceed 7 days",
+        ));
+    }
+
+    // Check if metric_samples table exists
+    if !table_exists(client, "metric_samples").await? {
+        return Ok(Json(HistoricalMetricsResponse {
+            from: params.from,
+            to: params.to,
+            interval_minutes: interval,
+            host_metrics: vec![],
+            process_metrics: vec![],
+        }));
+    }
+
+    let rows = client
+        .query(
+            "SELECT \
+                 date_trunc('hour', sampled_at) \
+                   + (EXTRACT(MINUTE FROM sampled_at)::int / $4) \
+                     * ($4 || ' minutes')::interval AS bucket, \
+                 metric_key, \
+                 AVG(metric_value) AS value \
+             FROM metric_samples \
+             WHERE server_id = $1 \
+               AND sampled_at >= $2 AND sampled_at <= $3 \
+             GROUP BY bucket, metric_key \
+             ORDER BY bucket ASC, metric_key ASC",
+            &[&server_id_str, &from_dt, &to_dt, &interval],
+        )
+        .await
+        .map_err(|e| db_error("failed to query historical metrics", e))?;
+
+    let host_metrics: Vec<MetricBucket> = rows
+        .iter()
+        .map(|row| MetricBucket {
+            bucket: to_rfc3339(row.get("bucket")),
+            metric_key: row.get("metric_key"),
+            value: row.get("value"),
+        })
+        .collect();
+
+    Ok(Json(HistoricalMetricsResponse {
+        from: params.from,
+        to: params.to,
+        interval_minutes: interval,
+        host_metrics,
+        process_metrics: vec![],
+    }))
+}
+
+// ─────────────────────────────────────────────────────────────────
+
+async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+    let token = extract_bearer_token(headers)
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+    require_user_from_token(state, token).await
+}
+
+async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
+    let user = ensure_oidc_user_for_access_token(state, token).await?;
+    Ok(AuthContext {
+        user_id: user.id,
+        is_admin: user.is_admin,
+    })
+}
+
+async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
+    let auth = require_user(headers, state).await?;
+    if !auth.is_admin {
+        return Err(ApiError::forbidden("platform admin role is required"));
+    }
+
+    Ok(auth)
+}
+
+fn decode_legacy_password_hash(
+    value: &str,
+) -> Option<(
+    [u8; LEGACY_PASSWORD_SALT_LEN],
+    [u8; LEGACY_PASSWORD_HASH_LEN],
+)> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    if decoded.len() != LEGACY_PASSWORD_TOTAL_LEN || decoded[0] != LEGACY_PASSWORD_PREFIX {
+        return None;
+    }
+
+    let mut salt = [0_u8; LEGACY_PASSWORD_SALT_LEN];
+    let mut hash = [0_u8; LEGACY_PASSWORD_HASH_LEN];
+    salt.copy_from_slice(&decoded[1..1 + LEGACY_PASSWORD_SALT_LEN]);
+    hash.copy_from_slice(&decoded[1 + LEGACY_PASSWORD_SALT_LEN..]);
+    Some((salt, hash))
+}
+
+fn ensure_legacy_password_hash(value: &str) -> String {
+    if decode_legacy_password_hash(value).is_some() {
+        return value.to_string();
+    }
+
+    hash_legacy_password(value)
+}
+
+fn hash_legacy_password(password: &str) -> String {
+    let salt: [u8; LEGACY_PASSWORD_SALT_LEN] = rand::random();
+    let mut hash = [0_u8; LEGACY_PASSWORD_HASH_LEN];
+    pbkdf2_hmac::<Sha256>(
+        password.as_bytes(),
+        &salt,
+        LEGACY_PASSWORD_ITERATIONS,
+        &mut hash,
+    );
+
+    let mut combined = [0_u8; LEGACY_PASSWORD_TOTAL_LEN];
+    combined[0] = LEGACY_PASSWORD_PREFIX;
+    combined[1..1 + LEGACY_PASSWORD_SALT_LEN].copy_from_slice(&salt);
+    combined[1 + LEGACY_PASSWORD_SALT_LEN..].copy_from_slice(&hash);
+    base64::engine::general_purpose::STANDARD.encode(combined)
+}
+
+async fn load_user_by_email(
+    client: &tokio_postgres::Client,
+    email: &str,
+) -> Result<Option<User>, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy \
+             FROM app_users WHERE email = $1",
+            &[&email],
+        )
+        .await
+        .map_err(|err| db_error("failed to load user by email", err))?;
+    Ok(row.map(|row| user_from_row(&row)))
+}
+
+async fn load_user_by_id(
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+) -> Result<Option<User>, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT id, email, password, name, is_admin, created_at, license_level, \
+             license_expires_at, platform_paused, ip_mismatch_policy \
+             FROM app_users WHERE id = $1",
+            &[&user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load user by id", err))?;
+    Ok(row.map(|row| user_from_row(&row)))
+}
+
+fn user_from_row(row: &tokio_postgres::Row) -> User {
+    User {
+        id: row.get("id"),
+        email: row.get("email"),
+        password: row.get("password"),
+        name: row.get("name"),
+        is_admin: row.get("is_admin"),
+        created_at: row.get("created_at"),
+        license_level: row.get("license_level"),
+        license_expires_at: row.get("license_expires_at"),
+        platform_paused: row.get("platform_paused"),
+        ip_mismatch_policy: row.get("ip_mismatch_policy"),
+    }
+}
+
+fn cluster_from_row(row: &tokio_postgres::Row) -> Cluster {
+    Cluster {
+        id: row.get("id"),
+        owner_id: row.get("owner_id"),
+        name: row.get("name"),
+        offline_threshold_seconds: row.get("offline_threshold_seconds"),
+        metric_window_config_json: row.try_get("metric_window_config_json").ok().flatten(),
+        selected_charts_json: row.try_get("selected_charts_json").ok().flatten(),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn server_from_row(row: &tokio_postgres::Row) -> Server {
+    Server {
+        id: row.get("id"),
+        cluster_id: row.get("cluster_id"),
+        name: row.get("name"),
+        hostname: row.try_get("hostname").ok().flatten(),
+        os: row.try_get("os").ok().flatten(),
+        pinned_ip: row.try_get("pinned_ip").ok().flatten(),
+        platform_paused: row.try_get("platform_paused").unwrap_or(false),
+        ingest_mode: row
+            .try_get("ingest_mode")
+            .unwrap_or_else(|_| "Active".to_string()),
+        alias: row.try_get("alias").ok().flatten(),
+        ip_stick_mode: row.try_get("ip_stick_mode").unwrap_or(true),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn read_int_column(row: &tokio_postgres::Row, col: &str) -> i32 {
+    row.try_get::<_, i32>(col)
+        .or_else(|_| row.try_get::<_, i64>(col).map(|v| v as i32))
+        .unwrap_or(0)
+}
+
+fn alert_rule_from_row(row: &tokio_postgres::Row) -> AlertRule {
+    let warn_threshold = read_int_column(row, "warn_threshold");
+    let crit_threshold = read_int_column(row, "crit_threshold");
+    AlertRule {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        cluster_id: row.get("cluster_id"),
+        metric_key: row.get("metric_key"),
+        dimension_filter_json: row.try_get("dimension_filter_json").ok().flatten(),
+        comparator: row.get("comparator"),
+        warn_enabled: row.get("warn_enabled"),
+        warn_threshold,
+        crit_enabled: row.get("crit_enabled"),
+        crit_threshold,
+        cooldown_seconds: row.try_get("cooldown_seconds").unwrap_or(300),
+        channels_json: row.try_get("channels_json").ok().flatten(),
+        target_user_id: row.try_get("target_user_id").ok().flatten(),
+        group_id: row.try_get("group_id").ok().flatten(),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn incident_from_row(row: &tokio_postgres::Row) -> Incident {
+    Incident {
+        id: row.get("id"),
+        cluster_id: row.get("cluster_id"),
+        server_id: row.try_get("server_id").ok().flatten(),
+        title: row.try_get("title").unwrap_or_default(),
+        incident_type: row
+            .try_get("type")
+            .unwrap_or_else(|_| "MetricAlert".to_string()),
+        severity: row
+            .try_get("severity")
+            .unwrap_or_else(|_| "Warning".to_string()),
+        is_global: row.try_get("is_global").unwrap_or(false),
+        started_at: row.try_get("started_at").ok().flatten(),
+        ended_at: row.try_get("ended_at").ok().flatten(),
+        metadata_json: row.try_get("metadata_json").ok().flatten(),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn notification_channel_from_row(row: &tokio_postgres::Row) -> NotificationChannel {
+    NotificationChannel {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        channel_type: row.get("type"),
+        config_json: row.get("config_json"),
+        display_name: row.try_get("display_name").ok().flatten(),
+        verified: row.try_get("verified").unwrap_or(false),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn geo_block_from_row(row: &tokio_postgres::Row) -> GeoBlock {
+    GeoBlock {
+        id: row.get("id"),
+        customer_id: row.get("customer_id"),
+        level: row.get("level"),
+        code: row.get("code"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn license_response_from_row(row: &tokio_postgres::Row, today: NaiveDate) -> LicenseResponse {
+    let start_date: NaiveDate = row.get("start_date");
+    let end_date: NaiveDate = row.get("end_date");
+    let paused_at: Option<DateTime<Utc>> = row.get("paused_at");
+    let cancelled_at: Option<DateTime<Utc>> = row.get("cancelled_at");
+    let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
+    let is_active = paused_at.is_none()
+        && cancelled_at.is_none()
+        && deleted_at.is_none()
+        && start_date <= today
+        && end_date >= today;
+
+    LicenseResponse {
+        id: row.get::<_, Uuid>("id").to_string(),
+        customer_id: row.get::<_, Uuid>("customer_id").to_string(),
+        level: row.get("level"),
+        start_date: start_date.to_string(),
+        duration_months: row.get("duration_months"),
+        end_date: end_date.to_string(),
+        paused_at: paused_at.map(to_rfc3339),
+        pause_reason: row.get("pause_reason"),
+        created_by_user_id: row.get::<_, Uuid>("created_by_user_id").to_string(),
+        created_at: to_rfc3339(row.get("created_at")),
+        is_active,
+        cancelled_at: cancelled_at.map(to_rfc3339),
+        cancel_reason: row.get("cancel_reason"),
+        cancel_comment: row.get("cancel_comment"),
+        deleted_at: deleted_at.map(to_rfc3339),
+    }
+}
+
+async fn has_cluster_access_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    owner_id: Uuid,
+    auth: &AuthContext,
+) -> Result<bool, ApiError> {
+    if auth.is_admin || owner_id == auth.user_id {
+        return Ok(true);
+    }
+
+    let row = client
+        .query_opt(
+            "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to check cluster access", err))?;
+    if row.is_some() {
+        return Ok(true);
+    }
+
+    match client
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+    {
+        Ok(grant) => Ok(grant.is_some()),
+        Err(err) if is_undefined_table(&err) => Ok(false),
+        Err(err) => Err(db_error(
+            "failed to check legacy cluster access grants",
+            err,
+        )),
+    }
+}
+
+async fn ensure_legacy_user_row(
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    if !legacy_tables_present(client).await? {
+        return Ok(());
+    }
+
+    let user = load_user_by_id(client, user_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("authenticated user is missing from app_users"))?;
+    let legacy_password_hash = ensure_legacy_password_hash(&user.password);
+
+    client
+        .execute(
+            "INSERT INTO customers \
+             (id, name, license_level, license_expires_at, platform_paused, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (id) DO UPDATE SET \
+             name = EXCLUDED.name, \
+             license_level = EXCLUDED.license_level, \
+             license_expires_at = EXCLUDED.license_expires_at, \
+             platform_paused = EXCLUDED.platform_paused",
+            &[
+                &user.id,
+                &user.name,
+                &user.license_level,
+                &user.license_expires_at,
+                &user.platform_paused,
+                &user.created_at,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to upsert legacy customer row", err))?;
+
+    client
+        .execute(
+            "INSERT INTO users \
+             (id, email, password_hash, name, is_platform_admin, created_at, updated_at, customer_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7) \
+             ON CONFLICT (id) DO UPDATE SET \
+             email = EXCLUDED.email, \
+             password_hash = EXCLUDED.password_hash, \
+             name = EXCLUDED.name, \
+             is_platform_admin = EXCLUDED.is_platform_admin, \
+             updated_at = NOW(), \
+             customer_id = EXCLUDED.customer_id",
+            &[
+                &user.id,
+                &user.email,
+                &legacy_password_hash,
+                &user.name,
+                &user.is_admin,
+                &user.created_at,
+                &user.id,
+            ],
+        )
+        .await
+        .map_err(|err| db_error("failed to upsert legacy user row", err))?;
+
+    Ok(())
+}
+
+async fn legacy_tables_present(client: &tokio_postgres::Client) -> Result<bool, ApiError> {
+    let users_exists = table_exists(client, "users").await?;
+    let customers_exists = table_exists(client, "customers").await?;
+    Ok(users_exists && customers_exists)
+}
+
+async fn table_exists(client: &tokio_postgres::Client, table_name: &str) -> Result<bool, ApiError> {
+    let qualified = format!("public.{table_name}");
+    let row = client
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&qualified])
+        .await
+        .map_err(|err| db_error("failed to inspect database schema", err))?;
+    Ok(row.get::<_, bool>(0))
+}
+
+async fn column_exists(
+    client: &tokio_postgres::Client,
+    table_name: &str,
+    column_name: &str,
+) -> Result<bool, ApiError> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+            )",
+            &[&table_name, &column_name],
+        )
+        .await
+        .map_err(|err| db_error("failed to inspect table columns", err))?;
+    Ok(row.get::<_, bool>(0))
+}
+
+fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
+    error!(?err, "{message}");
+    ApiError::internal(message)
+}
+
+fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::UNIQUE_VIOLATION)
+}
+
+fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&SqlState::UNDEFINED_TABLE)
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value.strip_prefix("Bearer ")
+}
+
+fn has_cluster_access(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
+    if auth.is_admin || cluster.owner_id == auth.user_id {
+        return true;
+    }
+
+    store
+        .cluster_members
+        .get(&cluster.id)
+        .and_then(|members| members.get(&auth.user_id))
+        .is_some()
+}
+
+fn is_valid_cluster_role(role: &str) -> bool {
+    matches!(role, "Viewer" | "Manager" | "Admin")
+}
+
+fn is_valid_ingest_mode(mode: &str) -> bool {
+    matches!(mode, "Active" | "Ignore")
+}
+
+/// Get the caller's cluster role rank for a server's cluster (DB path).
+/// Loads cluster_id from the server row, then delegates to role check.
+async fn require_server_cluster_admin_db(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT s.cluster_id, c.owner_id \
+             FROM servers s JOIN clusters c ON c.id = s.cluster_id \
+             WHERE s.id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load server", e))?
+        .ok_or_else(|| ApiError::not_found("server not found"))?;
+    let cluster_id: Uuid = row.get("cluster_id");
+    let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
+        .await?
+        .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden("server access denied"));
+    }
+    Ok(cluster_id)
+}
+
+/// Returns numeric rank for cluster roles (lower = more privileged).
+/// Owner=1, Admin=2, Manager=3, Viewer=4. Unknown roles return u8::MAX.
+fn cluster_role_rank(role: &str) -> u8 {
+    match role {
+        "Owner" => 1,
+        "Admin" => 2,
+        "Manager" => 3,
+        "Viewer" => 4,
+        _ => u8::MAX,
+    }
+}
+
+/// Returns the caller's cluster role rank via DB lookup.
+/// Owner is derived from `clusters.owner_id`, other roles from `cluster_members`.
+/// Platform admins get Owner-equivalent rank.
+/// Returns `None` if the caller has no access.
+async fn get_caller_cluster_role_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Option<u8>, ApiError> {
+    let owner_row = client
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load cluster for role check", e))?;
+    let owner_id = match owner_row {
+        Some(row) => row.get::<_, Uuid>("owner_id"),
+        None => return Ok(None),
+    };
+    if auth.is_admin || owner_id == auth.user_id {
+        return Ok(Some(cluster_role_rank("Owner")));
+    }
+    let member_row = client
+        .query_opt(
+            "SELECT role FROM cluster_members \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load member role", e))?;
+    Ok(member_row.map(|r| {
+        let role: String = r.get("role");
+        cluster_role_rank(&role)
+    }))
+}
+
+/// Returns the caller's cluster role rank from the in-memory store.
+fn get_caller_cluster_role_mem(
+    store: &Store,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+) -> Option<u8> {
+    let cluster = store.clusters.get(&cluster_id)?;
+    if auth.is_admin || cluster.owner_id == auth.user_id {
+        return Some(cluster_role_rank("Owner"));
+    }
+    store
+        .cluster_members
+        .get(&cluster_id)
+        .and_then(|m| m.get(&auth.user_id))
+        .map(|role| cluster_role_rank(role))
+}
+
+fn find_invalid_chart_ids(selected_charts: &[String]) -> Vec<String> {
+    selected_charts
+        .iter()
+        .filter(|chart_id| !VALID_CHART_IDS.contains(&chart_id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn deserialize_selected_charts(raw_json: Option<&str>) -> Option<Vec<String>> {
+    let json = raw_json?.trim();
+    if json.is_empty() {
+        return None;
+    }
+
+    serde_json::from_str::<Vec<String>>(json).ok()
+}
+
+fn is_valid_channel_type(channel_type: &str) -> bool {
+    matches!(channel_type, "Email" | "Telegram")
+}
+
+fn is_valid_geo_level(level: &str) -> bool {
+    matches!(level, "Continent" | "Country" | "Region" | "City")
+}
+
+fn is_valid_license_level(level: &str) -> bool {
+    matches!(level, "Total" | "Level360" | "Level720" | "Free")
+}
+
+fn is_valid_ip_policy(policy: &str) -> bool {
+    matches!(policy, "Allow" | "Deny")
+}
+
+fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(value).map_err(|_| ApiError::bad_request("invalid uuid"))
+}
+
+fn parse_optional_datetime(input: Option<&str>) -> Result<Option<DateTime<Utc>>, ApiError> {
+    if let Some(value) = input {
+        let parsed = DateTime::parse_from_rfc3339(value)
+            .map_err(|_| ApiError::bad_request("invalid RFC3339 datetime"))?
+            .with_timezone(&Utc);
+
+        return Ok(Some(parsed));
+    }
+
+    Ok(None)
+}
+
+fn generate_numeric_otp() -> String {
+    let value: u32 = rand::random_range(100_000..1_000_000);
+    format!("{value:06}")
+}
+
+fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
+    ClusterResponse {
+        id: cluster.id.to_string(),
+        owner_id: cluster.owner_id.to_string(),
+        name: cluster.name.clone(),
+        offline_threshold_seconds: cluster.offline_threshold_seconds,
+        selected_charts: deserialize_selected_charts(cluster.selected_charts_json.as_deref()),
+        created_at: to_rfc3339(cluster.created_at),
+    }
+}
+
+async fn resolve_effective_license_level(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+) -> Option<String> {
+    let row = client
+        .query_opt(
+            "SELECT l.level FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = $1 \
+               AND sla.deactivated_at IS NULL \
+               AND l.is_active = true \
+               AND l.deleted_at IS NULL \
+               AND l.start_date <= CURRENT_DATE \
+               AND l.end_date >= CURRENT_DATE \
+             ORDER BY sla.activates_at DESC LIMIT 1",
+            &[&server_id],
+        )
+        .await
+        .ok()?;
+    row.map(|r| r.get::<_, String>("level"))
+}
+
+fn server_to_response(server: &Server) -> ServerResponse {
+    ServerResponse {
+        id: server.id.to_string(),
+        cluster_id: server.cluster_id.to_string(),
+        name: server.name.clone(),
+        hostname: server.hostname.clone(),
+        os: server.os.clone(),
+        pinned_ip: server.pinned_ip.clone(),
+        platform_paused: server.platform_paused,
+        ingest_mode: server.ingest_mode.clone(),
+        alias: server.alias.clone(),
+        ip_stick_mode: server.ip_stick_mode,
+        created_at: to_rfc3339(server.created_at),
+        effective_license_level: None,
+    }
+}
+
+fn alert_rule_to_response(rule: &AlertRule) -> AlertRuleResponse {
+    AlertRuleResponse {
+        id: rule.id.to_string(),
+        user_id: rule.user_id.to_string(),
+        cluster_id: rule.cluster_id.to_string(),
+        metric_key: rule.metric_key.clone(),
+        dimension_filter_json: rule.dimension_filter_json.clone(),
+        comparator: rule.comparator.clone(),
+        warn_enabled: rule.warn_enabled,
+        warn_threshold: rule.warn_threshold,
+        crit_enabled: rule.crit_enabled,
+        crit_threshold: rule.crit_threshold,
+        cooldown_seconds: rule.cooldown_seconds,
+        channels_json: rule.channels_json.clone(),
+        target_user_id: rule.target_user_id.map(|id| id.to_string()),
+        group_id: rule.group_id.map(|id| id.to_string()),
+        created_at: to_rfc3339(rule.created_at),
+    }
+}
+
+fn incident_to_response(incident: &Incident) -> IncidentResponse {
+    IncidentResponse {
+        id: incident.id.to_string(),
+        cluster_id: incident.cluster_id.to_string(),
+        server_id: incident.server_id.map(|id| id.to_string()),
+        incident_type: incident.incident_type.clone(),
+        severity: incident.severity.clone(),
+        is_global: incident.is_global,
+        started_at: incident.started_at.map(to_rfc3339),
+        ended_at: incident.ended_at.map(to_rfc3339),
+        metadata_json: incident.metadata_json.clone(),
+        created_at: to_rfc3339(incident.created_at),
+    }
+}
+
+fn notification_channel_to_response(channel: &NotificationChannel) -> NotificationChannelResponse {
+    NotificationChannelResponse {
+        id: channel.id.to_string(),
+        user_id: channel.user_id.to_string(),
+        channel_type: channel.channel_type.clone(),
+        config_json: channel.config_json.clone(),
+        display_name: channel.display_name.clone(),
+        verified: channel.verified,
+        created_at: to_rfc3339(channel.created_at),
+    }
+}
+
+fn geo_block_to_response(block: &GeoBlock) -> GeoBlockResponse {
+    GeoBlockResponse {
+        id: block.id.to_string(),
+        customer_id: block.customer_id.to_string(),
+        level: block.level.clone(),
+        code: block.code.clone(),
+        created_at: to_rfc3339(block.created_at),
+    }
+}
+
+fn global_geo_block_to_response(b: &GlobalGeoBlock) -> GlobalGeoBlockResponse {
+    GlobalGeoBlockResponse {
+        id: b.id.to_string(),
+        level: b.level.clone(),
+        code: b.code.clone(),
+        block_type: b.block_type.clone(),
+        created_at: to_rfc3339(b.created_at),
+    }
+}
+
+fn global_geo_block_from_row(row: &tokio_postgres::Row) -> GlobalGeoBlock {
+    GlobalGeoBlock {
+        id: row.get("id"),
+        level: row.get("level"),
+        code: row.get("code"),
+        block_type: row.get("block_type"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn load_geoip_reader() -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
+    let path = env::var("GEOIP_DB_PATH").ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    match maxminddb::Reader::open_readfile(&path) {
+        Ok(reader) => {
+            info!(path = %path, "loaded GeoIP database");
+            Some(Arc::new(reader))
+        }
+        Err(err) => {
+            warn!(path = %path, error = %err, "failed to load GeoIP database");
+            None
+        }
+    }
+}
+
+fn is_valid_global_block_type(bt: &str) -> bool {
+    matches!(bt, "Ingress" | "Total")
+}
+
+fn admin_user_to_response(user: &User) -> AdminUserResponse {
+    AdminUserResponse {
+        id: user.id.to_string(),
+        name: user.name.clone(),
+        is_platform_admin: user.is_admin,
+        license_level: user.license_level.clone(),
+        created_at: to_rfc3339(user.created_at),
+        platform_paused: user.platform_paused,
+        ip_mismatch_policy: user.ip_mismatch_policy.clone(),
+    }
+}
+
+fn user_license_to_response(user: &User) -> UserLicenseResponse {
+    UserLicenseResponse {
+        id: user.id.to_string(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        is_platform_admin: user.is_admin,
+        license_level: user.license_level.clone(),
+        license_expires_at: user.license_expires_at.map(to_rfc3339),
+        platform_paused: user.platform_paused,
+        ip_mismatch_policy: user.ip_mismatch_policy.clone(),
+        created_at: to_rfc3339(user.created_at),
+        is_in_grace_period: false,
+        effective_license_level: user.license_level.clone(),
+    }
+}
+
+fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryResponse {
+    AdminServerSummaryResponse {
+        id: server.id.to_string(),
+        name: server.name.clone(),
+        hostname: server.hostname.clone(),
+        os: server.os.clone(),
+        last_seen_at: None,
+        active_license_level: None,
+        active_license_id: None,
+    }
+}
+
+fn to_rfc3339(timestamp: DateTime<Utc>) -> String {
+    timestamp.to_rfc3339()
+}
+
+// ───── Live telemetry, services, containers, terminal, VNC, docker-exec ─────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveTelemetryQuery {
+    token: Option<String>,
+    include_services: Option<bool>,
+    include_containers: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct StreamingTokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryEventDto {
+    seq: u64,
+    timestamp: String,
+    metrics: Vec<MetricPointDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_groups: Option<Vec<ProcessGroupDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_entries: Option<Vec<ProcessEntryDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    services: Option<Vec<ServiceInfoDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    containers: Option<Vec<ContainerInfoDto>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricPointDto {
+    key: String,
+    labels: HashMap<String, String>,
+    value: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessGroupDto {
+    group_kind: String,
+    group_id: String,
+    labels: HashMap<String, String>,
+    metrics: Vec<MetricPointDto>,
+    is_watched: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessEntryDto {
+    pid: u32,
+    ppid: u32,
+    name: String,
+    exe: String,
+    cmdline: String,
+    status: String,
+    user: String,
+    cpu_pct: f64,
+    rss_mib: f64,
+    virt_mib: f64,
+    read_bytes_sec: f64,
+    write_bytes_sec: f64,
+    start_time: u64,
+    iowait_ticks: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceInfoDto {
+    name: String,
+    display_name: String,
+    status: String,
+    enabled: bool,
+    description: String,
+    is_agent: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerInfoDto {
+    container_id: String,
+    name: String,
+    image: String,
+    state: String,
+    status: String,
+    created: i64,
+    stack_name: String,
+    service_name: String,
+    ports: Vec<ContainerPortDto>,
+    cpu_pct: f64,
+    memory_mib: f64,
+    memory_limit_mib: f64,
+    health_status: String,
+    read_kib_s: f64,
+    write_kib_s: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerPortDto {
+    private_port: u32,
+    public_port: u32,
+    protocol: String,
+    ip: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandResultDto {
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResizeCommand {
+    action: String,
+}
+
+fn is_resize_json(data: &[u8]) -> bool {
+    serde_json::from_slice::<ResizeCommand>(data)
+        .map(|r| r.action == "resize")
+        .unwrap_or(false)
+}
+
+// ───── SSE: Live Telemetry ─────
+
+async fn stream_live_telemetry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+    Query(query): Query<LiveTelemetryQuery>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    let token = extract_streaming_token(&headers, &query.token)
+        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let hub = state.agent_hub.clone();
+    let redis = state.redis_conn.clone();
+    let incl_svc = query.include_services.unwrap_or(false);
+    let incl_ctr = query.include_containers.unwrap_or(false);
+    let s = telemetry_event_stream(hub, redis, server_id, incl_svc, incl_ctr);
+    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+}
+
+fn telemetry_event_stream(
+    hub: Arc<grpc_modes::AgentHub>,
+    redis: Option<redis::aio::MultiplexedConnection>,
+    server_id: Uuid,
+    include_services: bool,
+    include_containers: bool,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
+    stream::unfold((hub, redis), move |(hub, redis)| async move {
+        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        let event = build_sse_event(
+            &hub, &redis, server_id, include_services, include_containers,
+        )
+        .await;
+        Some((Ok(event), (hub, redis)))
+    })
+}
+
+async fn build_sse_event(
+    hub: &grpc_modes::AgentHub,
+    redis: &Option<redis::aio::MultiplexedConnection>,
+    server_id: Uuid,
+    include_services: bool,
+    include_containers: bool,
+) -> SseEvent {
+    let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
+        s
+    } else if let Some(s) = read_telemetry_from_redis(redis, server_id).await {
+        s
+    } else {
+        return SseEvent::default().comment("no data");
+    };
+    let dto = build_telemetry_dto(&sample, include_services, include_containers);
+    let json = serde_json::to_string(&dto).unwrap_or_default();
+    SseEvent::default().data(json)
+}
+
+async fn read_telemetry_from_redis(
+    redis: &Option<redis::aio::MultiplexedConnection>,
+    server_id: Uuid,
+) -> Option<proto::v1::TelemetrySample> {
+    use prost::Message;
+    let conn = redis.as_ref()?;
+    let key = format!("vezha:telemetry:{server_id}");
+    let mut conn = conn.clone();
+    let bytes: Vec<u8> = redis::cmd("GET")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .ok()?;
+    proto::v1::TelemetrySample::decode(&bytes[..]).ok()
+}
+
+fn build_telemetry_dto(
+    sample: &proto::v1::TelemetrySample,
+    include_services: bool,
+    include_containers: bool,
+) -> TelemetryEventDto {
+    let ts = sample.timestamp.as_ref().map(|t| {
+        chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32)
+            .unwrap_or_default()
+            .to_rfc3339()
+    });
+    TelemetryEventDto {
+        seq: sample.seq,
+        timestamp: ts.unwrap_or_default(),
+        metrics: sample.metrics.iter().map(convert_metric_point).collect(),
+        process_groups: Some(sample.process_groups.iter().map(convert_process_group).collect()),
+        process_entries: Some(sample.process_entries.iter().map(convert_process_entry).collect()),
+        services: if include_services {
+            Some(sample.services.iter().map(convert_service_info).collect())
+        } else {
+            None
+        },
+        containers: if include_containers {
+            Some(sample.containers.iter().map(convert_container_info).collect())
+        } else {
+            None
+        },
+    }
+}
+
+fn convert_metric_point(p: &proto::v1::MetricPoint) -> MetricPointDto {
+    MetricPointDto { key: p.metric_key.clone(), labels: p.labels.clone(), value: p.value }
+}
+
+fn convert_process_group(g: &proto::v1::ProcessGroupSample) -> ProcessGroupDto {
+    ProcessGroupDto {
+        group_kind: process_group_kind_str(g.group_kind),
+        group_id: g.group_id.clone(),
+        labels: g.labels.clone(),
+        metrics: g.metrics.iter().map(convert_metric_point).collect(),
+        is_watched: g.is_watched,
+    }
+}
+
+fn process_group_kind_str(kind: i32) -> String {
+    match kind {
+        1 => "Exe", 2 => "SystemdUnit", 3 => "Docker", 4 => "Podman", _ => "Unknown",
+    }
+    .to_string()
+}
+
+fn convert_process_entry(p: &proto::v1::ProcessEntry) -> ProcessEntryDto {
+    ProcessEntryDto {
+        pid: p.pid,
+        ppid: p.ppid,
+        name: p.name.clone(),
+        exe: p.exe.clone(),
+        cmdline: p.cmdline.clone(),
+        status: p.status.clone(),
+        user: p.user.clone(),
+        cpu_pct: p.cpu_pct,
+        rss_mib: p.rss_mib,
+        virt_mib: p.virt_mib,
+        read_bytes_sec: p.read_bytes_sec,
+        write_bytes_sec: p.write_bytes_sec,
+        start_time: p.start_time,
+        iowait_ticks: p.iowait_ticks,
+    }
+}
+
+fn convert_service_info(s: &proto::v1::ServiceInfo) -> ServiceInfoDto {
+    ServiceInfoDto {
+        name: s.name.clone(),
+        display_name: s.display_name.clone(),
+        status: s.status.clone(),
+        enabled: s.enabled,
+        description: s.description.clone(),
+        is_agent: s.is_agent,
+    }
+}
+
+fn convert_container_info(c: &proto::v1::ContainerInfo) -> ContainerInfoDto {
+    ContainerInfoDto {
+        container_id: c.container_id.clone(),
+        name: c.name.clone(),
+        image: c.image.clone(),
+        state: container_state_str(c.state),
+        status: c.status.clone(),
+        created: c.created,
+        stack_name: c.stack_name.clone(),
+        service_name: c.service_name.clone(),
+        ports: c.ports.iter().map(convert_container_port).collect(),
+        cpu_pct: c.cpu_pct,
+        memory_mib: c.memory_mib,
+        memory_limit_mib: c.memory_limit_mib,
+        health_status: c.health_status.clone(),
+        read_kib_s: c.read_kib_s,
+        write_kib_s: c.write_kib_s,
+    }
+}
+
+fn container_state_str(state: i32) -> String {
+    match state {
+        1 => "running", 2 => "exited", 3 => "paused", 4 => "restarting",
+        5 => "created", 6 => "removing", 7 => "dead", _ => "unknown",
+    }
+    .to_string()
+}
+
+fn convert_container_port(p: &proto::v1::ContainerPort) -> ContainerPortDto {
+    ContainerPortDto {
+        private_port: p.private_port,
+        public_port: p.public_port,
+        protocol: p.protocol.clone(),
+        ip: p.ip.clone(),
+    }
+}
+
+// ───── Services REST ─────
+
+async fn get_telemetry_sample(
+    state: &AppState,
+    server_id: Uuid,
+) -> Option<proto::v1::TelemetrySample> {
+    if let Some(s) = state.agent_hub.latest_telemetry(server_id).await {
+        return Some(s);
+    }
+    read_telemetry_from_redis(&state.redis_conn, server_id).await
+}
+
+async fn list_services(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let sample = get_telemetry_sample(&state, server_id).await;
+    let services = match sample {
+        Some(s) => s.services.iter().map(convert_service_info).collect(),
+        None => Vec::new(),
+    };
+    Ok(Json(services))
+}
+
+async fn control_service(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((server_id, service_name, action)): AxumPath<(Uuid, String, String)>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    if is_agent_service(&state, server_id, &service_name).await {
+        return Err(ApiError::forbidden("Cannot control agent service"));
+    }
+    let cmd_type = match action.as_str() {
+        "start" => 10,
+        "stop" => 11,
+        "restart" => 1,
+        _ => return Err(ApiError::bad_request("Invalid action; use start, stop, or restart")),
+    };
+    let params = HashMap::from([("service_name".to_string(), service_name)]);
+    execute_agent_command(&state, server_id, cmd_type, params).await
+}
+
+async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool {
+    let Some(sample) = get_telemetry_sample(state, server_id).await else {
+        return false;
+    };
+    sample.services.iter().any(|s| s.name == name && s.is_agent)
+}
+
+// ───── Containers REST ─────
+
+async fn list_containers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let sample = get_telemetry_sample(&state, server_id).await;
+    let containers = match sample {
+        Some(s) => s.containers.iter().map(convert_container_info).collect(),
+        None => Vec::new(),
+    };
+    Ok(Json(containers))
+}
+
+async fn control_container(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((server_id, container_id, action)): AxumPath<(Uuid, String, String)>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let cmd_type = match action.as_str() {
+        "start" => 12,
+        "stop" => 13,
+        "restart" => 14,
+        _ => return Err(ApiError::bad_request("Invalid action; use start, stop, or restart")),
+    };
+    let params = HashMap::from([("container_id".to_string(), container_id)]);
+    execute_agent_command(&state, server_id, cmd_type, params).await
+}
+
+async fn get_container_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((server_id, container_id)): AxumPath<(Uuid, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let tail = query.get("tail").cloned().unwrap_or_else(|| "1000".to_string());
+    let params = HashMap::from([
+        ("container_id".to_string(), container_id),
+        ("tail".to_string(), tail),
+    ]);
+    execute_agent_command(&state, server_id, 15, params).await
+}
+
+async fn prune_docker_images(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    execute_agent_command(&state, server_id, 18, HashMap::new()).await
+}
+
+async fn execute_agent_command(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    if state.agent_hub.is_online(server_id).await {
+        return execute_agent_command_local(state, server_id, cmd_type, params).await;
+    }
+    if let Some(nats) = &state.nats_client {
+        return execute_command_via_nats(nats, server_id, cmd_type, params).await;
+    }
+    Err(ApiError { status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into() })
+}
+
+async fn execute_agent_command_local(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let result = state.agent_hub.send_command(server_id, cmd_type, params).await;
+    match result {
+        Ok(r) => Ok(Json(CommandResultDto {
+            success: r.success,
+            output: if r.output.is_empty() { None } else { Some(r.output) },
+            error: if r.error.is_empty() { None } else { Some(r.error) },
+        })),
+        Err(e) if e.contains("not connected") => {
+            Err(ApiError { status: StatusCode::BAD_GATEWAY, message: e })
+        }
+        Err(e) if e.contains("timed out") => {
+            Err(ApiError { status: StatusCode::GATEWAY_TIMEOUT, message: e })
+        }
+        Err(e) => Err(ApiError::internal(e)),
+    }
+}
+
+async fn execute_command_via_nats(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+) -> Result<Json<CommandResultDto>, ApiError> {
+    let inbox = nats.new_inbox();
+    let mut sub = nats.subscribe(inbox.clone()).await
+        .map_err(|e| ApiError::internal(format!("NATS subscribe: {e}")))?;
+    nats.flush().await
+        .map_err(|e| ApiError::internal(format!("NATS flush: {e}")))?;
+    let payload = serde_json::json!({
+        "command_type": cmd_type,
+        "params": params,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let subject = format!("vezha.cmd.{server_id}");
+    nats.publish_with_reply(subject, inbox, bytes.into()).await
+        .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
+    let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
+    let _ = sub.unsubscribe().await;
+    match result {
+        Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
+        Ok(None) => Err(ApiError {
+            status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into(),
+        }),
+        Err(_) => Err(ApiError {
+            status: StatusCode::GATEWAY_TIMEOUT, message: "Command timed out".into(),
+        }),
+    }
+}
+
+fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {
+    #[derive(Deserialize)]
+    struct R { success: bool, output: String, error: String }
+    let r: R = serde_json::from_slice(data)
+        .map_err(|e| ApiError::internal(format!("bad NATS result: {e}")))?;
+    Ok(Json(CommandResultDto {
+        success: r.success,
+        output: if r.output.is_empty() { None } else { Some(r.output) },
+        error: if r.error.is_empty() { None } else { Some(r.error) },
+    }))
+}
+
+// ───── WebSocket: Terminal ─────
+
+async fn ws_terminal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+    Query(query): Query<StreamingTokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let token = extract_streaming_token(&headers, &query.token)
+        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let hub = state.agent_hub.clone();
+    let nats = state.nats_client.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        run_tunnel_session(hub, nats, server_id, socket, 8, 9, "terminal")
+    }))
+}
+
+// ───── WebSocket: VNC ─────
+
+async fn ws_vnc(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<Uuid>,
+    Query(query): Query<StreamingTokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let token = extract_streaming_token(&headers, &query.token)
+        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let hub = state.agent_hub.clone();
+    let nats = state.nats_client.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc")
+    }))
+}
+
+// ───── WebSocket: Docker Exec ─────
+
+async fn ws_docker_exec(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((server_id, container_id)): AxumPath<(Uuid, String)>,
+    Query(query): Query<StreamingTokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let token = extract_streaming_token(&headers, &query.token)
+        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    let hub = state.agent_hub.clone();
+    let nats = state.nats_client.clone();
+    Ok(ws.on_upgrade(move |socket| {
+        run_docker_exec_session(hub, nats, server_id, container_id, socket)
+    }))
+}
+
+// ───── Tunnel session helpers ─────
+
+async fn run_tunnel_session(
+    hub: Arc<grpc_modes::AgentHub>,
+    nats: Option<async_nats::Client>,
+    server_id: Uuid,
+    mut socket: WebSocket,
+    start_cmd: i32,
+    stop_cmd: i32,
+    kind: &str,
+) {
+    if hub.is_online(server_id).await {
+        run_tunnel_local(&hub, server_id, &mut socket, start_cmd, stop_cmd, kind).await;
+    } else if let Some(nats) = nats {
+        let start_kind = nats_start_kind(start_cmd);
+        let stop_kind = nats_stop_kind(stop_cmd);
+        run_tunnel_via_nats(&nats, server_id, &mut socket, kind, start_kind, stop_kind, &[]).await;
+    } else {
+        let _ = socket.close().await;
+    }
+}
+
+fn nats_start_kind(cmd: i32) -> &'static str {
+    match cmd { 3 => "start-vnc", 16 => "start-docker-exec", _ => "start-terminal" }
+}
+
+fn nats_stop_kind(cmd: i32) -> &'static str {
+    match cmd { 4 => "stop-vnc", 17 => "stop-docker-exec", _ => "stop-terminal" }
+}
+
+async fn run_tunnel_local(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    socket: &mut WebSocket,
+    start_cmd: i32,
+    stop_cmd: i32,
+    kind: &str,
+) {
+    let session_id = Uuid::new_v4().to_string();
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+    if hub.fire_command(server_id, start_cmd, params).await.is_err() {
+        let _ = socket.close().await;
+    } else {
+        relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, kind).await;
+    }
+    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+    let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
+    hub.deregister_tunnel(&session_id).await;
+}
+
+async fn relay_local_loop(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    session_id: &str,
+    socket: &mut WebSocket,
+    mut tunnel_rx: mpsc::Receiver<Vec<u8>>,
+    kind: &str,
+) {
+    loop {
+        tokio::select! {
+            data = tunnel_rx.recv() => {
+                match data {
+                    Some(bytes) => {
+                        if socket.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                    }
+                    None => break,
+                }
+            }
+            msg = socket.next() => {
+                if !handle_ws_to_local(hub, server_id, session_id, msg, kind).await { break; }
+            }
+        }
+    }
+}
+
+async fn handle_ws_to_local(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    session_id: &str,
+    msg: Option<Result<Message, axum::Error>>,
+    kind: &str,
+) -> bool {
+    match msg {
+        Some(Ok(Message::Binary(data))) => {
+            if kind == "vnc" {
+                hub.send_vnc_data(server_id, session_id, data.to_vec(), 2).await.is_ok()
+            } else if is_resize_json(&data) {
+                let _ = hub.send_terminal_data(
+                    server_id, session_id, data.to_vec(), 2,
+                ).await;
+                true
+            } else {
+                hub.send_terminal_data(server_id, session_id, data.to_vec(), 1).await.is_ok()
+            }
+        }
+        Some(Ok(Message::Text(text))) => {
+            handle_ws_text_to_local(hub, server_id, session_id, &text, kind).await
+        }
+        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
+        _ => true,
+    }
+}
+
+async fn handle_ws_text_to_local(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    session_id: &str,
+    text: &str,
+    kind: &str,
+) -> bool {
+    if kind == "vnc" {
+        let _ = hub.send_vnc_data(server_id, session_id, text.as_bytes().to_vec(), 2).await;
+    } else if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
+        if r.action == "resize" {
+            let _ = hub.send_terminal_data(
+                server_id, session_id, text.as_bytes().to_vec(), 2,
+            ).await;
+        }
+    }
+    true
+}
+
+async fn run_tunnel_via_nats(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    socket: &mut WebSocket,
+    kind: &str,
+    start_kind: &str,
+    stop_kind: &str,
+    start_payload: &[u8],
+) {
+    let session_id = Uuid::new_v4().to_string();
+    let out_subject = format!("vezha.tunnel-out.{session_id}.>");
+    let Ok(mut sub) = nats.subscribe(out_subject).await else {
+        let _ = socket.close().await;
+        return;
+    };
+    let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{start_kind}");
+    if nats.publish(start_subj, start_payload.to_vec().into()).await.is_err() {
+        let _ = sub.unsubscribe().await;
+        let _ = socket.close().await;
+        return;
+    }
+    relay_nats_loop(nats, server_id, &session_id, kind, socket, &mut sub).await;
+    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
+    let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    let _ = sub.unsubscribe().await;
+}
+
+async fn relay_nats_loop(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    session_id: &str,
+    kind: &str,
+    socket: &mut WebSocket,
+    sub: &mut async_nats::Subscriber,
+) {
+    loop {
+        tokio::select! {
+            msg = sub.next() => {
+                let Some(msg) = msg else { break };
+                if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                    break;
+                }
+            }
+            ws_msg = socket.next() => {
+                if !handle_ws_to_nats(nats, server_id, session_id, kind, ws_msg).await { break; }
+            }
+        }
+    }
+}
+
+async fn handle_ws_to_nats(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    session_id: &str,
+    kind: &str,
+    msg: Option<Result<Message, axum::Error>>,
+) -> bool {
+    match msg {
+        Some(Ok(Message::Binary(data))) => {
+            let suffix = if kind == "terminal" {
+                if is_resize_json(&data) { "terminal-resize" } else { "terminal-data" }
+            } else {
+                kind
+            };
+            let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}");
+            nats.publish(subj, data.to_vec().into()).await.is_ok()
+        }
+        Some(Ok(Message::Text(text))) => {
+            handle_ws_text_to_nats(nats, server_id, session_id, kind, &text).await
+        }
+        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
+        _ => true,
+    }
+}
+
+async fn handle_ws_text_to_nats(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    session_id: &str,
+    kind: &str,
+    text: &str,
+) -> bool {
+    if kind == "terminal" {
+        if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
+            if r.action == "resize" {
+                let subj = format!(
+                    "vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize"
+                );
+                let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+            }
+        }
+    } else {
+        let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}");
+        let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+    }
+    true
+}
+
+async fn run_docker_exec_session(
+    hub: Arc<grpc_modes::AgentHub>,
+    nats: Option<async_nats::Client>,
+    server_id: Uuid,
+    container_id: String,
+    mut socket: WebSocket,
+) {
+    if hub.is_online(server_id).await {
+        run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
+    } else if let Some(nats) = nats {
+        run_tunnel_via_nats(
+            &nats, server_id, &mut socket, "terminal",
+            "start-docker-exec", "stop-docker-exec", container_id.as_bytes(),
+        ).await;
+    } else {
+        let _ = socket.close().await;
+    }
+}
+
+async fn run_docker_exec_local(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    container_id: String,
+    socket: &mut WebSocket,
+) {
+    let session_id = Uuid::new_v4().to_string();
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    let params = HashMap::from([
+        ("session_id".to_string(), session_id.clone()),
+        ("container_id".to_string(), container_id),
+    ]);
+    if hub.fire_command(server_id, 16, params).await.is_err() {
+        let _ = socket.close().await;
+    } else {
+        relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, "terminal").await;
+    }
+    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+    let _ = hub.fire_command(server_id, 17, stop_params).await;
+    hub.deregister_tunnel(&session_id).await;
+}
+
+fn extract_streaming_token<'a>(headers: &'a HeaderMap, query_token: &'a Option<String>) -> Option<&'a str> {
+    if let Some(token) = extract_bearer_token(headers) {
+        return Some(token);
+    }
+    query_token.as_deref().filter(|t| !t.trim().is_empty())
+}
+
+async fn verify_server_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    if auth.is_admin {
+        return get_server_cluster_id(state, server_id).await;
+    }
+    let cluster_id = get_server_cluster_id(state, server_id).await?;
+    let has_access = has_cluster_membership(state, cluster_id, auth).await;
+    if !has_access {
+        return Err(ApiError::forbidden("No access to this server"));
+    }
+    Ok(cluster_id)
+}
+
+async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
+    if let Some(client) = state.business_db.as_deref() {
+        let row = client
+            .query_opt("SELECT cluster_id FROM servers WHERE id = $1", &[&server_id])
+            .await
+            .map_err(|e| {
+                error!(?e, "db error looking up server");
+                ApiError::internal("database error")
+            })?;
+        let Some(record) = row else {
+            return Err(ApiError::not_found("Server not found"));
+        };
+        return Ok(record.get("cluster_id"));
+    }
+    let store = state.store.read().await;
+    store
+        .servers
+        .get(&server_id)
+        .map(|s| s.cluster_id)
+        .ok_or_else(|| ApiError::not_found("Server not found"))
+}
+
+async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthContext) -> bool {
+    if let Some(client) = state.business_db.as_deref() {
+        let is_owner = client
+            .query_opt(
+                "SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2",
+                &[&cluster_id, &auth.user_id],
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if is_owner {
+            return true;
+        }
+        return client
+            .query_opt(
+                "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+                &[&cluster_id, &auth.user_id],
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    }
+    let store = state.store.read().await;
+    if let Some(c) = store.clusters.get(&cluster_id) {
+        if c.owner_id == auth.user_id {
+            return true;
+        }
+    }
+    store
+        .cluster_members
+        .get(&cluster_id)
+        .map(|members| members.contains_key(&auth.user_id))
+        .unwrap_or(false)
+}
+
+async fn spa_fallback(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let path = uri.path();
+
+    if is_internal_path(path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    if let Some(file_path) = resolve_static_file(&state.web_root, path) {
+        if let Some(response) = try_serve_file(&file_path).await {
+            return response;
+        }
+    }
+
+    let index_path = state.web_root.join("index.html");
+    try_serve_file(&index_path)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+fn is_internal_path(path: &str) -> bool {
+    path.starts_with("/api")
+        || path.starts_with("/swagger")
+        || path.starts_with("/metrics")
+        || path.starts_with("/healthz")
+}
+
+fn resolve_static_file(web_root: &Path, request_path: &str) -> Option<PathBuf> {
+    let normalized = normalize_request_path(request_path)?;
+    let candidate = if normalized.as_os_str().is_empty() {
+        web_root.join("index.html")
+    } else {
+        web_root.join(normalized)
+    };
+
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+
+    let nested_index = candidate.join("index.html");
+    if nested_index.is_file() {
+        return Some(nested_index);
+    }
+
+    None
+}
+
+fn normalize_request_path(request_path: &str) -> Option<PathBuf> {
+    let trimmed = request_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some(PathBuf::new());
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+
+    Some(normalized)
+}
+
+async fn try_serve_file(path: &Path) -> Option<Response> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+
+    let mut response = bytes.into_response();
+    if let Ok(content_type) = HeaderValue::from_str(mime.as_ref()) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+    }
+
+    Some(response)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(?err, "failed to register CTRL+C signal handler");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                warn!(?err, "failed to register SIGTERM signal handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+impl ServiceMode {
+    fn from_env() -> Result<Self> {
+        if let Ok(value) = env::var("MODE") {
+            let normalized = value.trim();
+            if !normalized.is_empty() {
+                return Self::parse_mode_name(normalized);
+            }
+        }
+
+        if let Ok(value) = env::var("SERVICE_NAME") {
+            let normalized = value.trim();
+            if !normalized.is_empty() {
+                return Self::parse_mode_name(normalized);
+            }
+        }
+
+        Ok(Self::BusinessApi)
+    }
+
+    fn parse_mode_name(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "business-api" | "businessapi" | "vezha.businessapi" => Ok(Self::BusinessApi),
+            "enrollment" | "vezha.enrollment" => Ok(Self::Enrollment),
+            "ingress" | "vezha.ingress" => Ok(Self::Ingress),
+            "live-view" | "liveview" | "vezha.liveview" => Ok(Self::LiveView),
+            "alert-evaluator" | "alertevaluator" | "vezha.alertevaluator" => {
+                Ok(Self::AlertEvaluator)
+            }
+            "notifications" | "vezha.notifications" => Ok(Self::Notifications),
+            "audit-export" | "auditexport" | "vezha.auditexport" => Ok(Self::AuditExport),
+            "db-migrator" | "dbmigrator" | "vezha.dbmigrator" => Ok(Self::DbMigrator),
+            _ => bail!(
+                "unsupported mode value '{value}', allowed values: business-api, enrollment, ingress, \
+                 live-view, alert-evaluator, notifications, audit-export, db-migrator"
+            ),
+        }
+    }
+
+    fn as_env_value(self) -> &'static str {
+        match self {
+            Self::BusinessApi => "business-api",
+            Self::Enrollment => "enrollment",
+            Self::Ingress => "ingress",
+            Self::LiveView => "live-view",
+            Self::AlertEvaluator => "alert-evaluator",
+            Self::Notifications => "notifications",
+            Self::AuditExport => "audit-export",
+            Self::DbMigrator => "db-migrator",
+        }
+    }
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let payload = Json(ErrorBody {
+            error: self.message,
+        });
+
+        (self.status, payload).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_paths_are_blocked_from_spa_fallback() {
+        assert!(is_internal_path("/api/servers"));
+        assert!(is_internal_path("/swagger"));
+        assert!(is_internal_path("/metrics"));
+        assert!(!is_internal_path("/dashboard"));
+    }
+
+    #[test]
+    fn swagger_spec_defines_expected_tag_groups() {
+        let spec = serde_json::from_str::<serde_json::Value>(SWAGGER_SPEC_JSON)
+            .expect("swagger spec json should be valid");
+        let tags = spec["tags"]
+            .as_array()
+            .expect("swagger spec should define top-level tags");
+        let names: Vec<&str> = tags
+            .iter()
+            .map(|tag| {
+                tag["name"]
+                    .as_str()
+                    .expect("each swagger tag should include a name")
+            })
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "Auth",
+                "Clusters",
+                "Cluster Members",
+                "Servers",
+                "Alert Rules",
+                "Alert Rule Groups",
+                "Process Favorites",
+                "Incidents",
+                "Notifications",
+                "Audit",
+                "Platform Admin",
+                "Licenses",
+                "Prometheus",
+                "Live Telemetry",
+                "Services",
+                "Containers",
+                "Terminal",
+                "VNC",
+            ]
+        );
+    }
+
+    #[test]
+    fn swagger_operations_include_non_empty_tags() {
+        let spec = serde_json::from_str::<serde_json::Value>(SWAGGER_SPEC_JSON)
+            .expect("swagger spec json should be valid");
+        let paths = spec["paths"]
+            .as_object()
+            .expect("swagger spec should define paths");
+
+        for (path, methods) in paths {
+            let methods = methods
+                .as_object()
+                .expect("each swagger path should contain operation objects");
+            for (method, operation) in methods {
+                let tags = operation["tags"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("swagger operation {method} {path} is missing tags"));
+                assert!(
+                    !tags.is_empty(),
+                    "swagger operation {method} {path} has an empty tags array"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_invalid_chart_ids_reports_unknown_values() {
+        let selected = vec![
+            "cpu".to_string(),
+            "mem".to_string(),
+            "unknown".to_string(),
+            "disk_iops".to_string(),
+            "invalid".to_string(),
+        ];
+
+        let invalid = find_invalid_chart_ids(&selected);
+        assert_eq!(invalid, vec!["unknown".to_string(), "invalid".to_string()]);
+    }
+
+    #[test]
+    fn deserialize_selected_charts_handles_json_array() {
+        let charts = deserialize_selected_charts(Some("[\"cpu\",\"mem\"]"));
+        assert_eq!(charts, Some(vec!["cpu".to_string(), "mem".to_string()]));
+    }
+
+    #[test]
+    fn deserialize_selected_charts_returns_none_for_invalid_json() {
+        let charts = deserialize_selected_charts(Some("{\"cpu\":true}"));
+        assert!(charts.is_none());
+    }
+
+    #[test]
+    fn cluster_response_includes_selected_charts() {
+        let cluster = Cluster {
+            id: Uuid::new_v4(),
+            owner_id: Uuid::new_v4(),
+            name: "Prod".to_string(),
+            offline_threshold_seconds: 120,
+            metric_window_config_json: None,
+            selected_charts_json: Some("[\"cpu\",\"net\"]".to_string()),
+            created_at: Utc::now(),
+        };
+
+        let response = cluster_to_response(&cluster);
+        assert_eq!(
+            response.selected_charts,
+            Some(vec!["cpu".to_string(), "net".to_string()])
+        );
+    }
+
+    #[test]
+    fn normalize_request_path_blocks_parent_segments() {
+        assert!(normalize_request_path("/../etc/passwd").is_none());
+        assert!(normalize_request_path("/a/../../b").is_none());
+    }
+
+    #[test]
+    fn normalize_request_path_keeps_regular_segments() {
+        let path = normalize_request_path("/assets/app.js").expect("path should normalize");
+        assert_eq!(path, PathBuf::from("assets/app.js"));
+    }
+
+    #[test]
+    fn parse_port_from_aspnetcore_urls() {
+        let port = parse_port_from_urls("http://+:8080;https://+:8443")
+            .expect("urls should parse")
+            .expect("expected a parsed port");
+        assert_eq!(port, 8080);
+    }
+
+    #[test]
+    fn parse_port_rejects_invalid_values() {
+        assert!(parse_port("not-a-port").is_err());
+        assert!(parse_port("70000").is_err());
+    }
+
+    #[test]
+    fn truthy_env_flag_values_are_recognized() {
+        assert!(is_truthy_env_flag("true"));
+        assert!(is_truthy_env_flag("TRUE"));
+        assert!(is_truthy_env_flag("1"));
+        assert!(is_truthy_env_flag("yes"));
+        assert!(is_truthy_env_flag("on"));
+        assert!(!is_truthy_env_flag("false"));
+        assert!(!is_truthy_env_flag("0"));
+        assert!(!is_truthy_env_flag(""));
+    }
+
+    #[test]
+    fn parse_mode_name_supports_legacy_aliases() {
+        assert_eq!(
+            ServiceMode::parse_mode_name("businessapi").expect("businessapi should parse"),
+            ServiceMode::BusinessApi
+        );
+        assert_eq!(
+            ServiceMode::parse_mode_name("vezha.ingress").expect("vezha.ingress should parse"),
+            ServiceMode::Ingress
+        );
+        assert_eq!(
+            ServiceMode::parse_mode_name("liveview").expect("liveview should parse"),
+            ServiceMode::LiveView
+        );
+        assert_eq!(
+            ServiceMode::parse_mode_name("auditexport").expect("auditexport should parse"),
+            ServiceMode::AuditExport
+        );
+    }
+
+    #[test]
+    fn parse_mode_name_rejects_unknown_value() {
+        assert!(ServiceMode::parse_mode_name("unknown-mode").is_err());
+    }
+
+    #[test]
+    fn aux_mode_profile_includes_expected_dependencies() {
+        let ingress = aux_mode_profile(ServiceMode::Ingress).expect("ingress profile should exist");
+        assert!(ingress.requires_business_db);
+        assert_eq!(ingress.required_env, &["REDIS_CONNECTION", "NATS_URL"]);
+
+        let alert = aux_mode_profile(ServiceMode::AlertEvaluator)
+            .expect("alert-evaluator profile should exist");
+        assert!(alert.requires_business_db);
+        assert!(alert.requires_metrics_db);
+        assert_eq!(alert.required_env, &["REDIS_CONNECTION", "NATS_URL"]);
+    }
+
+    #[test]
+    fn legacy_password_hash_is_decodable() {
+        let hashed = hash_legacy_password("Admin12345");
+        assert!(decode_legacy_password_hash(&hashed).is_some());
+    }
+
+    #[test]
+    fn ensure_legacy_password_hash_keeps_existing_hash() {
+        let hashed = hash_legacy_password("seed-pass");
+        assert_eq!(ensure_legacy_password_hash(&hashed), hashed);
+    }
+
+    #[test]
+    fn oidc_display_name_prefers_profile_name() {
+        let profile = OidcUserInfoResponse {
+            sub: "subject".to_string(),
+            email: "user@example.com".to_string(),
+            name: "Jane OIDC".to_string(),
+        };
+
+        assert_eq!(oidc_display_name(&profile), "Jane OIDC");
+    }
+
+    #[test]
+    fn oidc_display_name_falls_back_to_email() {
+        let profile = OidcUserInfoResponse {
+            sub: "subject".to_string(),
+            email: "user@example.com".to_string(),
+            name: String::new(),
+        };
+
+        assert_eq!(oidc_display_name(&profile), "user@example.com");
+    }
+}

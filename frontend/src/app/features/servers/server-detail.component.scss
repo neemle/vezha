@@ -1,0 +1,40 @@
+.header-actions { display: flex; gap: 8px; }
+
+.detail-card { margin-bottom: 24px; }
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.detail-label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  opacity: 0.6;
+}
+
+.detail-value { font-size: 16px; }
+.monospace { font-family: monospace; font-size: 14px; }
+
+.license-warn { color: #faad14; margin-left: 4px; font-size: 12px; }
+
+.status-tags { display: flex; gap: 4px; }
+
+.alias-display { display: flex; align-items: center; gap: 4px; }
+
+.alias-edit { display: flex; align-items: center; gap: 4px; }
+.alias-edit input { width: 220px; }
+
+.card-footer {
+  margin-top: 24px;
+  border-top: 1px solid var(--vzh-border-subtle);
+  padding-top: 16px;
+}

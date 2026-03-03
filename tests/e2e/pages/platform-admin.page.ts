@@ -9,8 +9,8 @@ export class LicenseManagementPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'License Management' });
-    this.userCards = page.locator('.user-card');
+    this.heading = page.getByRole('heading', { name: 'Clusters & Licenses' });
+    this.userCards = page.locator('.cluster-row');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
   }
@@ -24,44 +24,44 @@ export class LicenseManagementPage {
   }
 
   async expectUserCard(name: string): Promise<void> {
-    await expect(this.page.locator('.user-card', { hasText: name })).toBeVisible();
+    await expect(this.page.locator('.cluster-row', { hasText: name })).toBeVisible();
   }
 
   async selectLicenseLevel(userName: string, level: string): Promise<void> {
-    const card = this.page.locator('.user-card', { hasText: userName });
-    const licenseSection = card.locator('.admin-actions').locator('h4', { hasText: 'Update License' });
-    const actionRow = licenseSection.locator('~ .action-row').first();
-    await actionRow.locator('mat-select').click();
+    const row = this.page.locator('.cluster-row', { hasText: userName }).first();
+    await row.click();
+    await this.page.getByRole('button', { name: 'Issue' }).first().click();
+    await this.page.locator('.ant-modal-body nz-select').first().click();
     await this.page.getByRole('option', { name: level }).click();
-    await actionRow.getByRole('button', { name: 'Update' }).click();
+    await this.page.getByRole('button', { name: 'Issue' }).last().click();
   }
 
   async selectIpPolicy(userName: string, policy: string): Promise<void> {
-    const card = this.page.locator('.user-card', { hasText: userName });
-    const policySection = card.locator('.admin-actions').locator('h4', { hasText: 'IP Mismatch Policy' });
-    const actionRow = policySection.locator('~ .action-row').first();
-    await actionRow.locator('mat-select').click();
-    await this.page.getByRole('option', { name: policy }).click();
-    await actionRow.getByRole('button', { name: 'Update' }).click();
+    const row = this.page.locator('.cluster-row', { hasText: userName }).first();
+    await row.click();
+    await this.page.getByRole('button', { name: policy }).first().click();
   }
 
   async togglePause(userName: string): Promise<void> {
-    const card = this.page.locator('.user-card', { hasText: userName });
-    await card.locator('mat-slide-toggle').click();
+    const row = this.page.locator('.cluster-row', { hasText: userName }).first();
+    await row.click();
+    await this.page.getByRole('button', { name: 'Pause' }).first().click();
   }
 
   async expectLicenseChip(userName: string, level: string): Promise<void> {
-    const card = this.page.locator('.user-card', { hasText: userName });
-    await expect(card.getByText(level)).toBeVisible();
+    const row = this.page.locator('.cluster-row', { hasText: userName }).first();
+    await row.click();
+    await expect(this.page.getByText(level)).toBeVisible();
   }
 
   async expectPausedChip(userName: string): Promise<void> {
-    const card = this.page.locator('.user-card', { hasText: userName });
-    await expect(card.getByText('Paused')).toBeVisible();
+    const row = this.page.locator('.cluster-row', { hasText: userName }).first();
+    await row.click();
+    await expect(this.page.getByText('Paused')).toBeVisible();
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }
 
@@ -81,13 +81,13 @@ export class GeoBlocksPage {
   constructor(page: Page) {
     this.page = page;
     this.heading = page.getByRole('heading', { name: 'Geo Blocks' });
-    this.userSelect = page.locator('.controls-card mat-select');
+    this.userSelect = page.locator('.controls-card nz-select');
     this.createFormCard = page.locator('.create-form-card');
-    this.levelSelect = page.locator('.create-form-card mat-select[name="level"]');
+    this.levelSelect = page.locator('.create-form-card nz-select[name="level"]');
     this.codeInput = page.locator('.create-form-card input[name="code"]');
     this.addBlockButton = page.getByRole('button', { name: 'Add Block' });
     this.blocksTable = page.locator('.blocks-table');
-    this.blocksTableRows = page.locator('.blocks-table tr[mat-row]');
+    this.blocksTableRows = page.locator('.blocks-table tbody tr');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
   }
@@ -102,12 +102,12 @@ export class GeoBlocksPage {
 
   async selectUser(name: string): Promise<void> {
     await this.userSelect.click();
-    await this.page.getByRole('option', { name }).click();
+    await this.page.locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: name }).first().click();
   }
 
   async fillBlockForm(level: string, code: string): Promise<void> {
     await this.levelSelect.click();
-    await this.page.getByRole('option', { name: level }).click();
+    await this.page.locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: level }).first().click();
     await this.codeInput.fill(code);
   }
 
@@ -116,20 +116,32 @@ export class GeoBlocksPage {
   }
 
   async expectBlockRow(code: string): Promise<void> {
-    await expect(this.page.locator('.blocks-table td', { hasText: code })).toBeVisible();
+    await expect(
+      this.page.locator('.blocks-table tbody tr td:nth-child(2)', {
+        hasText: new RegExp(`^${code}$`),
+      }),
+    ).toBeVisible();
   }
 
   async expectBlockRowNotVisible(code: string): Promise<void> {
-    await expect(this.page.locator('.blocks-table td', { hasText: code })).not.toBeVisible();
+    await expect(
+      this.page.locator('.blocks-table tbody tr td:nth-child(2)', {
+        hasText: new RegExp(`^${code}$`),
+      }),
+    ).not.toBeVisible();
   }
 
   async deleteBlock(code: string): Promise<void> {
-    const row = this.page.locator('.blocks-table tr', { hasText: code });
+    const row = this.page.locator('.blocks-table tbody tr').filter({
+      has: this.page.locator('td:nth-child(2)', {
+        hasText: new RegExp(`^${code}$`),
+      }),
+    });
     await row.getByRole('button').click();
   }
 
   async confirmDelete(): Promise<void> {
-    await this.page.getByRole('button', { name: 'Delete' }).last().click();
+    await this.page.locator('.cdk-overlay-container .ant-modal-confirm-btns .ant-btn-dangerous').first().click();
   }
 
   async expectEmptyState(): Promise<void> {
@@ -138,6 +150,6 @@ export class GeoBlocksPage {
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }

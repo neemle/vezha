@@ -1,7 +1,8 @@
-FROM mcr.microsoft.com/playwright:v1.50.0-noble
+FROM mcr.microsoft.com/playwright:v1.58.2-noble
 
 WORKDIR /e2e
 
+ENV NODE_TLS_REJECT_UNAUTHORIZED=0
 COPY package.json ./
 RUN npm install
 

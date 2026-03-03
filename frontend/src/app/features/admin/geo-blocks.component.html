@@ -1,0 +1,82 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Global Geo Blocks</h1>
+  </div>
+
+  <nz-card class="controls-card">
+    <div class="filter-row">
+      <nz-input-group nzPrefixIcon="search">
+        <input nz-input
+               [(ngModel)]="searchText"
+               (ngModelChange)="onSearch()"
+               placeholder="Search by name or code..." />
+      </nz-input-group>
+    </div>
+  </nz-card>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading geo blocks..." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #geoTable
+        [nzData]="pagedRows()"
+        [nzShowPagination]="false"
+        [nzFrontPagination]="false"
+        nzSize="middle"
+        class="geo-table">
+        <thead>
+          <tr>
+            <th nzWidth="100px">Ingress</th>
+            <th nzWidth="100px">Total</th>
+            <th>Region</th>
+            <th nzWidth="100px">Code</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (row of geoTable.data; track row.code + row.level) {
+            <tr [class.continent-row]="row.isContinent">
+              <td>
+                @if (row.isContinent) {
+                  <label nz-checkbox
+                         [nzChecked]="isContinentChecked(row.code, 'Ingress')"
+                         [nzIndeterminate]="isIndeterminate(row.code, 'Ingress')"
+                         (nzCheckedChange)="onToggle(row, 'Ingress')"></label>
+                } @else {
+                  <label nz-checkbox
+                         [nzChecked]="isChecked(row.level, row.code, 'Ingress')"
+                         (nzCheckedChange)="onToggle(row, 'Ingress')"></label>
+                }
+              </td>
+              <td>
+                @if (row.isContinent) {
+                  <label nz-checkbox
+                         [nzChecked]="isContinentChecked(row.code, 'Total')"
+                         [nzIndeterminate]="isIndeterminate(row.code, 'Total')"
+                         (nzCheckedChange)="onToggle(row, 'Total')"></label>
+                } @else {
+                  <label nz-checkbox
+                         [nzChecked]="isChecked(row.level, row.code, 'Total')"
+                         (nzCheckedChange)="onToggle(row, 'Total')"></label>
+                }
+              </td>
+              <td>
+                @if (row.isContinent) {
+                  <strong>{{ row.name }}</strong>
+                } @else {
+                  <span class="country-indent">{{ row.name }}</span>
+                }
+              </td>
+              <td>{{ row.code }}</td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+      <app-paginator
+        [totalItems]="filteredRows().length"
+        [pageSize]="pageSize()"
+        [pageIndex]="pageIndex()"
+        (pageChange)="onPageChange($event)" />
+    </nz-card>
+  }
+</div>

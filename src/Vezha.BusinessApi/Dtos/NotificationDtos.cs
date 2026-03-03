@@ -12,7 +12,12 @@ public record NotificationChannelResponse(
     Guid UserId,
     string Type,
     string? ConfigJson,
+    string? DisplayName,
     bool Verified
+);
+
+public record UpdateChannelDisplayNameRequest(
+    [Required] string DisplayName
 );
 
 public record TelegramLinkResponse(

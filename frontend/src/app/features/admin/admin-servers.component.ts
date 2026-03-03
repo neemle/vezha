@@ -1,0 +1,183 @@
+import {
+  Component, inject, signal, computed, OnInit, OnDestroy,
+} from '@angular/core';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { FormsModule } from '@angular/forms';
+import { Subject, takeUntil } from 'rxjs';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzTableModule } from 'ng-zorro-antd/table';
+import { NzTagModule } from 'ng-zorro-antd/tag';
+import { NzSwitchModule } from 'ng-zorro-antd/switch';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
+import { HttpErrorResponse } from '@angular/common/http';
+import { LoadingSpinnerComponent } from '../../shared/components';
+import { EmptyStateComponent } from '../../shared/components';
+import { PaginatorComponent, PageEvent } from '../../shared/components';
+import { PlatformAdminService } from '../../core/api/platform-admin.service';
+import { AdminServerRow } from '../../core/models/platform-admin.model';
+
+@Component({
+  selector: 'app-admin-servers',
+  standalone: true,
+  imports: [
+    FormsModule,
+    RouterLink,
+    NzCardModule,
+    NzIconModule,
+    NzInputModule,
+    NzTableModule,
+    NzTagModule,
+    NzSwitchModule,
+    NzButtonModule,
+    NzTooltipModule,
+    LoadingSpinnerComponent,
+    EmptyStateComponent,
+    PaginatorComponent,
+  ],
+  templateUrl: './admin-servers.component.html',
+  styleUrl: './admin-servers.component.scss',
+})
+export class AdminServersComponent implements OnInit, OnDestroy {
+  private readonly adminService = inject(PlatformAdminService);
+  private readonly route = inject(ActivatedRoute);
+  private readonly destroy$ = new Subject<void>();
+
+  readonly servers = signal<AdminServerRow[]>([]);
+  readonly loading = signal(false);
+  readonly errorMessage = signal('');
+  readonly searchTerm = signal('');
+  readonly ownerId = signal<string | null>(null);
+  readonly clusterId = signal<string | null>(null);
+  readonly pageIndex = signal(0);
+  readonly pageSize = signal(50);
+
+  readonly filteredServers = computed(() => {
+    const term = this.searchTerm().toLowerCase().trim();
+    if (!term) return this.servers();
+    return this.servers().filter((s) =>
+      (s.alias ?? s.name).toLowerCase().includes(term)
+      || s.clusterName.toLowerCase().includes(term)
+      || s.ownerEmail.toLowerCase().includes(term),
+    );
+  });
+
+  readonly pagedServers = computed(() => {
+    const all = this.filteredServers();
+    const start = this.pageIndex() * this.pageSize();
+    return all.slice(start, start + this.pageSize());
+  });
+
+  readonly title = computed(() => {
+    const servers = this.servers();
+    const oid = this.ownerId();
+    const cid = this.clusterId();
+    if (oid && servers.length > 0) {
+      return `Servers for ${servers[0].ownerEmail}`;
+    }
+    if (cid && servers.length > 0) {
+      return `Servers in ${servers[0].clusterName}`;
+    }
+    return 'All Servers';
+  });
+
+  ngOnInit(): void {
+    this.route.queryParams
+      .pipe(takeUntil(this.destroy$))
+      .subscribe((params) => {
+        this.ownerId.set(params['ownerId'] ?? null);
+        this.clusterId.set(params['clusterId'] ?? null);
+        this.pageIndex.set(0);
+        this.loadServers();
+      });
+  }
+
+  ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
+  }
+
+  onSearchInput(value: string): void {
+    this.searchTerm.set(value);
+    this.pageIndex.set(0);
+  }
+
+  onPageChange(event: PageEvent): void {
+    this.pageIndex.set(event.pageIndex);
+    this.pageSize.set(event.pageSize);
+  }
+
+  toggleBlock(server: AdminServerRow): void {
+    const action$ = server.platformPaused
+      ? this.adminService.unblockServer(server.id)
+      : this.adminService.blockServer(server.id);
+
+    action$.subscribe({
+      next: () => {
+        const updated = this.servers().map((s) =>
+          s.id === server.id
+            ? { ...s, platformPaused: !s.platformPaused }
+            : s,
+        );
+        this.servers.set(updated);
+      },
+      error: (err: unknown) => {
+        if (err instanceof HttpErrorResponse) {
+          this.errorMessage.set(
+            `Failed to toggle block: ${err.statusText}`,
+          );
+        }
+      },
+    });
+  }
+
+  toggleIpStickMode(server: AdminServerRow): void {
+    const newValue = !server.ipStickMode;
+    this.adminService.setIpStickMode(server.id, newValue).subscribe({
+      next: () => {
+        const updated = this.servers().map((s) =>
+          s.id === server.id
+            ? { ...s, ipStickMode: newValue }
+            : s,
+        );
+        this.servers.set(updated);
+      },
+      error: (err: unknown) => {
+        if (err instanceof HttpErrorResponse) {
+          this.errorMessage.set(
+            `Failed to toggle IP stick mode: ${err.statusText}`,
+          );
+        }
+      },
+    });
+  }
+
+  private loadServers(): void {
+    this.loading.set(true);
+    this.errorMessage.set('');
+
+    this.adminService
+      .getAdminServers(
+        this.ownerId() ?? undefined,
+        this.clusterId() ?? undefined,
+      )
+      .subscribe({
+        next: (servers) => {
+          this.servers.set(servers);
+          this.loading.set(false);
+        },
+        error: (err: unknown) => {
+          this.loading.set(false);
+          if (err instanceof HttpErrorResponse) {
+            this.errorMessage.set(
+              `Failed to load servers: ${err.statusText}`,
+            );
+          } else {
+            this.errorMessage.set('Failed to load servers.');
+          }
+        },
+      });
+  }
+}

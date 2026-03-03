@@ -1,4 +1,3 @@
-using MassTransit;
 using Prometheus;
 using Vezha.AuditExport.Consumers;
 using Vezha.AuditExport.Services;

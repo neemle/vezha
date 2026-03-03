@@ -1,0 +1,20 @@
+<nz-layout class="layout-container">
+  <app-header
+    [collapsed]="collapsed()"
+    (toggleSidenav)="onToggleSidenav()" />
+  <nz-layout>
+    <nz-sider
+      [nzTheme]="themeService.resolved() === 'dark' ? 'dark' : 'light'"
+      nzBreakpoint="md"
+      [nzCollapsed]="collapsed()"
+      [nzCollapsedWidth]="0"
+      [nzWidth]="260"
+      class="sidenav">
+      <app-sidebar (navItemClicked)="onNavItemClicked()" />
+    </nz-sider>
+    <nz-content class="main-content">
+      <app-breadcrumb />
+      <ng-content />
+    </nz-content>
+  </nz-layout>
+</nz-layout>

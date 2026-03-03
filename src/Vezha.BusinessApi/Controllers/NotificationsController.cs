@@ -30,7 +30,7 @@ public class NotificationsController : ControllerBase
         var userId = GetUserId();
         var channels = await _db.NotificationChannels
             .Where(c => c.UserId == userId)
-            .Select(c => new NotificationChannelResponse(c.Id, c.UserId, c.Type.ToString(), c.ConfigJson, c.Verified))
+            .Select(c => new NotificationChannelResponse(c.Id, c.UserId, c.Type.ToString(), c.ConfigJson, c.DisplayName, c.Verified))
             .ToListAsync(ct);
 
         return Ok(channels);
@@ -55,7 +55,24 @@ public class NotificationsController : ControllerBase
         _db.NotificationChannels.Add(channel);
         await _db.SaveChangesAsync(ct);
 
-        return Ok(new NotificationChannelResponse(channel.Id, channel.UserId, channel.Type.ToString(), channel.ConfigJson, channel.Verified));
+        return Ok(new NotificationChannelResponse(channel.Id, channel.UserId, channel.Type.ToString(), channel.ConfigJson, channel.DisplayName, channel.Verified));
+    }
+
+    [HttpPut("channels/{id:guid}/display-name")]
+    public async Task<ActionResult<NotificationChannelResponse>> UpdateDisplayName(
+        Guid id, [FromBody] UpdateChannelDisplayNameRequest request, CancellationToken ct)
+    {
+        var userId = GetUserId();
+        var channel = await _db.NotificationChannels
+            .FirstOrDefaultAsync(c => c.Id == id && c.UserId == userId, ct);
+        if (channel is null) return NotFound();
+
+        channel.DisplayName = request.DisplayName;
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new NotificationChannelResponse(
+            channel.Id, channel.UserId, channel.Type.ToString(),
+            channel.ConfigJson, channel.DisplayName, channel.Verified));
     }
 
     [HttpDelete("channels/{id:guid}")]

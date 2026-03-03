@@ -8,6 +8,8 @@ export interface Server {
   platformPaused: boolean;
   ingestMode: string;
   createdAt: string;
+  effectiveLicenseLevel: string;
+  alias: string | null;
 }
 
 export interface OtpResponse {
@@ -19,6 +21,7 @@ export interface OtpResponse {
 export interface UpdateServerDto {
   name?: string;
   ingestMode?: string;
+  alias?: string;
 }
 
 export interface PauseServerDto {

@@ -1,11 +1,36 @@
 import { test, expect } from '../fixtures/auth.fixture';
-import { LicenseManagementPage, GeoBlocksPage } from '../pages/platform-admin.page';
+import { GeoBlocksPage, LicenseManagementPage } from '../pages/platform-admin.page';
 
-test.describe('Platform Admin - License Management', () => {
-  test('should display license management page', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
+function clusterResponse() {
+  return [
+    {
+      id: 'cluster-1',
+      name: 'Prod Cluster',
+      ownerId: 'owner-1',
+      ownerEmail: 'owner@corp.com',
+      customerId: 'customer-1',
+      customerName: 'Acme Corp',
+      createdAt: new Date().toISOString(),
+      servers: [
+        {
+          id: 'server-1',
+          name: 'web-1',
+          hostname: 'web-1.internal',
+          os: 'Ubuntu 24.04',
+          lastSeenAt: new Date().toISOString(),
+          activeLicenseLevel: 'Level360',
+          activeLicenseId: 'license-active-1',
+        },
+      ],
+    },
+  ];
+}
 
-    await page.route('**/api/platform-admin/users', (route) =>
+test.describe('Platform Admin - Clusters & Licenses', () => {
+  test('should display clusters and licenses page', async ({ adminPage }) => {
+    const page = adminPage;
+
+    await page.route('**/api/platform-admin/clusters', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
     );
 
@@ -14,21 +39,135 @@ test.describe('Platform Admin - License Management', () => {
     await admin.expectVisible();
   });
 
-  test('should show empty state when no users', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
+  test('should show empty state when no clusters', async ({ adminPage }) => {
+    const page = adminPage;
 
-    await page.route('**/api/platform-admin/users', (route) =>
+    await page.route('**/api/platform-admin/clusters', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
     );
 
     const admin = new LicenseManagementPage(page);
     await admin.goto();
-
-    await expect(page.getByText('No users')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'No clusters' })).toBeVisible();
   });
 
-  test('should display user cards with license info', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
+  test('should render cluster rows from API', async ({ adminPage }) => {
+    const page = adminPage;
+
+    await page.route('**/api/platform-admin/clusters', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(clusterResponse()),
+      }),
+    );
+    await page.route('**/api/platform-admin/customers/customer-1/licenses', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+    );
+
+    const admin = new LicenseManagementPage(page);
+    await admin.goto();
+    await expect(page.locator('.cluster-row', { hasText: 'Prod Cluster' })).toBeVisible();
+    await expect(page.locator('.cluster-row', { hasText: 'owner@corp.com' })).toBeVisible();
+  });
+
+  test('should expand cluster and show servers and licenses', async ({ adminPage }) => {
+    const page = adminPage;
+
+    await page.route('**/api/platform-admin/clusters', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(clusterResponse()),
+      }),
+    );
+    await page.route('**/api/platform-admin/customers/customer-1/licenses', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 'license-1',
+            customerId: 'customer-1',
+            level: 'Level360',
+            startDate: '2026-01-01',
+            durationMonths: 12,
+            endDate: '2026-12-31',
+            pausedAt: null,
+            pauseReason: null,
+            createdByUserId: 'admin-1',
+            createdAt: new Date().toISOString(),
+            isActive: true,
+            cancelledAt: null,
+            cancelReason: null,
+            cancelComment: null,
+            deletedAt: null,
+          },
+        ]),
+      }),
+    );
+
+    const admin = new LicenseManagementPage(page);
+    await admin.goto();
+    await page.locator('.cluster-row', { hasText: 'Prod Cluster' }).click();
+
+    await expect(page.locator('.server-section strong', { hasText: 'Servers' })).toBeVisible();
+    await expect(page.getByRole('cell', { name: 'web-1', exact: true })).toBeVisible();
+    await expect(page.locator('.ant-divider-inner-text', { hasText: 'Customer Licenses' })).toBeVisible();
+    await expect(
+      page.locator('.expanded-row').filter({ hasText: 'Customer Licenses' }).locator('td', { hasText: 'Level360' }).first(),
+    ).toBeVisible();
+  });
+
+  test('should issue license to server and show success message', async ({ adminPage }) => {
+    const page = adminPage;
+
+    await page.route('**/api/platform-admin/clusters', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(clusterResponse()),
+      }),
+    );
+    await page.route('**/api/platform-admin/customers/customer-1/licenses', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+    );
+    await page.route('**/api/platform-admin/servers/server-1/issue-license', (route) =>
+      route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'license-new',
+          customerId: 'customer-1',
+          level: 'Level720',
+          startDate: '2026-02-25',
+          durationMonths: 12,
+          endDate: '2027-02-25',
+          pausedAt: null,
+          pauseReason: null,
+          createdByUserId: 'admin-1',
+          createdAt: new Date().toISOString(),
+          isActive: true,
+          cancelledAt: null,
+          cancelReason: null,
+          cancelComment: null,
+          deletedAt: null,
+        }),
+      }),
+    );
+
+    const admin = new LicenseManagementPage(page);
+    await admin.goto();
+    await page.locator('.cluster-row', { hasText: 'Prod Cluster' }).click();
+    await page.getByRole('button', { name: 'Issue' }).first().click();
+    await page.getByRole('button', { name: 'Issue' }).last().click();
+    await admin.expectSnackbar('License issued');
+  });
+});
+
+test.describe('Platform Admin - Geo Blocks', () => {
+  test('should display geo blocks page and selected user form', async ({ adminPage }) => {
+    const page = adminPage;
 
     await page.route('**/api/platform-admin/users', (route) =>
       route.fulfill({
@@ -37,230 +176,34 @@ test.describe('Platform Admin - License Management', () => {
         body: JSON.stringify([
           {
             id: 'user-1',
-            email: 'acme@corp.com',
-            name: 'Acme Corp',
+            email: 'geo@corp.com',
+            name: 'Geo Corp',
             licenseLevel: 'Level360',
             licenseExpiresAt: null,
             platformPaused: false,
-            ipMismatchPolicy: 'Reject',
+            ipMismatchPolicy: 'Allow',
             createdAt: new Date().toISOString(),
+            isInGracePeriod: false,
+            effectiveLicenseLevel: 'Level360',
           },
         ]),
       }),
     );
-
-    const admin = new LicenseManagementPage(page);
-    await admin.goto();
-
-    await admin.expectUserCard('Acme Corp');
-    await expect(page.getByText('Level360')).toBeVisible();
-    await expect(page.getByText('Reject')).toBeVisible();
-  });
-
-  test('should update license level', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-
-    await page.route('**/api/platform-admin/users', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'user-lic',
-            email: 'license@co.com',
-            name: 'License Co',
-            licenseLevel: 'Level360',
-            licenseExpiresAt: null,
-            platformPaused: false,
-            ipMismatchPolicy: 'Reject',
-            createdAt: new Date().toISOString(),
-          },
-        ]),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/users/user-lic/license', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          id: 'user-lic',
-          email: 'license@co.com',
-          name: 'License Co',
-          licenseLevel: 'Total',
-          licenseExpiresAt: null,
-          platformPaused: false,
-          ipMismatchPolicy: 'Reject',
-          createdAt: new Date().toISOString(),
-        }),
-      }),
-    );
-
-    const admin = new LicenseManagementPage(page);
-    await admin.goto();
-
-    // Select the license level dropdown and choose 'Total'
-    const card = page.locator('.user-card', { hasText: 'License Co' });
-    const licenseRow = card.locator('.action-row').first();
-    await licenseRow.locator('mat-select').click();
-    await page.getByRole('option', { name: 'Total' }).click();
-    await licenseRow.getByRole('button', { name: 'Update' }).click();
-
-    await admin.expectSnackbar('License updated');
-  });
-
-  test('should toggle platform pause', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-
-    await page.route('**/api/platform-admin/users', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'user-pause',
-            email: 'pause@corp.com',
-            name: 'Pause Corp',
-            licenseLevel: 'Level360',
-            licenseExpiresAt: null,
-            platformPaused: false,
-            ipMismatchPolicy: 'Reject',
-            createdAt: new Date().toISOString(),
-          },
-        ]),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/users/user-pause/pause', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          id: 'user-pause',
-          email: 'pause@corp.com',
-          name: 'Pause Corp',
-          licenseLevel: 'Level360',
-          licenseExpiresAt: null,
-          platformPaused: true,
-          ipMismatchPolicy: 'Reject',
-          createdAt: new Date().toISOString(),
-        }),
-      }),
-    );
-
-    const admin = new LicenseManagementPage(page);
-    await admin.goto();
-
-    const card = page.locator('.user-card', { hasText: 'Pause Corp' });
-    await card.locator('mat-slide-toggle').click();
-
-    await admin.expectSnackbar('User paused');
-  });
-
-  test('should update IP policy', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-
-    await page.route('**/api/platform-admin/users', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'user-ip',
-            email: 'ip@policy.co',
-            name: 'IP Policy Co',
-            licenseLevel: 'Level360',
-            licenseExpiresAt: null,
-            platformPaused: false,
-            ipMismatchPolicy: 'Reject',
-            createdAt: new Date().toISOString(),
-          },
-        ]),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/users/user-ip/ip-policy', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          id: 'user-ip',
-          email: 'ip@policy.co',
-          name: 'IP Policy Co',
-          licenseLevel: 'Level360',
-          licenseExpiresAt: null,
-          platformPaused: false,
-          ipMismatchPolicy: 'Allow',
-          createdAt: new Date().toISOString(),
-        }),
-      }),
-    );
-
-    const admin = new LicenseManagementPage(page);
-    await admin.goto();
-
-    // Find the IP policy action row (second h4 section)
-    const card = page.locator('.user-card', { hasText: 'IP Policy Co' });
-    const actionRows = card.locator('.action-row');
-    // IP policy row is the second action-row (index 1)
-    const ipPolicyRow = actionRows.nth(1);
-    await ipPolicyRow.locator('mat-select').click();
-    await page.getByRole('option', { name: 'Allow' }).click();
-    await ipPolicyRow.getByRole('button', { name: 'Update' }).click();
-
-    await admin.expectSnackbar('IP policy updated');
-  });
-});
-
-test.describe('Platform Admin - Geo Blocks', () => {
-  test('should display geo blocks page', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-
-    await page.route('**/api/platform-admin/users', (route) =>
+    await page.route('**/api/platform-admin/geo-blocks/user/user-1', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
     );
 
     const geoBlocks = new GeoBlocksPage(page);
     await geoBlocks.goto();
     await geoBlocks.expectVisible();
-  });
-
-  test('should show create form after selecting user', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-
-    await page.route('**/api/platform-admin/users', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'user-geo',
-            email: 'geo@corp.com',
-            name: 'Geo Corp',
-            licenseLevel: 'Level360',
-            licenseExpiresAt: null,
-            platformPaused: false,
-            ipMismatchPolicy: 'Reject',
-            createdAt: new Date().toISOString(),
-          },
-        ]),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/geo-blocks/user-geo', (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
-    );
-
-    const geoBlocks = new GeoBlocksPage(page);
-    await geoBlocks.goto();
     await geoBlocks.selectUser('Geo Corp');
-
     await expect(page.getByText('Add Geo Block')).toBeVisible();
   });
 
-  test('should create a geo block', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-    let blockCreated = false;
+  test('should create and delete geo block', async ({ adminPage }) => {
+    const page = adminPage;
+    let deleted = false;
+    let created = false;
 
     await page.route('**/api/platform-admin/users', (route) =>
       route.fulfill({
@@ -268,31 +211,32 @@ test.describe('Platform Admin - Geo Blocks', () => {
         contentType: 'application/json',
         body: JSON.stringify([
           {
-            id: 'user-add',
-            email: 'add@block.corp',
-            name: 'Add Block Corp',
+            id: 'user-2',
+            email: 'blocks@corp.com',
+            name: 'Blocks Corp',
             licenseLevel: 'Level360',
             licenseExpiresAt: null,
             platformPaused: false,
-            ipMismatchPolicy: 'Reject',
+            ipMismatchPolicy: 'Allow',
             createdAt: new Date().toISOString(),
+            isInGracePeriod: false,
+            effectiveLicenseLevel: 'Level360',
           },
         ]),
       }),
     );
-
-    await page.route('**/api/platform-admin/geo-blocks/user-add', (route) =>
+    await page.route('**/api/platform-admin/geo-blocks/user/user-2', (route) =>
       route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(
-          blockCreated
+          created && !deleted
             ? [
                 {
-                  id: 'gb-1',
-                  userId: 'user-add',
+                  id: 'geo-1',
+                  customerId: 'customer-2',
                   level: 'Country',
-                  code: 'RU',
+                  code: 'US',
                   createdAt: new Date().toISOString(),
                 },
               ]
@@ -300,93 +244,35 @@ test.describe('Platform Admin - Geo Blocks', () => {
         ),
       }),
     );
-
-    await page.route('**/api/platform-admin/geo-blocks', (route) => {
-      if (route.request().method() === 'POST') {
-        blockCreated = true;
-        return route.fulfill({
-          status: 201,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            id: 'gb-1',
-            userId: 'user-add',
-            level: 'Country',
-            code: 'RU',
-            createdAt: new Date().toISOString(),
-          }),
-        });
-      }
-      return route.continue();
+    await page.route('**/api/platform-admin/geo-blocks/by-user', (route) => {
+      created = true;
+      return route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'geo-1',
+          customerId: 'customer-2',
+          level: 'Country',
+          code: 'US',
+          createdAt: new Date().toISOString(),
+        }),
+      });
+    });
+    await page.route('**/api/platform-admin/geo-blocks/geo-1', (route) => {
+      deleted = true;
+      return route.fulfill({ status: 204 });
     });
 
     const geoBlocks = new GeoBlocksPage(page);
     await geoBlocks.goto();
-    await geoBlocks.selectUser('Add Block Corp');
-    await geoBlocks.fillBlockForm('Country', 'RU');
+    await geoBlocks.selectUser('Blocks Corp');
+    await geoBlocks.fillBlockForm('Country', 'US');
     await geoBlocks.submitBlockForm();
-
     await geoBlocks.expectSnackbar('Geo block created');
-    await geoBlocks.expectBlockRow('RU');
-  });
+    await geoBlocks.expectBlockRow('US');
 
-  test('should delete a geo block', async ({ authenticatedPage }) => {
-    const page = authenticatedPage;
-    let blockDeleted = false;
-
-    await page.route('**/api/platform-admin/users', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          {
-            id: 'user-del',
-            email: 'del@block.corp',
-            name: 'Del Block Corp',
-            licenseLevel: 'Level360',
-            licenseExpiresAt: null,
-            platformPaused: false,
-            ipMismatchPolicy: 'Reject',
-            createdAt: new Date().toISOString(),
-          },
-        ]),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/geo-blocks/user-del', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(
-          blockDeleted
-            ? []
-            : [
-                {
-                  id: 'gb-del',
-                  userId: 'user-del',
-                  level: 'Continent',
-                  code: 'AF',
-                  createdAt: new Date().toISOString(),
-                },
-              ],
-        ),
-      }),
-    );
-
-    await page.route('**/api/platform-admin/geo-blocks/gb-del', (route) => {
-      if (route.request().method() === 'DELETE') {
-        blockDeleted = true;
-        return route.fulfill({ status: 204 });
-      }
-      return route.continue();
-    });
-
-    const geoBlocks = new GeoBlocksPage(page);
-    await geoBlocks.goto();
-    await geoBlocks.selectUser('Del Block Corp');
-    await geoBlocks.expectBlockRow('AF');
-    await geoBlocks.deleteBlock('AF');
+    await geoBlocks.deleteBlock('US');
     await geoBlocks.confirmDelete();
-
     await geoBlocks.expectSnackbar('Geo block deleted');
   });
 });

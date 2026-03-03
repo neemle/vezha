@@ -1,0 +1,13 @@
+.vnc-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.vnc-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 200px);
+  background: #000;
+  cursor: crosshair;
+  outline: none;
+}

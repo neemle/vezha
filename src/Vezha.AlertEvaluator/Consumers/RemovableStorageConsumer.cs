@@ -1,5 +1,4 @@
 using System.Text.Json;
-using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
@@ -8,25 +7,25 @@ using Vezha.Domain.Messages;
 
 namespace Vezha.AlertEvaluator.Consumers;
 
-public class RemovableStorageConsumer : IConsumer<RemovableStorageEventMessage>
+public class RemovableStorageConsumer : IMessageHandler<RemovableStorageEventMessage>
 {
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly IPublishEndpoint _publishEndpoint;
+    private readonly IEventBus _eventBus;
     private readonly ILogger<RemovableStorageConsumer> _logger;
 
     public RemovableStorageConsumer(
         IServiceScopeFactory scopeFactory,
-        IPublishEndpoint publishEndpoint,
+        IEventBus eventBus,
         ILogger<RemovableStorageConsumer> logger)
     {
         _scopeFactory = scopeFactory;
-        _publishEndpoint = publishEndpoint;
+        _eventBus = eventBus;
         _logger = logger;
     }
 
-    public async Task Consume(ConsumeContext<RemovableStorageEventMessage> context)
+    public async Task HandleAsync(RemovableStorageEventMessage message, DateTime sentTime, CancellationToken ct)
     {
-        var msg = context.Message;
+        var msg = message;
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<IBusinessDbContext>();
 
@@ -70,11 +69,62 @@ public class RemovableStorageConsumer : IConsumer<RemovableStorageEventMessage>
         };
 
         db.IncidentEvents.Add(incidentEvent);
-        await db.SaveChangesAsync(context.CancellationToken);
+        await db.SaveChangesAsync(ct);
 
-        await _publishEndpoint.Publish(new IncidentStarted(
+        await _eventBus.PublishAsync(new IncidentStarted(
             incident.Id, msg.ClusterId, msg.ServerId,
             "RemovableStorageChange", "Warn", true, incident.MetadataJson, DateTime.UtcNow),
-            context.CancellationToken);
+            ct);
+
+        await SendNotificationsAsync(
+            db, msg, deltaText, ct);
+    }
+
+    private async Task SendNotificationsAsync(
+        IBusinessDbContext db,
+        RemovableStorageEventMessage msg,
+        string deltaText,
+        CancellationToken ct)
+    {
+        var cluster = await db.Clusters.FindAsync(
+            new object[] { msg.ClusterId }, ct);
+        if (cluster is null) return;
+
+        var subject = $"Removable Storage: {msg.EventType} on {msg.DeviceId}";
+        var body = $"Device {msg.DeviceId} at {msg.Mountpoint}: {deltaText}";
+
+        await NotifyUserAsync(db, cluster.OwnerId, subject, body, ct);
+
+        if (!cluster.GlobalIncidentNotifyAll) return;
+
+        var memberIds = await db.ClusterAccessGrants
+            .Where(g => g.ClusterId == cluster.Id
+                && g.UserId != cluster.OwnerId)
+            .Select(g => g.UserId)
+            .ToListAsync(ct);
+
+        foreach (var memberId in memberIds)
+        {
+            await NotifyUserAsync(db, memberId, subject, body, ct);
+        }
+    }
+
+    private async Task NotifyUserAsync(
+        IBusinessDbContext db,
+        Guid userId,
+        string subject,
+        string body,
+        CancellationToken ct)
+    {
+        var channels = await db.NotificationChannels
+            .Where(c => c.UserId == userId && c.Verified)
+            .ToListAsync(ct);
+
+        foreach (var channel in channels)
+        {
+            await _eventBus.PublishAsync(new NotificationRequest(
+                Guid.NewGuid(), userId, channel.Type.ToString(),
+                subject, body, channel.ConfigJson, DateTime.UtcNow), ct);
+        }
     }
 }

@@ -1,228 +1,198 @@
-import { Component, inject, signal, OnInit } from '@angular/core';
+import { Component, inject, signal, computed, OnInit, DestroyRef } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { MatCardModule } from '@angular/material/card';
-import { MatButtonModule } from '@angular/material/button';
-import { MatIconModule } from '@angular/material/icon';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { MatSelectModule } from '@angular/material/select';
-import { MatCheckboxModule } from '@angular/material/checkbox';
-import { MatChipsModule } from '@angular/material/chips';
-import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
-import { MatDialog } from '@angular/material/dialog';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzFormModule } from 'ng-zorro-antd/form';
+import { NzSelectModule } from 'ng-zorro-antd/select';
+import { NzCheckboxModule } from 'ng-zorro-antd/checkbox';
+import { NzTagModule } from 'ng-zorro-antd/tag';
+import { NzTabsModule } from 'ng-zorro-antd/tabs';
+import { NzDividerModule } from 'ng-zorro-antd/divider';
+import { NzModalService } from 'ng-zorro-antd/modal';
+import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
-import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner.component';
-import { EmptyStateComponent } from '../../shared/components/empty-state.component';
-import {
-  ConfirmDialogComponent,
-  ConfirmDialogData,
-} from '../../shared/components/confirm-dialog.component';
-import { RelativeTimePipe } from '../../shared/pipes/relative-time.pipe';
+import { LoadingSpinnerComponent } from '../../shared/components';
+import { EmptyStateComponent } from '../../shared/components';
+import { RelativeTimePipe } from '../../shared/pipes';
 import { AlertRuleService } from '../../core/api/alert-rule.service';
+import { AlertRuleGroupService } from '../../core/api/alert-rule-group.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import { ProcessFavoriteService } from '../../core/api/process-favorite.service';
+import { NotificationService } from '../../core/api/notification.service';
+import { AuthService } from '../../core/auth/auth.service';
 import {
   AlertRule,
+  AlertRuleGroup,
+  ProcessFavorite,
   CreateAlertRuleDto,
+  UpdateAlertRuleDto,
+  CreateAlertRuleGroupDto,
+  UpdateAlertRuleGroupDto,
 } from '../../core/models/alert-rule.model';
-import { Cluster } from '../../core/models/cluster.model';
+import { Cluster, ClusterMember } from '../../core/models/cluster.model';
+import { NotificationChannel } from '../../core/models/notification.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+
+interface MetricOption {
+  key: string;
+  label: string;
+}
+
+interface MetricGroup {
+  label: string;
+  metrics: MetricOption[];
+}
+
+interface RuleFormState {
+  clusterId: string;
+  metricKey: string;
+  dimensionFilterJson: string;
+  comparator: string;
+  warnEnabled: boolean;
+  warnThreshold: number | null;
+  critEnabled: boolean;
+  critThreshold: number | null;
+  cooldownSeconds: number | null;
+  groupId: string;
+  targetUserId: string;
+  channelIds: string[];
+}
 
 @Component({
   selector: 'app-alert-rule-list',
   standalone: true,
   imports: [
     FormsModule,
-    MatCardModule,
-    MatButtonModule,
-    MatIconModule,
-    MatFormFieldModule,
-    MatInputModule,
-    MatSelectModule,
-    MatCheckboxModule,
-    MatChipsModule,
-    MatSnackBarModule,
+    NzCardModule,
+    NzButtonModule,
+    NzIconModule,
+    NzInputModule,
+    NzFormModule,
+    NzSelectModule,
+    NzCheckboxModule,
+    NzTagModule,
+    NzTabsModule,
+    NzDividerModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,
   ],
-  template: `
-    <div class="page-container">
-      <div class="page-header">
-        <h1>Alert Rules</h1>
-        <button mat-flat-button color="primary" (click)="showCreateForm.set(!showCreateForm())">
-          <mat-icon>add</mat-icon>
-          New Rule
-        </button>
-      </div>
-
-      @if (showCreateForm()) {
-        <mat-card class="create-form-card">
-          <mat-card-header>
-            <mat-card-title>Create Alert Rule</mat-card-title>
-          </mat-card-header>
-          <mat-card-content>
-            <form (ngSubmit)="onCreate()">
-              <mat-form-field appearance="outline" class="full-width">
-                <mat-label>Cluster</mat-label>
-                <mat-select [(ngModel)]="newRule.clusterId" name="clusterId" required>
-                  @for (cluster of clusters(); track cluster.id) {
-                    <mat-option [value]="cluster.id">{{ cluster.name }}</mat-option>
-                  }
-                </mat-select>
-              </mat-form-field>
-              <mat-form-field appearance="outline" class="full-width">
-                <mat-label>Metric</mat-label>
-                <mat-select [(ngModel)]="newRule.metricKey" name="metricKey" required>
-                  @for (group of metricGroups; track group.label) {
-                    <mat-optgroup [label]="group.label">
-                      @for (metric of group.metrics; track metric.key) {
-                        <mat-option [value]="metric.key">{{ metric.key }} — {{ metric.label }}</mat-option>
-                      }
-                    </mat-optgroup>
-                  }
-                </mat-select>
-              </mat-form-field>
-              <mat-form-field appearance="outline" class="full-width">
-                <mat-label>Comparator</mat-label>
-                <mat-select [(ngModel)]="newRule.comparator" name="comparator" required>
-                  <mat-option value="Above">Above</mat-option>
-                  <mat-option value="Below">Below</mat-option>
-                </mat-select>
-              </mat-form-field>
-              <div class="threshold-row">
-                <mat-checkbox [(ngModel)]="newRule.warnEnabled" name="warnEnabled">Warning</mat-checkbox>
-                @if (newRule.warnEnabled) {
-                  <mat-form-field appearance="outline">
-                    <mat-label>Warn Threshold</mat-label>
-                    <input matInput type="number" [(ngModel)]="newRule.warnThreshold" name="warnThreshold" />
-                  </mat-form-field>
-                }
-              </div>
-              <div class="threshold-row">
-                <mat-checkbox [(ngModel)]="newRule.critEnabled" name="critEnabled">Critical</mat-checkbox>
-                @if (newRule.critEnabled) {
-                  <mat-form-field appearance="outline">
-                    <mat-label>Crit Threshold</mat-label>
-                    <input matInput type="number" [(ngModel)]="newRule.critThreshold" name="critThreshold" />
-                  </mat-form-field>
-                }
-              </div>
-              <mat-form-field appearance="outline" class="full-width">
-                <mat-label>Cooldown (seconds)</mat-label>
-                <input matInput type="number" [(ngModel)]="newRule.cooldownSeconds" name="cooldownSeconds" />
-              </mat-form-field>
-              <div class="form-actions">
-                <button mat-button type="button" (click)="showCreateForm.set(false)">Cancel</button>
-                <button mat-flat-button color="primary" type="submit" [disabled]="creating()">Create</button>
-              </div>
-            </form>
-          </mat-card-content>
-        </mat-card>
-      }
-
-      @if (loading()) {
-        <app-loading-spinner message="Loading alert rules..." />
-      } @else if (errorMessage()) {
-        <div class="error-message">{{ errorMessage() }}</div>
-      } @else if (rules().length === 0) {
-        <app-empty-state
-          icon="notifications_active"
-          title="No alert rules"
-          message="Create alert rules to get notified when metrics cross thresholds." />
-      } @else {
-        <div class="card-grid">
-          @for (rule of rules(); track rule.id) {
-            <mat-card class="rule-card">
-              <mat-card-header>
-                <mat-icon mat-card-avatar>notifications_active</mat-icon>
-                <mat-card-title>{{ rule.metricKey }}</mat-card-title>
-                <mat-card-subtitle>{{ rule.comparator }} | Created {{ rule.createdAt | relativeTime }}</mat-card-subtitle>
-              </mat-card-header>
-              <mat-card-content>
-                <mat-chip-set>
-                  @if (rule.warnEnabled) {
-                    <mat-chip class="warn-chip">Warn: {{ rule.warnThreshold }}</mat-chip>
-                  }
-                  @if (rule.critEnabled) {
-                    <mat-chip class="crit-chip">Crit: {{ rule.critThreshold }}</mat-chip>
-                  }
-                </mat-chip-set>
-                <p class="cooldown">Cooldown: {{ rule.cooldownSeconds }}s</p>
-              </mat-card-content>
-              <mat-card-actions>
-                <button mat-button color="warn" (click)="onDelete(rule)">
-                  <mat-icon>delete</mat-icon>
-                  Delete
-                </button>
-              </mat-card-actions>
-            </mat-card>
-          }
-        </div>
-      }
-    </div>
-  `,
-  styles: `
-    .create-form-card {
-      margin-bottom: 24px;
-      padding: 16px;
-    }
-
-    .full-width {
-      width: 100%;
-    }
-
-    .threshold-row {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      margin-bottom: 8px;
-    }
-
-    .form-actions {
-      display: flex;
-      gap: 8px;
-      justify-content: flex-end;
-    }
-
-    .rule-card {
-      padding: 8px;
-    }
-
-    .cooldown {
-      font-size: 13px;
-      opacity: 0.7;
-      margin-top: 8px;
-    }
-
-    .warn-chip {
-      --mdc-chip-label-text-color: #ff9800;
-    }
-
-    .crit-chip {
-      --mdc-chip-label-text-color: #f44336;
-    }
-  `,
+  templateUrl: './alert-rule-list.component.html',
+  styleUrl: './alert-rule-list.component.scss',
 })
 export class AlertRuleListComponent implements OnInit {
   private readonly alertRuleService = inject(AlertRuleService);
+  private readonly groupService = inject(AlertRuleGroupService);
   private readonly clusterService = inject(ClusterService);
-  private readonly snackBar = inject(MatSnackBar);
-  private readonly dialog = inject(MatDialog);
+  private readonly favService = inject(ProcessFavoriteService);
+  private readonly notificationService = inject(NotificationService);
+  private readonly authService = inject(AuthService);
+  private readonly message = inject(NzMessageService);
+  private readonly modal = inject(NzModalService);
+  private readonly destroyRef = inject(DestroyRef);
 
   readonly rules = signal<AlertRule[]>([]);
+  readonly groups = signal<AlertRuleGroup[]>([]);
   readonly clusters = signal<Cluster[]>([]);
+  readonly favorites = signal<ProcessFavorite[]>([]);
   readonly loading = signal(false);
-  readonly creating = signal(false);
+  readonly submitting = signal(false);
   readonly errorMessage = signal('');
-  readonly showCreateForm = signal(false);
+  readonly showForm = signal(false);
+  readonly showGroupForm = signal(false);
+  readonly editingGroupId = signal<string | null>(null);
+  readonly editingRuleId = signal<string | null>(null);
+  readonly clusterRoles = signal<Map<string, string>>(new Map());
+  readonly clusterMembers = signal<Map<string, ClusterMember[]>>(new Map());
+  readonly channels = signal<NotificationChannel[]>([]);
+  selectedFilterClusterId = '';
+  selectedFilterUserId = '';
 
-  readonly metricGroups = [
+  readonly standaloneRules = computed(() =>
+    this.rules().filter((r) => !r.groupId),
+  );
+
+  readonly adminClusters = computed(() => {
+    const roles = this.clusterRoles();
+    return this.clusters().filter((c) => {
+      const role = roles.get(c.id);
+      return role === 'Owner' || role === 'Admin';
+    });
+  });
+
+  readonly hasAdminClusters = computed(() => this.adminClusters().length > 0);
+
+  isAdminForFormCluster(): boolean {
+    const clusterId = this.formState.clusterId;
+    if (!clusterId) return false;
+    const role = this.clusterRoles().get(clusterId);
+    return role === 'Owner' || role === 'Admin';
+  }
+
+  membersForFormCluster(): ClusterMember[] {
+    const clusterId = this.formState.clusterId;
+    if (!clusterId) return [];
+    const members = this.clusterMembers().get(clusterId);
+    if (!members) return [];
+    return members.filter(
+      (m) => m.role === 'Owner' || m.role === 'Admin' || m.role === 'Manager',
+    );
+  }
+
+  filterMembers(): ClusterMember[] {
+    const clusterId = this.selectedFilterClusterId;
+    if (!clusterId) return [];
+    return this.clusterMembers().get(clusterId) ?? [];
+  }
+
+  filteredGroups(): AlertRuleGroup[] {
+    const groups = this.groups();
+    const clusterId = this.selectedFilterClusterId;
+    const userId = this.selectedFilterUserId;
+    let result = groups;
+    if (clusterId) {
+      result = result.filter((g) => g.clusterId === clusterId);
+    }
+    if (userId) {
+      result = result
+        .map((g) => ({
+          ...g,
+          rules: g.rules.filter(
+            (r) => r.userId === userId || r.targetUserId === userId,
+          ),
+        }))
+        .filter((g) => g.rules.length > 0);
+    }
+    return result;
+  }
+
+  filteredStandaloneRules(): AlertRule[] {
+    const rules = this.standaloneRules();
+    const clusterId = this.selectedFilterClusterId;
+    const userId = this.selectedFilterUserId;
+    let result = rules;
+    if (clusterId) {
+      result = result.filter((r) => r.clusterId === clusterId);
+    }
+    if (userId) {
+      result = result.filter(
+        (r) => r.userId === userId || r.targetUserId === userId,
+      );
+    }
+    return result;
+  }
+
+  private static readonly HOST_METRIC_GROUPS: MetricGroup[] = [
     {
       label: 'CPU',
       metrics: [
         { key: 'cpu.total_pct', label: 'Total average (%)' },
         { key: 'cpu.core_pct', label: 'Per-core usage (%)' },
         { key: 'cpu.iowait_pct', label: 'I/O wait (%)' },
+        { key: 'cpu.core_iowait_pct', label: 'Per-core I/O wait (%)' },
       ],
     },
     {
@@ -230,6 +200,8 @@ export class AlertRuleListComponent implements OnInit {
       metrics: [
         { key: 'mem.ram_used_mib', label: 'RAM used (MiB)' },
         { key: 'mem.ram_total_mib', label: 'RAM total (MiB)' },
+        { key: 'mem.free_mib', label: 'RAM free (MiB)' },
+        { key: 'mem.free_pct', label: 'RAM free (%)' },
       ],
     },
     {
@@ -253,89 +225,372 @@ export class AlertRuleListComponent implements OnInit {
       metrics: [
         { key: 'fs.total_mib', label: 'Total space (MiB)' },
         { key: 'fs.free_mib', label: 'Free space (MiB)' },
+        { key: 'fs.free_pct', label: 'Free space (%)' },
+      ],
+    },
+    {
+      label: 'SSL',
+      metrics: [
+        { key: 'ssl.days_until_expiry', label: 'Days until expiry (all certs)' },
+      ],
+    },
+    {
+      label: 'License',
+      metrics: [
+        { key: 'license.days_until_expiry', label: 'Days until expiry' },
       ],
     },
   ];
 
-  newRule = this.getEmptyRule();
+  private static readonly PROCESS_METRICS: MetricOption[] = [
+    { key: 'proc.cpu_pct', label: 'CPU (%)' },
+    { key: 'proc.rss_mib', label: 'RSS (MiB)' },
+    { key: 'proc.iowait_ticks', label: 'I/O wait (ticks/s, Linux)' },
+    { key: 'proc.read_kib_s', label: 'Disk read (KiB/s)' },
+    { key: 'proc.write_kib_s', label: 'Disk write (KiB/s)' },
+  ];
+
+  readonly metricGroups = computed<MetricGroup[]>(() => {
+    const favs = this.favorites();
+    const favGroups: MetricGroup[] = favs.map((f) => ({
+      label: `${f.displayName} (process)`,
+      metrics: AlertRuleListComponent.PROCESS_METRICS.map((m) => ({
+        key: `${m.key}::${f.cmdlinePattern}`,
+        label: `${f.displayName} ${m.label}`,
+      })),
+    }));
+    const genericGroup: MetricGroup = {
+      label: 'Process — other (720+)',
+      metrics: AlertRuleListComponent.PROCESS_METRICS.map((m) => ({
+        key: m.key,
+        label: m.label,
+      })),
+    };
+    return [
+      ...AlertRuleListComponent.HOST_METRIC_GROUPS,
+      ...favGroups,
+      genericGroup,
+    ];
+  });
+
+  groupFormState = { clusterId: '', name: '', cooldownSeconds: 300 };
+  formState: RuleFormState = this.getEmptyForm();
 
   ngOnInit(): void {
     this.loadRules();
     this.loadClusters();
+    this.loadChannels();
+  }
+
+  isProcessMetric(key: string): boolean {
+    return key.startsWith('proc.');
+  }
+
+  isSslMetric(key: string): boolean {
+    return key.startsWith('ssl.');
+  }
+
+  getMemberName(userId: string): string {
+    for (const members of this.clusterMembers().values()) {
+      const member = members.find((m) => m.userId === userId);
+      if (member) return member.name || member.email;
+    }
+    return userId.substring(0, 8);
+  }
+
+  /** Parse "proc.cpu_pct::pattern" → { key: "proc.cpu_pct", pattern: "pattern" } */
+  private parseMetricKey(raw: string): { key: string; pattern: string } {
+    const idx = raw.indexOf('::');
+    if (idx < 0) return { key: raw, pattern: '' };
+    return { key: raw.substring(0, idx), pattern: raw.substring(idx + 2) };
+  }
+
+  onNewGroup(): void {
+    this.editingGroupId.set(null);
+    this.groupFormState = { clusterId: '', name: '', cooldownSeconds: 300 };
+    this.showGroupForm.set(true);
+  }
+
+  onEditGroup(group: AlertRuleGroup): void {
+    this.editingGroupId.set(group.id);
+    this.groupFormState = {
+      clusterId: group.clusterId,
+      name: group.name,
+      cooldownSeconds: group.cooldownSeconds,
+    };
+    this.showGroupForm.set(true);
+  }
+
+  onCancelGroupForm(): void {
+    this.showGroupForm.set(false);
+    this.editingGroupId.set(null);
+    this.groupFormState = { clusterId: '', name: '', cooldownSeconds: 300 };
+  }
+
+  onGroupFormSubmit(): void {
+    if (this.editingGroupId()) {
+      this.onUpdateGroup();
+    } else {
+      this.onCreateGroup();
+    }
+  }
+
+  onCreateGroup(): void {
+    if (!this.groupFormState.clusterId || !this.groupFormState.name) return;
+
+    const dto: CreateAlertRuleGroupDto = {
+      clusterId: this.groupFormState.clusterId,
+      name: this.groupFormState.name,
+      cooldownSeconds: this.groupFormState.cooldownSeconds,
+    };
+
+    this.submitting.set(true);
+    this.groupService.create(dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: () => {
+        this.submitting.set(false);
+        this.showGroupForm.set(false);
+        this.message.success('Alert group created');
+        this.loadGroups();
+      },
+      error: (err: unknown) => {
+        this.submitting.set(false);
+        if (err instanceof HttpErrorResponse) {
+          this.message.error(getApiErrorMessage(err.error, 'Failed to create group'));
+        }
+      },
+    });
+  }
+
+  onUpdateGroup(): void {
+    const groupId = this.editingGroupId();
+    if (!groupId || !this.groupFormState.name) return;
+
+    this.submitting.set(true);
+    const dto: UpdateAlertRuleGroupDto = {
+      name: this.groupFormState.name,
+      cooldownSeconds: this.groupFormState.cooldownSeconds,
+    };
+
+    this.groupService.update(groupId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: () => {
+        this.submitting.set(false);
+        this.showGroupForm.set(false);
+        this.editingGroupId.set(null);
+        this.groupFormState = { clusterId: '', name: '', cooldownSeconds: 300 };
+        this.message.success('Alert group updated');
+        this.loadGroups();
+      },
+      error: (err: unknown) => {
+        this.submitting.set(false);
+        if (err instanceof HttpErrorResponse) {
+          this.message.error(getApiErrorMessage(err.error, 'Failed to update group'));
+        }
+      },
+    });
+  }
+
+  onDeleteGroup(group: AlertRuleGroup): void {
+    this.modal.confirm({
+      nzTitle: 'Delete Alert Group',
+      nzContent: `Delete group "${this.escapeHtml(group.name)}"? Rules in this group will become standalone.`,
+      nzOkText: 'Delete',
+      nzOkDanger: true,
+      nzOnOk: () => {
+        this.groupService.delete(group.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+          next: () => {
+            this.message.success('Group deleted');
+            this.loadGroups();
+            this.loadRules();
+          },
+          error: () => this.message.error('Failed to delete group'),
+        });
+      },
+    });
+  }
+
+  onNewRule(): void {
+    this.editingRuleId.set(null);
+    this.formState = this.getEmptyForm();
+    this.showForm.set(true);
+  }
+
+  onNewRuleInGroup(group: AlertRuleGroup): void {
+    this.editingRuleId.set(null);
+    this.formState = this.getEmptyForm();
+    this.formState.clusterId = group.clusterId;
+    this.formState.groupId = group.id;
+    this.showForm.set(true);
+  }
+
+  onEdit(rule: AlertRule): void {
+    this.editingRuleId.set(rule.id);
+    let dimFilterDisplay = rule.dimensionFilterJson ?? '';
+    // For SSL rules, extract subject from JSON for the simple input field
+    if (this.isSslMetric(rule.metricKey) && dimFilterDisplay) {
+      try {
+        const parsed = JSON.parse(dimFilterDisplay);
+        if (parsed.subject) dimFilterDisplay = parsed.subject;
+      } catch { /* keep raw value */ }
+    }
+    let channelIds: string[] = [];
+    if (rule.channelsJson) {
+      try { channelIds = JSON.parse(rule.channelsJson); } catch { /* ignore */ }
+    }
+    this.formState = {
+      clusterId: rule.clusterId,
+      metricKey: rule.metricKey,
+      dimensionFilterJson: dimFilterDisplay,
+      comparator: rule.comparator,
+      warnEnabled: rule.warnEnabled,
+      warnThreshold: rule.warnThreshold,
+      critEnabled: rule.critEnabled,
+      critThreshold: rule.critThreshold,
+      cooldownSeconds: rule.cooldownSeconds,
+      groupId: rule.groupId ?? '',
+      targetUserId: rule.targetUserId ?? rule.userId,
+      channelIds,
+    };
+    this.showForm.set(true);
+  }
+
+  onCancelForm(): void {
+    this.showForm.set(false);
+    this.editingRuleId.set(null);
+    this.formState = this.getEmptyForm();
+  }
+
+  onSubmit(): void {
+    if (this.editingRuleId()) {
+      this.onUpdate();
+    } else {
+      this.onCreate();
+    }
   }
 
   onCreate(): void {
-    if (!this.newRule.clusterId || !this.newRule.metricKey || !this.newRule.comparator) {
+    if (!this.formState.clusterId || !this.formState.metricKey || !this.formState.comparator) {
       return;
     }
 
-    this.creating.set(true);
+    this.submitting.set(true);
 
+    const parsed = this.parseMetricKey(this.formState.metricKey);
+    const dimFilter = parsed.pattern
+      ? JSON.stringify({ cmdline: parsed.pattern })
+      : this.isSslMetric(parsed.key) && this.formState.dimensionFilterJson
+        ? JSON.stringify({ subject: this.formState.dimensionFilterJson })
+        : (this.formState.dimensionFilterJson || undefined);
+
+    const channelIds = this.formState.channelIds;
     const dto: CreateAlertRuleDto = {
-      clusterId: this.newRule.clusterId,
-      metricKey: this.newRule.metricKey,
-      comparator: this.newRule.comparator,
-      warnEnabled: this.newRule.warnEnabled,
-      warnThreshold: this.newRule.warnThreshold ?? undefined,
-      critEnabled: this.newRule.critEnabled,
-      critThreshold: this.newRule.critThreshold ?? undefined,
-      cooldownSeconds: this.newRule.cooldownSeconds ?? undefined,
+      clusterId: this.formState.clusterId,
+      metricKey: parsed.key,
+      dimensionFilterJson: dimFilter,
+      comparator: this.formState.comparator,
+      warnEnabled: this.formState.warnEnabled,
+      warnThreshold: this.formState.warnThreshold ?? undefined,
+      critEnabled: this.formState.critEnabled,
+      critThreshold: this.formState.critThreshold ?? undefined,
+      cooldownSeconds: this.formState.cooldownSeconds ?? undefined,
+      groupId: this.formState.groupId || undefined,
+      targetUserId: this.formState.targetUserId || undefined,
+      channelsJson: channelIds.length > 0
+        ? JSON.stringify(channelIds) : undefined,
     };
 
-    this.alertRuleService.create(dto).subscribe({
+    this.alertRuleService.create(dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
-        this.creating.set(false);
-        this.showCreateForm.set(false);
-        this.newRule = this.getEmptyRule();
-        this.snackBar.open('Alert rule created', 'Close', { duration: 3000 });
+        this.submitting.set(false);
+        this.showForm.set(false);
+        this.formState = this.getEmptyForm();
+        this.message.success('Alert rule created');
         this.loadRules();
+        this.loadGroups();
       },
       error: (err: unknown) => {
-        this.creating.set(false);
+        this.submitting.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.snackBar.open(
-            getApiErrorMessage(err.error, 'Failed to create rule'),
-            'Close',
-            { duration: 5000 },
-          );
+          this.message.error(getApiErrorMessage(err.error, 'Failed to create rule'));
+        }
+      },
+    });
+  }
+
+  onUpdate(): void {
+    const ruleId = this.editingRuleId();
+    if (!ruleId || !this.formState.metricKey || !this.formState.comparator) {
+      return;
+    }
+
+    this.submitting.set(true);
+
+    const parsed = this.parseMetricKey(this.formState.metricKey);
+    const dimFilter = parsed.pattern
+      ? JSON.stringify({ cmdline: parsed.pattern })
+      : this.isSslMetric(parsed.key) && this.formState.dimensionFilterJson
+        ? JSON.stringify({ subject: this.formState.dimensionFilterJson })
+        : (this.formState.dimensionFilterJson || undefined);
+
+    const updateChannelIds = this.formState.channelIds;
+    const dto: UpdateAlertRuleDto = {
+      metricKey: parsed.key,
+      dimensionFilterJson: dimFilter,
+      comparator: this.formState.comparator,
+      warnEnabled: this.formState.warnEnabled,
+      warnThreshold: this.formState.warnThreshold ?? undefined,
+      critEnabled: this.formState.critEnabled,
+      critThreshold: this.formState.critThreshold ?? undefined,
+      cooldownSeconds: this.formState.cooldownSeconds ?? undefined,
+      groupId: this.formState.groupId || undefined,
+      channelsJson: updateChannelIds.length > 0
+        ? JSON.stringify(updateChannelIds) : undefined,
+    };
+
+    this.alertRuleService.update(ruleId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: () => {
+        this.submitting.set(false);
+        this.showForm.set(false);
+        this.editingRuleId.set(null);
+        this.formState = this.getEmptyForm();
+        this.message.success('Alert rule updated');
+        this.loadRules();
+        this.loadGroups();
+      },
+      error: (err: unknown) => {
+        this.submitting.set(false);
+        if (err instanceof HttpErrorResponse) {
+          this.message.error(getApiErrorMessage(err.error, 'Failed to update rule'));
         }
       },
     });
   }
 
   onDelete(rule: AlertRule): void {
-    const data: ConfirmDialogData = {
-      title: 'Delete Alert Rule',
-      message: `Are you sure you want to delete the alert rule for "${rule.metricKey}"?`,
-      confirmLabel: 'Delete',
-      cancelLabel: 'Cancel',
-    };
-
-    this.dialog
-      .open(ConfirmDialogComponent, { data, width: '400px' })
-      .afterClosed()
-      .subscribe((confirmed: boolean | undefined) => {
-        if (confirmed) {
-          this.alertRuleService.delete(rule.id).subscribe({
-            next: () => {
-              this.snackBar.open('Rule deleted', 'Close', { duration: 3000 });
-              this.loadRules();
-            },
-            error: () => {
-              this.snackBar.open('Failed to delete rule', 'Close', {
-                duration: 5000,
-              });
-            },
-          });
-        }
-      });
+    this.modal.confirm({
+      nzTitle: 'Delete Alert Rule',
+      nzContent: `Are you sure you want to delete the alert rule for "${this.escapeHtml(rule.metricKey)}"?`,
+      nzOkText: 'Delete',
+      nzOkDanger: true,
+      nzOnOk: () => {
+        this.alertRuleService.delete(rule.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+          next: () => {
+            this.message.success('Rule deleted');
+            this.loadRules();
+            this.loadGroups();
+          },
+          error: () => {
+            this.message.error('Failed to delete rule');
+          },
+        });
+      },
+    });
   }
 
   private loadRules(): void {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.alertRuleService.getMyRules().subscribe({
+    this.alertRuleService.getMyRules().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: (rules) => {
         this.rules.set(rules);
         this.loading.set(false);
@@ -351,32 +606,135 @@ export class AlertRuleListComponent implements OnInit {
     });
   }
 
+  private loadGroups(): void {
+    // Load groups for each cluster
+    for (const cluster of this.clusters()) {
+      this.groupService.getByCluster(cluster.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        next: (groups) => {
+          const existing = this.groups().filter(
+            (g) => g.clusterId !== cluster.id,
+          );
+          this.groups.set([...existing, ...groups]);
+        },
+        error: () => { /* non-critical */ },
+      });
+    }
+  }
+
   private loadClusters(): void {
-    this.clusterService.getAll().subscribe({
-      next: (clusters) => this.clusters.set(clusters),
+    this.clusterService.getAll().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: (clusters) => {
+        this.clusters.set(clusters);
+        this.loadGroups();
+        this.loadFavorites();
+        this.loadClusterRoles(clusters);
+      },
       error: () => { /* non-critical */ },
     });
   }
 
-  private getEmptyRule(): {
-    clusterId: string;
-    metricKey: string;
-    comparator: string;
-    warnEnabled: boolean;
-    warnThreshold: number | null;
-    critEnabled: boolean;
-    critThreshold: number | null;
-    cooldownSeconds: number | null;
-  } {
+  private loadFavorites(): void {
+    const allFavs: ProcessFavorite[] = [];
+    let pending = this.clusters().length;
+    if (pending === 0) return;
+    for (const cluster of this.clusters()) {
+      this.favService.getByCluster(cluster.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        next: (favs) => {
+          allFavs.push(...favs);
+          pending--;
+          if (pending === 0) this.favorites.set(allFavs);
+        },
+        error: () => {
+          pending--;
+          if (pending === 0) this.favorites.set(allFavs);
+        },
+      });
+    }
+  }
+
+  private loadClusterRoles(clusters: Cluster[]): void {
+    for (const cluster of clusters) {
+      this.clusterService.getMyRole(cluster.id)
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe({
+          next: (resp) => {
+            if (!resp.role) return;
+            const updated = new Map(this.clusterRoles());
+            updated.set(cluster.id, resp.role);
+            this.clusterRoles.set(updated);
+            if (resp.role === 'Owner' || resp.role === 'Admin') {
+              this.loadClusterMembers(cluster.id);
+              this.loadAdminRules(cluster.id);
+            }
+          },
+          error: () => { /* non-critical */ },
+        });
+    }
+  }
+
+  private loadClusterMembers(clusterId: string): void {
+    this.clusterService.getMembers(clusterId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (members) => {
+          const updated = new Map(this.clusterMembers());
+          updated.set(clusterId, members);
+          this.clusterMembers.set(updated);
+        },
+        error: () => { /* non-critical */ },
+      });
+  }
+
+  private loadAdminRules(clusterId: string): void {
+    this.alertRuleService.getByCluster(clusterId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (clusterRules) => {
+          const existing = this.rules();
+          const existingIds = new Set(existing.map((r) => r.id));
+          const newRules = clusterRules.filter(
+            (r) => !existingIds.has(r.id),
+          );
+          if (newRules.length > 0) {
+            this.rules.set([...existing, ...newRules]);
+          }
+        },
+        error: () => { /* non-critical */ },
+      });
+  }
+
+  private loadChannels(): void {
+    this.notificationService.getChannels()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (channels) => this.channels.set(channels),
+        error: () => { /* non-critical */ },
+      });
+  }
+
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  private getEmptyForm(): RuleFormState {
     return {
       clusterId: '',
       metricKey: '',
+      dimensionFilterJson: '',
       comparator: '',
       warnEnabled: false,
       warnThreshold: null,
       critEnabled: false,
       critThreshold: null,
       cooldownSeconds: 300,
+      groupId: '',
+      targetUserId: this.authService.currentUser()?.id ?? '',
+      channelIds: [],
     };
   }
 }

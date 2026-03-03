@@ -19,16 +19,16 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         _factory = factory;
     }
 
-    private HttpClient CreateAuthClient()
+    private HttpClient CreateAuthClient(Guid? userId = null)
     {
-        var userId = Guid.NewGuid();
-        return _factory.CreateAuthenticatedClient(userId, $"inc-test-{userId:N}@test.com");
+        var id = userId ?? Guid.NewGuid();
+        return _factory.CreateAuthenticatedClient(id, $"inc-test-{id:N}@test.com");
     }
 
     /// <summary>
     /// Seeds a User (owner) -> Cluster -> Incident chain. Returns clusterId and incidentId.
     /// </summary>
-    private async Task<(Guid ClusterId, Guid IncidentId)> SeedIncidentAsync(
+    private async Task<(Guid OwnerId, Guid ClusterId, Guid IncidentId)> SeedIncidentAsync(
         IncidentType type = IncidentType.ServerOffline,
         AlertSeverity severity = AlertSeverity.Warn)
     {
@@ -39,15 +39,24 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         var clusterId = Guid.NewGuid();
         var incidentId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"inc-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"IncOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -75,13 +84,13 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         });
 
         await db.SaveChangesAsync();
-        return (clusterId, incidentId);
+        return (ownerId, clusterId, incidentId);
     }
 
     /// <summary>
     /// Seeds an incident with associated events. Returns incidentId.
     /// </summary>
-    private async Task<(Guid ClusterId, Guid IncidentId, List<Guid> EventIds)> SeedIncidentWithEventsAsync(int eventCount = 3)
+    private async Task<(Guid OwnerId, Guid ClusterId, Guid IncidentId, List<Guid> EventIds)> SeedIncidentWithEventsAsync(int eventCount = 3)
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
@@ -90,15 +99,24 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         var clusterId = Guid.NewGuid();
         var incidentId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"inc-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"IncOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -139,13 +157,13 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         }
 
         await db.SaveChangesAsync();
-        return (clusterId, incidentId, eventIds);
+        return (ownerId, clusterId, incidentId, eventIds);
     }
 
     /// <summary>
     /// Seeds only a User (owner) -> Cluster (no incidents). Returns clusterId.
     /// </summary>
-    private async Task<Guid> SeedEmptyClusterAsync()
+    private async Task<(Guid OwnerId, Guid ClusterId)> SeedEmptyClusterAsync()
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
@@ -153,15 +171,24 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         var ownerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
 
+        var customerId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
+
         db.Users.Add(new User
         {
             Id = ownerId,
             Email = $"inc-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"IncOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -176,14 +203,14 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
         });
 
         await db.SaveChangesAsync();
-        return clusterId;
+        return (ownerId, clusterId);
     }
 
     [Fact]
     public async Task ListByCluster_ReturnsIncidents()
     {
-        var (clusterId, incidentId) = await SeedIncidentAsync();
-        var client = CreateAuthClient();
+        var (ownerId, clusterId, incidentId) = await SeedIncidentAsync();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/incidents/cluster/{clusterId}");
 
@@ -205,10 +232,10 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
     [Fact]
     public async Task GetById_ReturnsIncident()
     {
-        var (clusterId, incidentId) = await SeedIncidentAsync(
+        var (ownerId, clusterId, incidentId) = await SeedIncidentAsync(
             type: IncidentType.MetricAlert,
             severity: AlertSeverity.Crit);
-        var client = CreateAuthClient();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/incidents/{incidentId}");
 
@@ -225,8 +252,8 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
     [Fact]
     public async Task GetEvents_ReturnsEventsList()
     {
-        var (_, incidentId, eventIds) = await SeedIncidentWithEventsAsync(3);
-        var client = CreateAuthClient();
+        var (ownerId, _, incidentId, eventIds) = await SeedIncidentWithEventsAsync(3);
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/incidents/{incidentId}/events");
 
@@ -255,8 +282,8 @@ public class IncidentsControllerTests : IClassFixture<VezhaWebApplicationFactory
     [Fact]
     public async Task ListByCluster_ReturnsEmptyList_WhenNoIncidents()
     {
-        var clusterId = await SeedEmptyClusterAsync();
-        var client = CreateAuthClient();
+        var (ownerId, clusterId) = await SeedEmptyClusterAsync();
+        var client = CreateAuthClient(ownerId);
 
         var response = await client.GetAsync($"/api/incidents/cluster/{clusterId}");
 

@@ -1,0 +1,50 @@
+<div class="auth-container">
+  <nz-card class="auth-card" nzTitle="Sign in to Vezha">
+    @if (errorMessage()) {
+      <div class="error-message">{{ errorMessage() }}</div>
+    }
+    <form (ngSubmit)="onSubmit()">
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="mail">
+            <input nz-input
+                   type="email"
+                   placeholder="Email"
+                   [(ngModel)]="email"
+                   name="email"
+                   [disabled]="loading()" />
+          </nz-input-group>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-control>
+          <nz-input-group nzPrefixIcon="lock"
+                          [nzSuffix]="passwordSuffix">
+            <input nz-input
+                   [type]="hidePassword() ? 'password' : 'text'"
+                   placeholder="Password"
+                   [(ngModel)]="password"
+                   name="password"
+                   [disabled]="loading()" />
+          </nz-input-group>
+          <ng-template #passwordSuffix>
+            <span nz-icon
+                  [nzType]="hidePassword() ? 'eye-invisible' : 'eye'"
+                  class="toggle-pw"
+                  (click)="hidePassword.set(!hidePassword())">
+            </span>
+          </ng-template>
+        </nz-form-control>
+      </nz-form-item>
+      <button nz-button nzType="primary" nzBlock
+              class="submit-button"
+              [nzLoading]="loading()">
+        Sign In
+      </button>
+    </form>
+    <p class="auth-link">
+      Don't have an account?
+      <a routerLink="/auth/register">Register</a>
+    </p>
+  </nz-card>
+</div>

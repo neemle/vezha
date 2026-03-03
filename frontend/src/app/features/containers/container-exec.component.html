@@ -1,0 +1,17 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Docker Exec: {{ server()!.name || server()!.hostname }}</h1>
+      <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+        {{ connected() ? 'Connected' : 'Disconnected' }}
+      </nz-tag>
+    </div>
+    <nz-card class="terminal-card">
+      <div class="terminal-container" #terminalContainer></div>
+    </nz-card>
+  }
+</div>

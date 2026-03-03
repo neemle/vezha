@@ -1,0 +1,80 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>{{ title() }}</h1>
+  </div>
+
+  <nz-input-group nzPrefixIcon="search" class="search-box">
+    <input nz-input
+           placeholder="Filter by cluster name..."
+           [ngModel]="searchTerm()"
+           (ngModelChange)="onSearchInput($event)" />
+  </nz-input-group>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading clusters..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (filteredClusters().length === 0) {
+    <app-empty-state
+      icon="cloud-server"
+      title="No clusters"
+      message="No clusters match your search." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #clusterTable
+        [nzData]="pagedClusters()"
+        [nzShowPagination]="false"
+        nzSize="middle">
+        <thead>
+          <tr>
+            <th>Cluster Name</th>
+            <th>Owner</th>
+            <th>Monitored Metrics</th>
+            <th>Servers</th>
+            <th>Active Licenses</th>
+            <th>Alerts</th>
+            <th>Last Incident</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (cluster of clusterTable.data; track cluster.id) {
+            <tr>
+              <td>{{ cluster.name }}</td>
+              <td>{{ cluster.ownerEmail }}</td>
+              <td class="metrics-cell">
+                @for (chart of cluster.selectedCharts;
+                       track chart) {
+                  <nz-tag>{{ chart }}</nz-tag>
+                }
+                @if (cluster.selectedCharts.length === 0) {
+                  <span class="text-muted">None</span>
+                }
+              </td>
+              <td>{{ cluster.serverCount }}</td>
+              <td>{{ cluster.activeLicenseCount }}</td>
+              <td>{{ cluster.alertCount }}</td>
+              <td>
+                @if (cluster.lastIncidentTitle) {
+                  <span nz-tooltip
+                        [nzTooltipTitle]="cluster.lastIncidentStartedAt
+                          | relativeTime">
+                    {{ formatIncident(cluster) }}
+                  </span>
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+
+      <app-paginator
+        [totalItems]="filteredClusters().length"
+        [pageSize]="pageSize()"
+        [pageIndex]="pageIndex()"
+        (pageChange)="onPageChange($event)" />
+    </nz-card>
+  }
+</div>

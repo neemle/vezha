@@ -20,7 +20,7 @@ public static class DependencyInjection
     public static IServiceCollection AddVezhaInfrastructure(
         this IServiceCollection services,
         IConfiguration configuration,
-        Action<MassTransit.IBusRegistrationConfigurator>? configureConsumers = null)
+        Action<Vezha.Infrastructure.Messaging.NatsConsumerBuilder>? configureConsumers = null)
     {
         // Business DB
         services.AddDbContext<BusinessDbContext>(options =>
@@ -45,8 +45,10 @@ public static class DependencyInjection
         services.AddSingleton<ILiveViewPublisher, RedisLiveViewPublisher>();
         services.AddSingleton<IRemoteSessionPublisher, RedisRemoteSessionPublisher>();
         services.AddSingleton<ICommandPublisher, RedisCommandPublisher>();
+        services.AddSingleton<IActiveSessionTracker, ActiveSessionTracker>();
+        services.AddSingleton<ICommandResultStore, RedisCommandResultStore>();
 
-        // RabbitMQ via MassTransit
+        // NATS messaging
         services.AddVezhaMessaging(configuration, configureConsumers);
 
         // S3

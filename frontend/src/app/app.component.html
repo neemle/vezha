@@ -1,0 +1,7 @@
+@if (authService.isAuthenticated()) {
+  <app-layout>
+    <router-outlet />
+  </app-layout>
+} @else {
+  <router-outlet />
+}

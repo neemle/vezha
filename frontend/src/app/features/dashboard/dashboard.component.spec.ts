@@ -65,9 +65,8 @@ describe('DashboardComponent', () => {
     expect(component.loading()).toBe(false);
   });
 
-  it('should set loading to true while fetching', () => {
-    // The ngOnInit already called loadClusters which completes synchronously
-    // So let's reset and test
+  it('should have clusters after loading', () => {
+    component.ngOnInit();
     expect(component.clusters().length).toBe(2);
   });
 

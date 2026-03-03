@@ -5,8 +5,8 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { MatSnackBar } from '@angular/material/snack-bar';
-import { MatDialog, MatDialogRef } from '@angular/material/dialog';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
 import { ChannelListComponent } from './channel-list.component';
 import { NotificationService } from '../../core/api/notification.service';
 import { NotificationChannel, TelegramLinkResponse } from '../../core/models/notification.model';
@@ -15,8 +15,8 @@ describe('ChannelListComponent', () => {
   let component: ChannelListComponent;
   let fixture: ComponentFixture<ChannelListComponent>;
   let notificationServiceSpy: any;
-  let snackBarSpy: any;
-  let dialogSpy: any;
+  let messageSpy: any;
+  let modalSpy: any;
 
   const mockChannels: NotificationChannel[] = [
     {
@@ -24,6 +24,7 @@ describe('ChannelListComponent', () => {
       userId: 'user-1',
       type: 'Email',
       configJson: '{"email":"user@example.com"}',
+      displayName: null,
       verified: true,
     },
     {
@@ -31,6 +32,7 @@ describe('ChannelListComponent', () => {
       userId: 'user-1',
       type: 'Telegram',
       configJson: null,
+      displayName: null,
       verified: false,
     },
   ];
@@ -44,11 +46,12 @@ describe('ChannelListComponent', () => {
     notificationServiceSpy = {
       getChannels: vi.fn(),
       createChannel: vi.fn(),
+      updateDisplayName: vi.fn(),
       deleteChannel: vi.fn(),
       generateTelegramLink: vi.fn(),
-    } as any;
-    snackBarSpy = { open: vi.fn() } as any;
-    dialogSpy = { open: vi.fn() } as any;
+    };
+    messageSpy = { success: vi.fn(), error: vi.fn() };
+    modalSpy = { confirm: vi.fn() };
 
     notificationServiceSpy.getChannels.mockReturnValue(of(mockChannels));
 
@@ -60,8 +63,8 @@ describe('ChannelListComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: NotificationService, useValue: notificationServiceSpy },
-        { provide: MatSnackBar, useValue: snackBarSpy },
-        { provide: MatDialog, useValue: dialogSpy },
+        { provide: NzMessageService, useValue: messageSpy },
+        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
@@ -119,7 +122,7 @@ describe('ChannelListComponent', () => {
     expect(component.showCreateForm()).toBe(false);
     expect(component.newChannelType).toBe('');
     expect(component.newChannelConfig).toBe('');
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Channel created', 'Close', { duration: 3000 });
+    expect(messageSpy.success).toHaveBeenCalledWith('Channel created');
   });
 
   it('should pass undefined configJson when config is empty', () => {
@@ -148,41 +151,44 @@ describe('ChannelListComponent', () => {
     component.onCreate();
 
     expect(component.creating()).toBe(false);
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Invalid config', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Invalid config');
   });
 
-  it('should open confirm dialog on delete', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(true));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
+  it('should open confirm modal on delete', () => {
+    component.onDelete(mockChannels[0]);
+
+    expect(modalSpy.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ nzTitle: 'Delete Channel', nzOkDanger: true }),
+    );
+  });
+
+  it('should delete channel when confirm callback is invoked', () => {
     notificationServiceSpy.deleteChannel.mockReturnValue(of(undefined));
 
+    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+      if (typeof opts['nzOnOk'] === 'function') {
+        (opts['nzOnOk'] as () => void)();
+      }
+    });
+
     component.onDelete(mockChannels[0]);
 
-    expect(dialogSpy.open).toHaveBeenCalled();
     expect(notificationServiceSpy.deleteChannel).toHaveBeenCalledWith('ch-1');
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Channel deleted', 'Close', { duration: 3000 });
-  });
-
-  it('should not delete when dialog is cancelled', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(false));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
-
-    component.onDelete(mockChannels[0]);
-
-    expect(notificationServiceSpy.deleteChannel).not.toHaveBeenCalled();
+    expect(messageSpy.success).toHaveBeenCalledWith('Channel deleted');
   });
 
   it('should handle delete error', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(true));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
     notificationServiceSpy.deleteChannel.mockReturnValue(throwError(() => new Error('fail')));
+
+    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+      if (typeof opts['nzOnOk'] === 'function') {
+        (opts['nzOnOk'] as () => void)();
+      }
+    });
 
     component.onDelete(mockChannels[0]);
 
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Failed to delete channel', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Failed to delete channel');
   });
 
   it('should generate telegram link', () => {
@@ -195,15 +201,73 @@ describe('ChannelListComponent', () => {
   });
 
   it('should handle telegram link generation error', () => {
-    const httpError = new HttpErrorResponse({ status: 500, statusText: 'Error' });
-    notificationServiceSpy.generateTelegramLink.mockReturnValue(throwError(() => httpError));
+    notificationServiceSpy.generateTelegramLink.mockReturnValue(throwError(() => new Error('fail')));
 
     component.generateTelegramLink();
 
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Failed to generate link', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Failed to generate link');
   });
 
   it('should start with null telegram link', () => {
     expect(component.telegramLink()).toBeNull();
+  });
+
+  it('should start link polling after generating telegram link', () => {
+    vi.useFakeTimers();
+    notificationServiceSpy.generateTelegramLink.mockReturnValue(of(mockTelegramLink));
+
+    component.ngOnInit();
+    component.generateTelegramLink();
+
+    expect(component.telegramLink()).toEqual(mockTelegramLink);
+
+    // Polling should fire after 3 seconds
+    const updatedChannels: NotificationChannel[] = [
+      ...mockChannels,
+      {
+        id: 'ch-3',
+        userId: 'user-1',
+        type: 'Telegram',
+        configJson: '{"chat_id":12345}',
+        displayName: null,
+        verified: true,
+      },
+    ];
+    notificationServiceSpy.getChannels.mockReturnValue(of(updatedChannels));
+
+    vi.advanceTimersByTime(3000);
+
+    // Token should be dismissed since new verified Telegram appeared
+    expect(component.telegramLink()).toBeNull();
+    expect(messageSpy.success).toHaveBeenCalledWith('Telegram linked successfully');
+
+    component.ngOnDestroy();
+    vi.useRealTimers();
+  });
+
+  it('should stop polling on destroy', () => {
+    vi.useFakeTimers();
+    notificationServiceSpy.generateTelegramLink.mockReturnValue(of(mockTelegramLink));
+
+    component.ngOnInit();
+    component.generateTelegramLink();
+    component.ngOnDestroy();
+
+    // Reset mock call count
+    notificationServiceSpy.getChannels.mockClear();
+
+    vi.advanceTimersByTime(3000);
+
+    // Should not have polled after destroy
+    expect(notificationServiceSpy.getChannels).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
+
+  it('should show alias edit modal for telegram channels', () => {
+    component.editAlias(mockChannels[1]);
+    expect(modalSpy.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ nzTitle: 'Set Display Alias' }),
+    );
   });
 });

@@ -11,12 +11,6 @@
     <ProjectReference Include="..\..\src\Vezha.Domain\Vezha.Domain.csproj" />
     <ProjectReference Include="..\..\src\Vezha.Infrastructure\Vezha.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Vezha.BusinessApi\Vezha.BusinessApi.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Enrollment\Vezha.Enrollment.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Ingress\Vezha.Ingress.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.LiveView\Vezha.LiveView.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.AlertEvaluator\Vezha.AlertEvaluator.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Notifications\Vezha.Notifications.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.AuditExport\Vezha.AuditExport.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -27,7 +21,6 @@
     <PackageReference Include="FluentAssertions" Version="7.0.0" />
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.0" />
-    <PackageReference Include="MassTransit" Version="8.4.0" />
   </ItemGroup>
 
 </Project>

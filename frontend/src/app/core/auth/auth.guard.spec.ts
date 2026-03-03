@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { Router, UrlTree } from '@angular/router';
+import { UrlTree } from '@angular/router';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { provideRouter } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
@@ -8,8 +8,6 @@ import { AuthService } from './auth.service';
 
 describe('authGuard', () => {
   let authService: AuthService;
-  let router: Router;
-
   beforeEach(() => {
     TestBed.configureTestingModule({
       providers: [
@@ -21,7 +19,6 @@ describe('authGuard', () => {
     });
 
     authService = TestBed.inject(AuthService);
-    router = TestBed.inject(Router);
   });
 
   it('should return true when user is authenticated', () => {

@@ -1,6 +1,13 @@
 use crate::config::AgentConfig;
 use crate::grpc::proto::MintCertResponse;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct CertMeta {
+    pub not_after_seconds: i64,
+    pub not_after_nanos: i32,
+    pub serial: String,
+}
+
 pub fn store_credentials(
     server_id: &str,
     cert: &MintCertResponse,
@@ -8,20 +15,18 @@ pub fn store_credentials(
     let data_dir = AgentConfig::data_dir();
     std::fs::create_dir_all(&data_dir)?;
 
-    let cert_path = data_dir.join("client.crt");
-    let key_path = data_dir.join("client.key");
-    let ca_path = data_dir.join("ca.crt");
+    std::fs::write(data_dir.join("client.crt"), &cert.client_cert_pem)?;
+    std::fs::write(data_dir.join("client.key"), &cert.client_key_pem)?;
+    std::fs::write(data_dir.join("ca.crt"), &cert.ca_chain_pem)?;
 
-    std::fs::write(&cert_path, &cert.client_cert_pem)?;
-    std::fs::write(&key_path, &cert.client_key_pem)?;
-    std::fs::write(&ca_path, &cert.ca_chain_pem)?;
-
-    // Set restrictive permissions on key file (Unix only)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let key_path = data_dir.join("client.key");
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
     }
+
+    store_cert_meta(cert)?;
 
     tracing::info!(
         "Stored credentials for server {} at {:?}",
@@ -30,6 +35,25 @@ pub fn store_credentials(
     );
 
     Ok(())
+}
+
+fn store_cert_meta(cert: &MintCertResponse) -> Result<(), Box<dyn std::error::Error>> {
+    let na = cert.not_after.as_ref().ok_or("missing not_after")?;
+    let meta = CertMeta {
+        not_after_seconds: na.seconds,
+        not_after_nanos: na.nanos,
+        serial: cert.serial.clone(),
+    };
+    let path = AgentConfig::data_dir().join("cert_meta.json");
+    std::fs::write(&path, serde_json::to_string(&meta)?)?;
+    Ok(())
+}
+
+pub fn load_cert_meta() -> Result<CertMeta, Box<dyn std::error::Error>> {
+    let path = AgentConfig::data_dir().join("cert_meta.json");
+    let content = std::fs::read_to_string(&path)?;
+    let meta: CertMeta = serde_json::from_str(&content)?;
+    Ok(meta)
 }
 
 pub fn load_credentials() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {

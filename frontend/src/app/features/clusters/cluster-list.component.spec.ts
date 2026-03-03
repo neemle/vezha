@@ -5,8 +5,8 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { MatSnackBar } from '@angular/material/snack-bar';
-import { MatDialog } from '@angular/material/dialog';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
 import { ClusterListComponent } from './cluster-list.component';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster } from '../../core/models/cluster.model';
@@ -15,7 +15,8 @@ describe('ClusterListComponent', () => {
   let component: ClusterListComponent;
   let fixture: ComponentFixture<ClusterListComponent>;
   let clusterServiceSpy: any;
-  let snackBarSpy: any;
+  let messageSpy: any;
+  let modalSpy: any;
   let router: Router;
 
   const mockClusters: Cluster[] = [
@@ -31,7 +32,8 @@ describe('ClusterListComponent', () => {
 
   beforeEach(async () => {
     clusterServiceSpy = { getAll: vi.fn(), create: vi.fn() };
-    snackBarSpy = { open: vi.fn() };
+    messageSpy = { success: vi.fn(), error: vi.fn() };
+    modalSpy = { confirm: vi.fn() };
 
     clusterServiceSpy.getAll.mockReturnValue(of(mockClusters));
 
@@ -43,7 +45,8 @@ describe('ClusterListComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ClusterService, useValue: clusterServiceSpy },
-        { provide: MatSnackBar, useValue: snackBarSpy },
+        { provide: NzMessageService, useValue: messageSpy },
+        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
@@ -99,13 +102,11 @@ describe('ClusterListComponent', () => {
     component.newClusterName = 'Staging';
     component.onCreate();
 
-    expect(clusterServiceSpy.create).toHaveBeenCalledWith({
-      name: 'Staging',
-    });
+    expect(clusterServiceSpy.create).toHaveBeenCalledWith({ name: 'Staging' });
     expect(component.creating()).toBe(false);
     expect(component.showCreateForm()).toBe(false);
     expect(component.newClusterName).toBe('');
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Cluster created', 'Close', { duration: 3000 });
+    expect(messageSpy.success).toHaveBeenCalledWith('Cluster created');
   });
 
   it('should handle cluster creation error', () => {
@@ -120,7 +121,7 @@ describe('ClusterListComponent', () => {
     component.onCreate();
 
     expect(component.creating()).toBe(false);
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Duplicate name', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Duplicate name');
   });
 
   it('should toggle create form visibility', () => {

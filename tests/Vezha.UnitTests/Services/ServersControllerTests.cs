@@ -2,10 +2,13 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Moq;
+using StackExchange.Redis;
 using Vezha.BusinessApi.Controllers;
 using Vezha.BusinessApi.Dtos;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
+using Vezha.Domain.Interfaces;
 using Xunit;
 
 namespace Vezha.UnitTests.Services;
@@ -22,7 +25,7 @@ public class ServersControllerTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options;
         _db = new TestDbContext(options);
-        _controller = new ServersController(_db);
+        _controller = new ServersController(_db, Mock.Of<IAuditService>(), Mock.Of<IConnectionMultiplexer>(), Mock.Of<ICommandPublisher>());
         SetUser(_userId);
     }
 
@@ -52,6 +55,7 @@ public class ServersControllerTests
 
     private async Task<Server> SeedServer(Guid clusterId, string name = "web-01", string hostname = "web-01.prod")
     {
+        await EnsureClusterExists(clusterId);
         var server = new Server
         {
             Id = Guid.NewGuid(), ClusterId = clusterId,
@@ -61,6 +65,30 @@ public class ServersControllerTests
         _db.Servers.Add(server);
         await _db.SaveChangesAsync();
         return server;
+    }
+
+    private async Task EnsureClusterExists(Guid clusterId)
+    {
+        if (await _db.Clusters.FindAsync(clusterId) is not null) return;
+        var customerId = Guid.NewGuid();
+        var ownerId = Guid.NewGuid();
+        _db.Customers.Add(new Customer
+        {
+            Id = customerId, Name = "test-customer",
+            LicenseLevel = LicenseLevel.Level360,
+            CreatedAt = DateTime.UtcNow.AddDays(-60)
+        });
+        _db.Users.Add(new User
+        {
+            Id = ownerId, Email = "owner@test.com", PasswordHash = "x",
+            Name = "Owner", CustomerId = customerId, CreatedAt = DateTime.UtcNow
+        });
+        _db.Clusters.Add(new Cluster
+        {
+            Id = clusterId, OwnerId = ownerId, Name = "test-cluster",
+            CreatedAt = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
     }
 
     [Fact]
@@ -139,6 +167,7 @@ public class ServersControllerTests
     {
         var id = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+        await EnsureClusterExists(clusterId);
         await SeedGrant(clusterId, _userId, ClusterRole.Viewer);
         _db.Servers.Add(new Server
         {

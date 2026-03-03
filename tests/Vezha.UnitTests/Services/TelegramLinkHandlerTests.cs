@@ -122,7 +122,7 @@ public class TelegramLinkHandlerTests
     }
 
     [Fact]
-    public async Task ValidToken_ExistingChannel_UpdatesChannel()
+    public async Task ValidToken_ExistingChannel_CreatesSecondChannel()
     {
         var userId = Guid.NewGuid();
         _db.Users.Add(new User
@@ -163,8 +163,10 @@ public class TelegramLinkHandlerTests
         var channels = _db.NotificationChannels
             .Where(c => c.UserId == userId && c.Type == NotificationChannelType.Telegram)
             .ToList();
-        Assert.Single(channels);
-        Assert.True(channels[0].Verified);
-        Assert.Contains("22222", channels[0].ConfigJson!);
+        Assert.Equal(2, channels.Count);
+        var newChannel = channels.First(c => c.ConfigJson!.Contains("22222"));
+        Assert.True(newChannel.Verified);
+        var oldChannel = channels.First(c => c.ConfigJson!.Contains("11111"));
+        Assert.False(oldChannel.Verified);
     }
 }

@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Google.Protobuf.WellKnownTypes;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Vezha.Domain.Interfaces;
@@ -20,9 +21,13 @@ public class LiveViewGrpcServiceTests
     {
         _mockSessionLease = new Mock<ISessionLeaseService>();
         _mockLiveViewPublisher = new Mock<ILiveViewPublisher>();
+
+        var (scopeFactory, _) = TestDbContextHelper.CreateScopeFactory();
+
         _service = new LiveViewGrpcService(
             _mockSessionLease.Object,
             _mockLiveViewPublisher.Object,
+            scopeFactory.Object,
             Mock.Of<ILogger<LiveViewGrpcService>>());
     }
 
@@ -137,11 +142,10 @@ public class LiveViewGrpcServiceTests
         var writer = new CaptureServerStreamWriter<LiveViewResponse>();
         var ctx = GrpcTestHelpers.CreateMockServerCallContext(cts.Token);
 
-        // Should not throw despite cancellation
-        await _service.Subscribe(request, writer, ctx);
-
-        // At least the initial status was sent before entering the subscribe loop
-        Assert.True(writer.Written.Count >= 1);
+        // Pre-cancelled token causes OperationCanceledException during
+        // the DB query in ResolveIngestModeAsync, which is expected
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => _service.Subscribe(request, writer, ctx));
     }
 
     /// <summary>

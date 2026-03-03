@@ -1,7 +1,7 @@
 using FluentAssertions;
-using MassTransit;
 using Moq;
 using Vezha.Domain.Enums;
+using Vezha.Domain.Interfaces;
 using Vezha.Domain.Messages;
 using Vezha.Infrastructure.Services;
 using Xunit;
@@ -10,13 +10,13 @@ namespace Vezha.UnitTests.Services;
 
 public class AuditServiceTests
 {
-    private readonly Mock<IPublishEndpoint> _mockPublishEndpoint;
+    private readonly Mock<IEventBus> _mockEventBus;
     private readonly AuditService _sut;
 
     public AuditServiceTests()
     {
-        _mockPublishEndpoint = new Mock<IPublishEndpoint>();
-        _sut = new AuditService(_mockPublishEndpoint.Object);
+        _mockEventBus = new Mock<IEventBus>();
+        _sut = new AuditService(_mockEventBus.Object);
     }
 
     [Fact]
@@ -25,8 +25,8 @@ public class AuditServiceTests
         // Arrange
         var clusterId = Guid.NewGuid();
 
-        _mockPublishEndpoint
-            .Setup(p => p.Publish(
+        _mockEventBus
+            .Setup(p => p.PublishAsync(
                 It.IsAny<AuditAppend>(),
                 It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
@@ -43,7 +43,7 @@ public class AuditServiceTests
             "192.168.1.1");
 
         // Assert
-        _mockPublishEndpoint.Verify(p => p.Publish(
+        _mockEventBus.Verify(p => p.PublishAsync(
             It.IsAny<AuditAppend>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -55,11 +55,11 @@ public class AuditServiceTests
         var clusterId = Guid.NewGuid();
         AuditAppend? capturedMessage = null;
 
-        _mockPublishEndpoint
-            .Setup(p => p.Publish(
+        _mockEventBus
+            .Setup(p => p.PublishAsync(
                 It.IsAny<AuditAppend>(),
                 It.IsAny<CancellationToken>()))
-            .Callback<object, CancellationToken>((msg, ct) => capturedMessage = msg as AuditAppend)
+            .Callback<AuditAppend, CancellationToken>((msg, ct) => capturedMessage = msg)
             .Returns(Task.CompletedTask);
 
         // Act

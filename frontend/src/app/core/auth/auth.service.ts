@@ -11,8 +11,16 @@ import {
 } from '../models/auth.model';
 import { parseJwtPayload } from '../utils/type-guards';
 
+interface AuthMeResponse {
+  id: string;
+  email: string;
+  name: string;
+  isPlatformAdmin: boolean;
+}
+
 const TOKEN_KEY = 'vezha_access_token';
 const REFRESH_TOKEN_KEY = 'vezha_refresh_token';
+const PROFILE_KEY = 'vezha_user_profile';
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
@@ -39,10 +47,12 @@ export class AuthService {
   }
 
   register(request: RegisterRequest): Observable<TokenResponse> {
-    return this.http.post<TokenResponse>('/api/auth/register', request).pipe(
-      tap((response) => this.handleAuthResponse(response)),
-      catchError((err: unknown) => throwError(() => err)),
-    );
+    return this.http
+      .post<TokenResponse>('/api/auth/register', request)
+      .pipe(
+        tap((response) => this.handleAuthResponse(response)),
+        catchError((err: unknown) => throwError(() => err)),
+      );
   }
 
   refreshToken(): Observable<TokenResponse> {
@@ -80,6 +90,7 @@ export class AuthService {
     const user = this.decodeToken(response.accessToken);
     if (user) {
       this.currentUser.set(user);
+      this.fetchAndCacheProfile();
     }
   }
 
@@ -89,16 +100,52 @@ export class AuthService {
       return;
     }
     const user = this.decodeToken(token);
-    if (user) {
-      this.currentUser.set(user);
-    } else {
+    if (!user) {
       this.clearSession();
+      return;
+    }
+    const cached = this.loadCachedProfile();
+    if (cached && cached.email === user.email) {
+      user.isPlatformAdmin = cached.isPlatformAdmin;
+      user.name = cached.name;
+    }
+    this.currentUser.set(user);
+  }
+
+  private fetchAndCacheProfile(): void {
+    this.http.get<AuthMeResponse>('/api/auth/me').subscribe({
+      next: (profile) => {
+        localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+        this.currentUser.update((u) =>
+          u
+            ? {
+                ...u,
+                name: profile.name,
+                isPlatformAdmin: profile.isPlatformAdmin,
+              }
+            : u,
+        );
+      },
+      error: () => {
+        /* keep current user from JWT + cache */
+      },
+    });
+  }
+
+  private loadCachedProfile(): AuthMeResponse | null {
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as AuthMeResponse;
+    } catch {
+      return null;
     }
   }
 
   private clearSession(): void {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
+    localStorage.removeItem(PROFILE_KEY);
     this.currentUser.set(null);
   }
 
@@ -121,7 +168,7 @@ export class AuthService {
       id: payload.sub,
       email: payload.email,
       name: payload.email,
-      isPlatformAdmin: payload.is_platform_admin === 'true',
+      isPlatformAdmin: false,
     };
   }
 }

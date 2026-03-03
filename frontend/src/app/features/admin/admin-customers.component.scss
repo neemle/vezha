@@ -1,0 +1,18 @@
+.filters-bar {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.search-box {
+  max-width: 360px;
+}
+
+.customers-table {
+  width: 100%;
+}
+
+.role-tag {
+  cursor: pointer;
+}

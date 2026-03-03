@@ -7,16 +7,106 @@ namespace Vezha.UnitTests.Domain;
 public class EntityTests
 {
     [Fact]
-    public void User_LicenseFields_DefaultValues_AreCorrect()
+    public void Customer_LicenseFields_DefaultValues_AreCorrect()
+    {
+        var customer = new Customer();
+
+        Assert.Equal(LicenseLevel.Unspecified, customer.LicenseLevel);
+        Assert.Null(customer.LicenseExpiresAt);
+        Assert.False(customer.PlatformPaused);
+        Assert.Empty(customer.GeoBlocks);
+    }
+
+    [Fact]
+    public void Customer_IsInGracePeriod_True_WhenCreatedRecently()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-10),
+            LicenseLevel = LicenseLevel.Level360
+        };
+
+        Assert.True(customer.IsInGracePeriod);
+    }
+
+    [Fact]
+    public void Customer_IsInGracePeriod_False_WhenCreatedOver30DaysAgo()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-31),
+            LicenseLevel = LicenseLevel.Level360
+        };
+
+        Assert.False(customer.IsInGracePeriod);
+    }
+
+    [Fact]
+    public void Customer_EffectiveLicenseLevel_ReturnsTotal_DuringGracePeriod()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-5),
+            LicenseLevel = LicenseLevel.Level360
+        };
+
+        Assert.Equal(LicenseLevel.Total, customer.EffectiveLicenseLevel);
+    }
+
+    [Fact]
+    public void Customer_EffectiveLicenseLevel_ReturnsStored_AfterGracePeriod()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-31),
+            LicenseLevel = LicenseLevel.Level360
+        };
+
+        Assert.Equal(LicenseLevel.Level360, customer.EffectiveLicenseLevel);
+    }
+
+    [Fact]
+    public void Customer_EffectiveLicenseLevel_ReturnsTotal_WhenAlreadyTotal()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-60),
+            LicenseLevel = LicenseLevel.Total
+        };
+
+        Assert.Equal(LicenseLevel.Total, customer.EffectiveLicenseLevel);
+    }
+
+    [Fact]
+    public void Customer_IsInGracePeriod_BoundaryExact30Days()
+    {
+        var customer = new Customer
+        {
+            CreatedAt = DateTime.UtcNow.AddDays(-30).AddSeconds(-1),
+            LicenseLevel = LicenseLevel.Level360
+        };
+
+        Assert.False(customer.IsInGracePeriod);
+    }
+
+    [Fact]
+    public void Customer_GracePeriodDays_Is30()
+    {
+        Assert.Equal(30, Customer.GracePeriodDays);
+    }
+
+    [Fact]
+    public void Cluster_IpMismatchPolicy_DefaultValue_IsAllow()
+    {
+        var cluster = new Cluster();
+        Assert.Equal(IpMismatchPolicy.Allow, cluster.IpMismatchPolicy);
+    }
+
+    [Fact]
+    public void User_OwnedClusters_DefaultValues_AreCorrect()
     {
         var user = new User();
-
-        Assert.Equal(LicenseLevel.Unspecified, user.LicenseLevel);
-        Assert.Null(user.LicenseExpiresAt);
-        Assert.False(user.PlatformPaused);
-        Assert.Equal(IpMismatchPolicy.Reject, user.IpMismatchPolicy);
         Assert.Empty(user.OwnedClusters);
-        Assert.Empty(user.GeoBlocks);
     }
 
     [Fact]
@@ -140,7 +230,7 @@ public class EntityTests
         var block = new GeoBlock();
 
         Assert.Equal(Guid.Empty, block.Id);
-        Assert.Equal(Guid.Empty, block.UserId);
+        Assert.Equal(Guid.Empty, block.CustomerId);
         Assert.Equal(GeoBlockLevel.Unspecified, block.Level);
         Assert.Equal(string.Empty, block.Code);
     }

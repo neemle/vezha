@@ -1,0 +1,31 @@
+.search-box {
+  margin-bottom: 16px;
+  max-width: 480px;
+}
+
+.text-muted {
+  opacity: 0.5;
+}
+
+.error-message {
+  color: var(--vzh-error, #ff4d4f);
+  padding: 16px;
+}
+
+.days-warning {
+  color: #faad14;
+  font-weight: 500;
+}
+
+.days-danger {
+  color: #ff4d4f;
+  font-weight: 500;
+}
+
+.session-active {
+  color: #52c41a;
+}
+
+.actions-cell {
+  white-space: nowrap;
+}

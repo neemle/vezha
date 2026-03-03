@@ -1,0 +1,339 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Alert Rules</h1>
+    <div class="header-actions">
+      <button nz-button (click)="onNewGroup()">
+        <span nz-icon nzType="folder-add"></span>
+        New Group
+      </button>
+      <button nz-button nzType="primary" (click)="onNewRule()">
+        <span nz-icon nzType="plus"></span>
+        New Rule
+      </button>
+    </div>
+  </div>
+
+  @if (hasAdminClusters()) {
+    <div class="filter-bar">
+      <nz-select [(ngModel)]="selectedFilterClusterId"
+                 name="filterCluster"
+                 nzPlaceHolder="All clusters"
+                 nzAllowClear nzShowSearch
+                 style="min-width: 200px">
+        @for (cluster of adminClusters(); track cluster.id) {
+          <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
+        }
+      </nz-select>
+      @if (selectedFilterClusterId) {
+        <nz-select [(ngModel)]="selectedFilterUserId"
+                   name="filterUser"
+                   nzPlaceHolder="All members"
+                   nzAllowClear nzShowSearch
+                   style="min-width: 200px">
+          @for (member of filterMembers(); track member.userId) {
+            <nz-option [nzValue]="member.userId"
+                       [nzLabel]="member.name || member.email" />
+          }
+        </nz-select>
+      }
+    </div>
+  }
+
+  @if (showGroupForm()) {
+    <nz-card [nzTitle]="editingGroupId() ? 'Edit Alert Group' : 'Create Alert Group'"
+             class="create-form-card">
+      <form (ngSubmit)="onGroupFormSubmit()">
+        @if (!editingGroupId()) {
+          <nz-form-item>
+            <nz-form-label>Cluster</nz-form-label>
+            <nz-form-control>
+              <nz-select [(ngModel)]="groupFormState.clusterId" name="gClusterId"
+                         nzPlaceHolder="Select cluster" nzShowSearch>
+                @for (cluster of clusters(); track cluster.id) {
+                  <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
+                }
+              </nz-select>
+            </nz-form-control>
+          </nz-form-item>
+        }
+        <nz-form-item>
+          <nz-form-label>Group Name</nz-form-label>
+          <nz-form-control>
+            <input nz-input [(ngModel)]="groupFormState.name" name="gName"
+                   placeholder="e.g. MySQL High Load" />
+          </nz-form-control>
+        </nz-form-item>
+        <nz-form-item>
+          <nz-form-label>Cooldown (seconds)</nz-form-label>
+          <nz-form-control>
+            <input nz-input type="number" [(ngModel)]="groupFormState.cooldownSeconds"
+                   name="gCooldown" />
+          </nz-form-control>
+        </nz-form-item>
+        <div class="form-actions">
+          <button nz-button type="button" (click)="onCancelGroupForm()">Cancel</button>
+          <button nz-button nzType="primary" type="submit" [disabled]="submitting()">
+            {{ editingGroupId() ? 'Save' : 'Create Group' }}
+          </button>
+        </div>
+      </form>
+    </nz-card>
+  }
+
+  @if (showForm()) {
+    <nz-card [nzTitle]="editingRuleId() ? 'Edit Alert Rule' : 'Create Alert Rule'"
+             class="create-form-card">
+      <form (ngSubmit)="onSubmit()">
+        @if (!editingRuleId()) {
+          <nz-form-item>
+            <nz-form-label>Cluster</nz-form-label>
+            <nz-form-control>
+              <nz-select [(ngModel)]="formState.clusterId" name="clusterId"
+                         nzPlaceHolder="Select cluster" nzShowSearch>
+                @for (cluster of clusters(); track cluster.id) {
+                  <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
+                }
+              </nz-select>
+            </nz-form-control>
+          </nz-form-item>
+        }
+        @if (!editingRuleId() && isAdminForFormCluster()) {
+          <nz-form-item>
+            <nz-form-label>Target User</nz-form-label>
+            <nz-form-control>
+              <nz-select [(ngModel)]="formState.targetUserId"
+                         name="targetUserId"
+                         nzPlaceHolder="Select member" nzShowSearch>
+                @for (member of membersForFormCluster(); track member.userId) {
+                  <nz-option [nzValue]="member.userId"
+                             [nzLabel]="member.name || member.email" />
+                }
+              </nz-select>
+            </nz-form-control>
+          </nz-form-item>
+        }
+        <nz-form-item>
+          <nz-form-label>Group (optional — AND logic)</nz-form-label>
+          <nz-form-control>
+            <nz-select [(ngModel)]="formState.groupId" name="groupId"
+                       nzPlaceHolder="No group (standalone)" nzAllowClear>
+              @for (group of groups(); track group.id) {
+                <nz-option [nzValue]="group.id"
+                           [nzLabel]="group.name + ' (' + group.rules.length + ' rules)'" />
+              }
+            </nz-select>
+          </nz-form-control>
+        </nz-form-item>
+        <nz-form-item>
+          <nz-form-label>Metric</nz-form-label>
+          <nz-form-control>
+            <nz-select [(ngModel)]="formState.metricKey" name="metricKey"
+                       nzPlaceHolder="Select metric" nzShowSearch>
+              @for (group of metricGroups(); track group.label) {
+                <nz-option-group [nzLabel]="group.label">
+                  @for (metric of group.metrics; track metric.key) {
+                    <nz-option [nzValue]="metric.key"
+                               [nzLabel]="metric.key + ' — ' + metric.label" />
+                  }
+                </nz-option-group>
+              }
+            </nz-select>
+          </nz-form-control>
+        </nz-form-item>
+        @if (isProcessMetric(formState.metricKey) && !formState.metricKey.includes('::')) {
+          <nz-form-item>
+            <nz-form-label>Dimension Filter (exe/cmdline pattern)</nz-form-label>
+            <nz-form-control>
+              <input nz-input [(ngModel)]="formState.dimensionFilterJson"
+                     name="dimensionFilter"
+                     placeholder='e.g. {"exe":"/usr/sbin/mysqld"}' />
+            </nz-form-control>
+          </nz-form-item>
+        }
+        @if (isSslMetric(formState.metricKey)) {
+          <nz-form-item>
+            <nz-form-label>Subject / Domain (optional, blank = all certs)</nz-form-label>
+            <nz-form-control>
+              <input nz-input [(ngModel)]="formState.dimensionFilterJson"
+                     name="sslSubject"
+                     placeholder="e.g. *.example.com" />
+            </nz-form-control>
+          </nz-form-item>
+        }
+        <nz-form-item>
+          <nz-form-label>Comparator</nz-form-label>
+          <nz-form-control>
+            <nz-select [(ngModel)]="formState.comparator" name="comparator"
+                       nzPlaceHolder="Select comparator">
+              <nz-option nzValue="Above" nzLabel="Above" />
+              <nz-option nzValue="Below" nzLabel="Below" />
+            </nz-select>
+          </nz-form-control>
+        </nz-form-item>
+        <div class="threshold-row">
+          <label nz-checkbox [(ngModel)]="formState.warnEnabled" name="warnEnabled">Warning</label>
+          @if (formState.warnEnabled) {
+            <input nz-input type="number"
+                   placeholder="Warn Threshold"
+                   [(ngModel)]="formState.warnThreshold"
+                   name="warnThreshold"
+                   style="width: 200px" />
+          }
+        </div>
+        <div class="threshold-row">
+          <label nz-checkbox [(ngModel)]="formState.critEnabled" name="critEnabled">Critical</label>
+          @if (formState.critEnabled) {
+            <input nz-input type="number"
+                   placeholder="Crit Threshold"
+                   [(ngModel)]="formState.critThreshold"
+                   name="critThreshold"
+                   style="width: 200px" />
+          }
+        </div>
+        <nz-form-item>
+          <nz-form-label>Cooldown (seconds)</nz-form-label>
+          <nz-form-control>
+            <input nz-input type="number"
+                   [(ngModel)]="formState.cooldownSeconds"
+                   name="cooldownSeconds" />
+          </nz-form-control>
+        </nz-form-item>
+        @if (channels().length > 0) {
+          <nz-form-item>
+            <nz-form-label>Notification Channels (optional)</nz-form-label>
+            <nz-form-control>
+              <nz-select [(ngModel)]="formState.channelIds"
+                         name="channelIds"
+                         nzMode="multiple"
+                         nzPlaceHolder="Default channels" nzAllowClear>
+                @for (ch of channels(); track ch.id) {
+                  <nz-option [nzValue]="ch.id"
+                             [nzLabel]="(ch.displayName || ch.type) +
+                               (ch.verified ? '' : ' (unverified)')" />
+                }
+              </nz-select>
+            </nz-form-control>
+          </nz-form-item>
+        }
+        <div class="form-actions">
+          <button nz-button type="button" (click)="onCancelForm()">Cancel</button>
+          <button nz-button nzType="primary" type="submit" [disabled]="submitting()">
+            {{ editingRuleId() ? 'Save' : 'Create' }}
+          </button>
+        </div>
+      </form>
+    </nz-card>
+  }
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading alert rules..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else {
+    <!-- Alert Groups Section -->
+    @if (filteredGroups().length > 0) {
+      <h2 class="section-title">Alert Groups (AND logic)</h2>
+      <div class="card-grid">
+        @for (group of filteredGroups(); track group.id) {
+          <nz-card class="group-card">
+            <div class="rule-header">
+              <span nz-icon nzType="folder" nzTheme="outline" class="group-icon"></span>
+              <div>
+                <div class="rule-metric">{{ group.name }}</div>
+                <div class="rule-sub">{{ group.rules.length }} rules | Cooldown: {{ group.cooldownSeconds }}s</div>
+              </div>
+            </div>
+            @for (rule of group.rules; track rule.id) {
+              <div class="group-rule-item">
+                <div class="group-rule-info">
+                  <nz-tag>{{ rule.metricKey }}</nz-tag>
+                  <span class="rule-sub">{{ rule.comparator }}</span>
+                  @if (rule.warnEnabled) {
+                    <nz-tag nzColor="orange">W: {{ rule.warnThreshold }}</nz-tag>
+                  }
+                  @if (rule.critEnabled) {
+                    <nz-tag nzColor="red">C: {{ rule.critThreshold }}</nz-tag>
+                  }
+                  @if (rule.targetUserId && rule.targetUserId !== rule.userId) {
+                    <nz-tag nzColor="purple">For: {{ getMemberName(rule.targetUserId) }}</nz-tag>
+                  }
+                </div>
+                <div class="group-rule-actions">
+                  <button nz-button nzType="link" nzSize="small" (click)="onEdit(rule)">
+                    <span nz-icon nzType="edit"></span>
+                  </button>
+                  <button nz-button nzType="link" nzDanger nzSize="small" (click)="onDelete(rule)">
+                    <span nz-icon nzType="delete"></span>
+                  </button>
+                </div>
+              </div>
+            }
+            <div class="rule-actions">
+              <button nz-button nzType="text" (click)="onNewRuleInGroup(group)">
+                <span nz-icon nzType="plus"></span>
+                Add Rule
+              </button>
+              <button nz-button nzType="text" (click)="onEditGroup(group)">
+                <span nz-icon nzType="edit"></span>
+                Edit
+              </button>
+              <button nz-button nzDanger nzType="text" (click)="onDeleteGroup(group)">
+                <span nz-icon nzType="delete"></span>
+                Delete
+              </button>
+            </div>
+          </nz-card>
+        }
+      </div>
+      <nz-divider />
+    }
+
+    <!-- Standalone Rules Section -->
+    @if (filteredStandaloneRules().length === 0 && filteredGroups().length === 0) {
+      <app-empty-state
+        icon="bell"
+        title="No alert rules"
+        message="Create alert rules to get notified when metrics cross thresholds." />
+    } @else if (filteredStandaloneRules().length > 0) {
+      <h2 class="section-title">Standalone Rules</h2>
+      <div class="card-grid">
+        @for (rule of filteredStandaloneRules(); track rule.id) {
+          <nz-card class="rule-card">
+            <div class="rule-header">
+              <span nz-icon nzType="bell" nzTheme="outline" class="rule-icon"></span>
+              <div>
+                <div class="rule-metric">{{ rule.metricKey }}</div>
+                <div class="rule-sub">{{ rule.comparator }} | Created {{ rule.createdAt | relativeTime }}</div>
+              </div>
+            </div>
+            <div class="rule-tags">
+              @if (rule.warnEnabled) {
+                <nz-tag nzColor="orange">Warn: {{ rule.warnThreshold }}</nz-tag>
+              }
+              @if (rule.critEnabled) {
+                <nz-tag nzColor="red">Crit: {{ rule.critThreshold }}</nz-tag>
+              }
+              @if (rule.dimensionFilterJson) {
+                <nz-tag nzColor="blue">Dim: {{ rule.dimensionFilterJson }}</nz-tag>
+              }
+              @if (rule.targetUserId && rule.targetUserId !== rule.userId) {
+                <nz-tag nzColor="purple">For: {{ getMemberName(rule.targetUserId) }}</nz-tag>
+              }
+            </div>
+            <p class="cooldown">Cooldown: {{ rule.cooldownSeconds }}s</p>
+            <div class="rule-actions">
+              <button nz-button nzType="text" (click)="onEdit(rule)">
+                <span nz-icon nzType="edit"></span>
+                Edit
+              </button>
+              <button nz-button nzDanger nzType="text" (click)="onDelete(rule)">
+                <span nz-icon nzType="delete"></span>
+                Delete
+              </button>
+            </div>
+          </nz-card>
+        }
+      </div>
+    }
+  }
+</div>

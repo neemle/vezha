@@ -14,6 +14,7 @@ describe('NotificationService', () => {
     userId: 'user-1',
     type: 'Email',
     configJson: '{"email":"user@example.com"}',
+    displayName: null,
     verified: true,
   };
 
@@ -75,6 +76,19 @@ describe('NotificationService', () => {
       const req = httpTesting.expectOne('/api/notifications/channels');
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual(dto);
+      req.flush(mockChannel);
+    });
+  });
+
+  describe('updateDisplayName', () => {
+    it('should PUT to /api/notifications/channels/:id/display-name', () => {
+      service.updateDisplayName('ch-1', 'My Alias').subscribe((channel) => {
+        expect(channel).toEqual(mockChannel);
+      });
+
+      const req = httpTesting.expectOne('/api/notifications/channels/ch-1/display-name');
+      expect(req.request.method).toBe('PUT');
+      expect(req.request.body).toEqual({ displayName: 'My Alias' });
       req.flush(mockChannel);
     });
   });

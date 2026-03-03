@@ -10,9 +10,20 @@
 **/dist/
 **/node_modules/
 **/.angular/
+**/target/
+
+# Dev temp
+.dev-temp/
+
+# Package manager config (local overrides)
+.npmrc
+frontend/.npmrc
+nuget.config
 
 # Test
 **/TestResults/
+**/test-results/
+**/playwright-report/
 
 # Docker persistent data
 data/

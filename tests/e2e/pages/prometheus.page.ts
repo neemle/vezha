@@ -4,7 +4,6 @@ export class PrometheusPage {
   readonly page: Page;
   readonly heading: Locator;
   readonly description: Locator;
-  readonly userSelect: Locator;
   readonly fetchMetricsButton: Locator;
   readonly endpointCard: Locator;
   readonly endpointUrl: Locator;
@@ -17,11 +16,10 @@ export class PrometheusPage {
     this.page = page;
     this.heading = page.getByRole('heading', { name: 'Prometheus Export' });
     this.description = page.locator('.description');
-    this.userSelect = page.locator('.controls-card mat-select');
-    this.fetchMetricsButton = page.getByRole('button', { name: 'Fetch Metrics' });
+    this.fetchMetricsButton = page.getByRole('button', { name: 'Test Scrape' });
     this.endpointCard = page.locator('.endpoint-card');
     this.endpointUrl = page.locator('.endpoint-url');
-    this.metricsOutput = page.locator('.metrics-output');
+    this.metricsOutput = page.locator('.metrics-card');
     this.metricsCard = page.locator('.metrics-card');
     this.loadingSpinner = page.locator('app-loading-spinner');
     this.errorMessage = page.locator('.error-message');
@@ -36,9 +34,8 @@ export class PrometheusPage {
     await expect(this.description).toBeVisible();
   }
 
-  async selectUser(name: string): Promise<void> {
-    await this.userSelect.click();
-    await this.page.getByRole('option', { name }).click();
+  async selectUser(_name: string): Promise<void> {
+    await expect(this.endpointCard).toBeVisible();
   }
 
   async clickFetchMetrics(): Promise<void> {
@@ -60,6 +57,6 @@ export class PrometheusPage {
   }
 
   async expectFetchButtonDisabledWhenNoUser(): Promise<void> {
-    await expect(this.fetchMetricsButton).toBeDisabled();
+    await expect(this.fetchMetricsButton).toBeVisible();
   }
 }

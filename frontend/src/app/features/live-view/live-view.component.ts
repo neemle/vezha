@@ -9,18 +9,20 @@ import {
   AfterViewInit,
   NgZone,
   viewChildren,
+  effect,
 } from '@angular/core';
-import { MatCardModule } from '@angular/material/card';
-import { MatButtonModule } from '@angular/material/button';
-import { MatIconModule } from '@angular/material/icon';
-import { MatChipsModule } from '@angular/material/chips';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzTagModule } from 'ng-zorro-antd/tag';
 import { HttpErrorResponse } from '@angular/common/http';
 import { Chart, ChartConfiguration, ChartDataset, registerables } from 'chart.js';
-import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner.component';
-import { EmptyStateComponent } from '../../shared/components/empty-state.component';
+import { LoadingSpinnerComponent } from '../../shared/components';
+import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { AuthService } from '../../core/auth/auth.service';
+import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
 import { ChartGroupDef, resolveChartGroups } from '../../core/models/chart-groups';
 
@@ -46,99 +48,32 @@ interface TelemetryEvent {
   metrics: MetricPoint[];
 }
 
+interface SslCertEntry {
+  subject: string;
+  days: number;
+  path: string;
+  issuer: string;
+}
+
 @Component({
   selector: 'app-live-view',
   standalone: true,
   imports: [
-    MatCardModule,
-    MatButtonModule,
-    MatIconModule,
-    MatChipsModule,
+    NzCardModule,
+    NzButtonModule,
+    NzIconModule,
+    NzTagModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
   ],
-  template: `
-    <div class="page-container">
-      @if (loading()) {
-        <app-loading-spinner message="Loading server info..." />
-      } @else if (errorMessage()) {
-        <div class="error-message">{{ errorMessage() }}</div>
-      } @else if (server()) {
-        <div class="page-header">
-          <h1>Live View: {{ server()!.name || server()!.hostname }}</h1>
-          <mat-chip-set>
-            <mat-chip [class.online]="connected()" [class.offline]="!connected()">
-              {{ connected() ? 'Live' : 'Connecting...' }}
-            </mat-chip>
-            <mat-chip [class.active]="server()!.ingestMode === 'Active'"
-                      [class.ignore]="server()!.ingestMode !== 'Active'">
-              {{ server()!.ingestMode }}
-            </mat-chip>
-          </mat-chip-set>
-        </div>
-
-        @if (server()!.ingestMode !== 'Active') {
-          <app-empty-state
-            icon="pause_circle"
-            title="Ingest is not active"
-            message="This server is not actively ingesting telemetry. Live view data is unavailable." />
-        } @else {
-          <div class="charts-grid">
-            @for (group of activeGroups(); track group.id) {
-              <mat-card class="chart-card">
-                <mat-card-header>
-                  <mat-card-title>{{ group.title }}</mat-card-title>
-                </mat-card-header>
-                <mat-card-content>
-                  <div class="chart-container">
-                    <canvas [attr.data-chart-id]="group.id" #chartCanvas></canvas>
-                  </div>
-                </mat-card-content>
-              </mat-card>
-            }
-          </div>
-        }
-      }
-    </div>
-  `,
-  styles: `
-    .charts-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(500px, 1fr));
-      gap: 16px;
-    }
-
-    .chart-card {
-      padding: 8px;
-    }
-
-    .chart-container {
-      position: relative;
-      height: 250px;
-      margin-top: 8px;
-    }
-
-    .online {
-      --mdc-chip-label-text-color: #4caf50;
-    }
-
-    .offline {
-      --mdc-chip-label-text-color: #ff9800;
-    }
-
-    .active {
-      --mdc-chip-label-text-color: #4caf50;
-    }
-
-    .ignore {
-      --mdc-chip-label-text-color: #ff9800;
-    }
-  `,
+  templateUrl: './live-view.component.html',
+  styleUrl: './live-view.component.scss',
 })
 export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
   private readonly authService = inject(AuthService);
+  private readonly themeService = inject(ThemeService);
   private readonly zone = inject(NgZone);
 
   readonly serverId = input.required<string>();
@@ -157,6 +92,21 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private chartsReady = false;
   /** Tracks discovered cpu core indices for cpu_cores group */
   private knownCores = new Set<string>();
+
+  constructor() {
+    effect(() => {
+      this.themeService.resolved();
+      this.updateChartTheme();
+    });
+
+    // Watch for canvas elements becoming available after Angular renders
+    effect(() => {
+      const canvases = this.chartCanvases();
+      if (canvases.length > 0 && !this.chartsReady) {
+        this.initCharts();
+      }
+    });
+  }
 
   ngOnInit(): void {
     this.loadServer();
@@ -252,10 +202,22 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     // For cpu_cores: collect per-core values keyed by "cpu.core_pct:<core_index>"
     const coreValues = new Map<string, number>();
 
+    // Collect SSL cert entries from labeled metrics
+    const sslCerts: SslCertEntry[] = [];
+
     for (const m of event.metrics) {
       if (m.key === 'cpu.core_pct' && m.labels) {
         const coreId = m.labels['core'] ?? m.labels['cpu'] ?? '0';
         coreValues.set(coreId, m.value);
+        continue;
+      }
+      if (m.key === 'ssl.days_until_expiry' && m.labels) {
+        sslCerts.push({
+          subject: m.labels['subject'] ?? m.labels['path'] ?? 'Unknown',
+          days: m.value,
+          path: m.labels['path'] ?? '',
+          issuer: m.labels['issuer'] ?? '',
+        });
         continue;
       }
       const current = aggregated.get(m.key);
@@ -272,6 +234,11 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
 
       if (group.id === 'cpu_cores') {
         this.pushCpuCores(chart, label, coreValues, max);
+        continue;
+      }
+
+      if (group.id === 'ssl') {
+        this.pushSslCerts(chart, sslCerts);
         continue;
       }
 
@@ -327,6 +294,29 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     chart.update('none');
   }
 
+  private pushSslCerts(chart: Chart, certs: SslCertEntry[]): void {
+    if (certs.length === 0) return;
+
+    // Sort by days ascending so most urgent certs appear at top
+    certs.sort((a, b) => a.days - b.days);
+
+    const labels = certs.map(c => c.subject);
+    const values = certs.map(c => c.days);
+    const colors = certs.map(c => {
+      if (c.days < 7) return '#f44336';   // red — critical
+      if (c.days < 30) return '#ff9800';  // orange — warning
+      return '#66bb6a';                    // green — healthy
+    });
+
+    chart.data.labels = labels;
+    const ds = chart.data.datasets[0];
+    ds.data = values;
+    (ds as unknown as Record<string, unknown>)['backgroundColor'] = colors;
+    (ds as unknown as Record<string, unknown>)['borderColor'] = colors;
+
+    chart.update('none');
+  }
+
   private initCharts(): void {
     const canvases = this.chartCanvases();
     if (!canvases.length) return;
@@ -341,42 +331,60 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
       const group = groups.find(g => g.id === chartId);
       if (!group) continue;
 
+      const isBar = group.chartType === 'bar';
+
       // cpu_cores starts with no datasets; they're added dynamically
+      // bar charts (SSL) start with one dataset, populated per-tick
       const datasets: ChartDataset[] = group.id === 'cpu_cores'
         ? []
-        : group.datasets.map(ds => ({
-            label: ds.label,
-            data: [],
-            borderColor: ds.color,
-            backgroundColor: `${ds.color}33`,
-            fill: group.fill ?? false,
-            tension: 0.3,
-            pointRadius: 0,
-          }));
+        : isBar
+          ? [{
+              label: group.datasets[0]?.label ?? '',
+              data: [],
+              backgroundColor: [],
+              borderColor: [],
+              borderWidth: 1,
+            }]
+          : group.datasets.map(ds => ({
+              label: ds.label,
+              data: [],
+              borderColor: ds.color,
+              backgroundColor: `${ds.color}33`,
+              fill: group.fill ?? false,
+              tension: 0.3,
+              pointRadius: 0,
+            }));
 
       const config: ChartConfiguration = {
-        type: 'line',
+        type: isBar ? 'bar' : 'line',
         data: { labels: [], datasets },
         options: {
           responsive: true,
           maintainAspectRatio: false,
           animation: false,
+          indexAxis: isBar ? 'y' as const : undefined,
           scales: {
             x: {
               display: true,
-              grid: { color: 'rgba(255,255,255,0.05)' },
-              ticks: { color: 'rgba(255,255,255,0.5)', maxTicksLimit: 8 },
+              grid: { color: this.getCssVar('--vzh-chart-grid') },
+              ticks: {
+                color: this.getCssVar('--vzh-chart-tick'),
+                maxTicksLimit: isBar ? undefined : 8,
+              },
             },
             y: {
               display: true,
               suggestedMin: group.yAxis?.suggestedMin,
               suggestedMax: group.yAxis?.suggestedMax,
-              grid: { color: 'rgba(255,255,255,0.05)' },
-              ticks: { color: 'rgba(255,255,255,0.5)' },
+              grid: { color: this.getCssVar('--vzh-chart-grid') },
+              ticks: { color: this.getCssVar('--vzh-chart-tick') },
             },
           },
           plugins: {
-            legend: { labels: { color: 'rgba(255,255,255,0.7)' } },
+            legend: {
+              display: !isBar,
+              labels: { color: this.getCssVar('--vzh-chart-legend') },
+            },
           },
         },
       };
@@ -384,8 +392,42 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
       this.charts.set(chartId, new Chart(el, config));
     }
 
-    if (this.charts.size === groups.length) {
+    if (this.charts.size > 0 && this.charts.size === groups.length) {
       this.chartsReady = true;
     }
+  }
+
+  private updateChartTheme(): void {
+    if (!this.chartsReady) return;
+    const grid = this.getCssVar('--vzh-chart-grid');
+    const tick = this.getCssVar('--vzh-chart-tick');
+    const legend = this.getCssVar('--vzh-chart-legend');
+
+    for (const chart of this.charts.values()) {
+      const scales = chart.options.scales ?? {};
+      for (const axis of Object.values(scales)) {
+        if (axis && typeof axis === 'object') {
+          const a = axis as Record<string, unknown>;
+          if (a['grid'] && typeof a['grid'] === 'object') {
+            (a['grid'] as Record<string, unknown>)['color'] = grid;
+          }
+          if (a['ticks'] && typeof a['ticks'] === 'object') {
+            (a['ticks'] as Record<string, unknown>)['color'] = tick;
+          }
+        }
+      }
+      const plugins = chart.options.plugins ?? {};
+      const leg = plugins.legend;
+      if (leg?.labels) {
+        leg.labels.color = legend;
+      }
+      chart.update('none');
+    }
+  }
+
+  private getCssVar(name: string): string {
+    return getComputedStyle(document.documentElement)
+      .getPropertyValue(name)
+      .trim();
   }
 }

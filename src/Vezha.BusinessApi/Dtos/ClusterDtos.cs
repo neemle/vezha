@@ -28,6 +28,10 @@ public record AddClusterMemberRequest(
     [Required] string Role
 );
 
+public record UpdateClusterInvitationRequest(
+    [Required] string Role
+);
+
 public record ClusterInvitationResponse(
     Guid Id,
     Guid ClusterId,

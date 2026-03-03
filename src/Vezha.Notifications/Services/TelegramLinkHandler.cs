@@ -47,26 +47,15 @@ public class TelegramLinkHandler
 
         linkToken.UsedAt = DateTime.UtcNow;
 
-        // Find or create telegram notification channel
-        var existing = await db.NotificationChannels
-            .FirstOrDefaultAsync(c => c.UserId == linkToken.UserId && c.Type == NotificationChannelType.Telegram, ct);
-
-        if (existing is not null)
+        // Always create a new channel — users can link multiple Telegram accounts
+        db.NotificationChannels.Add(new Domain.Entities.NotificationChannel
         {
-            existing.ConfigJson = JsonSerializer.Serialize(new { chat_id = chatId });
-            existing.Verified = true;
-        }
-        else
-        {
-            db.NotificationChannels.Add(new Domain.Entities.NotificationChannel
-            {
-                Id = Guid.NewGuid(),
-                UserId = linkToken.UserId,
-                Type = NotificationChannelType.Telegram,
-                ConfigJson = JsonSerializer.Serialize(new { chat_id = chatId }),
-                Verified = true
-            });
-        }
+            Id = Guid.NewGuid(),
+            UserId = linkToken.UserId,
+            Type = NotificationChannelType.Telegram,
+            ConfigJson = JsonSerializer.Serialize(new { chat_id = chatId }),
+            Verified = true
+        });
 
         await db.SaveChangesAsync(ct);
         _logger.LogInformation("Telegram linked for user {UserId} to chat {ChatId}", linkToken.UserId, chatId);

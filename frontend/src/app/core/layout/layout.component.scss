@@ -1,0 +1,13 @@
+.layout-container {
+  min-height: 100vh;
+}
+
+.sidenav {
+  background-color: var(--vzh-bg-component);
+}
+
+.main-content {
+  padding: 24px;
+  background-color: var(--vzh-bg-body);
+  min-height: calc(100vh - 64px);
+}

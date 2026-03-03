@@ -23,19 +23,19 @@ export class AlertRulesPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'Alert Rules' });
+    this.heading = page.locator('.page-header h1');
     this.newRuleButton = page.getByRole('button', { name: 'New Rule' });
     this.ruleCards = page.locator('.rule-card');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
 
     this.createFormCard = page.locator('.create-form-card');
-    this.clusterSelect = page.locator('.create-form-card mat-select[name="clusterId"]');
-    this.metricKeySelect = page.locator('.create-form-card mat-select[name="metricKey"]');
-    this.comparatorSelect = page.locator('.create-form-card mat-select[name="comparator"]');
-    this.warnCheckbox = page.locator('.create-form-card mat-checkbox[name="warnEnabled"]');
+    this.clusterSelect = page.locator('.create-form-card nz-select[name="clusterId"]');
+    this.metricKeySelect = page.locator('.create-form-card nz-select[name="metricKey"]');
+    this.comparatorSelect = page.locator('.create-form-card nz-select[name="comparator"]');
+    this.warnCheckbox = page.locator('.create-form-card label[nz-checkbox][name="warnEnabled"]');
     this.warnThresholdInput = page.locator('.create-form-card input[name="warnThreshold"]');
-    this.critCheckbox = page.locator('.create-form-card mat-checkbox[name="critEnabled"]');
+    this.critCheckbox = page.locator('.create-form-card label[nz-checkbox][name="critEnabled"]');
     this.critThresholdInput = page.locator('.create-form-card input[name="critThreshold"]');
     this.cooldownInput = page.locator('.create-form-card input[name="cooldownSeconds"]');
     this.createSubmitButton = page.locator('.create-form-card button[type="submit"]');
@@ -68,13 +68,22 @@ export class AlertRulesPage {
     },
   ): Promise<void> {
     await this.clusterSelect.click();
-    await this.page.getByRole('option', { name: clusterName }).click();
+    await this.page
+      .locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: clusterName })
+      .first()
+      .click();
 
     await this.metricKeySelect.click();
-    await this.page.getByRole('option', { name: new RegExp(metricKey.replace('.', '\\.')) }).click();
+    await this.page
+      .locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: metricKey })
+      .first()
+      .click();
 
     await this.comparatorSelect.click();
-    await this.page.getByRole('option', { name: comparator }).click();
+    await this.page
+      .locator('.cdk-overlay-container .ant-select-item-option-content', { hasText: comparator })
+      .first()
+      .click();
 
     if (options?.warnEnabled) {
       await this.warnCheckbox.click();
@@ -114,14 +123,14 @@ export class AlertRulesPage {
   }
 
   async confirmDelete(): Promise<void> {
-    await this.page.getByRole('button', { name: 'Delete' }).last().click();
+    await this.page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
   }
 
   async cancelDelete(): Promise<void> {
-    await this.page.getByRole('button', { name: 'Cancel' }).last().click();
+    await this.page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }

@@ -27,13 +27,22 @@ public class AuthController : ControllerBase
         var exists = await _db.Users.AnyAsync(u => u.Email == request.Email, ct);
         if (exists) return Conflict(new { error = "Email already registered" });
 
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            Name = request.Name,
+            LicenseLevel = LicenseLevel.Level360,
+            CreatedAt = DateTime.UtcNow
+        };
+        _db.Customers.Add(customer);
+
         var user = new User
         {
             Id = Guid.NewGuid(),
             Email = request.Email,
             PasswordHash = PasswordService.Hash(request.Password),
             Name = request.Name,
-            LicenseLevel = LicenseLevel.Level360,
+            CustomerId = customer.Id,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };

@@ -11,8 +11,8 @@ export class PrometheusService {
     this.http = http;
   }
 
-  getMetrics(userId: string): Observable<string> {
-    return this.http.get(`${this.basePath}/user/${userId}`, {
+  getMetrics(userId: string, minutes = 5): Observable<string> {
+    return this.http.get(`${this.basePath}/user/${userId}?minutes=${minutes}`, {
       responseType: 'text',
     });
   }

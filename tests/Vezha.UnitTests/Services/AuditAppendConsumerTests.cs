@@ -1,5 +1,3 @@
-using MassTransit;
-using Moq;
 using Vezha.AuditExport.Consumers;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Messages;
@@ -31,11 +29,7 @@ public class AuditAppendConsumerTests
             Timestamp: timestamp
         );
 
-        var mockContext = new Mock<ConsumeContext<AuditAppend>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-
-        await consumer.Consume(mockContext.Object);
+        await consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         var log = db.AuditLogs.FirstOrDefault();
         Assert.NotNull(log);
@@ -68,11 +62,7 @@ public class AuditAppendConsumerTests
             Timestamp: DateTime.UtcNow
         );
 
-        var mockContext = new Mock<ConsumeContext<AuditAppend>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-
-        await consumer.Consume(mockContext.Object);
+        await consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         var log = db.AuditLogs.FirstOrDefault();
         Assert.NotNull(log);
@@ -100,11 +90,7 @@ public class AuditAppendConsumerTests
             Timestamp: DateTime.UtcNow
         );
 
-        var mockContext = new Mock<ConsumeContext<AuditAppend>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-
-        await consumer.Consume(mockContext.Object);
+        await consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         var log = db.AuditLogs.FirstOrDefault();
         Assert.NotNull(log);

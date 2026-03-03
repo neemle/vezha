@@ -7,6 +7,8 @@ import {
   CreateClusterDto,
   UpdateClusterDto,
   AddClusterMemberDto,
+  UpdateClusterInvitationDto,
+  UpdateClusterMemberDto,
   ClusterMember,
   ClusterInvitation,
 } from '../models/cluster.model';
@@ -48,6 +50,17 @@ export class ClusterService {
     return this.api.post<void>(`${this.basePath}/${clusterId}/members`, dto);
   }
 
+  updateMemberRole(
+    clusterId: string,
+    userId: string,
+    dto: UpdateClusterMemberDto,
+  ): Observable<ClusterMember> {
+    return this.api.put<ClusterMember>(
+      `${this.basePath}/${clusterId}/members/${userId}`,
+      dto,
+    );
+  }
+
   removeMember(clusterId: string, userId: string): Observable<void> {
     return this.api.delete<void>(
       `${this.basePath}/${clusterId}/members/${userId}`,
@@ -63,6 +76,17 @@ export class ClusterService {
   getInvitations(clusterId: string): Observable<ClusterInvitation[]> {
     return this.api.get<ClusterInvitation[]>(
       `${this.basePath}/${clusterId}/invitations`,
+    );
+  }
+
+  updateInvitationRole(
+    clusterId: string,
+    invitationId: string,
+    dto: UpdateClusterInvitationDto,
+  ): Observable<ClusterInvitation> {
+    return this.api.put<ClusterInvitation>(
+      `${this.basePath}/${clusterId}/invitations/${invitationId}`,
+      dto,
     );
   }
 

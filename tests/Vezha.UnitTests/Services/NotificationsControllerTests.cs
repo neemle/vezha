@@ -164,6 +164,42 @@ public class NotificationsControllerTests
     }
 
     [Fact]
+    public async Task UpdateDisplayName_SetsName()
+    {
+        var channelId = Guid.NewGuid();
+        _db.NotificationChannels.Add(new NotificationChannel
+        {
+            Id = channelId, UserId = _userId,
+            Type = NotificationChannelType.Telegram, Verified = true
+        });
+        await _db.SaveChangesAsync();
+
+        var request = new UpdateChannelDisplayNameRequest("My TG");
+        var result = await _controller.UpdateDisplayName(channelId, request, CancellationToken.None);
+
+        var okResult = Assert.IsType<OkObjectResult>(result.Result);
+        var channel = Assert.IsType<NotificationChannelResponse>(okResult.Value);
+        Assert.Equal("My TG", channel.DisplayName);
+    }
+
+    [Fact]
+    public async Task UpdateDisplayName_NotFound_WhenWrongUser()
+    {
+        var channelId = Guid.NewGuid();
+        _db.NotificationChannels.Add(new NotificationChannel
+        {
+            Id = channelId, UserId = Guid.NewGuid(),
+            Type = NotificationChannelType.Telegram, Verified = true
+        });
+        await _db.SaveChangesAsync();
+
+        var request = new UpdateChannelDisplayNameRequest("Alias");
+        var result = await _controller.UpdateDisplayName(channelId, request, CancellationToken.None);
+
+        Assert.IsType<NotFoundResult>(result.Result);
+    }
+
+    [Fact]
     public async Task GenerateTelegramLink_PersistsToken()
     {
         var result = await _controller.GenerateTelegramLink(CancellationToken.None);

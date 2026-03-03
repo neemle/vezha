@@ -1,0 +1,112 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Notification Channels</h1>
+    <div class="header-actions">
+      <button nz-button nzType="primary" (click)="showCreateForm.set(!showCreateForm())">
+        <span nz-icon nzType="plus"></span>
+        Add Channel
+      </button>
+      <button nz-button (click)="generateTelegramLink()">
+        <span nz-icon nzType="send"></span>
+        Link Telegram
+      </button>
+    </div>
+  </div>
+
+  @if (telegramLink()) {
+    <nz-card nzTitle="Telegram Link Token" class="telegram-card">
+      <p>Send this command to the Vezha bot:</p>
+      <div class="telegram-command">/link {{ telegramLink()!.token }}</div>
+      <p class="token-expiry">Expires: {{ telegramLink()!.expiresAt }}</p>
+      <div class="card-actions">
+        <button nz-button (click)="telegramLink.set(null)">Dismiss</button>
+      </div>
+    </nz-card>
+  }
+
+  @if (showCreateForm()) {
+    <nz-card nzTitle="Add Notification Channel" class="create-form-card">
+      <form (ngSubmit)="onCreate()">
+        <nz-form-item>
+          <nz-form-label>Channel Type</nz-form-label>
+          <nz-form-control>
+            <nz-select [(ngModel)]="newChannelType" name="type"
+                       nzPlaceHolder="Select type">
+              <nz-option nzValue="Email" nzLabel="Email" />
+              <nz-option nzValue="Telegram" nzLabel="Telegram" />
+            </nz-select>
+          </nz-form-control>
+        </nz-form-item>
+        <nz-form-item>
+          <nz-form-label>Configuration (JSON)</nz-form-label>
+          <nz-form-control>
+            <textarea nz-input
+                      [(ngModel)]="newChannelConfig"
+                      name="config"
+                      [nzAutosize]="{ minRows: 3, maxRows: 6 }"
+                      placeholder='e.g. {"email": "user@example.com"}'></textarea>
+          </nz-form-control>
+        </nz-form-item>
+        <div class="form-actions">
+          <button nz-button type="button" (click)="showCreateForm.set(false)">Cancel</button>
+          <button nz-button nzType="primary" type="submit" [disabled]="creating()">Create</button>
+        </div>
+      </form>
+    </nz-card>
+  }
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading channels..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (channels().length === 0) {
+    <app-empty-state
+      icon="bell"
+      title="No notification channels"
+      message="Add email or Telegram channels to receive alert notifications." />
+  } @else {
+    <div class="card-grid">
+      @for (channel of channels(); track channel.id) {
+        <nz-card class="channel-card">
+          <div class="channel-header">
+            <span nz-icon [nzType]="channel.type === 'Email' ? 'mail' : 'send'"
+                  nzTheme="outline" class="channel-icon"></span>
+            <div class="channel-info">
+              <div class="channel-type">{{ channel.displayName || channel.type }}</div>
+              @if (channel.displayName) {
+                <div class="channel-subtype">{{ channel.type }}</div>
+              }
+            </div>
+          </div>
+          @if (channel.configJson) {
+            <p class="config-text">{{ channel.configJson }}</p>
+          }
+          <div class="channel-tags">
+            @if (channel.verified) {
+              <nz-tag nzColor="green">Verified</nz-tag>
+            } @else {
+              <nz-tag nzColor="orange">Unverified</nz-tag>
+            }
+          </div>
+          <div class="channel-actions">
+            @if (channel.type === 'Telegram') {
+              <button nz-button nzType="text" (click)="editAlias(channel)">
+                <span nz-icon nzType="edit"></span>
+                Alias
+              </button>
+              <button nz-button nzDanger nzType="text" (click)="onDelete(channel)">
+                <span nz-icon nzType="disconnect"></span>
+                Unlink
+              </button>
+            } @else {
+              <button nz-button nzDanger nzType="text" (click)="onDelete(channel)">
+                <span nz-icon nzType="delete"></span>
+                Delete
+              </button>
+            }
+          </div>
+        </nz-card>
+      }
+    </div>
+  }
+</div>

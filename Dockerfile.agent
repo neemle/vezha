@@ -1,17 +1,28 @@
-FROM rust:1.85 AS build
+FROM rust:1.85-alpine AS build
 
 WORKDIR /app
 
-# Install protobuf compiler and X11/XCB dev libraries (needed by enigo + scrap crates)
-RUN apt-get update && apt-get install -y \
-    protobuf-compiler \
+# Install musl build deps, protobuf compiler, and X11/XCB dev libraries
+RUN apk add --no-cache \
+    musl-dev \
+    openssl-dev \
+    openssl-libs-static \
+    protobuf-dev \
+    protoc \
+    pkgconf \
+    libxcb-dev \
+    libx11-dev \
     libxdo-dev \
-    libxcb-randr0-dev \
-    libxcb-shm0-dev \
-    libxcb1-dev \
-    libssl-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+    perl \
+    make
+
+# Add musl target for fully static binary (runs on CentOS 7 / any glibc)
+RUN rustup target add x86_64-unknown-linux-musl
+
+# Build with vendored OpenSSL for static linking
+ENV OPENSSL_STATIC=1
+ENV OPENSSL_DIR=/usr
+ENV CARGO_HTTP_CHECK_REVOKE=false
 
 # Copy proto files
 COPY proto/ proto/
@@ -24,18 +35,30 @@ COPY agent/build.rs agent/build.rs
 # Create a dummy main for dependency pre-build
 RUN mkdir -p agent/src && echo "fn main() {}" > agent/src/main.rs
 WORKDIR /app/agent
-RUN cargo build --release 2>/dev/null || true
+RUN cargo build --release --target x86_64-unknown-linux-musl 2>/dev/null || true
 
 # Copy actual source
 COPY agent/src/ src/
 RUN touch src/main.rs
-RUN cargo build --release
+RUN cargo build --release --target x86_64-unknown-linux-musl
 
-# Runtime
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+# Runtime — alpine produces a minimal image; static musl binary runs anywhere
+FROM alpine:3.21
 
-COPY --from=build /app/agent/target/release/vezha-agent /usr/local/bin/vezha-agent
+RUN apk add --no-cache ca-certificates
+
+# Non-root user for security hardening
+RUN addgroup -S vezha && adduser -S vezha -G vezha
+
+COPY --from=build /app/agent/target/x86_64-unknown-linux-musl/release/vezha-agent \
+     /usr/local/bin/vezha-agent
+
+RUN chmod +x /usr/local/bin/vezha-agent
+
+USER vezha
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["vezha-agent", "health"]
 
 ENTRYPOINT ["vezha-agent"]
 CMD ["run", "--config", "/etc/vezha/agent.toml"]

@@ -1,12 +1,12 @@
 import { Component, inject, signal } from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
-import { MatCardModule } from '@angular/material/card';
-import { MatFormFieldModule } from '@angular/material/form-field';
-import { MatInputModule } from '@angular/material/input';
-import { MatButtonModule } from '@angular/material/button';
-import { MatIconModule } from '@angular/material/icon';
-import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzFormModule } from 'ng-zorro-antd/form';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzSpinModule } from 'ng-zorro-antd/spin';
 import { HttpErrorResponse } from '@angular/common/http';
 import { AuthService } from '../../core/auth/auth.service';
 import { LoginRequest } from '../../core/models/auth.model';
@@ -18,117 +18,15 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
   imports: [
     FormsModule,
     RouterLink,
-    MatCardModule,
-    MatFormFieldModule,
-    MatInputModule,
-    MatButtonModule,
-    MatIconModule,
-    MatProgressSpinnerModule,
+    NzCardModule,
+    NzFormModule,
+    NzInputModule,
+    NzButtonModule,
+    NzIconModule,
+    NzSpinModule,
   ],
-  template: `
-    <div class="auth-container">
-      <mat-card class="auth-card">
-        <mat-card-header>
-          <mat-card-title>Sign in to Vezha</mat-card-title>
-        </mat-card-header>
-        <mat-card-content>
-          @if (errorMessage()) {
-            <div class="error-message">{{ errorMessage() }}</div>
-          }
-          <form (ngSubmit)="onSubmit()">
-            <mat-form-field appearance="outline" class="full-width">
-              <mat-label>Email</mat-label>
-              <input
-                matInput
-                type="email"
-                [(ngModel)]="email"
-                name="email"
-                required
-                email
-                [disabled]="loading()" />
-              <mat-icon matPrefix>email</mat-icon>
-            </mat-form-field>
-            <mat-form-field appearance="outline" class="full-width">
-              <mat-label>Password</mat-label>
-              <input
-                matInput
-                [type]="hidePassword() ? 'password' : 'text'"
-                [(ngModel)]="password"
-                name="password"
-                required
-                minlength="8"
-                [disabled]="loading()" />
-              <mat-icon matPrefix>lock</mat-icon>
-              <button
-                mat-icon-button
-                matSuffix
-                type="button"
-                (click)="hidePassword.set(!hidePassword())">
-                <mat-icon>{{ hidePassword() ? 'visibility_off' : 'visibility' }}</mat-icon>
-              </button>
-            </mat-form-field>
-            <button
-              mat-flat-button
-              color="primary"
-              type="submit"
-              class="full-width submit-button"
-              [disabled]="loading()">
-              @if (loading()) {
-                <mat-spinner diameter="20" />
-              } @else {
-                Sign In
-              }
-            </button>
-          </form>
-        </mat-card-content>
-        <mat-card-actions>
-          <p class="auth-link">
-            Don't have an account?
-            <a routerLink="/auth/register">Register</a>
-          </p>
-        </mat-card-actions>
-      </mat-card>
-    </div>
-  `,
-  styles: `
-    .auth-container {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-      background-color: #121212;
-    }
-
-    .auth-card {
-      width: 100%;
-      max-width: 420px;
-      padding: 24px;
-    }
-
-    .full-width {
-      width: 100%;
-    }
-
-    .submit-button {
-      margin-top: 16px;
-      height: 48px;
-    }
-
-    .auth-link {
-      text-align: center;
-      margin-top: 16px;
-      font-size: 14px;
-    }
-
-    .error-message {
-      color: #ef5350;
-      background-color: rgba(239, 83, 80, 0.1);
-      padding: 12px;
-      border-radius: 4px;
-      margin-bottom: 16px;
-      font-size: 14px;
-    }
-  `,
+  templateUrl: './login.component.html',
+  styleUrl: './login.component.scss',
 })
 export class LoginComponent {
   private readonly authService = inject(AuthService);
@@ -143,6 +41,11 @@ export class LoginComponent {
   onSubmit(): void {
     if (!this.email || !this.password) {
       this.errorMessage.set('Please enter email and password.');
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) {
+      this.errorMessage.set('Please enter a valid email address.');
       return;
     }
 

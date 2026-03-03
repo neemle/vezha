@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:24-alpine AS frontend-build
+
+WORKDIR /src/frontend
+
+COPY frontend/.npmrc frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ ./
+RUN npm run build
+
+
+FROM rust:1.89-alpine AS backend-build
+
+ARG TARGETARCH
+
+WORKDIR /src
+
+RUN apk add --no-cache musl-dev pkgconf binutils
+
+COPY rust-backend/ ./rust-backend/
+COPY proto/ ./proto/
+
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${RUST_TARGET}"; \
+    CARGO_PROFILE_RELEASE_LTO=true \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    RUSTFLAGS="-C strip=symbols" \
+    cargo build \
+      --manifest-path rust-backend/Cargo.toml \
+      -p vezha-backend \
+      --target "${RUST_TARGET}" \
+      --release; \
+    mkdir -p /out; \
+    cp "rust-backend/target/${RUST_TARGET}/release/vezha-backend" /out/vezha-backend; \
+    strip /out/vezha-backend || true
+
+
+FROM alpine:3.22 AS certs
+RUN apk add --no-cache ca-certificates
+
+
+FROM scratch
+
+WORKDIR /app
+
+COPY --from=backend-build /out/vezha-backend /app/vezha-backend
+COPY --from=frontend-build /src/frontend/dist/vezha/browser/ /app/wwwroot/
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+ENV PORT=8080
+ENV WWWROOT_PATH=/app/wwwroot
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=5 \
+    CMD ["/app/vezha-backend", "healthcheck"]
+
+USER 65532:65532
+
+ENTRYPOINT ["/app/vezha-backend"]

@@ -1,0 +1,194 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>{{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <div class="header-actions">
+        <button nz-button nzType="primary"
+                (click)="navigateToLiveView()">
+          <span nz-icon nzType="line-chart"></span> Live View
+        </button>
+        <button nz-button (click)="navigateToHistorical()">
+          <span nz-icon nzType="history"></span> Historical
+        </button>
+        <button nz-button (click)="onGatedAction('processes')">
+          <span nz-icon nzType="bar-chart"></span> Processes
+          @if (!hasLicense720()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+        </button>
+        <button nz-button (click)="onGatedAction('services')">
+          <span nz-icon nzType="tool"></span> Services
+          @if (!hasLicense720()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+        </button>
+        <button nz-button (click)="onGatedAction('containers')">
+          <span nz-icon nzType="container"></span> Containers
+          @if (!hasLicenseTotal()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+        </button>
+        @if (isAdmin()) {
+          <button nz-button (click)="onGatedAction('terminal')">
+            <span nz-icon nzType="code"></span> Terminal
+            @if (!hasLicense720()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+          <button nz-button (click)="onGatedAction('vnc')">
+            <span nz-icon nzType="desktop"></span> Remote Desktop
+            @if (!hasLicense720()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+        }
+      </div>
+    </div>
+
+    <nz-card nzTitle="Server Information" class="detail-card">
+      <div class="detail-grid">
+        <div class="detail-item">
+          <span class="detail-label">Server ID</span>
+          <span class="detail-value monospace">{{ server()!.id }}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Hostname</span>
+          <span class="detail-value">{{ server()!.hostname }}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Alias</span>
+          @if (editingAlias()) {
+            <div class="alias-edit">
+              <input nz-input
+                     [(ngModel)]="aliasValue"
+                     placeholder="Server alias (default: hostname)"
+                     (keyup.enter)="saveAlias()"
+                     (keyup.escape)="cancelAliasEdit()" />
+              <button nz-button nzType="primary" nzSize="small"
+                      (click)="saveAlias()"
+                      [disabled]="savingAlias()">
+                <span nz-icon nzType="check"></span>
+              </button>
+              <button nz-button nzSize="small"
+                      (click)="cancelAliasEdit()">
+                <span nz-icon nzType="close"></span>
+              </button>
+            </div>
+          } @else {
+            <span class="detail-value alias-display">
+              {{ server()!.alias || server()!.hostname }}
+              @if (isAdmin()) {
+                <button nz-button nzType="text" nzSize="small"
+                        (click)="startAliasEdit()">
+                  <span nz-icon nzType="edit"></span>
+                </button>
+              }
+            </span>
+          }
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Operating System</span>
+          <span class="detail-value">{{ server()!.os }}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Pinned IP</span>
+          <span class="detail-value">{{ server()!.pinnedIp ?? 'Not set' }}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Cluster ID</span>
+          <span class="detail-value monospace">{{ server()!.clusterId }}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">Created</span>
+          <span class="detail-value">{{ server()!.createdAt | relativeTime }}</span>
+        </div>
+      </div>
+
+      <nz-divider />
+
+      <h3>Status</h3>
+      <div class="status-tags">
+        <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
+          Ingest: {{ server()!.ingestMode }}
+        </nz-tag>
+        @if (server()!.platformPaused) {
+          <nz-tag nzColor="red">Platform Paused</nz-tag>
+        }
+      </div>
+
+      @if (assignments().length > 0) {
+        <nz-divider nzText="License Assignments" />
+        <nz-table #assignTable
+                  [nzData]="assignments()"
+                  [nzShowPagination]="false"
+                  nzSize="small" nzBordered>
+          <thead>
+            <tr>
+              <th>License ID</th>
+              <th>Level</th>
+              <th>Duration</th>
+              <th>Activates At</th>
+              <th>End Date</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (a of assignTable.data; track a.id) {
+              <tr>
+                <td class="monospace">{{ a.licenseId.substring(0, 8) }}...</td>
+                <td><nz-tag>{{ a.level }}</nz-tag></td>
+                <td>{{ a.durationMonths }} months</td>
+                <td>{{ a.activatesAt }}</td>
+                <td>{{ a.endDate }}</td>
+                <td>
+                  @if (a.isPending) {
+                    <nz-tag nzColor="blue">Pending</nz-tag>
+                  } @else if (a.deactivatedAt) {
+                    <nz-tag>Deactivated {{ a.deactivatedAt }}</nz-tag>
+                  } @else {
+                    <nz-tag nzColor="green">Active</nz-tag>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </nz-table>
+      }
+
+      @if (licenseLog().length > 0) {
+        <nz-divider nzText="Billing Log" />
+        <nz-table #logTable
+                  [nzData]="licenseLog()"
+                  [nzShowPagination]="false"
+                  nzSize="small" nzBordered>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>License Level</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (l of logTable.data; track l.id) {
+              <tr>
+                <td>{{ l.date }}</td>
+                <td>
+                  <nz-tag>{{ l.level }}</nz-tag>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </nz-table>
+      }
+
+      <div class="card-footer">
+        <button nz-button (click)="navigateToClusterServers()">
+          <span nz-icon nzType="arrow-left"></span> Back to Servers
+        </button>
+      </div>
+    </nz-card>
+  }
+</div>

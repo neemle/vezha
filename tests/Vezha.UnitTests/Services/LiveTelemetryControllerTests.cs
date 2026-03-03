@@ -27,8 +27,13 @@ public class LiveTelemetryControllerTests
             .Options;
         _db = new TestDbContext(options);
         _liveViewPublisher = new Mock<ILiveViewPublisher>();
+        var metricsReader = new Mock<IMetricsReader>();
+        metricsReader.Setup(m => m.GetLatestHostMetricsAsync(
+                It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LatestHostMetric>());
         var logger = new Mock<ILogger<LiveTelemetryController>>();
-        _controller = new LiveTelemetryController(_liveViewPublisher.Object, _db, logger.Object);
+        _controller = new LiveTelemetryController(
+            _liveViewPublisher.Object, _db, metricsReader.Object, logger.Object);
         SetUser(_userId);
     }
 
@@ -58,11 +63,29 @@ public class LiveTelemetryControllerTests
         await _db.SaveChangesAsync();
     }
 
-    [Fact]
-    public async Task StreamTelemetry_NonMember_Returns403()
+    private async Task<(Guid serverId, Guid clusterId)> SeedServerWithCluster()
     {
-        var serverId = Guid.NewGuid();
+        var customerId = Guid.NewGuid();
+        var ownerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+        var serverId = Guid.NewGuid();
+
+        _db.Customers.Add(new Customer
+        {
+            Id = customerId, Name = "test-customer",
+            LicenseLevel = LicenseLevel.Level360,
+            CreatedAt = DateTime.UtcNow.AddDays(-60)
+        });
+        _db.Users.Add(new User
+        {
+            Id = ownerId, Email = "owner@test.com", PasswordHash = "x",
+            Name = "Owner", CustomerId = customerId, CreatedAt = DateTime.UtcNow
+        });
+        _db.Clusters.Add(new Cluster
+        {
+            Id = clusterId, OwnerId = ownerId, Name = "test-cluster",
+            CreatedAt = DateTime.UtcNow
+        });
         _db.Servers.Add(new Server
         {
             Id = serverId, ClusterId = clusterId,
@@ -70,8 +93,15 @@ public class LiveTelemetryControllerTests
             CreatedAt = DateTime.UtcNow
         });
         await _db.SaveChangesAsync();
+        return (serverId, clusterId);
+    }
 
-        await _controller.StreamTelemetry(serverId, CancellationToken.None);
+    [Fact]
+    public async Task StreamTelemetry_NonMember_Returns403()
+    {
+        var (serverId, _) = await SeedServerWithCluster();
+
+        await _controller.StreamTelemetry(serverId, false, false, false, CancellationToken.None);
 
         Assert.Equal(403, _httpContext.Response.StatusCode);
     }
@@ -79,7 +109,7 @@ public class LiveTelemetryControllerTests
     [Fact]
     public async Task StreamTelemetry_ServerNotFound_Returns404()
     {
-        await _controller.StreamTelemetry(Guid.NewGuid(), CancellationToken.None);
+        await _controller.StreamTelemetry(Guid.NewGuid(), false, false, false, CancellationToken.None);
 
         Assert.Equal(404, _httpContext.Response.StatusCode);
     }
@@ -87,23 +117,37 @@ public class LiveTelemetryControllerTests
     [Fact]
     public async Task StreamTelemetry_Member_SetsEventStreamHeaders()
     {
-        var serverId = Guid.NewGuid();
-        var clusterId = Guid.NewGuid();
-        _db.Servers.Add(new Server
-        {
-            Id = serverId, ClusterId = clusterId,
-            Name = "srv-01", Hostname = "srv-01.prod", Os = "linux",
-            CreatedAt = DateTime.UtcNow
-        });
-        await _db.SaveChangesAsync();
+        var (serverId, clusterId) = await SeedServerWithCluster();
         await SeedGrant(clusterId, _userId, ClusterRole.Viewer);
 
         _liveViewPublisher.Setup(p => p.SubscribeAsync(serverId, It.IsAny<CancellationToken>()))
             .Returns(EmptyAsyncEnumerable());
 
-        await _controller.StreamTelemetry(serverId, CancellationToken.None);
+        await _controller.StreamTelemetry(serverId, false, false, false, CancellationToken.None);
 
         Assert.Equal("text/event-stream", _httpContext.Response.Headers.ContentType.ToString());
+    }
+
+    [Fact]
+    public async Task StreamTelemetry_IncludeProcesses_LicenseBelow720_Returns403()
+    {
+        var (serverId, clusterId) = await SeedServerWithCluster();
+        await SeedGrant(clusterId, _userId, ClusterRole.Viewer);
+
+        await _controller.StreamTelemetry(serverId, true, false, false, CancellationToken.None);
+
+        Assert.Equal(403, _httpContext.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task StreamTelemetry_IncludeServices_LicenseBelow720_Returns403()
+    {
+        var (serverId, clusterId) = await SeedServerWithCluster();
+        await SeedGrant(clusterId, _userId, ClusterRole.Viewer);
+
+        await _controller.StreamTelemetry(serverId, false, true, false, CancellationToken.None);
+
+        Assert.Equal(403, _httpContext.Response.StatusCode);
     }
 
     private static async IAsyncEnumerable<byte[]> EmptyAsyncEnumerable()

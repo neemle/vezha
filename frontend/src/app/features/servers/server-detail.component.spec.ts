@@ -5,15 +5,21 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { NzModalService } from 'ng-zorro-antd/modal';
+import { NzMessageService } from 'ng-zorro-antd/message';
 import { ServerDetailComponent } from './server-detail.component';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
 import { Server } from '../../core/models/server.model';
 
 describe('ServerDetailComponent', () => {
   let component: ServerDetailComponent;
   let fixture: ComponentFixture<ServerDetailComponent>;
   let componentRef: ComponentRef<ServerDetailComponent>;
-  let serverServiceSpy: any;
+  let serverServiceSpy: Record<string, ReturnType<typeof vi.fn>>;
+  let clusterServiceSpy: Record<string, ReturnType<typeof vi.fn>>;
+  let messageSpy: Record<string, ReturnType<typeof vi.fn>>;
+  let modalSpy: Record<string, ReturnType<typeof vi.fn>>;
   let router: Router;
 
   const mockServer: Server = {
@@ -26,11 +32,41 @@ describe('ServerDetailComponent', () => {
     platformPaused: false,
     ingestMode: 'Active',
     createdAt: '2024-01-01T00:00:00Z',
+    effectiveLicenseLevel: 'Level360',
+    alias: null,
   };
 
+  const mockAssignments = [
+    {
+      id: 'a1',
+      serverId: 'server-1',
+      licenseId: 'lic-12345678-abcd',
+      activatesAt: '2024-01-01',
+      deactivatedAt: null,
+      isPending: false,
+      level: 'Level720',
+      durationMonths: 12,
+      endDate: '2025-01-01',
+    },
+  ];
+
   beforeEach(async () => {
-    serverServiceSpy = { getById: vi.fn() };
-    serverServiceSpy.getById.mockReturnValue(of(mockServer));
+    serverServiceSpy = {
+      getById: vi.fn().mockReturnValue(of(mockServer)),
+      getLicenseAssignments: vi.fn().mockReturnValue(of(mockAssignments)),
+      getLicenseLog: vi.fn().mockReturnValue(of([])),
+      update: vi.fn().mockReturnValue(of(mockServer)),
+    };
+    clusterServiceSpy = {
+      getMyRole: vi.fn().mockReturnValue(
+        of({ role: 'Owner', isPlatformAdmin: false }),
+      ),
+    };
+    messageSpy = {
+      success: vi.fn(),
+      error: vi.fn(),
+    };
+    modalSpy = { info: vi.fn() };
 
     await TestBed.configureTestingModule({
       imports: [ServerDetailComponent],
@@ -40,6 +76,9 @@ describe('ServerDetailComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ServerService, useValue: serverServiceSpy },
+        { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: NzModalService, useValue: modalSpy },
+        { provide: NzMessageService, useValue: messageSpy },
       ],
     }).compileComponents();
 
@@ -57,14 +96,14 @@ describe('ServerDetailComponent', () => {
 
   it('should load server on init', () => {
     component.ngOnInit();
-    expect(serverServiceSpy.getById).toHaveBeenCalledWith('server-1');
+    expect(serverServiceSpy['getById']).toHaveBeenCalledWith('server-1');
     expect(component.server()).toEqual(mockServer);
     expect(component.loading()).toBe(false);
   });
 
   it('should set error message on HttpErrorResponse', () => {
     const httpError = new HttpErrorResponse({ status: 404, statusText: 'Not Found' });
-    serverServiceSpy.getById.mockReturnValue(throwError(() => httpError));
+    serverServiceSpy['getById'] = vi.fn().mockReturnValue(throwError(() => httpError));
 
     component.ngOnInit();
 
@@ -73,7 +112,9 @@ describe('ServerDetailComponent', () => {
   });
 
   it('should set generic error on non-HTTP error', () => {
-    serverServiceSpy.getById.mockReturnValue(throwError(() => new Error('fail')));
+    serverServiceSpy['getById'] = vi.fn().mockReturnValue(
+      throwError(() => new Error('fail')),
+    );
 
     component.ngOnInit();
 
@@ -114,5 +155,99 @@ describe('ServerDetailComponent', () => {
     component.navigateToClusterServers();
 
     expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it('should load license assignments on init', () => {
+    component.ngOnInit();
+    expect(serverServiceSpy['getLicenseAssignments']).toHaveBeenCalledWith('server-1');
+    expect(component.assignments().length).toBe(1);
+    expect(component.assignments()[0].level).toBe('Level720');
+    expect(component.assignments()[0].durationMonths).toBe(12);
+    expect(component.assignments()[0].endDate).toBe('2025-01-01');
+  });
+
+  describe('alias editing', () => {
+    beforeEach(() => {
+      component.ngOnInit();
+    });
+
+    it('should set isAdmin based on cluster role', () => {
+      expect(component.isAdmin()).toBe(true);
+    });
+
+    it('should start alias edit with current alias or hostname', () => {
+      component.startAliasEdit();
+      expect(component.editingAlias()).toBe(true);
+      expect(component.aliasValue).toBe('web-01.example.com');
+    });
+
+    it('should start alias edit with alias when set', () => {
+      component.server.set({ ...mockServer, alias: 'my-alias' });
+      component.startAliasEdit();
+      expect(component.aliasValue).toBe('my-alias');
+    });
+
+    it('should cancel alias edit', () => {
+      component.startAliasEdit();
+      component.cancelAliasEdit();
+      expect(component.editingAlias()).toBe(false);
+    });
+
+    it('should save alias and update server', () => {
+      const updated = { ...mockServer, alias: 'new-alias' };
+      serverServiceSpy['update'] = vi.fn().mockReturnValue(of(updated));
+
+      component.startAliasEdit();
+      component.aliasValue = 'new-alias';
+      component.saveAlias();
+
+      expect(serverServiceSpy['update']).toHaveBeenCalledWith(
+        'server-1',
+        { alias: 'new-alias' },
+      );
+      expect(component.server()).toEqual(updated);
+      expect(component.editingAlias()).toBe(false);
+      expect(messageSpy['success']).toHaveBeenCalledWith('Alias updated');
+    });
+
+    it('should send empty alias when matching hostname', () => {
+      serverServiceSpy['update'] = vi.fn().mockReturnValue(of(mockServer));
+
+      component.startAliasEdit();
+      component.aliasValue = 'web-01.example.com';
+      component.saveAlias();
+
+      expect(serverServiceSpy['update']).toHaveBeenCalledWith(
+        'server-1',
+        { alias: '' },
+      );
+    });
+
+    it('should handle alias save error', () => {
+      serverServiceSpy['update'] = vi.fn().mockReturnValue(
+        throwError(() => new Error('fail')),
+      );
+
+      component.startAliasEdit();
+      component.aliasValue = 'new-alias';
+      component.saveAlias();
+
+      expect(component.savingAlias()).toBe(false);
+      expect(messageSpy['error']).toHaveBeenCalledWith('Failed to update alias');
+    });
+
+    it('should not save when server is null', () => {
+      component.server.set(null);
+      component.saveAlias();
+      expect(serverServiceSpy['update']).not.toHaveBeenCalled();
+    });
+
+    it('should not start alias edit when isAdmin is false', () => {
+      clusterServiceSpy['getMyRole'] = vi.fn().mockReturnValue(
+        of({ role: 'Viewer', isPlatformAdmin: false }),
+      );
+      component.ngOnInit();
+      expect(component.isAdmin()).toBe(false);
+    });
   });
 });

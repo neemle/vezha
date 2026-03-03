@@ -26,6 +26,9 @@ public class IncidentsController : ControllerBase
     private async Task<ClusterRole?> GetClusterRoleAsync(Guid clusterId, CancellationToken ct)
     {
         var userId = GetUserId();
+        var isOwner = await _db.Clusters.AnyAsync(c => c.Id == clusterId && c.OwnerId == userId, ct);
+        if (isOwner) return ClusterRole.Owner;
+
         var grant = await _db.ClusterAccessGrants
             .FirstOrDefaultAsync(g => g.ClusterId == clusterId && g.UserId == userId, ct);
         return grant?.Role;

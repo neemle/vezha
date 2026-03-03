@@ -1,0 +1,28 @@
+.toolbar {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.search-field { flex: 1; }
+
+.service-table { width: 100%; }
+
+.action-buttons {
+  display: flex;
+  gap: 4px;
+}
+
+.error-card {
+  text-align: center;
+  padding: 48px 0;
+}
+
+.error-icon {
+  font-size: 48px;
+  color: #ff7043;
+  margin-bottom: 16px;
+}
+
+.status-tags { display: flex; gap: 4px; }

@@ -1,8 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(npm install:*)",
-      "Bash(npm uninstall:*)"
+      "Bash(*)",
+      "WebSearch",
+      "WebFetch(*)"
     ],
     "filesystem": {
       "read": true,

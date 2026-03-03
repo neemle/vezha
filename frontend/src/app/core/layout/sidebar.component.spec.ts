@@ -10,8 +10,20 @@ describe('SidebarComponent', () => {
   let component: SidebarComponent;
   let fixture: ComponentFixture<SidebarComponent>;
   let authService: AuthService;
+  let lightLink: HTMLLinkElement;
+  let darkLink: HTMLLinkElement;
 
   beforeEach(async () => {
+    lightLink = document.createElement('link');
+    lightLink.id = 'theme-light';
+    lightLink.setAttribute('disabled', 'true');
+    document.head.appendChild(lightLink);
+
+    darkLink = document.createElement('link');
+    darkLink.id = 'theme-dark';
+    darkLink.setAttribute('disabled', 'true');
+    document.head.appendChild(darkLink);
+
     await TestBed.configureTestingModule({
       imports: [SidebarComponent],
       providers: [
@@ -27,53 +39,58 @@ describe('SidebarComponent', () => {
     authService = TestBed.inject(AuthService);
   });
 
+  afterEach(() => {
+    lightLink.remove();
+    darkLink.remove();
+  });
+
   it('should create', () => {
     expect(component).toBeTruthy();
   });
 
   it('should have 5 navigation items', () => {
-    expect(component.navItems.length).toBe(5);
+    expect(component.navItems().length).toBe(5);
   });
 
-  it('should have 2 admin navigation items', () => {
-    expect(component.adminNavItems.length).toBe(2);
+  it('should have 3 admin navigation items', () => {
+    expect(component.adminNavItems.length).toBe(3);
   });
 
   it('should include Dashboard in nav items', () => {
-    const dashboard = component.navItems.find((item) => item.label === 'Dashboard');
+    const dashboard = component.navItems().find((item) => item.label === 'Dashboard');
     expect(dashboard).toBeTruthy();
     expect(dashboard?.route).toBe('/dashboard');
     expect(dashboard?.icon).toBe('dashboard');
   });
 
   it('should include Clusters in nav items', () => {
-    const clusters = component.navItems.find((item) => item.label === 'Clusters');
+    const clusters = component.navItems().find((item) => item.label === 'Clusters');
     expect(clusters).toBeTruthy();
     expect(clusters?.route).toBe('/clusters');
   });
 
   it('should include Alert Rules in nav items', () => {
-    const rules = component.navItems.find((item) => item.label === 'Alert Rules');
+    const rules = component.navItems().find((item) => item.label === 'Alert Rules');
     expect(rules).toBeTruthy();
     expect(rules?.route).toBe('/alert-rules');
   });
 
   it('should include Notifications in nav items', () => {
-    const notifications = component.navItems.find((item) => item.label === 'Notifications');
+    const notifications = component.navItems().find((item) => item.label === 'Notifications');
     expect(notifications).toBeTruthy();
     expect(notifications?.route).toBe('/notifications');
   });
 
   it('should include Prometheus in nav items', () => {
-    const prometheus = component.navItems.find((item) => item.label === 'Prometheus');
+    const prometheus = component.navItems().find((item) => item.label === 'Prometheus');
     expect(prometheus).toBeTruthy();
     expect(prometheus?.route).toBe('/prometheus');
   });
 
-  it('should include License Management in admin items', () => {
-    const license = component.adminNavItems.find((item) => item.label === 'License Management');
+  it('should include Clusters & Licenses in admin items', () => {
+    const license = component.adminNavItems.find((item) => item.label === 'Clusters & Licenses');
     expect(license).toBeTruthy();
-    expect(license?.route).toBe('/admin');
+    expect(license?.route).toBe('/admin/clusters');
     expect(license?.adminOnly).toBe(true);
   });
 
@@ -122,10 +139,14 @@ describe('SidebarComponent', () => {
     expect(sectionLabel).toBeNull();
   });
 
-  it('should render navigation list', () => {
+  it('should render navigation menu', () => {
     fixture.detectChanges();
     const compiled = fixture.nativeElement as HTMLElement;
-    const navList = compiled.querySelector('mat-nav-list');
-    expect(navList).toBeTruthy();
+    const menu = compiled.querySelector('ul[nz-menu]');
+    expect(menu).toBeTruthy();
+  });
+
+  it('should inject ThemeService', () => {
+    expect(component.themeService).toBeTruthy();
   });
 });

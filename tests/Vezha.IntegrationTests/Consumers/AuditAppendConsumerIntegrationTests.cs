@@ -1,8 +1,7 @@
-using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Moq;
 using Vezha.AuditExport.Consumers;
+using Vezha.Domain.Interfaces;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Messages;
@@ -29,8 +28,18 @@ public class AuditAppendConsumerIntegrationTests : IClassFixture<VezhaWebApplica
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
+        var customerId = Guid.NewGuid();
         var ownerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"AuditConsumerTestCustomer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
 
         db.Users.Add(new User
         {
@@ -38,9 +47,7 @@ public class AuditAppendConsumerIntegrationTests : IClassFixture<VezhaWebApplica
             Email = $"audit-consumer-owner-{ownerId:N}@test.com",
             PasswordHash = "not-a-real-hash",
             Name = $"AuditConsumerTestOwner-{ownerId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });
@@ -81,13 +88,8 @@ public class AuditAppendConsumerIntegrationTests : IClassFixture<VezhaWebApplica
         var scopeFactory = _factory.Services.GetRequiredService<IServiceScopeFactory>();
         var consumer = new AuditAppendConsumer(scopeFactory);
 
-        // Create a mock ConsumeContext
-        var mockContext = new Mock<ConsumeContext<AuditAppend>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-
-        // Consume the message
-        await consumer.Consume(mockContext.Object);
+        // Handle the message directly via IMessageHandler<T>
+        await consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         // Verify the audit log was created in the database
         using var scope = _factory.Services.CreateScope();
@@ -149,11 +151,7 @@ public class AuditAppendConsumerIntegrationTests : IClassFixture<VezhaWebApplica
 
             var consumer = new AuditAppendConsumer(scopeFactory);
 
-            var mockContext = new Mock<ConsumeContext<AuditAppend>>();
-            mockContext.Setup(c => c.Message).Returns(message);
-            mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-
-            await consumer.Consume(mockContext.Object);
+            await consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
             // Verify the enum values were parsed correctly
             using var scope = _factory.Services.CreateScope();

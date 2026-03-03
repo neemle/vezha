@@ -1,0 +1,19 @@
+.search-box {
+  margin-bottom: 16px;
+  max-width: 480px;
+}
+
+.metrics-cell {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.text-muted {
+  opacity: 0.5;
+}
+
+.error-message {
+  color: var(--vzh-error, #ff4d4f);
+  padding: 16px;
+}

@@ -11,12 +11,6 @@
     <ProjectReference Include="..\..\src\Vezha.Domain\Vezha.Domain.csproj" />
     <ProjectReference Include="..\..\src\Vezha.Infrastructure\Vezha.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Vezha.BusinessApi\Vezha.BusinessApi.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Enrollment\Vezha.Enrollment.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Ingress\Vezha.Ingress.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.LiveView\Vezha.LiveView.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.AlertEvaluator\Vezha.AlertEvaluator.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.Notifications\Vezha.Notifications.csproj" />
-    <ProjectReference Include="..\..\src\Vezha.AuditExport\Vezha.AuditExport.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -30,7 +24,6 @@
     <PackageReference Include="Testcontainers" Version="3.8.0" />
     <PackageReference Include="Testcontainers.PostgreSql" Version="3.8.0" />
     <PackageReference Include="Testcontainers.Redis" Version="3.8.0" />
-    <PackageReference Include="Testcontainers.RabbitMq" Version="3.8.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.0" />
     <PackageReference Include="Grpc.Net.Client" Version="2.67.0" />
   </ItemGroup>

@@ -4,29 +4,31 @@ Real-time server monitoring and management SaaS platform. Vezha collects telemet
 
 ## Architecture
 
-Seven backend services built with ASP.NET Core 8.0 (C#), plus a cross-platform Rust agent:
+Backend runtime is a single Rust executable (`vezha-backend`) that starts in different service modes via `MODE`, plus
+a cross-platform Rust agent:
 
-| Service | Port | Description |
+| Mode (`MODE`) | Port | Description |
 |---|---|---|
-| **BusinessApi** | 5100 | REST API for tenant, user, cluster, server, and rule management. JWT authentication. Swagger UI. |
-| **Enrollment** | 5101 | OTP-based server enrollment and reconnect. Client certificate minting (gRPC). |
-| **Ingress** | 5102 | Agent bidirectional gRPC stream termination. Session singleton enforcement via Redis lease. Telemetry forwarding to RabbitMQ. Live-view ring buffer. |
-| **LiveView** | 5103 | Web client subscription gateway for live monitoring (gRPC server streaming). Routes to the correct Ingress instance via Redis. |
-| **AlertEvaluator** | 5104 | Telemetry consumer. Redis sliding-window evaluation. Per-user rule matching. Incident creation and offline detection. |
-| **Notifications** | 5105 | Email (SMTP) and Telegram notification delivery. |
-| **AuditExport** | 5106 | Daily S3 export of audit logs (ZIP/CSV per cluster). DB retention pruning. |
+| **business-api** | 5100 | REST API for auth/clusters/servers/rules/incidents/notifications/admin plus static Angular SPA serving. |
+| **enrollment** | 5101 | Enrollment service mode host with dependency preflight and health endpoints. |
+| **ingress** | 5102 | Ingress service mode host with dependency preflight and health endpoints. |
+| **live-view** | 5103 | Live-view service mode host with dependency preflight and health endpoints. |
+| **alert-evaluator** | 5104 | Alert-evaluator service mode host with dependency preflight and health endpoints. |
+| **notifications** | 5105 | Notifications service mode host with dependency preflight and health endpoints. |
+| **audit-export** | 5106 | Audit-export service mode host with dependency preflight and health endpoints. |
+| **db-migrator** | -- | Migration/seed CLI mode (`migrate up`, `seed`). |
 
 The **Rust agent** (tokio + tonic) runs on Linux, macOS (x64/aarch64), and Windows 10+. It streams telemetry at 1 Hz, handles enrollment via OTP, installs as a system service, and tunnels remote desktop sessions through its gRPC connection.
 
 ## Tech Stack
 
-- **ASP.NET Core 8.0** (C#) -- all backend services
-- **PostgreSQL 18** (EF Core 8) -- business data (users, clusters, servers, rules, audit)
+- **Rust 1.89 + axum** -- unified backend host with mode-based startup
+- **PostgreSQL 18** -- business data (users, clusters, servers, rules, audit)
 - **TimescaleDB** -- time-series metrics (hypertables, 1-day chunks, 30-day retention)
 - **Redis 7** -- session leases, alert sliding-window state, process watches, config cache
-- **RabbitMQ** -- event bus via MassTransit, ordered per `server_id`
+- **NATS JetStream** -- event bus with subject-based routing per message type
 - **MinIO / S3** -- audit export storage
-- **gRPC** -- agent communication (mTLS), live-view streaming
+- **HTTP/JSON + health endpoints** -- backend API and service-mode runtime endpoints
 - **Rust** (tokio + tonic) -- monitoring agent
 
 ## Project Structure
@@ -34,33 +36,24 @@ The **Rust agent** (tokio + tonic) runs on Linux, macOS (x64/aarch64), and Windo
 ```
 vezha/
 ├── proto/vezha/v1/            # gRPC proto definitions
-├── src/
-│   ├── Vezha.Proto/           # Generated C# gRPC code
-│   ├── Vezha.Domain/          # Domain models, enums, interfaces
-│   ├── Vezha.Infrastructure/  # EF Core, Redis, RabbitMQ, S3, GeoIP
-│   ├── Vezha.BusinessApi/     # REST API
-│   ├── Vezha.Enrollment/      # OTP enrollment + cert minting
-│   ├── Vezha.Ingress/         # Agent gRPC stream handler
-│   ├── Vezha.LiveView/        # Live monitoring gateway
-│   ├── Vezha.AlertEvaluator/  # Alert evaluation worker
-│   ├── Vezha.Notifications/   # Email + Telegram sender
-│   └── Vezha.AuditExport/     # Daily audit export job
+├── rust-backend/              # Unified Rust backend host (mode-based)
+├── frontend/                  # Angular frontend
 ├── agent/                     # Rust monitoring agent
 ├── tests/
-│   ├── Vezha.UnitTests/
-│   ├── Vezha.IntegrationTests/
 │   └── curl-tests/
+├── src/                       # Legacy .NET backend sources (inactive runtime path)
 ├── docker-compose.yml
 ├── Dockerfile.services
+├── Dockerfile.production
 ├── Dockerfile.agent
 └── .env
 ```
 
 ## Prerequisites
 
-- .NET 8.0 SDK
 - Docker and Docker Compose
-- Rust toolchain (for agent development)
+- Rust toolchain (for backend/agent development)
+- Node.js (for frontend development)
 - `jq` (for curl tests)
 
 ## Quick Start
@@ -74,25 +67,41 @@ docker-compose ps
 
 # Business API is available at http://localhost:5100
 # Swagger UI at http://localhost:5100/swagger
+# Keycloak is available at http://localhost:5180 (admin/admin)
+# Seeded login users:
+# - admin@vezha.io / Admin12345
+# - user@user.user / user@user.user
+# - member@user.user / Member12345!
 ```
+
+## Database Migrations
+
+Database schema changes are managed by the `db-migrator` CLI tool instead of running automatically at service startup. Run it via Docker Compose:
+
+```bash
+# Apply all pending migrations
+docker compose run --rm db-migrator migrate up
+
+# Create platform admin from ADMIN_EMAIL / ADMIN_PASSWORD env vars
+docker compose run --rm db-migrator seed
+```
+
+After cloning or pulling new migrations, run `migrate up` and `seed` before starting services.
 
 ## Development
 
 ```bash
-# Build all .NET projects
-dotnet build
+# Run backend unit tests
+cargo test --manifest-path rust-backend/Cargo.toml
 
-# Run unit tests
-dotnet test tests/Vezha.UnitTests
-
-# Run integration tests (requires Docker infrastructure)
-dotnet test tests/Vezha.IntegrationTests
+# Run backend unit tests in container
+docker compose --profile test run --rm test-runner
 
 # Run curl tests (requires running docker-compose)
-cd tests/curl-tests && bash run-all.sh
+docker compose --profile test up --build --force-recreate --abort-on-container-exit --exit-code-from curl-tests curl-tests
 ```
 
-Tests must be run in fail-fast order: unit tests first, then integration tests, then curl tests. CI stops at the first failing stage.
+Tests should run in fail-fast order: backend unit tests first, then curl tests.
 
 ## Building the Agent
 
@@ -141,14 +150,11 @@ All configuration is in `.env`. Key variables:
 |---|---|
 | `REDIS_CONNECTION` | Redis connection string |
 
-**RabbitMQ**
+**NATS**
 
 | Variable | Description |
 |---|---|
-| `RABBITMQ_HOST` | RabbitMQ hostname |
-| `RABBITMQ_PORT` | RabbitMQ port |
-| `RABBITMQ_USER` | RabbitMQ username |
-| `RABBITMQ_PASS` | RabbitMQ password |
+| `NATS_URL` | NATS connection URL (e.g. `nats://localhost:4222`) |
 
 **S3 / MinIO**
 
@@ -163,10 +169,21 @@ All configuration is in `.env`. Key variables:
 
 | Variable | Description |
 |---|---|
-| `JWT_SECRET` | Signing secret (change in production) |
-| `JWT_ISSUER` | Token issuer |
-| `JWT_EXPIRY_MINUTES` | Access token TTL |
-| `JWT_REFRESH_EXPIRY_DAYS` | Refresh token TTL |
+| `JWT_SECRET` | Legacy setting retained for compatibility; not used for user auth in Keycloak-only mode |
+| `JWT_ISSUER` | Legacy setting retained for compatibility |
+| `JWT_EXPIRY_MINUTES` | Legacy setting retained for compatibility |
+| `JWT_REFRESH_EXPIRY_DAYS` | Legacy setting retained for compatibility |
+
+**OIDC (Keycloak-compatible)**
+
+| Variable | Description |
+|---|---|
+| `OIDC_ISSUER_URL` | Keycloak issuer URL (required, for example: `http://keycloak:8080/realms/vezha`) |
+| `OIDC_CLIENT_ID` | OIDC client id (required) |
+| `OIDC_CLIENT_SECRET` | OIDC client secret (optional for public clients) |
+| `OIDC_TOKEN_URL` | Optional token endpoint override |
+| `OIDC_USERINFO_URL` | Optional userinfo endpoint override |
+| `OIDC_SCOPE` | Optional scope list (default: `openid profile email`) |
 
 **SMTP**
 
@@ -188,6 +205,8 @@ All configuration is in `.env`. Key variables:
 
 | Variable | Default | Description |
 |---|---|---|
+| `MODE` | `business-api` | Runtime mode for unified backend host (`business-api`, `enrollment`, `ingress`, `live-view`, `alert-evaluator`, `notifications`, `audit-export`, `db-migrator`) |
+| `PRODUCTION` | `false` | Swagger UI gate for `business-api`; truthy values disable `/swagger`. Legacy aliases `PRODUNCTION` and `produnction` are also accepted |
 | `VEZHA_TOPN_DEFAULT` | 50 | Number of top processes tracked per leaderboard |
 | `LIVEVIEW_BUFFER_MINUTES` | 10 | Minutes of telemetry buffered for live view |
 | `DEFAULT_METRIC_WINDOW_SECONDS` | 10 | Default sliding-window size for alert evaluation |
@@ -203,9 +222,9 @@ Main REST API routes served by BusinessApi on port 5100:
 
 **Authentication**
 
-- `POST /api/auth/register` -- Register a new user
-- `POST /api/auth/login` -- Login and receive JWT
-- `POST /api/auth/refresh` -- Refresh an expired token
+- `POST /api/auth/register` -- Disabled; user registration is managed by Keycloak
+- `POST /api/auth/login` -- Login and receive tokens via Keycloak token endpoint delegation
+- `POST /api/auth/refresh` -- Refresh token pair via Keycloak token endpoint delegation
 
 **Customers**
 
@@ -244,7 +263,7 @@ Main REST API routes served by BusinessApi on port 5100:
 | `postgres` | 5432 | Business database (PostgreSQL 18) |
 | `timescaledb` | 5433 | Metrics database (TimescaleDB) |
 | `redis` | 6379 | Cache, session leases, alert windows |
-| `rabbitmq` | 5672 / 15672 | Message bus (AMQP + management UI) |
+| `nats` | 4222 | Message bus (NATS JetStream) |
 | `minio` | 9000 / 9001 | S3-compatible object storage |
 | `business-api` | 5100 | REST API |
 | `enrollment` | 5101 | Enrollment gRPC service |
@@ -253,6 +272,7 @@ Main REST API routes served by BusinessApi on port 5100:
 | `alert-evaluator` | 5104 | Alert evaluation worker |
 | `notifications` | 5105 | Notification sender |
 | `audit-export` | 5106 | Daily audit export job |
+| `db-migrator` | -- | Database migration CLI (profiles: `tools`) |
 
 ## License
 

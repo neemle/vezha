@@ -40,3 +40,11 @@ export interface AddClusterMemberDto {
   email: string;
   role: string;
 }
+
+export interface UpdateClusterInvitationDto {
+  role: string;
+}
+
+export interface UpdateClusterMemberDto {
+  role: string;
+}

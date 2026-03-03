@@ -184,6 +184,6 @@ test.describe('Incidents', () => {
     const detail = new IncidentDetailPage(page);
     await detail.goto('inc-no-events');
 
-    await expect(page.getByText('No events')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'No events' })).toBeVisible();
   });
 });

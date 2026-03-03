@@ -1,0 +1,85 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Clusters</h1>
+    <button nz-button nzType="primary" (click)="showCreateForm.set(!showCreateForm())">
+      <span nz-icon nzType="plus"></span>
+      New Cluster
+    </button>
+  </div>
+
+  @if (showCreateForm()) {
+    <nz-card nzTitle="Create Cluster" class="create-form-card">
+      <form (ngSubmit)="onCreate()">
+        <nz-form-item>
+          <nz-form-control>
+            <input nz-input
+                   placeholder="Cluster Name"
+                   [(ngModel)]="newClusterName"
+                   name="name"
+                   required />
+          </nz-form-control>
+        </nz-form-item>
+        <div class="form-actions">
+          <button nz-button type="button" (click)="showCreateForm.set(false)">Cancel</button>
+          <button nz-button nzType="primary" type="submit" [disabled]="creating()">
+            Create
+          </button>
+        </div>
+      </form>
+    </nz-card>
+  }
+
+  <nz-input-group nzPrefixIcon="search" class="search-field">
+    <input nz-input
+           placeholder="Search clusters"
+           [(ngModel)]="searchTerm"
+           (input)="onSearch()"
+           name="search" />
+  </nz-input-group>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading clusters..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (clusters().length === 0) {
+    <app-empty-state
+      icon="cloud-server"
+      title="No clusters"
+      message="Create your first cluster to start monitoring." />
+  } @else {
+    <nz-table
+      #clusterTable
+      [nzData]="clusters()"
+      [nzShowPagination]="false"
+      nzSize="middle"
+      class="data-table">
+      <thead>
+        <tr>
+          <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
+          <th nzColumnKey="offlineThresholdSeconds" [nzSortFn]="sortByThreshold">Offline Threshold</th>
+          <th nzColumnKey="createdAt" [nzSortFn]="sortByCreatedAt">Created</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (cluster of clusterTable.data; track cluster.id) {
+          <tr class="clickable-row cluster-card" (click)="navigateToDetail(cluster.id)">
+            <td>{{ cluster.name }}</td>
+            <td>{{ cluster.offlineThresholdSeconds }}s</td>
+            <td>{{ cluster.createdAt | relativeTime }}</td>
+            <td>
+              <button nz-button nzType="text" nzSize="small"
+                      (click)="navigateToDetail(cluster.id); $event.stopPropagation()">
+                <span nz-icon nzType="edit"></span>
+              </button>
+              <button nz-button nzType="text" nzSize="small" nzDanger
+                      (click)="confirmDelete(cluster); $event.stopPropagation()">
+                <span nz-icon nzType="delete"></span>
+              </button>
+            </td>
+          </tr>
+        }
+      </tbody>
+    </nz-table>
+  }
+</div>

@@ -28,7 +28,7 @@ test.describe('Authentication', () => {
     );
 
     await loginPage.login('wrong@email.com', 'wrongpassword123');
-    await loginPage.expectErrorMessage('Invalid credentials');
+    await loginPage.expectErrorMessage('Login failed. Please try again.');
   });
 
   test('should login successfully with valid credentials', async ({ page }) => {
@@ -80,19 +80,19 @@ test.describe('Authentication', () => {
 
   test('should display the registration form', async ({ page }) => {
     await page.goto('/auth/register');
-    await expect(page.locator('mat-card-title', { hasText: 'Create Account' })).toBeVisible();
-    await expect(page.getByLabel('Name')).toBeVisible();
-    await expect(page.getByLabel('Email')).toBeVisible();
-    await expect(page.getByLabel('Password')).toBeVisible();
+    await expect(page.locator('.auth-card .ant-card-head-title', { hasText: 'Create Account' })).toBeVisible();
+    await expect(page.getByPlaceholder('Name')).toBeVisible();
+    await expect(page.getByPlaceholder('Email')).toBeVisible();
+    await expect(page.getByPlaceholder('Password')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Create Account' })).toBeVisible();
   });
 
   test('should show validation error for short password on register', async ({ page }) => {
     await page.goto('/auth/register');
 
-    await page.getByLabel('Name').fill('Test User');
-    await page.getByLabel('Email').fill('newuser@test.com');
-    await page.getByLabel('Password').fill('short');
+    await page.getByPlaceholder('Name').fill('Test User');
+    await page.getByPlaceholder('Email').fill('newuser@test.com');
+    await page.getByPlaceholder('Password').fill('short');
     await page.getByRole('button', { name: 'Create Account' }).click();
 
     await expect(page.locator('.error-message')).toContainText('Password must be at least 8 characters');
@@ -119,9 +119,9 @@ test.describe('Authentication', () => {
       }),
     );
 
-    await page.getByLabel('Name').fill('New User');
-    await page.getByLabel('Email').fill('newuser@test.com');
-    await page.getByLabel('Password').fill('StrongPass123!');
+    await page.getByPlaceholder('Name').fill('New User');
+    await page.getByPlaceholder('Email').fill('newuser@test.com');
+    await page.getByPlaceholder('Password').fill('StrongPass123!');
     await page.getByRole('button', { name: 'Create Account' }).click();
 
     await page.waitForURL('**/dashboard');
@@ -143,8 +143,8 @@ test.describe('Authentication', () => {
     const page = authenticatedPage;
 
     // Click user menu and logout
-    await page.getByRole('button', { name: 'account_circle' }).click();
-    await page.getByRole('menuitem', { name: 'Logout' }).click();
+    await page.locator('button.user-btn').click();
+    await page.locator('.cdk-overlay-container .ant-dropdown-menu-item', { hasText: 'Logout' }).click();
 
     await page.waitForURL('**/auth/login');
 

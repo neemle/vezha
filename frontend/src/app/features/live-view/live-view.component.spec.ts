@@ -28,6 +28,8 @@ describe('LiveViewComponent', () => {
     platformPaused: false,
     ingestMode: 'Active',
     createdAt: '2024-01-01T00:00:00Z',
+    effectiveLicenseLevel: 'Level720',
+    alias: null,
   };
 
   const mockCluster: Cluster = {

@@ -1,0 +1,132 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>{{ title() }}</h1>
+  </div>
+
+  <nz-input-group nzPrefixIcon="search" class="search-box">
+    <input nz-input
+           placeholder="Filter by alias, cluster or customer..."
+           [ngModel]="searchTerm()"
+           (ngModelChange)="onSearchInput($event)" />
+  </nz-input-group>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading servers..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (filteredServers().length === 0) {
+    <app-empty-state
+      icon="hdd"
+      title="No servers"
+      message="No servers match your search." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #serverTable
+        [nzData]="pagedServers()"
+        [nzShowPagination]="false"
+        nzSize="middle"
+        [nzScroll]="{ x: '1200px' }">
+        <thead>
+          <tr>
+            <th>Alias</th>
+            <th>Cluster</th>
+            <th>Customer</th>
+            <th>Status</th>
+            <th>Active License</th>
+            <th>Days Left</th>
+            <th nz-tooltip nzTooltipTitle="IP Stick Mode">IP Stick</th>
+            <th>SSH</th>
+            <th>VNC</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (server of serverTable.data; track server.id) {
+            <tr>
+              <td>{{ server.alias ?? server.name }}</td>
+              <td>
+                <a routerLink="/admin/clusters"
+                   [queryParams]="{clusterId: server.clusterId}">
+                  {{ server.clusterName }}
+                </a>
+              </td>
+              <td>
+                <a routerLink="/admin/servers"
+                   [queryParams]="{ownerId: server.ownerId}">
+                  {{ server.ownerEmail }}
+                </a>
+              </td>
+              <td>
+                @if (server.platformPaused) {
+                  <nz-tag nzColor="red">Blocked</nz-tag>
+                } @else {
+                  <nz-tag nzColor="green">Active</nz-tag>
+                }
+              </td>
+              <td>
+                @if (server.activeLicenseLevel) {
+                  <nz-tag nzColor="blue">{{ server.activeLicenseLevel }}</nz-tag>
+                } @else {
+                  <span class="text-muted">None</span>
+                }
+              </td>
+              <td>
+                @if (server.licenseDaysRemaining !== null) {
+                  <span [class.days-warning]="server.licenseDaysRemaining <= 7"
+                        [class.days-danger]="server.licenseDaysRemaining <= 0">
+                    {{ server.licenseDaysRemaining }}
+                  </span>
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td>
+                <nz-switch
+                  [ngModel]="server.ipStickMode"
+                  (ngModelChange)="toggleIpStickMode(server)"
+                  nzCheckedChildren="Yes"
+                  nzUnCheckedChildren="No"
+                  nzSize="small">
+                </nz-switch>
+              </td>
+              <td>
+                @if (server.activeSshSession) {
+                  <span nz-icon nzType="check-circle" nzTheme="fill"
+                        class="session-active"></span>
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td>
+                @if (server.activeVncSession) {
+                  <span nz-icon nzType="check-circle" nzTheme="fill"
+                        class="session-active"></span>
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td class="actions-cell">
+                <a routerLink="/admin/servers/{{ server.id }}/licenses"
+                   nz-button nzType="link" nzSize="small">
+                  Licenses
+                </a>
+                <button nz-button nzType="link" nzSize="small"
+                        [nzDanger]="!server.platformPaused"
+                        (click)="toggleBlock(server)">
+                  {{ server.platformPaused ? 'Unblock' : 'Block' }}
+                </button>
+              </td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+
+      <app-paginator
+        [totalItems]="filteredServers().length"
+        [pageSize]="pageSize()"
+        [pageIndex]="pageIndex()"
+        (pageChange)="onPageChange($event)" />
+    </nz-card>
+  }
+</div>

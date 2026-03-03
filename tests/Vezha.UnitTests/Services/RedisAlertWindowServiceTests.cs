@@ -66,8 +66,10 @@ public class RedisAlertWindowServiceTests
             Sum: 150.5,
             Count: 10,
             WindowSize: 10,
+            Idx: 0,
             LastSessionId: "session-1",
-            LastSeq: 42
+            LastSeq: 42,
+            Ring: Array.Empty<double>()
         );
 
         _mockDatabase
@@ -93,12 +95,14 @@ public class RedisAlertWindowServiceTests
         _mockDatabase.Verify(db => db.HashSetAsync(
             (RedisKey)expectedKey,
             It.Is<HashEntry[]>(entries =>
-                entries.Length == 5 &&
+                entries.Length == 7 &&
                 entries.Any(e => e.Name == "sum") &&
                 entries.Any(e => e.Name == "count" && e.Value == "10") &&
                 entries.Any(e => e.Name == "w" && e.Value == "10") &&
+                entries.Any(e => e.Name == "idx" && e.Value == "0") &&
                 entries.Any(e => e.Name == "last_session_id" && e.Value == "session-1") &&
-                entries.Any(e => e.Name == "last_seq" && e.Value == "42")),
+                entries.Any(e => e.Name == "last_seq" && e.Value == "42") &&
+                entries.Any(e => e.Name == "ring")),
             It.IsAny<CommandFlags>()), Times.Once);
 
         _mockDatabase.Verify(db => db.KeyExpireAsync(

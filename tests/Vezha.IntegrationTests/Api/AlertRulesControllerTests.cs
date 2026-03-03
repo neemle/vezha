@@ -33,7 +33,17 @@ public class AlertRulesControllerTests : IClassFixture<VezhaWebApplicationFactor
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<BusinessDbContext>();
 
+        var customerId = Guid.NewGuid();
         var clusterId = Guid.NewGuid();
+
+        db.Customers.Add(new Customer
+        {
+            Id = customerId,
+            Name = $"Customer-{customerId:N}",
+            LicenseLevel = LicenseLevel.Total,
+            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedAt = DateTime.UtcNow
+        });
 
         db.Users.Add(new User
         {
@@ -41,9 +51,7 @@ public class AlertRulesControllerTests : IClassFixture<VezhaWebApplicationFactor
             Email = email,
             PasswordHash = "not-a-real-hash",
             Name = $"Test User {userId:N}",
-            LicenseLevel = LicenseLevel.Total,
-            LicenseExpiresAt = DateTime.UtcNow.AddYears(1),
-            IpMismatchPolicy = IpMismatchPolicy.Reject,
+            CustomerId = customerId,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         });

@@ -23,7 +23,7 @@ assert_json_field "${GET_AUDIT_BODY}" "total" "Get audit by cluster"
 # -------------------------------------------------------
 echo ""
 echo "-- Get audit with date filter --"
-GET_AUDIT_FILTER_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/audit/cluster/${CLUSTER_ID}?from=2020-01-01" \
+GET_AUDIT_FILTER_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/audit/cluster/${CLUSTER_ID}?from=2020-01-01T00:00:00Z" \
     -H "Authorization: Bearer ${TOKEN}")
 
 GET_AUDIT_FILTER_STATUS=$(echo "${GET_AUDIT_FILTER_RESPONSE}" | tail -1)
@@ -78,7 +78,7 @@ fi
 # -------------------------------------------------------
 echo ""
 echo "-- Get audit with date range filter --"
-GET_AUDIT_RANGE_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/audit/cluster/${CLUSTER_ID}?from=2020-01-01&to=2030-12-31" \
+GET_AUDIT_RANGE_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/audit/cluster/${CLUSTER_ID}?from=2020-01-01T00:00:00Z&to=2030-12-31T23:59:59Z" \
     -H "Authorization: Bearer ${TOKEN}")
 
 GET_AUDIT_RANGE_STATUS=$(echo "${GET_AUDIT_RANGE_RESPONSE}" | tail -1)

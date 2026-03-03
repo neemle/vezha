@@ -14,12 +14,18 @@ public class EnrollmentGrpcService : Proto.V1.Enrollment.EnrollmentBase
 {
     private readonly IBusinessDbContext _db;
     private readonly ICertificateAuthority _ca;
+    private readonly IAuditService _audit;
     private readonly ILogger<EnrollmentGrpcService> _logger;
 
-    public EnrollmentGrpcService(IBusinessDbContext db, ICertificateAuthority ca, ILogger<EnrollmentGrpcService> logger)
+    public EnrollmentGrpcService(
+        IBusinessDbContext db,
+        ICertificateAuthority ca,
+        IAuditService audit,
+        ILogger<EnrollmentGrpcService> logger)
     {
         _db = db;
         _ca = ca;
+        _audit = audit;
         _logger = logger;
     }
 
@@ -27,7 +33,7 @@ public class EnrollmentGrpcService : Proto.V1.Enrollment.EnrollmentBase
     {
         var otpHash = HashOtp(request.Otp);
         var otp = await _db.EnrollmentOtps
-            .Include(o => o.Cluster)
+            .Include(o => o.Cluster).ThenInclude(c => c.Owner)
             .FirstOrDefaultAsync(o =>
                 o.ClusterId == Guid.Parse(request.ClusterId) &&
                 o.Type == OtpType.Join &&
@@ -52,9 +58,38 @@ public class EnrollmentGrpcService : Proto.V1.Enrollment.EnrollmentBase
 
         _db.Servers.Add(server);
         otp.UsedAt = DateTime.UtcNow;
+
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var freeLicense = new License
+        {
+            Id = Guid.NewGuid(),
+            CustomerId = otp.Cluster.Owner.CustomerId,
+            Level = Domain.Enums.LicenseLevel.Total,
+            StartDate = today,
+            DurationMonths = 1,
+            EndDate = today.AddDays(30),
+            CreatedByUserId = otp.Cluster.OwnerId,
+            CreatedAt = DateTime.UtcNow
+        };
+        _db.Licenses.Add(freeLicense);
+
+        _db.ServerLicenseAssignments.Add(new ServerLicenseAssignment
+        {
+            Id = Guid.NewGuid(),
+            ServerId = serverId,
+            LicenseId = freeLicense.Id,
+            ActivatesAt = today,
+            IsPending = false
+        });
+
         await _db.SaveChangesAsync(context.CancellationToken);
 
         var bootstrapToken = GenerateBootstrapToken(serverId);
+
+        await _audit.AppendAsync(
+            otp.ClusterId, ActorType.Agent, serverId.ToString(),
+            AuditAction.Join, "Server", serverId.ToString(),
+            ct: context.CancellationToken);
 
         return new JoinWithOtpResponse
         {
@@ -86,6 +121,11 @@ public class EnrollmentGrpcService : Proto.V1.Enrollment.EnrollmentBase
 
         var bootstrapToken = GenerateBootstrapToken(serverId);
 
+        await _audit.AppendAsync(
+            otp.ClusterId, ActorType.Agent, serverId.ToString(),
+            AuditAction.Reconnect, "Server", serverId.ToString(),
+            ct: context.CancellationToken);
+
         return new ReconnectWithOtpResponse
         {
             BootstrapToken = bootstrapToken
@@ -115,6 +155,11 @@ public class EnrollmentGrpcService : Proto.V1.Enrollment.EnrollmentBase
 
         _db.ServerCertificates.Add(cert);
         await _db.SaveChangesAsync(context.CancellationToken);
+
+        await _audit.AppendAsync(
+            server.ClusterId, ActorType.Agent, serverId.Value.ToString(),
+            AuditAction.Enroll, "ServerCertificate", minted.Serial,
+            ct: context.CancellationToken);
 
         return new MintCertResponse
         {

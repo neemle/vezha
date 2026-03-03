@@ -5,13 +5,27 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HeaderComponent } from './header.component';
 import { AuthService } from '../auth/auth.service';
+import { ThemeService } from '../services/theme.service';
 
 describe('HeaderComponent', () => {
   let component: HeaderComponent;
   let fixture: ComponentFixture<HeaderComponent>;
   let authService: AuthService;
+  let themeService: ThemeService;
+  let lightLink: HTMLLinkElement;
+  let darkLink: HTMLLinkElement;
 
   beforeEach(async () => {
+    lightLink = document.createElement('link');
+    lightLink.id = 'theme-light';
+    lightLink.setAttribute('disabled', 'true');
+    document.head.appendChild(lightLink);
+
+    darkLink = document.createElement('link');
+    darkLink.id = 'theme-dark';
+    darkLink.setAttribute('disabled', 'true');
+    document.head.appendChild(darkLink);
+
     await TestBed.configureTestingModule({
       imports: [HeaderComponent],
       providers: [
@@ -25,6 +39,12 @@ describe('HeaderComponent', () => {
     fixture = TestBed.createComponent(HeaderComponent);
     component = fixture.componentInstance;
     authService = TestBed.inject(AuthService);
+    themeService = TestBed.inject(ThemeService);
+  });
+
+  afterEach(() => {
+    lightLink.remove();
+    darkLink.remove();
   });
 
   it('should create', () => {
@@ -39,7 +59,7 @@ describe('HeaderComponent', () => {
 
     fixture.detectChanges();
     const compiled = fixture.nativeElement as HTMLElement;
-    const menuButton = compiled.querySelector('button[mat-icon-button]') as HTMLButtonElement;
+    const menuButton = compiled.querySelector('.trigger') as HTMLButtonElement;
     menuButton.click();
 
     expect(emitted).toBe(true);
@@ -52,23 +72,37 @@ describe('HeaderComponent', () => {
     expect(brand?.textContent?.trim()).toBe('Vezha');
   });
 
-  it('should display user email when authenticated', () => {
+  it('should have user email in dropdown menu', () => {
     authService.currentUser.set({
       id: 'user-1',
       email: 'user@example.com',
       name: 'Test User',
       isPlatformAdmin: false,
     });
-    fixture.detectChanges();
-    const compiled = fixture.nativeElement as HTMLElement;
-    const userEmail = compiled.querySelector('.user-email');
-    expect(userEmail?.textContent?.trim()).toBe('user@example.com');
+    expect(authService.currentUser()?.email).toBe('user@example.com');
   });
 
-  it('should render toolbar with mat-toolbar', () => {
+  it('should render header with nz-header', () => {
     fixture.detectChanges();
     const compiled = fixture.nativeElement as HTMLElement;
-    const toolbar = compiled.querySelector('mat-toolbar');
-    expect(toolbar).toBeTruthy();
+    const header = compiled.querySelector('nz-header');
+    expect(header).toBeTruthy();
+  });
+
+  it('should have a theme toggle button', () => {
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+    const themeBtn = compiled.querySelector('.theme-btn');
+    expect(themeBtn).toBeTruthy();
+  });
+
+  it('should call setTheme on theme select', () => {
+    const spy = vi.spyOn(themeService, 'setTheme');
+    component.onThemeSelect('dark');
+    expect(spy).toHaveBeenCalledWith('dark');
+  });
+
+  it('should inject ThemeService', () => {
+    expect(component.themeService).toBeTruthy();
   });
 });

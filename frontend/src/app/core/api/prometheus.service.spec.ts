@@ -37,7 +37,7 @@ describe('PrometheusService', () => {
         expect(text).toBe(metricsText);
       });
 
-      const req = httpTesting.expectOne('/api/prometheus/user/user-1');
+      const req = httpTesting.expectOne('/api/prometheus/user/user-1?minutes=5');
       expect(req.request.method).toBe('GET');
       expect(req.request.responseType).toBe('text');
       req.flush(metricsText);
@@ -48,7 +48,7 @@ describe('PrometheusService', () => {
         expect(text).toBe('');
       });
 
-      const req = httpTesting.expectOne('/api/prometheus/user/user-1');
+      const req = httpTesting.expectOne('/api/prometheus/user/user-1?minutes=5');
       req.flush('');
     });
 
@@ -61,7 +61,7 @@ describe('PrometheusService', () => {
         },
       });
 
-      const req = httpTesting.expectOne('/api/prometheus/user/user-1');
+      const req = httpTesting.expectOne('/api/prometheus/user/user-1?minutes=5');
       req.flush('', { status: 404, statusText: 'Not Found' });
 
       expect(errorCaught).toBe(true);

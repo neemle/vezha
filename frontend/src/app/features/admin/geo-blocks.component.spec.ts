@@ -5,8 +5,8 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
-import { MatSnackBar } from '@angular/material/snack-bar';
-import { MatDialog, MatDialogRef } from '@angular/material/dialog';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
 import { GeoBlocksComponent } from './geo-blocks.component';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { UserLicense } from '../../core/models/platform-admin.model';
@@ -16,8 +16,8 @@ describe('GeoBlocksComponent', () => {
   let component: GeoBlocksComponent;
   let fixture: ComponentFixture<GeoBlocksComponent>;
   let adminServiceSpy: any;
-  let snackBarSpy: any;
-  let dialogSpy: any;
+  let messageSpy: any;
+  let modalSpy: any;
 
   const mockUsers: UserLicense[] = [
     {
@@ -29,6 +29,8 @@ describe('GeoBlocksComponent', () => {
       platformPaused: false,
       ipMismatchPolicy: 'Reject',
       createdAt: '2024-01-01T00:00:00Z',
+      isInGracePeriod: false,
+      effectiveLicenseLevel: 'Level360',
     },
   ];
 
@@ -55,9 +57,9 @@ describe('GeoBlocksComponent', () => {
       getGeoBlocks: vi.fn(),
       createGeoBlock: vi.fn(),
       deleteGeoBlock: vi.fn(),
-    } as any;
-    snackBarSpy = { open: vi.fn() } as any;
-    dialogSpy = { open: vi.fn() } as any;
+    };
+    messageSpy = { success: vi.fn(), error: vi.fn() };
+    modalSpy = { confirm: vi.fn() };
 
     adminServiceSpy.getUsers.mockReturnValue(of(mockUsers));
     adminServiceSpy.getGeoBlocks.mockReturnValue(of(mockBlocks));
@@ -70,8 +72,8 @@ describe('GeoBlocksComponent', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: PlatformAdminService, useValue: adminServiceSpy },
-        { provide: MatSnackBar, useValue: snackBarSpy },
-        { provide: MatDialog, useValue: dialogSpy },
+        { provide: NzMessageService, useValue: messageSpy },
+        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
@@ -141,7 +143,7 @@ describe('GeoBlocksComponent', () => {
     expect(component.creating()).toBe(false);
     expect(component.newBlockLevel).toBe('');
     expect(component.newBlockCode).toBe('');
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Geo block created', 'Close', { duration: 3000 });
+    expect(messageSpy.success).toHaveBeenCalledWith('Geo block created');
   });
 
   it('should handle geo block creation error', () => {
@@ -158,47 +160,47 @@ describe('GeoBlocksComponent', () => {
     component.onCreateBlock();
 
     expect(component.creating()).toBe(false);
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Duplicate block', 'Close', { duration: 5000 });
+    expect(messageSpy.error).toHaveBeenCalledWith('Duplicate block');
   });
 
-  it('should open confirm dialog on delete', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(true));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
+  it('should open confirm modal on delete', () => {
+    component.selectedUserId = 'user-1';
+    component.onDeleteBlock(mockBlocks[0]);
+
+    expect(modalSpy.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ nzTitle: 'Delete Geo Block', nzOkDanger: true }),
+    );
+  });
+
+  it('should delete geo block when confirm callback is invoked', () => {
     adminServiceSpy.deleteGeoBlock.mockReturnValue(of(undefined));
     component.selectedUserId = 'user-1';
 
+    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+      if (typeof opts['nzOnOk'] === 'function') {
+        (opts['nzOnOk'] as () => void)();
+      }
+    });
+
     component.onDeleteBlock(mockBlocks[0]);
 
-    expect(dialogSpy.open).toHaveBeenCalled();
     expect(adminServiceSpy.deleteGeoBlock).toHaveBeenCalledWith('block-1');
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Geo block deleted', 'Close', { duration: 3000 });
-  });
-
-  it('should not delete when dialog is cancelled', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(false));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
-
-    component.onDeleteBlock(mockBlocks[0]);
-
-    expect(adminServiceSpy.deleteGeoBlock).not.toHaveBeenCalled();
+    expect(messageSpy.success).toHaveBeenCalledWith('Geo block deleted');
   });
 
   it('should handle delete error', () => {
-    const dialogRef = { afterClosed: vi.fn() } as any;
-    dialogRef.afterClosed.mockReturnValue(of(true));
-    dialogSpy.open.mockReturnValue(dialogRef as MatDialogRef<unknown>);
     adminServiceSpy.deleteGeoBlock.mockReturnValue(throwError(() => new Error('fail')));
     component.selectedUserId = 'user-1';
 
+    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+      if (typeof opts['nzOnOk'] === 'function') {
+        (opts['nzOnOk'] as () => void)();
+      }
+    });
+
     component.onDeleteBlock(mockBlocks[0]);
 
-    expect(snackBarSpy.open).toHaveBeenCalledWith('Failed to delete geo block', 'Close', { duration: 5000 });
-  });
-
-  it('should have correct block columns', () => {
-    expect(component.blockColumns).toEqual(['level', 'code', 'createdAt', 'actions']);
+    expect(messageSpy.error).toHaveBeenCalledWith('Failed to delete geo block');
   });
 
   it('should start with empty selectedUserId', () => {

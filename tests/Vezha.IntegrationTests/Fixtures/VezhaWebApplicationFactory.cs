@@ -4,7 +4,6 @@ using System.Security.Claims;
 using System.Text;
 using Amazon.S3;
 using Xunit;
-using MassTransit;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -13,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.Tokens;
 using Moq;
+using NATS.Client.Core;
 using StackExchange.Redis;
 using Vezha.BusinessApi;
 using Vezha.Domain.Interfaces;
@@ -62,6 +62,12 @@ public class VezhaWebApplicationFactory : WebApplicationFactory<Vezha.BusinessAp
 
             // Remove Redis (IConnectionMultiplexer)
             services.RemoveAll<IConnectionMultiplexer>();
+            var mockRedis = new Mock<IConnectionMultiplexer>();
+            var mockRedisDb = new Mock<IDatabase>();
+            mockRedis
+                .Setup(x => x.GetDatabase(It.IsAny<int>(), It.IsAny<object>()))
+                .Returns(mockRedisDb.Object);
+            services.AddSingleton(mockRedis.Object);
 
             // Replace ISessionLeaseService with in-memory
             services.RemoveAll<ISessionLeaseService>();
@@ -70,6 +76,20 @@ public class VezhaWebApplicationFactory : WebApplicationFactory<Vezha.BusinessAp
             // Replace IAlertWindowService with in-memory
             services.RemoveAll<IAlertWindowService>();
             services.AddSingleton<IAlertWindowService, InMemoryAlertWindowService>();
+
+            // Replace IActiveSessionTracker with mock
+            services.RemoveAll<IActiveSessionTracker>();
+            var mockSessionTracker = new Mock<IActiveSessionTracker>();
+            mockSessionTracker
+                .Setup(x => x.TrackStartAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+            mockSessionTracker
+                .Setup(x => x.TrackEndAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+            mockSessionTracker
+                .Setup(x => x.GetActiveCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(0L);
+            services.AddSingleton(mockSessionTracker.Object);
 
             // Replace IConfigCacheService with mock
             services.RemoveAll<IConfigCacheService>();
@@ -147,26 +167,29 @@ public class VezhaWebApplicationFactory : WebApplicationFactory<Vezha.BusinessAp
             services.RemoveAll<IMetricsReader>();
             var mockMetricsReader = new Mock<IMetricsReader>();
             mockMetricsReader
-                .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                .Setup(x => x.GetLatestHostMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Array.Empty<LatestHostMetric>());
             mockMetricsReader
-                .Setup(x => x.GetLatestProcessMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+                .Setup(x => x.GetLatestProcessMetricsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(Array.Empty<LatestProcessMetric>());
             services.AddSingleton(mockMetricsReader.Object);
 
-            // Remove ALL MassTransit registrations to avoid duplicate keys
-            var massTransitDescriptors = services
-                .Where(d => (d.ServiceType.FullName?.Contains("MassTransit") == true) ||
-                            (d.ImplementationType?.FullName?.Contains("MassTransit") == true))
+            // Remove NATS registrations (not needed in tests)
+            services.RemoveAll<NatsConnection>();
+            services.RemoveAll<IEventBus>();
+            var hostedServices = services
+                .Where(d => d.ImplementationType?.FullName?.Contains("Nats") == true ||
+                            d.ImplementationType?.FullName?.Contains("NatsStream") == true)
                 .ToList();
-            foreach (var d in massTransitDescriptors)
+            foreach (var d in hostedServices)
                 services.Remove(d);
 
-            // Clear existing health checks to avoid duplicate "masstransit-bus" registration
-            services.Configure<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckServiceOptions>(
-                opts => opts.Registrations.Clear());
-
-            services.AddMassTransitTestHarness(cfg => { });
+            // Replace IEventBus with a no-op mock
+            var mockEventBus = new Mock<IEventBus>();
+            mockEventBus
+                .Setup(x => x.PublishAsync(It.IsAny<object>(), It.IsAny<CancellationToken>()))
+                .Returns(Task.CompletedTask);
+            services.AddSingleton(mockEventBus.Object);
 
             // Ensure database is created
             var sp = services.BuildServiceProvider();

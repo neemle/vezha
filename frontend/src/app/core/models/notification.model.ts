@@ -3,6 +3,7 @@ export interface NotificationChannel {
   userId: string;
   type: string;
   configJson: string | null;
+  displayName: string | null;
   verified: boolean;
 }
 

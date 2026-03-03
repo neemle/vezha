@@ -26,17 +26,17 @@ else
 fi
 
 # -------------------------------------------------------
-# Get metrics for non-existent user (expect 404)
+# Get metrics for non-owned user (expect 403 for non-admin token)
 # -------------------------------------------------------
 echo ""
-echo "-- Get metrics for non-existent user --"
+echo "-- Get metrics for non-owned user --"
 FAKE_PROM_USER="00000000-0000-0000-0000-000000000000"
 GET_METRICS_BAD_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/prometheus/user/${FAKE_PROM_USER}" \
     -H "Authorization: Bearer ${TOKEN}")
 
 GET_METRICS_BAD_STATUS=$(echo "${GET_METRICS_BAD_RESPONSE}" | tail -1)
 
-assert_status "404" "${GET_METRICS_BAD_STATUS}" "Get metrics for non-existent user"
+assert_status "403" "${GET_METRICS_BAD_STATUS}" "Get metrics for non-owned user"
 
 # -------------------------------------------------------
 # Unauthenticated access to prometheus (expect 401)

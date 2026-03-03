@@ -1,0 +1,344 @@
+import {
+  Component,
+  inject,
+  signal,
+  computed,
+  OnInit,
+  OnDestroy,
+  input,
+  NgZone,
+  DestroyRef,
+} from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { FormsModule } from '@angular/forms';
+import { Router } from '@angular/router';
+import { NzCardModule } from 'ng-zorro-antd/card';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzIconModule } from 'ng-zorro-antd/icon';
+import { NzTagModule } from 'ng-zorro-antd/tag';
+import { NzTableModule } from 'ng-zorro-antd/table';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
+import { NzModalService } from 'ng-zorro-antd/modal';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzCollapseModule } from 'ng-zorro-antd/collapse';
+import { NzDrawerModule } from 'ng-zorro-antd/drawer';
+import { DecimalPipe } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
+import { LoadingSpinnerComponent } from '../../shared/components';
+import { ServerService } from '../../core/api/server.service';
+import { AuthService } from '../../core/auth/auth.service';
+import { Server } from '../../core/models/server.model';
+import { ContainerInfo } from '../../core/models/container.model';
+
+interface ContainerGroup {
+  stackName: string;
+  containers: ContainerInfo[];
+}
+
+@Component({
+  selector: 'app-container-list',
+  standalone: true,
+  imports: [
+    FormsModule,
+    NzCardModule,
+    NzButtonModule,
+    NzIconModule,
+    NzTagModule,
+    NzTableModule,
+    NzInputModule,
+    NzTooltipModule,
+    NzCollapseModule,
+    NzDrawerModule,
+    LoadingSpinnerComponent,
+    DecimalPipe,
+  ],
+  templateUrl: './container-list.component.html',
+  styleUrl: './container-list.component.scss',
+})
+export class ContainerListComponent implements OnInit, OnDestroy {
+  private readonly serverService = inject(ServerService);
+  private readonly authService = inject(AuthService);
+  private readonly message = inject(NzMessageService);
+  private readonly modal = inject(NzModalService);
+  private readonly router = inject(Router);
+  private readonly zone = inject(NgZone);
+  private readonly destroyRef = inject(DestroyRef);
+
+  readonly serverId = input.required<string>();
+
+  readonly server = signal<Server | null>(null);
+  readonly loading = signal(false);
+  readonly errorMessage = signal('');
+  readonly licenseError = signal(false);
+  readonly connected = signal(false);
+  readonly containers = signal<ContainerInfo[]>([]);
+  readonly searchTerm = signal('');
+  readonly actionLoading = signal<string | null>(null);
+  readonly pruneLoading = signal(false);
+
+  readonly logsVisible = signal(false);
+  readonly logsLoading = signal(false);
+  readonly logsContent = signal('');
+  readonly logsContainerName = signal('');
+  private logsContainerId = '';
+
+  searchTermValue = '';
+  private eventSource: EventSource | null = null;
+
+  readonly filteredContainers = computed(() => {
+    const term = this.searchTerm().toLowerCase();
+    const ctrs = this.containers();
+    if (!term) return ctrs;
+    return ctrs.filter(
+      (c) =>
+        c.name.toLowerCase().includes(term) ||
+        c.image.toLowerCase().includes(term) ||
+        c.stackName.toLowerCase().includes(term) ||
+        c.serviceName.toLowerCase().includes(term),
+    );
+  });
+
+  readonly groupedContainers = computed((): ContainerGroup[] => {
+    const filtered = this.filteredContainers();
+    const groups = new Map<string, ContainerInfo[]>();
+    for (const c of filtered) {
+      const key = c.stackName || '';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(c);
+    }
+    return Array.from(groups.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([stackName, containers]) => ({ stackName, containers }));
+  });
+
+  ngOnInit(): void {
+    this.loadServer();
+  }
+
+  ngOnDestroy(): void {
+    this.closeEventSource();
+  }
+
+  onSearchChange(): void {
+    this.searchTerm.set(this.searchTermValue);
+  }
+
+  stateColor(state: string): string {
+    if (state === 'running') return 'green';
+    if (state === 'exited' || state === 'dead') return 'red';
+    if (state === 'paused') return 'orange';
+    if (state === 'restarting') return 'blue';
+    return 'default';
+  }
+
+  shortenImage(image: string): string {
+    const parts = image.split('/');
+    return parts[parts.length - 1];
+  }
+
+  formatPorts(ports: ContainerInfo['ports']): string {
+    return ports
+      .filter((p) => p.publicPort > 0)
+      .map((p) => `${p.publicPort}:${p.privatePort}/${p.protocol}`)
+      .join(', ');
+  }
+
+  onStart(c: ContainerInfo): void {
+    this.executeAction(c, 'start');
+  }
+
+  onStop(c: ContainerInfo): void {
+    this.modal.confirm({
+      nzTitle: 'Stop Container',
+      nzContent: `Are you sure you want to stop <b>${this.escapeHtml(c.name)}</b>?`,
+      nzOkText: 'Stop',
+      nzOkDanger: true,
+      nzOnOk: () => this.executeAction(c, 'stop'),
+    });
+  }
+
+  onRestart(c: ContainerInfo): void {
+    this.modal.confirm({
+      nzTitle: 'Restart Container',
+      nzContent: `Are you sure you want to restart <b>${this.escapeHtml(c.name)}</b>?`,
+      nzOkText: 'Restart',
+      nzOnOk: () => this.executeAction(c, 'restart'),
+    });
+  }
+
+  onViewLogs(c: ContainerInfo): void {
+    this.logsContainerId = c.containerId;
+    this.logsContainerName.set(c.name);
+    this.logsVisible.set(true);
+    this.fetchLogs();
+  }
+
+  closeLogs(): void {
+    this.logsVisible.set(false);
+    this.logsContent.set('');
+  }
+
+  refreshLogs(): void {
+    this.fetchLogs();
+  }
+
+  copyLogs(): void {
+    navigator.clipboard.writeText(this.logsContent()).then(
+      () => this.message.success('Logs copied to clipboard'),
+      () => this.message.error('Failed to copy logs'),
+    );
+  }
+
+  onExec(c: ContainerInfo): void {
+    void this.router.navigate(['/docker-exec', this.serverId(), c.containerId]);
+  }
+
+  onPruneImages(): void {
+    this.modal.confirm({
+      nzTitle: 'Prune Unused Images',
+      nzContent: 'This will remove all dangling Docker images. Continue?',
+      nzOkText: 'Prune',
+      nzOkDanger: true,
+      nzOnOk: () => {
+        this.pruneLoading.set(true);
+        this.serverService
+          .pruneDockerImages(this.serverId())
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe({
+            next: (result) => {
+              this.pruneLoading.set(false);
+              if (result.success) {
+                this.message.success('Unused images pruned');
+              } else {
+                this.message.error(result.error || 'Prune failed');
+              }
+            },
+            error: () => {
+              this.pruneLoading.set(false);
+              this.message.error('Prune failed');
+            },
+          });
+      },
+    });
+  }
+
+  private executeAction(c: ContainerInfo, action: 'start' | 'stop' | 'restart'): void {
+    const loadingKey = `${c.containerId}:${action}`;
+    this.actionLoading.set(loadingKey);
+
+    this.serverService
+      .controlContainer(this.serverId(), c.containerId, action)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (result) => {
+          this.actionLoading.set(null);
+          if (result.success) {
+            this.message.success(`Container ${action} successful`);
+          } else {
+            this.message.error(result.error || `Container ${action} failed`);
+          }
+        },
+        error: (err: unknown) => {
+          this.actionLoading.set(null);
+          if (err instanceof HttpErrorResponse) {
+            const body = err.error as { error?: string } | null;
+            this.message.error(body?.error || `Container ${action} failed`);
+          } else {
+            this.message.error(`Container ${action} failed`);
+          }
+        },
+      });
+  }
+
+  private fetchLogs(): void {
+    this.logsLoading.set(true);
+    this.serverService
+      .getContainerLogs(this.serverId(), this.logsContainerId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (result) => {
+          this.logsLoading.set(false);
+          this.logsContent.set(result.output || result.error || 'No logs available');
+        },
+        error: () => {
+          this.logsLoading.set(false);
+          this.logsContent.set('Failed to load logs');
+        },
+      });
+  }
+
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  private loadServer(): void {
+    this.loading.set(true);
+    this.errorMessage.set('');
+
+    this.serverService
+      .getById(this.serverId())
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (server) => {
+          this.server.set(server);
+          this.loading.set(false);
+          this.connectSSE();
+        },
+        error: (err: unknown) => {
+          this.loading.set(false);
+          if (err instanceof HttpErrorResponse) {
+            this.errorMessage.set(`Failed to load server: ${err.statusText}`);
+          } else {
+            this.errorMessage.set('Failed to load server.');
+          }
+        },
+      });
+  }
+
+  private connectSSE(): void {
+    const token = this.authService.getAccessToken();
+    if (!token) return;
+
+    const base = `/api/servers/${this.serverId()}/live-telemetry`;
+    const url = `${base}?includeContainers=true&token=${encodeURIComponent(token)}`;
+    this.eventSource = new EventSource(url);
+
+    this.eventSource.onopen = () => {
+      this.zone.run(() => this.connected.set(true));
+    };
+
+    this.eventSource.onmessage = (event: MessageEvent) => {
+      const data = JSON.parse(event.data as string) as {
+        containers?: ContainerInfo[];
+      };
+      if (data.containers) {
+        this.zone.run(() => this.containers.set(data.containers!));
+      }
+    };
+
+    this.eventSource.onerror = () => {
+      this.zone.run(() => {
+        this.connected.set(false);
+        if (this.eventSource?.readyState === EventSource.CLOSED) {
+          this.licenseError.set(true);
+        }
+      });
+    };
+  }
+
+  private closeEventSource(): void {
+    if (this.eventSource) {
+      this.eventSource.onopen = null;
+      this.eventSource.onmessage = null;
+      this.eventSource.onerror = null;
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+  }
+}

@@ -1,6 +1,6 @@
-using MassTransit;
 using Microsoft.Extensions.Logging;
 using Moq;
+using StackExchange.Redis;
 using Vezha.AlertEvaluator.Consumers;
 using Vezha.AlertEvaluator.Services;
 using Vezha.Domain.Interfaces;
@@ -14,35 +14,62 @@ public class TelemetryConsumerTests
 {
     private readonly Mock<IMetricsWriter> _mockMetricsWriter;
     private readonly Mock<IAlertWindowService> _mockWindowService;
-    private readonly Mock<IPublishEndpoint> _mockPublish;
+    private readonly Mock<IEventBus> _mockEventBus;
     private readonly TelemetryAcceptedConsumer _consumer;
 
     public TelemetryConsumerTests()
     {
         _mockMetricsWriter = new Mock<IMetricsWriter>();
         _mockWindowService = new Mock<IAlertWindowService>();
-        _mockPublish = new Mock<IPublishEndpoint>();
+        _mockEventBus = new Mock<IEventBus>();
+
+        // Default window service setup so EvaluateAsync doesn't hit zero-length ring
+        _mockWindowService
+            .Setup(w => w.GetWindowAsync(
+                It.IsAny<Guid>(), It.IsAny<Guid>(),
+                It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((WindowState?)null);
+        _mockWindowService
+            .Setup(w => w.GetMetricWindowSecondsAsync(
+                It.IsAny<Guid>(), It.IsAny<string>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(10);
 
         var (scopeFactory, _) = TestDbContextHelper.CreateScopeFactory();
 
         var evaluationService = new AlertEvaluationService(
             scopeFactory.Object,
             _mockWindowService.Object,
-            _mockPublish.Object,
+            _mockEventBus.Object,
+            Mock.Of<IAuditService>(),
             Mock.Of<ILogger<AlertEvaluationService>>());
+
+        var mockRedis = new Mock<IConnectionMultiplexer>();
+        var mockDb = new Mock<IDatabase>();
+        mockRedis
+            .Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>()))
+            .Returns(mockDb.Object);
+        // IsDuplicateAsync: HashGetAsync returns empty values (not duplicate)
+        mockDb
+            .Setup(db => db.HashGetAsync(
+                It.IsAny<RedisKey>(),
+                It.IsAny<RedisValue[]>(),
+                It.IsAny<CommandFlags>()))
+            .ReturnsAsync(new RedisValue[] { RedisValue.Null, RedisValue.Null });
+
+        var mockMetricsReader = new Mock<IMetricsReader>();
+        mockMetricsReader
+            .Setup(r => r.GetLatestHostMetricsAsync(
+                It.IsAny<IEnumerable<Guid>>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LatestHostMetric>());
 
         _consumer = new TelemetryAcceptedConsumer(
             evaluationService,
             _mockMetricsWriter.Object,
+            mockMetricsReader.Object,
+            mockRedis.Object,
             Mock.Of<ILogger<TelemetryAcceptedConsumer>>());
-    }
-
-    private static Mock<ConsumeContext<TelemetryAccepted>> CreateConsumeContext(TelemetryAccepted message)
-    {
-        var mockContext = new Mock<ConsumeContext<TelemetryAccepted>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-        return mockContext;
     }
 
     [Fact]
@@ -61,9 +88,7 @@ public class TelemetryConsumerTests
             },
             new List<ProcessGroupMessage>());
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockMetricsWriter.Verify(
             w => w.WriteHostMetricsAsync(
@@ -102,9 +127,7 @@ public class TelemetryConsumerTests
                     true)
             });
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockMetricsWriter.Verify(
             w => w.WriteProcessMetricsAsync(
@@ -135,8 +158,6 @@ public class TelemetryConsumerTests
             },
             new List<ProcessGroupMessage>());
 
-        var context = CreateConsumeContext(message);
-
         // Set up window service to track that EvaluateAsync was called
         // (it calls GetWindowAsync internally for each metric)
         _mockWindowService
@@ -146,7 +167,7 @@ public class TelemetryConsumerTests
             .Setup(w => w.GetMetricWindowSecondsAsync(clusterId, "cpu.usage", It.IsAny<CancellationToken>()))
             .ReturnsAsync(10);
 
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         // Verify that the evaluation service was invoked by checking
         // that it interacted with the window service
@@ -170,9 +191,7 @@ public class TelemetryConsumerTests
             new List<MetricPointMessage>(),
             new List<ProcessGroupMessage>());
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         // Host metrics should still be called with an empty list
         _mockMetricsWriter.Verify(

@@ -5,7 +5,6 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { PlatformAdminService } from './platform-admin.service';
 import { UserLicense } from '../models/platform-admin.model';
 import { GeoBlock, CreateGeoBlockDto } from '../models/geo-block.model';
-import { UpdateLicenseDto, SetPlatformPauseDto, UpdateIpPolicyDto } from '../models/platform-admin.model';
 
 describe('PlatformAdminService', () => {
   let service: PlatformAdminService;
@@ -20,6 +19,8 @@ describe('PlatformAdminService', () => {
     platformPaused: false,
     ipMismatchPolicy: 'Reject',
     createdAt: '2024-01-01T00:00:00Z',
+    isInGracePeriod: false,
+    effectiveLicenseLevel: 'Level360',
   };
 
   const mockGeoBlock: GeoBlock = {
@@ -72,58 +73,13 @@ describe('PlatformAdminService', () => {
     });
   });
 
-  describe('updateLicense', () => {
-    it('should PUT to /api/platform-admin/users/:id/license', () => {
-      const dto: UpdateLicenseDto = { licenseLevel: 'Level720' };
-
-      service.updateLicense('user-1', dto).subscribe((user) => {
-        expect(user).toEqual(mockUser);
-      });
-
-      const req = httpTesting.expectOne('/api/platform-admin/users/user-1/license');
-      expect(req.request.method).toBe('PUT');
-      expect(req.request.body).toEqual(dto);
-      req.flush(mockUser);
-    });
-  });
-
-  describe('setPlatformPause', () => {
-    it('should PUT to /api/platform-admin/users/:id/pause', () => {
-      const dto: SetPlatformPauseDto = { paused: true };
-
-      service.setPlatformPause('user-1', dto).subscribe((user) => {
-        expect(user).toEqual(mockUser);
-      });
-
-      const req = httpTesting.expectOne('/api/platform-admin/users/user-1/pause');
-      expect(req.request.method).toBe('PUT');
-      expect(req.request.body).toEqual(dto);
-      req.flush(mockUser);
-    });
-  });
-
-  describe('updateIpPolicy', () => {
-    it('should PUT to /api/platform-admin/users/:id/ip-policy', () => {
-      const dto: UpdateIpPolicyDto = { ipMismatchPolicy: 'Allow' };
-
-      service.updateIpPolicy('user-1', dto).subscribe((user) => {
-        expect(user).toEqual(mockUser);
-      });
-
-      const req = httpTesting.expectOne('/api/platform-admin/users/user-1/ip-policy');
-      expect(req.request.method).toBe('PUT');
-      expect(req.request.body).toEqual(dto);
-      req.flush(mockUser);
-    });
-  });
-
   describe('getGeoBlocks', () => {
-    it('should GET /api/platform-admin/geo-blocks/:userId', () => {
+    it('should GET /api/platform-admin/geo-blocks/user/:userId', () => {
       service.getGeoBlocks('user-1').subscribe((blocks) => {
         expect(blocks).toEqual([mockGeoBlock]);
       });
 
-      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks/user-1');
+      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks/user/user-1');
       expect(req.request.method).toBe('GET');
       req.flush([mockGeoBlock]);
     });
@@ -133,13 +89,13 @@ describe('PlatformAdminService', () => {
         expect(blocks).toEqual([]);
       });
 
-      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks/user-1');
+      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks/user/user-1');
       req.flush([]);
     });
   });
 
   describe('createGeoBlock', () => {
-    it('should POST to /api/platform-admin/geo-blocks', () => {
+    it('should POST to /api/platform-admin/geo-blocks/by-user', () => {
       const dto: CreateGeoBlockDto = {
         userId: 'user-1',
         level: 'Country',
@@ -150,7 +106,7 @@ describe('PlatformAdminService', () => {
         expect(block).toEqual(mockGeoBlock);
       });
 
-      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks');
+      const req = httpTesting.expectOne('/api/platform-admin/geo-blocks/by-user');
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual(dto);
       req.flush(mockGeoBlock);

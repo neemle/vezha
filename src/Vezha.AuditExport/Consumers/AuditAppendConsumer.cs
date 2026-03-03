@@ -1,4 +1,3 @@
-using MassTransit;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Interfaces;
@@ -6,7 +5,7 @@ using Vezha.Domain.Messages;
 
 namespace Vezha.AuditExport.Consumers;
 
-public class AuditAppendConsumer : IConsumer<AuditAppend>
+public class AuditAppendConsumer : IMessageHandler<AuditAppend>
 {
     private readonly IServiceScopeFactory _scopeFactory;
 
@@ -15,9 +14,9 @@ public class AuditAppendConsumer : IConsumer<AuditAppend>
         _scopeFactory = scopeFactory;
     }
 
-    public async Task Consume(ConsumeContext<AuditAppend> context)
+    public async Task HandleAsync(AuditAppend message, DateTime sentTime, CancellationToken ct)
     {
-        var msg = context.Message;
+        var msg = message;
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<IBusinessDbContext>();
 
@@ -38,6 +37,6 @@ public class AuditAppendConsumer : IConsumer<AuditAppend>
             CreatedAt = msg.Timestamp
         });
 
-        await db.SaveChangesAsync(context.CancellationToken);
+        await db.SaveChangesAsync(ct);
     }
 }

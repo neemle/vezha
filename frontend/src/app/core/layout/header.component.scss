@@ -1,0 +1,47 @@
+.header-toolbar {
+  padding: 0 16px;
+  background: var(--vzh-bg-component);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+}
+
+.header-content {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.trigger {
+  font-size: 18px;
+  color: var(--vzh-text);
+}
+
+.brand {
+  font-size: 20px;
+  font-weight: 500;
+  margin-left: 12px;
+  color: var(--vzh-accent);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.theme-btn {
+  font-size: 18px;
+  color: var(--vzh-text);
+  margin-right: 4px;
+}
+
+.user-btn {
+  font-size: 18px;
+  color: var(--vzh-text);
+}
+
+.user-email {
+  font-size: 13px;
+  opacity: 0.7;
+}

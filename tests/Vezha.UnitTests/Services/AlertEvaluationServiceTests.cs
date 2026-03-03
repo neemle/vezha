@@ -7,7 +7,6 @@ using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
 using Vezha.Domain.Interfaces;
 using Vezha.Domain.Messages;
-using MassTransit;
 using Xunit;
 
 namespace Vezha.UnitTests.Services;

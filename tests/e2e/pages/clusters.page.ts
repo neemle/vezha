@@ -16,9 +16,9 @@ export class ClustersPage {
 
   constructor(page: Page) {
     this.page = page;
-    this.heading = page.getByRole('heading', { name: 'Clusters' });
+    this.heading = page.locator('.page-header h1');
     this.newClusterButton = page.getByRole('button', { name: 'New Cluster' });
-    this.clusterCards = page.locator('.cluster-card');
+    this.clusterCards = page.locator('.cluster-card, .data-table tbody tr.clickable-row');
     this.emptyState = page.locator('app-empty-state');
     this.loadingSpinner = page.locator('app-loading-spinner');
 
@@ -50,19 +50,19 @@ export class ClustersPage {
   }
 
   async expectClusterCard(name: string): Promise<void> {
-    await expect(this.page.locator('.cluster-card', { hasText: name })).toBeVisible();
+    await expect(this.page.locator('.cluster-card, .data-table tbody tr.clickable-row', { hasText: name })).toBeVisible();
   }
 
   async expectClusterCardNotVisible(name: string): Promise<void> {
-    await expect(this.page.locator('.cluster-card', { hasText: name })).not.toBeVisible();
+    await expect(this.page.locator('.cluster-card, .data-table tbody tr.clickable-row', { hasText: name })).not.toBeVisible();
   }
 
   async clickClusterCard(name: string): Promise<void> {
-    await this.page.locator('.cluster-card', { hasText: name }).click();
+    await this.page.locator('.cluster-card, .data-table tbody tr.clickable-row', { hasText: name }).first().click();
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }
 
@@ -117,11 +117,18 @@ export class ClusterDetailPage {
   }
 
   async expectDetailValue(label: string, value: string): Promise<void> {
-    const detailItem = this.page.locator('.detail-item', { hasText: label });
+    const detailItem = this.page
+      .locator('.detail-item')
+      .filter({
+        has: this.page.locator('.detail-label', {
+          hasText: new RegExp(`^${label}$`),
+        }),
+      })
+      .first();
     await expect(detailItem.locator('.detail-value')).toContainText(value);
   }
 
   async expectSnackbar(text: string): Promise<void> {
-    await expect(this.page.locator('mat-snack-bar-container', { hasText: text })).toBeVisible();
+    await expect(this.page.locator('.ant-message-notice-content', { hasText: text })).toBeVisible();
   }
 }

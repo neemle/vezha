@@ -106,7 +106,7 @@ describe('ClusterService', () => {
 
   describe('addMember', () => {
     it('should POST to /api/clusters/:id/members', () => {
-      const dto: AddClusterMemberDto = { userId: 'user-1', role: 'admin' };
+      const dto: AddClusterMemberDto = { email: 'user@example.com', role: 'admin' };
 
       service.addMember('cluster-1', dto).subscribe();
 

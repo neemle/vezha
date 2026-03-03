@@ -14,6 +14,7 @@ public class TerminalControllerAuthTests
     private readonly Mock<IRemoteSessionPublisher> _sessionPublisherMock;
     private readonly Mock<ICommandPublisher> _commandPublisherMock;
     private readonly Mock<IAuditService> _auditServiceMock;
+    private readonly Mock<IActiveSessionTracker> _sessionTrackerMock;
     private readonly Mock<ILogger<TerminalController>> _loggerMock;
     private readonly TerminalController _controller;
 
@@ -23,6 +24,7 @@ public class TerminalControllerAuthTests
         _sessionPublisherMock = new Mock<IRemoteSessionPublisher>();
         _commandPublisherMock = new Mock<ICommandPublisher>();
         _auditServiceMock = new Mock<IAuditService>();
+        _sessionTrackerMock = new Mock<IActiveSessionTracker>();
         _loggerMock = new Mock<ILogger<TerminalController>>();
 
         _controller = new TerminalController(
@@ -30,6 +32,7 @@ public class TerminalControllerAuthTests
             _sessionPublisherMock.Object,
             _commandPublisherMock.Object,
             _auditServiceMock.Object,
+            _sessionTrackerMock.Object,
             _loggerMock.Object);
     }
 

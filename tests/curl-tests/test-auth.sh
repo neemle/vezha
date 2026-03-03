@@ -4,38 +4,39 @@
 echo ""
 echo "=== Auth Endpoint Tests ==="
 
+TEST_EMAIL="${TEST_EMAIL:-user@user.user}"
+TEST_PASSWORD="${TEST_PASSWORD:-user@user.user}"
+export TEST_EMAIL
+
 # -------------------------------------------------------
-# Register a new user
+# Register is disabled in Keycloak-only mode
 # -------------------------------------------------------
 echo ""
-echo "-- Register a new user --"
+echo "-- Register is provider-managed --"
 REGISTER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/register" \
     -H "Content-Type: application/json" \
-    -d '{"email":"test@example.com","password":"TestPass123!","name":"Test User"}')
+    -d "{\"email\":\"${TEST_EMAIL}\",\"password\":\"${TEST_PASSWORD}\",\"name\":\"Test User\"}")
 
 REGISTER_BODY=$(echo "${REGISTER_RESPONSE}" | sed '$d')
 REGISTER_STATUS=$(echo "${REGISTER_RESPONSE}" | tail -1)
 
-assert_status "200" "${REGISTER_STATUS}" "Register new user"
-assert_json_field "${REGISTER_BODY}" "accessToken" "Register new user"
-assert_json_field "${REGISTER_BODY}" "refreshToken" "Register new user"
+assert_status "400" "${REGISTER_STATUS}" "Register disabled in Keycloak-only mode"
+assert_json_field "${REGISTER_BODY}" "error" "Register disabled response body"
 
-# Save refresh token for later use
-REFRESH_TOKEN=$(echo "${REGISTER_BODY}" | jq -r '.refreshToken')
-export REFRESH_TOKEN
-
-# -------------------------------------------------------
-# Register duplicate email
+# Login as seeded platform admin for platform-admin suites.
 # -------------------------------------------------------
 echo ""
-echo "-- Register duplicate email --"
-DUP_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/register" \
+echo "-- Login platform admin --"
+ADMIN_EMAIL_VALUE="${ADMIN_EMAIL:-admin@vezha.io}"
+ADMIN_PASSWORD_VALUE="${ADMIN_PASSWORD:-Admin12345}"
+ADMIN_LOGIN_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/login" \
     -H "Content-Type: application/json" \
-    -d '{"email":"test@example.com","password":"TestPass123!","name":"Test User"}')
-
-DUP_STATUS=$(echo "${DUP_RESPONSE}" | tail -1)
-
-assert_status "409" "${DUP_STATUS}" "Register duplicate email"
+    -d "{\"email\":\"${ADMIN_EMAIL_VALUE}\",\"password\":\"${ADMIN_PASSWORD_VALUE}\"}")
+ADMIN_LOGIN_BODY=$(echo "${ADMIN_LOGIN_RESPONSE}" | sed '$d')
+ADMIN_LOGIN_STATUS=$(echo "${ADMIN_LOGIN_RESPONSE}" | tail -1)
+assert_status "200" "${ADMIN_LOGIN_STATUS}" "Login platform admin"
+ADMIN_TOKEN=$(echo "${ADMIN_LOGIN_BODY}" | jq -r '.accessToken // empty')
+export ADMIN_TOKEN
 
 # -------------------------------------------------------
 # Login with correct credentials
@@ -44,8 +45,7 @@ echo ""
 echo "-- Login with correct credentials --"
 LOGIN_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/login" \
     -H "Content-Type: application/json" \
-    -d '{"email":"test@example.com","password":"TestPass123!"}')
-
+    -d "{\"email\":\"${TEST_EMAIL}\",\"password\":\"${TEST_PASSWORD}\"}")
 LOGIN_BODY=$(echo "${LOGIN_RESPONSE}" | sed '$d')
 LOGIN_STATUS=$(echo "${LOGIN_RESPONSE}" | tail -1)
 
@@ -55,6 +55,22 @@ assert_json_field "${LOGIN_BODY}" "accessToken" "Login with correct credentials"
 # Save access token for use in subsequent test scripts
 TOKEN=$(echo "${LOGIN_BODY}" | jq -r '.accessToken')
 export TOKEN
+REFRESH_TOKEN=$(echo "${LOGIN_BODY}" | jq -r '.refreshToken')
+export REFRESH_TOKEN
+
+ADMIN_USERS_RESPONSE=$(curl -s -w "\n%{http_code}" -X GET "${BASE_URL}/api/platform-admin/users" \
+    -H "Authorization: Bearer ${ADMIN_TOKEN}")
+ADMIN_USERS_BODY=$(echo "${ADMIN_USERS_RESPONSE}" | sed '$d')
+ADMIN_USERS_STATUS=$(echo "${ADMIN_USERS_RESPONSE}" | tail -1)
+assert_status "200" "${ADMIN_USERS_STATUS}" "List admin users for USER_ID resolution"
+
+USER_ID=$(echo "${ADMIN_USERS_BODY}" | jq -r --arg email "${TEST_EMAIL}" '.[] | select(.email == $email) | .id' | head -n 1)
+if [ -n "${USER_ID}" ] && [ "${USER_ID}" != "null" ]; then
+    pass "Resolve USER_ID from admin users list"
+else
+    fail "Resolve USER_ID from admin users list"
+fi
+export USER_ID
 
 # -------------------------------------------------------
 # Login with wrong password
@@ -90,8 +106,8 @@ assert_json_field "${REFRESH_BODY}" "expiresAt" "Refresh token"
 # Verify register response body fields
 # -------------------------------------------------------
 echo ""
-echo "-- Verify register response body fields --"
-assert_json_field "${REGISTER_BODY}" "expiresAt" "Register response body"
+echo "-- Verify register denial response body fields --"
+assert_json_field "${REGISTER_BODY}" "error" "Register denial response body"
 
 # -------------------------------------------------------
 # Verify login response body fields
@@ -121,7 +137,7 @@ echo ""
 echo "-- Login with non-existent email --"
 NO_USER_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${BASE_URL}/api/auth/login" \
     -H "Content-Type: application/json" \
-    -d '{"email":"nonexistent@example.com","password":"TestPass123!"}')
+    -d '{"email":"nonexistent@example.com","password":"invalid-password"}')
 
 NO_USER_STATUS=$(echo "${NO_USER_RESPONSE}" | tail -1)
 

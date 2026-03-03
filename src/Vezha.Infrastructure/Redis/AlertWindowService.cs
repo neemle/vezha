@@ -32,12 +32,21 @@ public class AlertWindowService : IAlertWindowService
 
         var dict = hash.ToDictionary(e => e.Name.ToString(), e => e.Value.ToString());
 
+        var windowSize = int.Parse(dict.GetValueOrDefault("w", _defaultWindowSeconds.ToString()));
+        var idx = int.Parse(dict.GetValueOrDefault("idx", "0"));
+        var ringJson = dict.GetValueOrDefault("ring", "");
+        var ring = string.IsNullOrEmpty(ringJson)
+            ? new double[windowSize]
+            : JsonSerializer.Deserialize<double[]>(ringJson) ?? new double[windowSize];
+
         return new WindowState(
             Sum: double.Parse(dict.GetValueOrDefault("sum", "0")),
             Count: int.Parse(dict.GetValueOrDefault("count", "0")),
-            WindowSize: int.Parse(dict.GetValueOrDefault("w", _defaultWindowSeconds.ToString())),
+            WindowSize: windowSize,
+            Idx: idx,
             LastSessionId: dict.GetValueOrDefault("last_session_id"),
-            LastSeq: ulong.Parse(dict.GetValueOrDefault("last_seq", "0"))
+            LastSeq: ulong.Parse(dict.GetValueOrDefault("last_seq", "0")),
+            Ring: ring
         );
     }
 
@@ -51,8 +60,10 @@ public class AlertWindowService : IAlertWindowService
             new("sum", state.Sum.ToString("G17")),
             new("count", state.Count.ToString()),
             new("w", state.WindowSize.ToString()),
+            new("idx", state.Idx.ToString()),
             new("last_session_id", state.LastSessionId ?? ""),
             new("last_seq", state.LastSeq.ToString()),
+            new("ring", JsonSerializer.Serialize(state.Ring)),
         };
 
         await db.HashSetAsync(key, entries);
@@ -72,5 +83,26 @@ public class AlertWindowService : IAlertWindowService
         if (value.HasValue && int.TryParse((string?)value, out var seconds))
             return seconds;
         return _defaultWindowSeconds;
+    }
+
+    public async Task SyncMetricWindowConfigAsync(Guid clusterId, string? metricWindowConfigJson, CancellationToken ct = default)
+    {
+        var db = _redis.GetDatabase();
+        var key = ConfigKey(clusterId);
+
+        await db.KeyDeleteAsync(key);
+
+        if (string.IsNullOrWhiteSpace(metricWindowConfigJson))
+            return;
+
+        var config = JsonSerializer.Deserialize<Dictionary<string, int>>(metricWindowConfigJson);
+        if (config is null || config.Count == 0)
+            return;
+
+        var entries = config
+            .Select(kvp => new HashEntry(kvp.Key, kvp.Value.ToString()))
+            .ToArray();
+
+        await db.HashSetAsync(key, entries);
     }
 }

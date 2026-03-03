@@ -1,0 +1,54 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Audit Log</h1>
+  </div>
+
+  @if (loading()) {
+    <app-loading-spinner message="Loading audit log..." />
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (items().length === 0) {
+    <app-empty-state
+      icon="clock-circle"
+      title="No audit entries"
+      message="No audit log entries found for this cluster." />
+  } @else {
+    <nz-card>
+      <nz-table
+        #auditTable
+        [nzData]="items()"
+        [nzShowPagination]="false"
+        nzSize="middle"
+        class="audit-table">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Action</th>
+            <th>Actor Type</th>
+            <th>Actor ID</th>
+            <th>Resource</th>
+            <th>IP</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (row of auditTable.data; track row.id) {
+            <tr>
+              <td>{{ row.createdAt | relativeTime }}</td>
+              <td>{{ row.action }}</td>
+              <td>{{ row.actorType }}</td>
+              <td class="monospace">{{ row.actorId }}</td>
+              <td>{{ row.resourceType }}</td>
+              <td>{{ row.ip ?? '-' }}</td>
+            </tr>
+          }
+        </tbody>
+      </nz-table>
+
+      <app-paginator
+        [totalItems]="totalItems()"
+        [pageSize]="pageSize()"
+        [pageIndex]="pageIndex()"
+        (pageChange)="onPageChange($event)" />
+    </nz-card>
+  }
+</div>

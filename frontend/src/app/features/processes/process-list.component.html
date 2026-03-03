@@ -1,0 +1,241 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner message="Loading server info..." />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>License Required</h2>
+        <p>License Level 720+ required for process monitoring.</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>Processes: {{ server()!.name || server()!.hostname }}</h1>
+      <div class="status-tags">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? 'Live' : 'Connecting...' }}
+        </nz-tag>
+        <nz-tag nzColor="blue">{{ processes().length }} processes</nz-tag>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <nz-input-group nzPrefixIcon="search" class="search-field">
+        <input nz-input
+               placeholder="Filter by name, exe, user, cmdline..."
+               [(ngModel)]="searchTermValue"
+               (input)="onSearchChange()"
+               name="search" />
+      </nz-input-group>
+      <div class="toolbar-right">
+        @if (favorites().length > 0) {
+          <nz-tag nzColor="gold">{{ favorites().length }} favorites</nz-tag>
+        }
+        <div class="view-toggle">
+          <span>Tree View</span>
+          <nz-switch [(ngModel)]="treeViewValue"
+                     (ngModelChange)="onViewModeChange()"></nz-switch>
+        </div>
+      </div>
+    </div>
+
+    @if (!treeViewValue) {
+      <nz-table
+        #flatTable
+        [nzData]="filteredProcesses()"
+        [nzShowPagination]="filteredProcesses().length > 100"
+        [nzPageSize]="100"
+        nzSize="small"
+        class="process-table">
+        <thead>
+          <tr>
+            <th nzWidth="70px" nzColumnKey="pid" [nzSortFn]="sortByPid">PID</th>
+            <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
+            <th nzColumnKey="user" [nzSortFn]="sortByUser">User</th>
+            <th nzColumnKey="status" [nzSortFn]="sortByStatus">Status</th>
+            <th nzWidth="90px" nzColumnKey="cpu" [nzSortFn]="sortByCpu" nzSortOrder="descend">CPU %</th>
+            <th nzWidth="100px" nzColumnKey="rss" [nzSortFn]="sortByRss">RSS MiB</th>
+            <th nzWidth="100px" nzColumnKey="virt" [nzSortFn]="sortByVirt">Virt MiB</th>
+            <th nzWidth="100px" nzColumnKey="read" [nzSortFn]="sortByRead">Read B/s</th>
+            <th nzWidth="100px" nzColumnKey="write" [nzSortFn]="sortByWrite">Write B/s</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (proc of flatTable.data; track proc.pid) {
+            <tr class="clickable-row"
+                [class.expanded-row]="expandedPid() === proc.pid"
+                (click)="toggleDetail(proc.pid)">
+              <td>{{ proc.pid }}</td>
+              <td nz-tooltip [nzTooltipTitle]="proc.exe">{{ proc.name }}</td>
+              <td>{{ proc.user }}</td>
+              <td><nz-tag [nzColor]="statusColor(proc.status)">{{ proc.status }}</nz-tag></td>
+              <td class="num-col">{{ proc.cpuPct | number:'1.1-1' }}</td>
+              <td class="num-col">{{ proc.rssMib | number:'1.1-1' }}</td>
+              <td class="num-col">{{ proc.virtMib | number:'1.0-0' }}</td>
+              <td class="num-col">{{ formatBytes(proc.readBytesPerSec) }}</td>
+              <td class="num-col">{{ formatBytes(proc.writeBytesPerSec) }}</td>
+            </tr>
+            @if (expandedPid() === proc.pid) {
+              <tr class="detail-row">
+                <td colspan="9">
+                  <div class="detail-panel">
+                    <nz-descriptions nzBordered nzSize="small" [nzColumn]="3">
+                      <nz-descriptions-item nzTitle="PID">{{ proc.pid }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="PPID">{{ proc.ppid }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="User">{{ proc.user || 'N/A' }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Executable" [nzSpan]="3">
+                        <code>{{ proc.exe || 'N/A' }}</code>
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Command Line" [nzSpan]="3">
+                        <code class="cmdline">{{ proc.cmdline || 'N/A' }}</code>
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Status">{{ proc.status }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Started">
+                        {{ proc.startTime ? (proc.startTime * 1000 | date:'medium') : 'N/A' }}
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="CPU %">{{ proc.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="RSS">{{ proc.rssMib | number:'1.2-2' }} MiB</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Virtual Memory">{{ proc.virtMib | number:'1.0-0' }} MiB</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Disk I/O">
+                        R: {{ formatBytes(proc.readBytesPerSec) }}/s
+                        W: {{ formatBytes(proc.writeBytesPerSec) }}/s
+                      </nz-descriptions-item>
+                    </nz-descriptions>
+                    @if (getSparkline(proc.pid); as spark) {
+                      <div class="sparkline-section">
+                        <div class="sparkline-chart">
+                          <span class="sparkline-label">CPU (last {{ spark.cpu.length }}s)</span>
+                          <div class="sparkline-bars">
+                            @for (val of spark.cpu; track $index) {
+                              <div class="spark-bar"
+                                   [style.height.%]="val"
+                                   [nz-tooltip]="(val | number:'1.1-1') + '%'"></div>
+                            }
+                          </div>
+                        </div>
+                        <div class="sparkline-chart">
+                          <span class="sparkline-label">RSS MiB (last {{ spark.rss.length }}s)</span>
+                          <div class="sparkline-bars">
+                            @for (val of normalizeRss(spark.rss); track $index) {
+                              <div class="spark-bar spark-bar-mem"
+                                   [style.height.%]="val"
+                                   [nz-tooltip]="(spark.rss[$index] | number:'1.1-1') + ' MiB'"></div>
+                            }
+                          </div>
+                        </div>
+                      </div>
+                    }
+                    <div class="detail-actions">
+                      @if (getFavoriteForProcess(proc); as fav) {
+                        <button nz-button nzType="default" nzDanger
+                                (click)="onRemoveFavorite(fav.id); $event.stopPropagation()">
+                          <span nz-icon nzType="star" nzTheme="fill"></span>
+                          Remove Favorite
+                        </button>
+                      } @else {
+                        <button nz-button nzType="default"
+                                (click)="onAddFavorite(proc); $event.stopPropagation()">
+                          <span nz-icon nzType="star" nzTheme="outline"></span>
+                          Add to Favorites
+                        </button>
+                      }
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            }
+          }
+        </tbody>
+      </nz-table>
+    } @else {
+      <nz-table
+        #treeTable
+        [nzData]="flattenedTree()"
+        [nzShowPagination]="false"
+        nzSize="small"
+        class="process-table">
+        <thead>
+          <tr>
+            <th nzWidth="250px">Name</th>
+            <th nzWidth="70px">PID</th>
+            <th nzWidth="70px">PPID</th>
+            <th>User</th>
+            <th nzWidth="90px">CPU %</th>
+            <th nzWidth="100px">RSS MiB</th>
+            <th nzWidth="100px">Read B/s</th>
+            <th nzWidth="100px">Write B/s</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (node of treeTable.data; track node.process.pid) {
+            <tr class="clickable-row"
+                [class.expanded-row]="expandedPid() === node.process.pid"
+                (click)="toggleDetail(node.process.pid)">
+              <td>
+                <span [style.padding-left.px]="node.level * 20" class="tree-name">
+                  @if (node.children.length > 0) {
+                    <span class="tree-toggle" (click)="toggleTreeNode(node); $event.stopPropagation()">
+                      <span nz-icon [nzType]="node.expanded ? 'down' : 'right'"></span>
+                    </span>
+                  } @else {
+                    <span class="tree-spacer"></span>
+                  }
+                  {{ node.process.name }}
+                </span>
+              </td>
+              <td>{{ node.process.pid }}</td>
+              <td>{{ node.process.ppid }}</td>
+              <td>{{ node.process.user }}</td>
+              <td class="num-col">{{ node.process.cpuPct | number:'1.1-1' }}</td>
+              <td class="num-col">{{ node.process.rssMib | number:'1.1-1' }}</td>
+              <td class="num-col">{{ formatBytes(node.process.readBytesPerSec) }}</td>
+              <td class="num-col">{{ formatBytes(node.process.writeBytesPerSec) }}</td>
+            </tr>
+            @if (expandedPid() === node.process.pid) {
+              <tr class="detail-row">
+                <td colspan="8">
+                  <div class="detail-panel">
+                    <nz-descriptions nzBordered nzSize="small" [nzColumn]="3">
+                      <nz-descriptions-item nzTitle="PID">{{ node.process.pid }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="PPID">{{ node.process.ppid }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="User">{{ node.process.user || 'N/A' }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Executable" [nzSpan]="3">
+                        <code>{{ node.process.exe || 'N/A' }}</code>
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Command Line" [nzSpan]="3">
+                        <code class="cmdline">{{ node.process.cmdline || 'N/A' }}</code>
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Status">{{ node.process.status }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Started">
+                        {{ node.process.startTime ? (node.process.startTime * 1000 | date:'medium') : 'N/A' }}
+                      </nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="CPU %">{{ node.process.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
+                    </nz-descriptions>
+                    <div class="detail-actions">
+                      @if (getFavoriteForProcess(node.process); as fav) {
+                        <button nz-button nzType="default" nzDanger
+                                (click)="onRemoveFavorite(fav.id); $event.stopPropagation()">
+                          <span nz-icon nzType="star" nzTheme="fill"></span>
+                          Remove Favorite
+                        </button>
+                      } @else {
+                        <button nz-button nzType="default"
+                                (click)="onAddFavorite(node.process); $event.stopPropagation()">
+                          <span nz-icon nzType="star" nzTheme="outline"></span>
+                          Add to Favorites
+                        </button>
+                      }
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            }
+          }
+        </tbody>
+      </nz-table>
+    }
+  }
+</div>

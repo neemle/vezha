@@ -11,3 +11,11 @@ export interface CreateGeoBlockDto {
   level: string;
   code: string;
 }
+
+export interface GlobalGeoBlock {
+  id: string;
+  level: string;
+  code: string;
+  blockType: string;
+  createdAt: string;
+}

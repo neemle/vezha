@@ -1,9 +1,9 @@
-using MassTransit;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Vezha.AlertEvaluator.Consumers;
 using Vezha.Domain.Entities;
 using Vezha.Domain.Enums;
+using Vezha.Domain.Interfaces;
 using Vezha.Domain.Messages;
 using Vezha.Infrastructure.Data;
 using Vezha.UnitTests.Helpers;
@@ -14,28 +14,19 @@ namespace Vezha.UnitTests.Services;
 public class RemovableStorageConsumerTests
 {
     private readonly BusinessDbContext _db;
-    private readonly Mock<IPublishEndpoint> _mockPublish;
+    private readonly Mock<IEventBus> _mockPublish;
     private readonly RemovableStorageConsumer _consumer;
 
     public RemovableStorageConsumerTests()
     {
         var (scopeFactory, db) = TestDbContextHelper.CreateScopeFactory();
         _db = db;
-        _mockPublish = new Mock<IPublishEndpoint>();
+        _mockPublish = new Mock<IEventBus>();
 
         _consumer = new RemovableStorageConsumer(
             scopeFactory.Object,
             _mockPublish.Object,
             Mock.Of<ILogger<RemovableStorageConsumer>>());
-    }
-
-    private static Mock<ConsumeContext<RemovableStorageEventMessage>> CreateConsumeContext(
-        RemovableStorageEventMessage message)
-    {
-        var mockContext = new Mock<ConsumeContext<RemovableStorageEventMessage>>();
-        mockContext.Setup(c => c.Message).Returns(message);
-        mockContext.Setup(c => c.CancellationToken).Returns(CancellationToken.None);
-        return mockContext;
     }
 
     [Fact]
@@ -54,9 +45,7 @@ public class RemovableStorageConsumerTests
             FreeDeltaAvailable: true,
             Timestamp: timestamp);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         var incidents = _db.Incidents.ToList();
         Assert.Single(incidents);
@@ -97,12 +86,10 @@ public class RemovableStorageConsumerTests
             FreeDeltaAvailable: false,
             Timestamp: timestamp);
 
-        var context = CreateConsumeContext(message);
-
-        await _consumer.Consume(context.Object);
+        await _consumer.HandleAsync(message, DateTime.UtcNow, CancellationToken.None);
 
         _mockPublish.Verify(
-            p => p.Publish(
+            p => p.PublishAsync(
                 It.Is<IncidentStarted>(i =>
                     i.ClusterId == clusterId &&
                     i.ServerId == serverId &&
@@ -130,8 +117,7 @@ public class RemovableStorageConsumerTests
             FreeDeltaAvailable: true,
             Timestamp: timestamp);
 
-        var context1 = CreateConsumeContext(messageWithDelta);
-        await _consumer.Consume(context1.Object);
+        await _consumer.HandleAsync(messageWithDelta, DateTime.UtcNow, CancellationToken.None);
 
         var incidents = _db.Incidents.ToList();
         Assert.Single(incidents);
@@ -157,8 +143,7 @@ public class RemovableStorageConsumerTests
             FreeDeltaAvailable: false,
             Timestamp: timestamp);
 
-        var context2 = CreateConsumeContext(messageWithoutDelta);
-        await consumer2.Consume(context2.Object);
+        await consumer2.HandleAsync(messageWithoutDelta, DateTime.UtcNow, CancellationToken.None);
 
         var events2 = db2.IncidentEvents.ToList();
         Assert.Single(events2);

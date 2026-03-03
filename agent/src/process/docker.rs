@@ -1,8 +1,11 @@
-use crate::grpc::proto::ProcessGroupSample;
+use std::collections::HashMap;
+
+use crate::grpc::proto::{
+    ContainerInfo, ContainerPort, ContainerState, MetricPoint,
+    ProcessGroupKind, ProcessGroupSample,
+};
 
 pub async fn collect_docker_groups() -> Vec<ProcessGroupSample> {
-    // Attempt to read Docker container stats via the Docker socket
-    // Falls back gracefully if Docker is not available
     match try_collect().await {
         Ok(groups) => groups,
         Err(e) => {
@@ -12,19 +15,490 @@ pub async fn collect_docker_groups() -> Vec<ProcessGroupSample> {
     }
 }
 
-async fn try_collect() -> Result<Vec<ProcessGroupSample>, Box<dyn std::error::Error>> {
-    // Read from /var/run/docker.sock or named pipe on Windows
-    // For v1, we report basic container metadata
-    let docker_socket = if cfg!(target_os = "windows") {
-        r"\\.\pipe\docker_engine"
-    } else {
-        "/var/run/docker.sock"
-    };
+pub async fn collect_container_infos() -> Vec<ContainerInfo> {
+    match try_collect_infos().await {
+        Ok(infos) => infos,
+        Err(e) => {
+            tracing::debug!("Container info unavailable: {}", e);
+            Vec::new()
+        }
+    }
+}
 
-    if !std::path::Path::new(docker_socket).exists() {
+async fn try_collect_infos(
+) -> Result<Vec<ContainerInfo>, Box<dyn std::error::Error + Send + Sync>> {
+    let socket_path = docker_socket_path();
+    if !std::path::Path::new(socket_path).exists() {
         return Ok(Vec::new());
     }
+    let containers = list_all_containers(socket_path).await?;
+    let futs: Vec<_> = containers
+        .into_iter()
+        .filter_map(|c| {
+            let id = c["Id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            Some(build_container_info_owned(socket_path, id, c))
+        })
+        .collect();
+    let results = futures::future::join_all(futs).await;
+    Ok(results.into_iter().filter_map(|r| r.ok()).collect())
+}
 
-    // Placeholder: full implementation would use bollard or hyper with unix socket
-    Ok(Vec::new())
+async fn build_container_info_owned(
+    socket: &str,
+    id: String,
+    info: serde_json::Value,
+) -> Result<ContainerInfo, Box<dyn std::error::Error + Send + Sync>> {
+    build_container_info(socket, &id, &info).await
+}
+
+async fn build_container_info(
+    socket: &str,
+    id: &str,
+    info: &serde_json::Value,
+) -> Result<ContainerInfo, Box<dyn std::error::Error + Send + Sync>> {
+    let state = parse_container_state(info);
+    let is_running = state == ContainerState::Running as i32;
+
+    let (cpu_pct, mem_mib, mem_limit, read_kib, write_kib) = if is_running {
+        fetch_container_stats(socket, id).await.unwrap_or_default()
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+
+    let docker_labels = &info["Labels"];
+    Ok(ContainerInfo {
+        container_id: id.to_string(),
+        name: container_name(info),
+        image: info["Image"].as_str().unwrap_or_default().to_string(),
+        state,
+        status: info["Status"].as_str().unwrap_or_default().to_string(),
+        created: info["Created"].as_i64().unwrap_or(0),
+        stack_name: docker_labels["com.docker.compose.project"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        service_name: docker_labels["com.docker.compose.service"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        ports: parse_ports(info),
+        cpu_pct,
+        memory_mib: mem_mib,
+        memory_limit_mib: mem_limit,
+        health_status: extract_health_status(info),
+        read_kib_s: read_kib,
+        write_kib_s: write_kib,
+    })
+}
+
+async fn fetch_container_stats(
+    socket: &str,
+    id: &str,
+) -> Result<(f64, f64, f64, f64, f64), Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("/containers/{}/stats?stream=false", id);
+    let body = docker_get(socket, &path).await?;
+    let stats: serde_json::Value = serde_json::from_str(&body)?;
+
+    let cpu_pct = compute_cpu_pct(&stats);
+    let mem_mib = stats["memory_stats"]["usage"]
+        .as_f64()
+        .map(|u| {
+            let cache = stats["memory_stats"]["stats"]["cache"]
+                .as_f64()
+                .unwrap_or(0.0);
+            (u - cache) / (1024.0 * 1024.0)
+        })
+        .unwrap_or(0.0);
+    let mem_limit = stats["memory_stats"]["limit"]
+        .as_f64()
+        .map(|l| l / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    let (read_kib, write_kib) = compute_blkio(&stats);
+    Ok((cpu_pct, mem_mib, mem_limit, read_kib, write_kib))
+}
+
+fn parse_container_state(info: &serde_json::Value) -> i32 {
+    match info["State"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "running" => ContainerState::Running as i32,
+        "exited" => ContainerState::Exited as i32,
+        "paused" => ContainerState::Paused as i32,
+        "restarting" => ContainerState::Restarting as i32,
+        "created" => ContainerState::Created as i32,
+        "removing" => ContainerState::Removing as i32,
+        "dead" => ContainerState::Dead as i32,
+        _ => ContainerState::Unspecified as i32,
+    }
+}
+
+fn parse_ports(info: &serde_json::Value) -> Vec<ContainerPort> {
+    info["Ports"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|p| ContainerPort {
+                    private_port: p["PrivatePort"].as_u64().unwrap_or(0) as u32,
+                    public_port: p["PublicPort"].as_u64().unwrap_or(0) as u32,
+                    protocol: p["Type"]
+                        .as_str()
+                        .unwrap_or("tcp")
+                        .to_string(),
+                    ip: p["IP"].as_str().unwrap_or_default().to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_health_status(info: &serde_json::Value) -> String {
+    info["Status"]
+        .as_str()
+        .and_then(|s| {
+            if s.contains("(healthy)") {
+                Some("healthy".to_string())
+            } else if s.contains("(unhealthy)") {
+                Some("unhealthy".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Execute a Docker container action (start, stop, restart) via socket API.
+pub async fn docker_action(
+    id: &str,
+    action: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    let path = format!("/containers/{}/{}", id, action);
+    docker_post(socket, &path).await
+}
+
+/// Get container logs via socket API.
+pub async fn docker_logs(
+    id: &str,
+    tail: u32,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    let path = format!(
+        "/containers/{}/logs?stdout=true&stderr=true&tail={}",
+        id, tail
+    );
+    docker_get(socket, &path).await
+}
+
+/// Prune unused Docker images via socket API.
+pub async fn docker_image_prune(
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    docker_post(socket, "/images/prune").await
+}
+
+// --- Existing functions (process group collection) ---
+
+async fn try_collect(
+) -> Result<Vec<ProcessGroupSample>, Box<dyn std::error::Error + Send + Sync>> {
+    let socket_path = docker_socket_path();
+    if !std::path::Path::new(socket_path).exists() {
+        return Ok(Vec::new());
+    }
+    let containers = list_containers(socket_path).await?;
+    let futs: Vec<_> = containers
+        .into_iter()
+        .filter_map(|c| {
+            let id = c["Id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            Some(fetch_container_sample_owned(socket_path, id, c))
+        })
+        .collect();
+    let results = futures::future::join_all(futs).await;
+    Ok(results.into_iter().filter_map(|r| r.ok()).collect())
+}
+
+async fn fetch_container_sample_owned(
+    socket: &str,
+    id: String,
+    info: serde_json::Value,
+) -> Result<ProcessGroupSample, Box<dyn std::error::Error + Send + Sync>> {
+    fetch_container_sample(socket, &id, &info).await
+}
+
+fn docker_socket_path() -> &'static str {
+    if cfg!(target_os = "windows") {
+        return r"\\.\pipe\docker_engine";
+    }
+
+    static SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let path = SOCKET.get_or_init(|| {
+        // Respect DOCKER_HOST env var (e.g. unix:///path/to/sock)
+        if let Ok(host) = std::env::var("DOCKER_HOST") {
+            if let Some(p) = host.strip_prefix("unix://") {
+                if std::path::Path::new(p).exists() {
+                    return p.to_string();
+                }
+            }
+        }
+        // Podman rootless
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let podman = format!("{}/podman/podman.sock", xdg);
+            if std::path::Path::new(&podman).exists() {
+                return podman;
+            }
+        }
+        // Podman rootful
+        if std::path::Path::new("/run/podman/podman.sock").exists() {
+            return "/run/podman/podman.sock".to_string();
+        }
+        // macOS Docker Desktop
+        if let Ok(home) = std::env::var("HOME") {
+            let desktop = format!("{}/.docker/run/docker.sock", home);
+            if std::path::Path::new(&desktop).exists() {
+                return desktop;
+            }
+        }
+        // Docker default (Linux, or macOS symlink)
+        "/var/run/docker.sock".to_string()
+    });
+    // SAFETY: OnceLock ensures the string lives for 'static
+    unsafe { &*(path.as_str() as *const str) }
+}
+
+async fn list_containers(
+    socket: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let body = docker_get(socket, "/containers/json").await?;
+    let containers: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    Ok(containers)
+}
+
+async fn list_all_containers(
+    socket: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let body = docker_get(socket, "/containers/json?all=true").await?;
+    let containers: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    Ok(containers)
+}
+
+async fn fetch_container_sample(
+    socket: &str,
+    id: &str,
+    info: &serde_json::Value,
+) -> Result<ProcessGroupSample, Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("/containers/{}/stats?stream=false", id);
+    let body = docker_get(socket, &path).await?;
+    let stats: serde_json::Value = serde_json::from_str(&body)?;
+    let labels = extract_labels(info);
+    let name = container_name(info);
+    let metrics = compute_metrics(&stats);
+    Ok(ProcessGroupSample {
+        group_kind: ProcessGroupKind::Docker as i32,
+        group_id: name,
+        labels,
+        metrics,
+        is_watched: false,
+    })
+}
+
+fn container_name(info: &serde_json::Value) -> String {
+    info["Names"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('/').to_string())
+        .unwrap_or_else(|| {
+            info["Id"]
+                .as_str()
+                .unwrap_or("unknown")
+                .chars()
+                .take(12)
+                .collect()
+        })
+}
+
+fn extract_labels(info: &serde_json::Value) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    if let Some(image) = info["Image"].as_str() {
+        labels.insert("image".to_string(), image.to_string());
+    }
+    let docker_labels = &info["Labels"];
+    if let Some(stack) = docker_labels["com.docker.compose.project"].as_str() {
+        labels.insert("stack".to_string(), stack.to_string());
+    }
+    if let Some(service) = docker_labels["com.docker.compose.service"].as_str() {
+        labels.insert("service".to_string(), service.to_string());
+    }
+    labels
+}
+
+fn compute_metrics(stats: &serde_json::Value) -> Vec<MetricPoint> {
+    let cpu_pct = compute_cpu_pct(stats);
+    let rss_mib = stats["memory_stats"]["usage"]
+        .as_f64()
+        .map(|u| {
+            let cache = stats["memory_stats"]["stats"]["cache"]
+                .as_f64()
+                .unwrap_or(0.0);
+            (u - cache) / (1024.0 * 1024.0)
+        })
+        .unwrap_or(0.0);
+    let (read_kib_s, write_kib_s) = compute_blkio(stats);
+    vec![
+        metric("proc.cpu_pct", cpu_pct),
+        metric("proc.rss_mib", rss_mib),
+        metric("proc.read_kib_s", read_kib_s),
+        metric("proc.write_kib_s", write_kib_s),
+    ]
+}
+
+fn compute_cpu_pct(stats: &serde_json::Value) -> f64 {
+    let cpu = &stats["cpu_stats"];
+    let precpu = &stats["precpu_stats"];
+    let delta = cpu["cpu_usage"]["total_usage"]
+        .as_f64()
+        .unwrap_or(0.0)
+        - precpu["cpu_usage"]["total_usage"]
+            .as_f64()
+            .unwrap_or(0.0);
+    let sys_delta = cpu["system_cpu_usage"]
+        .as_f64()
+        .unwrap_or(0.0)
+        - precpu["system_cpu_usage"].as_f64().unwrap_or(0.0);
+    if sys_delta > 0.0 && delta >= 0.0 {
+        let ncpus = online_cpus(cpu);
+        (delta / sys_delta) * ncpus as f64 * 100.0
+    } else {
+        0.0
+    }
+}
+
+fn online_cpus(cpu_stats: &serde_json::Value) -> u64 {
+    cpu_stats["online_cpus"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            cpu_stats["cpu_usage"]["percpu_usage"]
+                .as_array()
+                .map(|a| a.len() as u64)
+        })
+        .unwrap_or(1)
+}
+
+fn compute_blkio(stats: &serde_json::Value) -> (f64, f64) {
+    let entries = stats["blkio_stats"]["io_service_bytes_recursive"]
+        .as_array();
+    let (mut read_bytes, mut write_bytes) = (0u64, 0u64);
+    if let Some(arr) = entries {
+        for entry in arr {
+            match entry["op"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .as_str()
+            {
+                "read" => {
+                    read_bytes += entry["value"].as_u64().unwrap_or(0);
+                }
+                "write" => {
+                    write_bytes += entry["value"].as_u64().unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+    }
+    (read_bytes as f64 / 1024.0, write_bytes as f64 / 1024.0)
+}
+
+fn metric(key: &str, value: f64) -> MetricPoint {
+    MetricPoint {
+        metric_key: key.to_string(),
+        labels: HashMap::new(),
+        value,
+    }
+}
+
+#[cfg(unix)]
+async fn docker_get(
+    socket: &str,
+    path: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(socket).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Docker socket connection error: {}", e);
+        }
+    });
+    let req = Request::builder()
+        .uri(path)
+        .header("Host", "localhost")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(not(unix))]
+async fn docker_get(
+    _socket: &str,
+    _path: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Err("Docker socket access not implemented on this platform".into())
+}
+
+#[cfg(unix)]
+async fn docker_post(
+    socket: &str,
+    path: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+
+    let stream = UnixStream::connect(socket).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Docker socket connection error: {}", e);
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", "localhost")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let body = resp.into_body().collect().await?.to_bytes();
+    let text = String::from_utf8_lossy(&body).into_owned();
+    if status.is_success() || status.as_u16() == 304 {
+        Ok(text)
+    } else {
+        Err(format!("Docker API error {}: {}", status, text).into())
+    }
+}
+
+#[cfg(not(unix))]
+async fn docker_post(
+    _socket: &str,
+    _path: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Err("Docker socket access not implemented on this platform".into())
 }

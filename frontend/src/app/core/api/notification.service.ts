@@ -27,6 +27,13 @@ export class NotificationService {
     );
   }
 
+  updateDisplayName(id: string, displayName: string): Observable<NotificationChannel> {
+    return this.api.put<NotificationChannel>(
+      `${this.basePath}/channels/${id}/display-name`,
+      { displayName },
+    );
+  }
+
   deleteChannel(id: string): Observable<void> {
     return this.api.delete<void>(`${this.basePath}/channels/${id}`);
   }
