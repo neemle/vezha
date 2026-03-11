@@ -29,7 +29,7 @@ nuget.config
 **/playwright-report/
 
 # Docker persistent data
-data/
+/data/
 
 # Environment
 .env
