@@ -1,6 +1,12 @@
-FROM rust:1.85-alpine AS build
+FROM rust:1.93-alpine AS build
 
 WORKDIR /app
+
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
 
 # Install musl build deps, protobuf compiler, and X11/XCB dev libraries
 RUN apk add --no-cache \
@@ -44,6 +50,12 @@ RUN cargo build --release --target x86_64-unknown-linux-musl
 
 # Runtime — alpine produces a minimal image; static musl binary runs anywhere
 FROM alpine:3.21
+
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
 
 RUN apk add --no-cache ca-certificates
 

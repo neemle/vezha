@@ -1,0 +1,62 @@
+# Cross-build Dockerfile for vezha-agent Linux binaries.
+# Supports x86_64 and aarch64 via Docker buildx --platform.
+#
+# Usage (from repo root):
+#   docker buildx build --platform linux/amd64 \
+#     -f docker/Dockerfile.agent-linux --target output \
+#     --output type=local,dest=./dist .
+
+FROM rust:1.93-alpine AS build
+
+ARG TARGETARCH
+
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
+
+RUN apk add --no-cache \
+    musl-dev \
+    openssl-dev \
+    openssl-libs-static \
+    protobuf-dev \
+    protoc \
+    pkgconf \
+    libxcb-dev \
+    libx11-dev \
+    xdotool-dev \
+    perl \
+    make
+
+RUN RUST_TARGET="" && \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported architecture: ${TARGETARCH}" >&2 && exit 1 ;; \
+    esac && \
+    echo "$RUST_TARGET" > /tmp/rust-target && \
+    rustup target add "$RUST_TARGET"
+
+ENV OPENSSL_STATIC=1 \
+    OPENSSL_DIR=/usr \
+    CARGO_HTTP_CHECK_REVOKE=false
+
+COPY proto/ /build/proto/
+COPY agent/Cargo.toml agent/Cargo.lock agent/build.rs /build/agent/
+
+# Dependency cache layer: build with dummy source
+RUN mkdir -p /build/agent/src && \
+    echo "fn main() {}" > /build/agent/src/main.rs && \
+    cd /build/agent && \
+    cargo build --release --target "$(cat /tmp/rust-target)" 2>/dev/null || true
+
+COPY agent/src/ /build/agent/src/
+RUN touch /build/agent/src/main.rs && \
+    cd /build/agent && \
+    cargo build --release --target "$(cat /tmp/rust-target)" && \
+    cp "target/$(cat /tmp/rust-target)/release/vezha-agent" /out-binary
+
+# Minimal output stage — extract binary only
+FROM scratch AS output
+COPY --from=build /out-binary /vezha-agent

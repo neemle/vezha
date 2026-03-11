@@ -10,6 +10,7 @@
         <nz-range-picker
           [(ngModel)]="dateRange"
           [nzShowTime]="true"
+          [nzDisabledDate]="disabledDate"
           nzFormat="yyyy-MM-dd HH:mm" />
         <nz-select [(ngModel)]="selectedInterval" style="width: 140px">
           @for (opt of intervalOptions; track opt.value) {

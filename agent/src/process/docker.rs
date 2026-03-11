@@ -28,7 +28,7 @@ pub async fn collect_container_infos() -> Vec<ContainerInfo> {
 async fn try_collect_infos(
 ) -> Result<Vec<ContainerInfo>, Box<dyn std::error::Error + Send + Sync>> {
     let socket_path = docker_socket_path();
-    if !std::path::Path::new(socket_path).exists() {
+    if !docker_socket_exists(socket_path) {
         return Ok(Vec::new());
     }
     let containers = list_all_containers(socket_path).await?;
@@ -207,7 +207,7 @@ pub async fn docker_image_prune(
 async fn try_collect(
 ) -> Result<Vec<ProcessGroupSample>, Box<dyn std::error::Error + Send + Sync>> {
     let socket_path = docker_socket_path();
-    if !std::path::Path::new(socket_path).exists() {
+    if !docker_socket_exists(socket_path) {
         return Ok(Vec::new());
     }
     let containers = list_containers(socket_path).await?;
@@ -233,21 +233,38 @@ async fn fetch_container_sample_owned(
     fetch_container_sample(socket, &id, &info).await
 }
 
-fn docker_socket_path() -> &'static str {
-    if cfg!(target_os = "windows") {
-        return r"\\.\pipe\docker_engine";
+fn docker_socket_exists(path: &str) -> bool {
+    if cfg!(windows) {
+        // Named pipes (\\.\pipe\...) are not visible to Path::exists().
+        // Always attempt connection; errors are handled by docker_get/docker_post.
+        true
+    } else {
+        std::path::Path::new(path).exists()
     }
+}
 
+fn docker_socket_path() -> &'static str {
     static SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let path = SOCKET.get_or_init(|| {
-        // Respect DOCKER_HOST env var (e.g. unix:///path/to/sock)
+        // Respect DOCKER_HOST env var on all platforms
         if let Ok(host) = std::env::var("DOCKER_HOST") {
             if let Some(p) = host.strip_prefix("unix://") {
                 if std::path::Path::new(p).exists() {
                     return p.to_string();
                 }
             }
+            // Windows npipe:// format (e.g. npipe:////./pipe/docker_engine)
+            if let Some(p) = host.strip_prefix("npipe://") {
+                let pipe = p.replace('/', "\\");
+                return pipe;
+            }
         }
+
+        if cfg!(target_os = "windows") {
+            // Docker Desktop with WSL2 backend uses this pipe
+            return r"\\.\pipe\dockerDesktopLinuxEngine".to_string();
+        }
+
         // Podman rootless
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             let podman = format!("{}/podman/podman.sock", xdg);
@@ -453,12 +470,32 @@ async fn docker_get(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 async fn docker_get(
-    _socket: &str,
-    _path: &str,
+    socket: &str,
+    path: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    Err("Docker socket access not implemented on this platform".into())
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let pipe = ClientOptions::new().open(socket)?;
+    let io = TokioIo::new(pipe);
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Docker pipe connection error: {}", e);
+        }
+    });
+    let req = Request::builder()
+        .uri(path)
+        .header("Host", "localhost")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 #[cfg(unix)]
@@ -495,10 +532,37 @@ async fn docker_post(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 async fn docker_post(
-    _socket: &str,
-    _path: &str,
+    socket: &str,
+    path: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    Err("Docker socket access not implemented on this platform".into())
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let pipe = ClientOptions::new().open(socket)?;
+    let io = TokioIo::new(pipe);
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Docker pipe connection error: {}", e);
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", "localhost")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let body = resp.into_body().collect().await?.to_bytes();
+    let text = String::from_utf8_lossy(&body).into_owned();
+    if status.is_success() || status.as_u16() == 304 {
+        Ok(text)
+    } else {
+        Err(format!("Docker API error {}: {}", status, text).into())
+    }
 }

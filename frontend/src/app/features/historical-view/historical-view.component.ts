@@ -20,6 +20,7 @@ import {
   Chart,
   ChartConfiguration,
   ChartDataset,
+  Filler,
   registerables,
 } from 'chart.js';
 import { LoadingSpinnerComponent } from '../../shared/components';
@@ -37,11 +38,17 @@ import {
   HistoricalMetricsResponse,
 } from '../../core/models/historical-metrics.model';
 
-Chart.register(...registerables);
+Chart.register(...registerables, Filler);
 
 interface IntervalOption {
   label: string;
   value: number;
+}
+
+interface BucketValues {
+  avg: number;
+  min: number;
+  max: number;
 }
 
 @Component({
@@ -79,6 +86,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
 
   dateRange: Date[] = [];
   selectedInterval = 5;
+  metricsEarliest: Date | null = null;
+  metricsLatest: Date | null = null;
 
   readonly intervalOptions: IntervalOption[] = [
     { label: '1 minute', value: 1 },
@@ -87,6 +96,26 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     { label: '30 minutes', value: 30 },
     { label: '1 hour', value: 60 },
   ];
+
+  disabledDate = (current: Date): boolean => {
+    if (!this.metricsEarliest || !this.metricsLatest) return false;
+    const startOfDay = new Date(
+      current.getFullYear(),
+      current.getMonth(),
+      current.getDate(),
+    );
+    const earliestDay = new Date(
+      this.metricsEarliest.getFullYear(),
+      this.metricsEarliest.getMonth(),
+      this.metricsEarliest.getDate(),
+    );
+    const latestDay = new Date(
+      this.metricsLatest.getFullYear(),
+      this.metricsLatest.getMonth(),
+      this.metricsLatest.getDate(),
+    );
+    return startOfDay < earliestDay || startOfDay > latestDay;
+  };
 
   private charts = new Map<string, Chart>();
 
@@ -164,6 +193,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
+        this.loadMetricsRange();
         this.clusterService.getById(server.clusterId).subscribe({
           next: (cluster) => {
             this.activeGroups.set(
@@ -194,6 +224,19 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     });
   }
 
+  private loadMetricsRange(): void {
+    this.serverService.getMetricsRange(this.serverId()).subscribe({
+      next: (range) => {
+        if (range.earliest) {
+          this.metricsEarliest = new Date(range.earliest);
+        }
+        if (range.latest) {
+          this.metricsLatest = new Date(range.latest);
+        }
+      },
+    });
+  }
+
   private populateCharts(resp: HistoricalMetricsResponse): void {
     this.initChartsFromCanvases();
 
@@ -203,18 +246,34 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       const chart = this.charts.get(group.id);
       if (!chart) continue;
 
-      const bucketMap = this.buildBucketMap(resp.hostMetrics, group);
+      const bucketMap = this.buildBucketMap(
+        resp.hostMetrics,
+        group,
+      );
       const sortedBuckets = [...bucketMap.keys()].sort();
       const labels = sortedBuckets.map((b) =>
         this.formatBucketLabel(b, isMultiDay),
       );
 
       chart.data.labels = labels;
-      for (let i = 0; i < group.datasets.length; i++) {
-        const dsKey = group.datasets[i].metricKey;
-        chart.data.datasets[i].data = sortedBuckets.map(
-          (b) => bucketMap.get(b)?.get(dsKey) ?? 0,
+
+      let dsIdx = 0;
+      for (const dsDef of group.datasets) {
+        const key = dsDef.metricKey;
+        const avgData = sortedBuckets.map(
+          (b) => bucketMap.get(b)?.get(key)?.avg ?? 0,
         );
+        const minData = sortedBuckets.map(
+          (b) => bucketMap.get(b)?.get(key)?.min ?? 0,
+        );
+        const maxData = sortedBuckets.map(
+          (b) => bucketMap.get(b)?.get(key)?.max ?? 0,
+        );
+
+        chart.data.datasets[dsIdx].data = maxData;
+        chart.data.datasets[dsIdx + 1].data = minData;
+        chart.data.datasets[dsIdx + 2].data = avgData;
+        dsIdx += 3;
       }
       chart.update('none');
     }
@@ -223,24 +282,46 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   private buildBucketMap(
     metrics: HistoricalHostMetricDto[],
     group: ChartGroupDef,
-  ): Map<string, Map<string, number>> {
-    const metricKeys = new Set(group.datasets.map((ds) => ds.metricKey));
-    const aggregateKeys = new Set(
-      group.datasets.filter((ds) => ds.aggregate).map((ds) => ds.metricKey),
+  ): Map<string, Map<string, BucketValues>> {
+    const metricKeys = new Set(
+      group.datasets.map((ds) => ds.metricKey),
     );
-    const bucketMap = new Map<string, Map<string, number>>();
+    const aggregateKeys = new Set(
+      group.datasets
+        .filter((ds) => ds.aggregate)
+        .map((ds) => ds.metricKey),
+    );
+    const bucketMap = new Map<
+      string,
+      Map<string, BucketValues>
+    >();
 
     for (const m of metrics) {
       if (!metricKeys.has(m.metricKey)) continue;
       let keyMap = bucketMap.get(m.bucket);
       if (!keyMap) {
-        keyMap = new Map<string, number>();
+        keyMap = new Map<string, BucketValues>();
         bucketMap.set(m.bucket, keyMap);
       }
       if (aggregateKeys.has(m.metricKey)) {
-        keyMap.set(m.metricKey, (keyMap.get(m.metricKey) ?? 0) + m.value);
+        const existing = keyMap.get(m.metricKey);
+        if (existing) {
+          existing.avg += m.avg;
+          existing.min += m.min;
+          existing.max += m.max;
+        } else {
+          keyMap.set(m.metricKey, {
+            avg: m.avg,
+            min: m.min,
+            max: m.max,
+          });
+        }
       } else {
-        keyMap.set(m.metricKey, m.value);
+        keyMap.set(m.metricKey, {
+          avg: m.avg,
+          min: m.min,
+          max: m.max,
+        });
       }
     }
     return bucketMap;
@@ -257,7 +338,10 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     );
   }
 
-  private formatBucketLabel(bucket: string, multiDay: boolean): string {
+  private formatBucketLabel(
+    bucket: string,
+    multiDay: boolean,
+  ): string {
     const d = new Date(bucket);
     if (multiDay) {
       return d.toLocaleString('en-US', {
@@ -285,15 +369,39 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
       const group = groups.find((g) => g.id === chartId);
       if (!group) continue;
 
-      const datasets: ChartDataset[] = group.datasets.map((ds) => ({
-        label: ds.label,
-        data: [],
-        borderColor: ds.color,
-        backgroundColor: `${ds.color}33`,
-        fill: group.fill ?? false,
-        tension: 0.3,
-        pointRadius: 1,
-      }));
+      const datasets: ChartDataset[] = [];
+      for (const ds of group.datasets) {
+        datasets.push({
+          label: `${ds.label} max`,
+          data: [],
+          borderColor: 'transparent',
+          backgroundColor: `${ds.color}22`,
+          fill: '+1',
+          tension: 0.3,
+          pointRadius: 0,
+          borderWidth: 0,
+        });
+        datasets.push({
+          label: `${ds.label} min`,
+          data: [],
+          borderColor: 'transparent',
+          backgroundColor: 'transparent',
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+          borderWidth: 0,
+        });
+        datasets.push({
+          label: `${ds.label} avg`,
+          data: [],
+          borderColor: ds.color,
+          backgroundColor: `${ds.color}33`,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 1,
+          borderWidth: 2,
+        });
+      }
 
       const config: ChartConfiguration = {
         type: 'line',
@@ -305,7 +413,9 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
           scales: {
             x: {
               display: true,
-              grid: { color: this.getCssVar('--vzh-chart-grid') },
+              grid: {
+                color: this.getCssVar('--vzh-chart-grid'),
+              },
               ticks: {
                 color: this.getCssVar('--vzh-chart-tick'),
                 maxTicksLimit: 10,
@@ -315,14 +425,28 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
               display: true,
               suggestedMin: group.yAxis?.suggestedMin,
               suggestedMax: group.yAxis?.suggestedMax,
-              grid: { color: this.getCssVar('--vzh-chart-grid') },
-              ticks: { color: this.getCssVar('--vzh-chart-tick') },
+              grid: {
+                color: this.getCssVar('--vzh-chart-grid'),
+              },
+              ticks: {
+                color: this.getCssVar('--vzh-chart-tick'),
+              },
             },
           },
           plugins: {
             legend: {
               display: true,
-              labels: { color: this.getCssVar('--vzh-chart-legend') },
+              labels: {
+                color: this.getCssVar('--vzh-chart-legend'),
+                filter: (item) => {
+                  return item.text?.endsWith(' avg') ?? true;
+                },
+              },
+            },
+            tooltip: {
+              filter: (item) => {
+                return item.dataset.label?.endsWith(' avg') ?? true;
+              },
             },
           },
         },
@@ -344,10 +468,12 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         if (axis && typeof axis === 'object') {
           const a = axis as Record<string, unknown>;
           if (a['grid'] && typeof a['grid'] === 'object') {
-            (a['grid'] as Record<string, unknown>)['color'] = grid;
+            (a['grid'] as Record<string, unknown>)['color'] =
+              grid;
           }
           if (a['ticks'] && typeof a['ticks'] === 'object') {
-            (a['ticks'] as Record<string, unknown>)['color'] = tick;
+            (a['ticks'] as Record<string, unknown>)['color'] =
+              tick;
           }
         }
       }

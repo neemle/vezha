@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ── Backend tests ───────────────────────────────────────────────────
+  test-backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.tests
+          tags: vezha-tests:ci
+          load: true
+          cache-from: type=gha,scope=tests
+          cache-to: type=gha,mode=max,scope=tests
+
+      - name: Run backend tests
+        run: docker run --rm vezha-tests:ci
+
+  # ── Frontend tests ──────────────────────────────────────────────────
+  test-frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm run test:ci
+
+  # ── Agent: Linux musl (x86_64 + aarch64) ───────────────────────────
+  build-agent-linux:
+    name: Agent Linux ${{ matrix.suffix }}
+    needs: [test-backend]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            suffix: x86_64
+          - platform: linux/arm64
+            suffix: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build agent binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.agent-linux
+          platforms: ${{ matrix.platform }}
+          target: output
+          outputs: type=local,dest=./out
+          cache-from: type=gha,scope=agent-linux-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=agent-linux-${{ matrix.suffix }}
+
+      - name: Rename binary
+        run: |
+          mv out/vezha-agent vezha-agent-linux-${{ matrix.suffix }}
+          chmod +x vezha-agent-linux-${{ matrix.suffix }}
+          ls -lh vezha-agent-linux-${{ matrix.suffix }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-linux-${{ matrix.suffix }}
+          path: vezha-agent-linux-${{ matrix.suffix }}
+
+  # ── Agent: macOS (x86_64 + aarch64, native runners) ────────────────
+  build-agent-macos:
+    name: Agent macOS ${{ matrix.suffix }}
+    needs: [test-backend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            suffix: x86_64
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            suffix: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: macos-${{ matrix.suffix }}
+
+      - name: Build agent
+        working-directory: agent
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Rename binary
+        run: |
+          cp agent/target/${{ matrix.target }}/release/vezha-agent \
+             vezha-agent-macos-${{ matrix.suffix }}
+          chmod +x vezha-agent-macos-${{ matrix.suffix }}
+          ls -lh vezha-agent-macos-${{ matrix.suffix }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-macos-${{ matrix.suffix }}
+          path: vezha-agent-macos-${{ matrix.suffix }}
+
+  # ── Agent: Windows (x86_64, native runner) ──────────────────────────
+  build-agent-windows:
+    name: Agent Windows x86_64
+    needs: [test-backend]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: windows-x86_64
+
+      - name: Build agent
+        working-directory: agent
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Rename binary
+        shell: bash
+        run: |
+          cp agent/target/x86_64-pc-windows-msvc/release/vezha-agent.exe \
+             vezha-agent-windows-x86_64.exe
+          ls -lh vezha-agent-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-windows-x86_64
+          path: vezha-agent-windows-x86_64.exe
+
+  # ── Production Docker image (multi-arch, push to GHCR) ─────────────
+  docker:
+    name: Production Docker image
+    needs: [test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.production
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=production
+          cache-to: type=gha,mode=max,scope=production
+
+  # ── GitHub Release ──────────────────────────────────────────────────
+  release:
+    name: Create GitHub Release
+    needs:
+      - build-agent-linux
+      - build-agent-macos
+      - build-agent-windows
+      - docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lhR artifacts/
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/vezha-agent-linux-x86_64
+            artifacts/vezha-agent-linux-aarch64
+            artifacts/vezha-agent-macos-x86_64
+            artifacts/vezha-agent-macos-aarch64
+            artifacts/vezha-agent-windows-x86_64.exe

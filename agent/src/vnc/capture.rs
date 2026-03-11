@@ -2,7 +2,6 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
-use scrap::{Capturer, Display};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,15 +17,15 @@ pub async fn capture_loop(
     let sid = session_id.to_string();
     let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
 
-    // Run capture in a blocking thread since scrap::Capturer is !Send
     let handle = tokio::task::spawn_blocking(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let display = Display::primary().map_err(|e| format!("No display: {}", e))?;
-        let logical_w = display.width();
-        let logical_h = display.height();
-        let mut capturer = Capturer::new(display).map_err(|e| format!("Capturer init: {}", e))?;
-
+        let mut grabber = FrameGrabber::new()?;
         let rt = tokio::runtime::Handle::current();
-        let mut actual_dims: Option<(usize, usize)> = None;
+
+        let width = grabber.width();
+        let height = grabber.height();
+
+        // Pre-allocate reusable buffers
+        let mut rgb = vec![0u8; width * height * 3];
 
         loop {
             if cancel.is_cancelled() {
@@ -35,44 +34,54 @@ pub async fn capture_loop(
 
             let frame_start = Instant::now();
 
-            // Capture frame
-            let frame = match capturer.frame() {
-                Ok(f) => f,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // grab() populates grabber's internal BGRA buffer
+            match grabber.grab() {
+                GrabStatus::Ok => {}
+                GrabStatus::Retry => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                Err(e) => {
+                GrabStatus::Error(e) => {
                     tracing::error!("Capture error: {}", e);
                     break;
                 }
-            };
+            }
 
-            // Detect actual pixel dimensions from the first frame.
-            // On HiDPI/Retina displays, scrap reports logical (points)
-            // dimensions but captures at native pixel resolution.
-            // Non-integer scaling (e.g. macOS "More Space") means
-            // we cannot assume a clean 2x/3x multiplier.
-            let (width, height) = *actual_dims.get_or_insert_with(|| {
-                detect_frame_dims(frame.len(), logical_w, logical_h)
-            });
+            let bgra = grabber.bgra();
+            let w = grabber.width();
+            let h = grabber.height();
 
-            // Convert BGRA to RGB
-            let stride = frame.len() / height;
-            let mut rgb = Vec::with_capacity(width * height * 3);
-            for y in 0..height {
-                for x in 0..width {
+            // Resize RGB buffer if dimensions changed
+            let rgb_len = w * h * 3;
+            if rgb.len() != rgb_len {
+                rgb.resize(rgb_len, 0);
+            }
+
+            // Convert BGRA to RGB in pre-allocated buffer
+            let stride = bgra.len() / h;
+            let mut dst = 0;
+            for y in 0..h {
+                for x in 0..w {
                     let i = y * stride + x * 4;
-                    rgb.push(frame[i + 2]); // R
-                    rgb.push(frame[i + 1]); // G
-                    rgb.push(frame[i]);     // B
+                    rgb[dst] = bgra[i + 2];     // R
+                    rgb[dst + 1] = bgra[i + 1]; // G
+                    rgb[dst + 2] = bgra[i];     // B
+                    dst += 3;
                 }
             }
 
             // Encode JPEG
             let mut jpeg_buf = Cursor::new(Vec::new());
-            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality);
-            if let Err(e) = encoder.encode(&rgb, width as u32, height as u32, ColorType::Rgb8.into()) {
+            let mut encoder = JpegEncoder::new_with_quality(
+                &mut jpeg_buf,
+                quality,
+            );
+            if let Err(e) = encoder.encode(
+                &rgb[..rgb_len],
+                w as u32,
+                h as u32,
+                ColorType::Rgb8.into(),
+            ) {
                 tracing::error!("JPEG encode error: {}", e);
                 continue;
             }
@@ -95,15 +104,7 @@ pub async fn capture_loop(
             }
         }
 
-        // Explicitly drop the Capturer before the thread exits.
-        // On macOS, scrap's Capturer wraps a CGDisplayStream with an
-        // internal dispatch queue. Dropping it releases the stream, but
-        // pending frame callbacks on the dispatch queue may still be
-        // in-flight — racing with the release causes a use-after-free
-        // segfault. Sleeping briefly lets CoreGraphics drain callbacks.
-        drop(capturer);
-        std::thread::sleep(Duration::from_millis(150));
-
+        grabber.cleanup();
         Ok(())
     });
 
@@ -111,26 +112,105 @@ pub async fn capture_loop(
     Ok(())
 }
 
-/// Detect actual pixel dimensions from frame buffer size and logical display dims.
-/// Handles integer (2x, 3x) and non-integer (macOS "More Space") DPI scaling,
-/// as well as optional per-row stride padding in the BGRA frame buffer.
-fn detect_frame_dims(frame_len: usize, logical_w: usize, logical_h: usize) -> (usize, usize) {
-    // Fast path: try clean integer scale factors first (1x–4x)
+enum GrabStatus {
+    Ok,
+    Retry,
+    Error(String),
+}
+
+// ---------------------------------------------------------------------------
+// Unix backend: scrap (X11 / Quartz)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+struct FrameGrabber {
+    capturer: scrap::Capturer,
+    logical_w: usize,
+    logical_h: usize,
+    actual_dims: Option<(usize, usize)>,
+    bgra_buf: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl FrameGrabber {
+    fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let display = scrap::Display::primary()
+            .map_err(|e| format!("No display: {}", e))?;
+        let w = display.width();
+        let h = display.height();
+        let capturer = scrap::Capturer::new(display)
+            .map_err(|e| format!("Capturer init: {}", e))?;
+        Ok(Self {
+            capturer,
+            logical_w: w,
+            logical_h: h,
+            actual_dims: None,
+            bgra_buf: Vec::new(),
+        })
+    }
+
+    fn width(&self) -> usize {
+        self.actual_dims.map(|(w, _)| w).unwrap_or(self.logical_w)
+    }
+
+    fn height(&self) -> usize {
+        self.actual_dims.map(|(_, h)| h).unwrap_or(self.logical_h)
+    }
+
+    fn bgra(&self) -> &[u8] {
+        &self.bgra_buf
+    }
+
+    fn grab(&mut self) -> GrabStatus {
+        let frame = match self.capturer.frame() {
+            Ok(f) => f,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return GrabStatus::Retry;
+            }
+            Err(e) => {
+                return GrabStatus::Error(format!("{}", e));
+            }
+        };
+
+        let (w, h) = *self.actual_dims.get_or_insert_with(|| {
+            detect_frame_dims(frame.len(), self.logical_w, self.logical_h)
+        });
+        self.logical_w = w;
+        self.logical_h = h;
+
+        // Copy frame into reusable buffer
+        let len = frame.len();
+        self.bgra_buf.resize(len, 0);
+        self.bgra_buf.copy_from_slice(&frame);
+
+        GrabStatus::Ok
+    }
+
+    fn cleanup(&mut self) {
+        // On macOS, scrap's Capturer wraps a CGDisplayStream.
+        // Sleeping briefly lets CoreGraphics drain pending callbacks.
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(unix)]
+fn detect_frame_dims(
+    frame_len: usize,
+    logical_w: usize,
+    logical_h: usize,
+) -> (usize, usize) {
     for scale in 1..=4usize {
         let w = logical_w * scale;
         let h = logical_h * scale;
         if frame_len == w * h * 4 {
             return (w, h);
         }
-        // With 64-byte stride alignment
         let aligned_stride = (w * 4 + 63) & !63;
         if frame_len == aligned_stride * h {
             return (w, h);
         }
     }
 
-    // Slow path: non-integer scaling (e.g. logical 1800x1169, native 3024x1964).
-    // Estimate height from aspect ratio: h ≈ sqrt(frame_len / (4 * aspect)).
     let aspect = logical_w as f64 / logical_h as f64;
     let est_h = ((frame_len as f64) / (4.0 * aspect)).sqrt();
     let search_lo = (est_h * 0.8) as usize;
@@ -157,5 +237,139 @@ fn detect_frame_dims(frame_len: usize, logical_w: usize, logical_h: usize) -> (u
         (w, h)
     } else {
         (logical_w, logical_h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows backend: GDI BitBlt with persistent DC handles
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+struct FrameGrabber {
+    w: usize,
+    h: usize,
+    screen_dc: winapi::shared::windef::HDC,
+    mem_dc: winapi::shared::windef::HDC,
+    bmp: winapi::shared::windef::HBITMAP,
+    old_obj: winapi::shared::windef::HGDIOBJ,
+    bgra_buf: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl FrameGrabber {
+    fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use std::ptr;
+        use winapi::um::wingdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, SelectObject,
+        };
+        use winapi::um::winuser::{
+            GetDC, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN) as usize;
+            let h = GetSystemMetrics(SM_CYSCREEN) as usize;
+            if w == 0 || h == 0 {
+                return Err("Cannot determine screen dimensions".into());
+            }
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC failed".into());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let bmp = CreateCompatibleBitmap(
+                screen_dc,
+                w as i32,
+                h as i32,
+            );
+            if bmp.is_null() {
+                return Err("CreateCompatibleBitmap failed".into());
+            }
+            let old_obj = SelectObject(mem_dc, bmp as _);
+
+            Ok(Self {
+                w,
+                h,
+                screen_dc,
+                mem_dc,
+                bmp,
+                old_obj,
+                bgra_buf: vec![0u8; w * h * 4],
+            })
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.w
+    }
+
+    fn height(&self) -> usize {
+        self.h
+    }
+
+    fn bgra(&self) -> &[u8] {
+        &self.bgra_buf
+    }
+
+    fn grab(&mut self) -> GrabStatus {
+        use winapi::um::wingdi::{
+            BitBlt, GetDIBits, BITMAPINFO, BITMAPINFOHEADER,
+            BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        };
+
+        unsafe {
+            let ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.w as i32,
+                self.h as i32,
+                self.screen_dc,
+                0,
+                0,
+                SRCCOPY,
+            );
+            if ok == 0 {
+                return GrabStatus::Error("BitBlt failed".into());
+            }
+
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize =
+                std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = self.w as i32;
+            bi.bmiHeader.biHeight = -(self.h as i32);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+
+            let rows = GetDIBits(
+                self.mem_dc,
+                self.bmp,
+                0,
+                self.h as u32,
+                self.bgra_buf.as_mut_ptr() as *mut _,
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            if rows == 0 {
+                return GrabStatus::Error("GetDIBits failed".into());
+            }
+        }
+
+        GrabStatus::Ok
+    }
+
+    fn cleanup(&mut self) {
+        use winapi::um::wingdi::{DeleteDC, DeleteObject, SelectObject};
+        use winapi::um::winuser::ReleaseDC;
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            DeleteObject(self.bmp as _);
+            DeleteDC(self.mem_dc);
+            ReleaseDC(std::ptr::null_mut(), self.screen_dc);
+        }
     }
 }

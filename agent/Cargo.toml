@@ -26,7 +26,6 @@ rcgen = "0.12"
 async-trait = "0.1"
 thiserror = "1"
 dirs = "5"
-nix = { version = "0.28", features = ["user", "fs"] }
 libc = "0.2"
 hostname = "0.4"
 local-ip-address = "0.6"
@@ -37,15 +36,18 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
 http-body-util = "0.1"
 portable-pty = "0.8"
-scrap = "0.5"
-enigo = { version = "0.2", features = [] }
-image = { version = "0.24", default-features = false, features = ["jpeg"] }
 x509-parser = "0.16"
 walkdir = "2"
+enigo = { version = "0.2", features = [] }
+image = { version = "0.24", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["user", "fs"] }
+scrap = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.6"
-winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi"] }
+winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi", "wingdi", "winuser", "windef"] }
 wmi = "0.13"
 
 [build-dependencies]

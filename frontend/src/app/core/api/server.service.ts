@@ -20,7 +20,10 @@ import {
   ContainerInfo,
   ContainerActionResult,
 } from '../models/container.model';
-import { HistoricalMetricsResponse } from '../models/historical-metrics.model';
+import {
+  HistoricalMetricsResponse,
+  MetricsRangeResponse,
+} from '../models/historical-metrics.model';
 
 @Injectable({ providedIn: 'root' })
 export class ServerService {
@@ -158,6 +161,14 @@ export class ServerService {
     return this.api.post<ContainerActionResult>(
       `${this.basePath}/${serverId}/docker/images/prune`,
       {},
+    );
+  }
+
+  getMetricsRange(
+    serverId: string,
+  ): Observable<MetricsRangeResponse> {
+    return this.api.get<MetricsRangeResponse>(
+      `${this.basePath}/${serverId}/metrics-range`,
     );
   }
 

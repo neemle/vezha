@@ -201,7 +201,16 @@
         "properties": {
           "bucket": {"type": "string", "format": "date-time"},
           "metricKey": {"type": "string"},
-          "value": {"type": "number", "format": "double"}
+          "avg": {"type": "number", "format": "double"},
+          "min": {"type": "number", "format": "double"},
+          "max": {"type": "number", "format": "double"}
+        }
+      },
+      "MetricsRangeResponse": {
+        "type": "object",
+        "properties": {
+          "earliest": {"type": "string", "format": "date-time", "nullable": true},
+          "latest": {"type": "string", "format": "date-time", "nullable": true}
         }
       },
       "ProcessMetricBucket": {
@@ -889,6 +898,18 @@
         ],
         "responses": {
           "200": {"description": "License log entries", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/DailyLicenseLogResponse"}}}}}
+        }
+      }
+    },
+    "/api/servers/{server_id}/metrics-range": {
+      "get": {
+        "summary": "Get earliest and latest metric timestamps for a server",
+        "tags": ["Metrics"],
+        "parameters": [
+          {"$ref": "#/components/parameters/serverId"}
+        ],
+        "responses": {
+          "200": {"description": "Metrics date range", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MetricsRangeResponse"}}}}
         }
       }
     },

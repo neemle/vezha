@@ -929,7 +929,9 @@ struct HistoricalMetricsResponse {
 struct MetricBucket {
     bucket: String,
     metric_key: String,
-    value: f64,
+    avg: f64,
+    min: f64,
+    max: f64,
 }
 
 #[derive(Serialize)]
@@ -1865,6 +1867,10 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/servers/{server_id}/license-log",
             get(get_server_license_log),
+        )
+        .route(
+            "/api/servers/{server_id}/metrics-range",
+            get(get_metrics_range),
         )
         .route(
             "/api/servers/{server_id}/historical-metrics",
@@ -8227,6 +8233,60 @@ async fn get_server_license_log(
     Ok(Json(results))
 }
 
+// ── TASK-036: Metrics date range ────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MetricsRangeResponse {
+    earliest: Option<String>,
+    latest: Option<String>,
+}
+
+async fn get_metrics_range(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<Json<MetricsRangeResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let _server_id = parse_uuid(&server_id)?;
+
+    let Some(client) = state.business_db.as_deref() else {
+        return Ok(Json(MetricsRangeResponse {
+            earliest: None,
+            latest: None,
+        }));
+    };
+
+    require_server_cluster_admin_db(client, _server_id, &auth).await?;
+
+    if !table_exists(client, "metric_samples").await? {
+        return Ok(Json(MetricsRangeResponse {
+            earliest: None,
+            latest: None,
+        }));
+    }
+
+    let row = client
+        .query_one(
+            "SELECT \
+                 MIN(sampled_at) AS earliest, \
+                 MAX(sampled_at) AS latest \
+             FROM metric_samples \
+             WHERE server_id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to query metrics range", e))?;
+
+    let earliest: Option<chrono::DateTime<Utc>> = row.get("earliest");
+    let latest: Option<chrono::DateTime<Utc>> = row.get("latest");
+
+    Ok(Json(MetricsRangeResponse {
+        earliest: earliest.map(|d| d.to_rfc3339()),
+        latest: latest.map(|d| d.to_rfc3339()),
+    }))
+}
+
 // ── TASK-029-I: Historical metrics ──────────────────────────────
 
 async fn get_historical_metrics(
@@ -8292,7 +8352,9 @@ async fn get_historical_metrics(
                    + (EXTRACT(MINUTE FROM sampled_at)::int / $4) \
                      * ($4 || ' minutes')::interval AS bucket, \
                  metric_key, \
-                 AVG(metric_value) AS value \
+                 AVG(metric_value) AS avg_val, \
+                 MIN(metric_value) AS min_val, \
+                 MAX(metric_value) AS max_val \
              FROM metric_samples \
              WHERE server_id = $1 \
                AND sampled_at >= $2 AND sampled_at <= $3 \
@@ -8308,7 +8370,9 @@ async fn get_historical_metrics(
         .map(|row| MetricBucket {
             bucket: to_rfc3339(row.get("bucket")),
             metric_key: row.get("metric_key"),
-            value: row.get("value"),
+            avg: row.get("avg_val"),
+            min: row.get("min_val"),
+            max: row.get("max_val"),
         })
         .collect();
 

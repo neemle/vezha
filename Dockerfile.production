@@ -4,6 +4,12 @@ FROM node:24-alpine AS frontend-build
 
 WORKDIR /src/frontend
 
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
+
 COPY frontend/.npmrc frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
@@ -11,13 +17,21 @@ COPY frontend/ ./
 RUN npm run build
 
 
-FROM rust:1.89-alpine AS backend-build
+FROM rust:1.93-alpine AS backend-build
 
 ARG TARGETARCH
 
 WORKDIR /src
 
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
+
 RUN apk add --no-cache musl-dev pkgconf binutils
+
+ENV CARGO_HTTP_CHECK_REVOKE=false
 
 COPY rust-backend/ ./rust-backend/
 COPY proto/ ./proto/
@@ -43,6 +57,11 @@ RUN set -eux; \
 
 
 FROM alpine:3.22 AS certs
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi && rm -rf /tmp/certs
 RUN apk add --no-cache ca-certificates
 
 

@@ -15,6 +15,9 @@
 # Dev temp
 .dev-temp/
 
+# Local CA certs for corporate proxy (not committed)
+.docker-certs/
+
 # Package manager config (local overrides)
 .npmrc
 frontend/.npmrc

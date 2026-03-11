@@ -1,0 +1,70 @@
+# Cross-build Dockerfile for vezha-agent Windows binaries.
+# Supports x86_64 (MinGW) and aarch64 (LLVM/gnullvm) targets.
+# Always runs on linux/amd64 — cross-compiles to Windows.
+#
+# Usage (from repo root):
+#   docker buildx build --platform linux/amd64 \
+#     -f docker/Dockerfile.agent-windows --target output \
+#     --build-arg RUST_TARGET=x86_64-pc-windows-gnu \
+#     --output type=local,dest=./dist .
+
+FROM rust:1.93-bookworm AS build
+
+ARG RUST_TARGET=x86_64-pc-windows-gnu
+
+# Inject custom CA cert for corporate proxy (if present in .docker-certs/)
+COPY .docker-certs/ /tmp/certs/
+RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
+      cp /tmp/certs/custom-ca.crt /usr/local/share/ca-certificates/custom.crt \
+      && update-ca-certificates; \
+    fi && rm -rf /tmp/certs
+
+# Install cross-compilation toolchains
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler \
+    libprotobuf-dev \
+    pkg-config \
+    cmake \
+    make \
+    perl \
+    gcc-mingw-w64-x86-64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# For aarch64-pc-windows-gnullvm: add LLVM linker
+RUN if echo "$RUST_TARGET" | grep -q "aarch64"; then \
+      apt-get update && \
+      apt-get install -y --no-install-recommends clang lld llvm && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
+RUN rustup target add "$RUST_TARGET"
+
+# Cargo linker config for each Windows target
+RUN mkdir -p /root/.cargo && cat > /root/.cargo/config.toml <<'TOML'
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+
+[target.aarch64-pc-windows-gnullvm]
+linker = "lld-link"
+TOML
+
+ENV CARGO_HTTP_CHECK_REVOKE=false
+
+COPY proto/ /build/proto/
+COPY agent/Cargo.toml agent/Cargo.lock agent/build.rs /build/agent/
+
+# Dependency cache layer
+RUN mkdir -p /build/agent/src && \
+    echo "fn main() {}" > /build/agent/src/main.rs && \
+    cd /build/agent && \
+    cargo build --release --target "$RUST_TARGET" 2>/dev/null || true
+
+COPY agent/src/ /build/agent/src/
+RUN touch /build/agent/src/main.rs && \
+    cd /build/agent && \
+    cargo build --release --target "$RUST_TARGET" && \
+    cp "target/$RUST_TARGET/release/vezha-agent.exe" /out-binary.exe
+
+# Minimal output stage
+FROM scratch AS output
+COPY --from=build /out-binary.exe /vezha-agent.exe
