@@ -24,10 +24,34 @@ RUN apk add --no-cache \
     protoc \
     pkgconf \
     libxcb-dev \
+    libxcb-static \
     libx11-dev \
+    libx11-static \
+    libxext-dev \
+    libxext-static \
+    libxtst-dev \
+    libxtst-static \
+    libxi-dev \
+    libxi-static \
+    libxkbcommon-dev \
+    libxkbcommon-static \
+    libxfixes-dev \
+    libxinerama-dev \
+    libbsd-static \
     xdotool-dev \
     perl \
-    make
+    make \
+    gcc \
+    wget
+
+# Build libxdo as a static library (no Alpine -static package exists)
+RUN cd /tmp && \
+    wget -q https://github.com/jordansissel/xdotool/releases/download/v3.20211022.1/xdotool-3.20211022.1.tar.gz && \
+    tar xf xdotool-3.20211022.1.tar.gz && \
+    cd xdotool-3.20211022.1 && \
+    make libxdo.a CFLAGS='-fPIC -I/usr/include' && \
+    cp libxdo.a /usr/lib/ && \
+    rm -rf /tmp/xdotool*
 
 RUN RUST_TARGET="" && \
     case "${TARGETARCH:-amd64}" in \

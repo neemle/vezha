@@ -86,6 +86,9 @@ describe('AuthService', () => {
       expect(req.request.body).toEqual({ email: 'test@example.com', password: 'password123' });
       req.flush(tokenResponse);
 
+      const meReq = httpTesting.expectOne('/api/auth/me');
+      meReq.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false });
+
       expect(localStorage.getItem('vezha_access_token')).toBe(validToken);
       expect(localStorage.getItem('vezha_refresh_token')).toBe(validRefreshToken);
       expect(service.isAuthenticated()).toBe(true);
@@ -124,6 +127,9 @@ describe('AuthService', () => {
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual({ email: 'test@example.com', password: 'password123', name: 'Test' });
       req.flush(tokenResponse);
+
+      const meReq = httpTesting.expectOne('/api/auth/me');
+      meReq.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false });
 
       expect(service.isAuthenticated()).toBe(true);
       expect(service.currentUser()?.email).toBe('test@example.com');
@@ -168,6 +174,9 @@ describe('AuthService', () => {
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual({ refreshToken: validRefreshToken });
       req.flush(tokenResponse);
+
+      const meReq = httpTesting.expectOne('/api/auth/me');
+      meReq.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false });
 
       expect(localStorage.getItem('vezha_access_token')).toBe(newToken);
       expect(localStorage.getItem('vezha_refresh_token')).toBe('new-refresh-token');
@@ -330,6 +339,9 @@ describe('AuthService', () => {
       const req = httpTesting.expectOne('/api/auth/login');
       req.flush(tokenResponse);
 
+      const meReq = httpTesting.expectOne('/api/auth/me');
+      meReq.flush({ id: 'user-123', email: 'admin@example.com', name: 'Admin', isPlatformAdmin: true });
+
       expect(service.isPlatformAdmin()).toBe(true);
     });
 
@@ -344,6 +356,9 @@ describe('AuthService', () => {
 
       const req = httpTesting.expectOne('/api/auth/login');
       req.flush(tokenResponse);
+
+      const meReq = httpTesting.expectOne('/api/auth/me');
+      meReq.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false });
 
       expect(service.isPlatformAdmin()).toBe(false);
     });

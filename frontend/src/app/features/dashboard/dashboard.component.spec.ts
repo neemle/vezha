@@ -113,7 +113,7 @@ describe('DashboardComponent', () => {
     component.navigateToServers('cluster-1', event);
 
     expect(event.stopPropagation).toHaveBeenCalled();
-    expect(router.navigate).toHaveBeenCalledWith(['/servers/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers']);
   });
 
   it('should navigate to incidents and stop event propagation', () => {

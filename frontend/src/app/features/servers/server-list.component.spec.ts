@@ -105,7 +105,7 @@ describe('ServerListComponent', () => {
   it('should navigate to server detail', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.navigateToDetail('server-1');
-    expect(router.navigate).toHaveBeenCalledWith(['/servers', 'server-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers', 'server-1']);
   });
 
   it('should navigate to live view', () => {

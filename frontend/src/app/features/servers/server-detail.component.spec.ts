@@ -145,7 +145,7 @@ describe('ServerDetailComponent', () => {
 
     component.navigateToClusterServers();
 
-    expect(router.navigate).toHaveBeenCalledWith(['/servers/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers']);
   });
 
   it('should not navigate to cluster servers when server is null', () => {

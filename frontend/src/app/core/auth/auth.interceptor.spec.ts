@@ -129,6 +129,10 @@ describe('authInterceptor', () => {
       expiresAt: new Date(Date.now() + 3600000).toISOString(),
     });
 
+    // handleAuthResponse triggers fetchAndCacheProfile
+    const meReq = httpTesting.expectOne('/api/auth/me');
+    meReq.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false });
+
     // Then retry the original request with the new token
     const retryReq = httpTesting.expectOne('/api/clusters');
     expect(retryReq.request.headers.get('Authorization')).toBe(`Bearer ${newToken}`);

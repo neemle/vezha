@@ -98,7 +98,7 @@ describe('ClusterDetailComponent', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
     component.navigateToServers();
-    expect(router.navigate).toHaveBeenCalledWith(['/servers/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers']);
   });
 
   it('should not navigate to servers when cluster is null', () => {

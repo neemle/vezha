@@ -52,8 +52,8 @@ describe('SidebarComponent', () => {
     expect(component.navItems().length).toBe(5);
   });
 
-  it('should have 3 admin navigation items', () => {
-    expect(component.adminNavItems.length).toBe(3);
+  it('should have 5 admin navigation items', () => {
+    expect(component.adminNavItems.length).toBe(5);
   });
 
   it('should include Dashboard in nav items', () => {
@@ -87,11 +87,11 @@ describe('SidebarComponent', () => {
     expect(prometheus?.route).toBe('/prometheus');
   });
 
-  it('should include Clusters & Licenses in admin items', () => {
-    const license = component.adminNavItems.find((item) => item.label === 'Clusters & Licenses');
-    expect(license).toBeTruthy();
-    expect(license?.route).toBe('/admin/clusters');
-    expect(license?.adminOnly).toBe(true);
+  it('should include Clusters in admin items', () => {
+    const clusters = component.adminNavItems.find((item) => item.label === 'Clusters');
+    expect(clusters).toBeTruthy();
+    expect(clusters?.route).toBe('/admin/clusters');
+    expect(clusters?.adminOnly).toBe(true);
   });
 
   it('should include Geo Blocks in admin items', () => {
@@ -111,7 +111,7 @@ describe('SidebarComponent', () => {
     expect(emitted).toBe(true);
   });
 
-  it('should show admin section when user is platform admin', () => {
+  it('should show admin nav items when user is platform admin', () => {
     authService.currentUser.set({
       id: 'admin-1',
       email: 'admin@example.com',
@@ -121,8 +121,9 @@ describe('SidebarComponent', () => {
     fixture.detectChanges();
 
     const compiled = fixture.nativeElement as HTMLElement;
-    const sectionLabel = compiled.querySelector('.section-label');
-    expect(sectionLabel?.textContent?.trim()).toBe('Admin');
+    // Platform admin: regular navItems is empty, only admin items render
+    const menuItems = compiled.querySelectorAll('li[nz-menu-item]');
+    expect(menuItems.length).toBe(5);
   });
 
   it('should not show admin section when user is not platform admin', () => {

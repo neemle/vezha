@@ -37,8 +37,8 @@ describe('App Routes', () => {
   });
 
   it('should have protected server routes', () => {
-    const listRoute = routes.find((r) => r.path === 'servers/cluster/:id');
-    const detailRoute = routes.find((r) => r.path === 'servers/:id');
+    const listRoute = routes.find((r) => r.path === 'clusters/:id/servers');
+    const detailRoute = routes.find((r) => r.path === 'clusters/:clusterId/servers/:id');
     expect(listRoute?.canActivate).toBeTruthy();
     expect(detailRoute?.canActivate).toBeTruthy();
   });
@@ -97,6 +97,6 @@ describe('App Routes', () => {
     const lazyRoutes = routes.filter(
       (r) => r.loadComponent !== undefined,
     );
-    expect(lazyRoutes.length).toBe(24);
+    expect(lazyRoutes.length).toBe(27);
   });
 });
