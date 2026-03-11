@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -56,13 +59,16 @@ jobs:
       - name: Run tests
         run: npm run test:ci
 
-  # ── Build verification (agent + server + UI) ────────────────────────
+  # ── Build verification (services image: server + UI) ────────────────
   build:
     name: Build (services image)
     needs: [test-backend, test-frontend]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -85,6 +91,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -104,7 +113,7 @@ jobs:
           ls -lh dist/vezha-agent
           file dist/vezha-agent
 
-  # ── Production image (PR only) ──────────────────────────────────────
+  # ── Production image (PR only — build verification) ─────────────────
   build-production:
     name: Build production image
     if: github.event_name == 'pull_request'
@@ -112,6 +121,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

@@ -13,12 +13,33 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # ── Backend tests ───────────────────────────────────────────────────
-  test-backend:
-    name: Backend tests
+  # ── Guard: only release from main ───────────────────────────────────
+  check-branch:
+    name: Verify tag is on main
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure tag points to a commit on main
+        run: |
+          TAG_COMMIT=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on main branch. Aborting release."
+            exit 1
+          fi
+
+  # ── Backend tests ───────────────────────────────────────────────────
+  test-backend:
+    name: Backend tests
+    needs: [check-branch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -39,6 +60,7 @@ jobs:
   # ── Frontend tests ──────────────────────────────────────────────────
   test-frontend:
     name: Frontend tests
+    needs: [check-branch]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -72,6 +94,9 @@ jobs:
             suffix: aarch64
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -193,6 +218,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure .docker-certs exists
+        run: mkdir -p .docker-certs
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
@@ -205,10 +233,6 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata
         id: meta
