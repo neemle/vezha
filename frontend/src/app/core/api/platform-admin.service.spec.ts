@@ -14,6 +14,7 @@ describe('PlatformAdminService', () => {
     id: 'user-1',
     email: 'acme@example.com',
     name: 'Acme Corp',
+    isPlatformAdmin: false,
     licenseLevel: 'Level360',
     licenseExpiresAt: '2025-12-31T00:00:00Z',
     platformPaused: false,

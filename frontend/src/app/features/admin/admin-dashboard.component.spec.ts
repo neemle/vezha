@@ -23,6 +23,7 @@ describe('AdminDashboardComponent', () => {
 
   const mockSnapshot: AdminDashboardSnapshot = {
     totalUsers: 42,
+    totalAdmins: 3,
     totalCustomers: 10,
     totalClusters: 15,
     totalServers: 120,

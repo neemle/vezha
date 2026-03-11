@@ -49,7 +49,8 @@ describe('RegisterComponent', () => {
   });
 
   it('should start with empty fields', () => {
-    expect(component.name).toBe('');
+    expect(component.firstName).toBe('');
+    expect(component.lastName).toBe('');
     expect(component.email).toBe('');
     expect(component.password).toBe('');
   });
@@ -67,7 +68,8 @@ describe('RegisterComponent', () => {
   });
 
   it('should show error when any field is empty', () => {
-    component.name = '';
+    component.firstName = '';
+    component.lastName = '';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -76,7 +78,8 @@ describe('RegisterComponent', () => {
   });
 
   it('should show error when email is empty', () => {
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = '';
     component.password = 'password123';
     component.onSubmit();
@@ -84,7 +87,8 @@ describe('RegisterComponent', () => {
   });
 
   it('should show error when password is empty', () => {
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = '';
     component.onSubmit();
@@ -92,7 +96,8 @@ describe('RegisterComponent', () => {
   });
 
   it('should show error when password is too short', () => {
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'short';
     component.onSubmit();
@@ -104,7 +109,8 @@ describe('RegisterComponent', () => {
     authServiceSpy.register.mockReturnValue(of(mockTokenResponse));
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
 
-    component.name = 'Test User';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -120,7 +126,8 @@ describe('RegisterComponent', () => {
     authServiceSpy.register.mockReturnValue(of(mockTokenResponse));
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
 
-    component.name = 'Test User';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -137,7 +144,8 @@ describe('RegisterComponent', () => {
     });
     authServiceSpy.register.mockReturnValue(throwError(() => httpError));
 
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -154,7 +162,8 @@ describe('RegisterComponent', () => {
     });
     authServiceSpy.register.mockReturnValue(throwError(() => httpError));
 
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -165,7 +174,8 @@ describe('RegisterComponent', () => {
   it('should show generic error for non-HTTP errors', () => {
     authServiceSpy.register.mockReturnValue(throwError(() => new Error('Network failure')));
 
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
@@ -178,7 +188,8 @@ describe('RegisterComponent', () => {
     authServiceSpy.register.mockReturnValue(of(mockTokenResponse));
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
 
-    component.name = 'Test';
+    component.firstName = 'Test';
+    component.lastName = 'User';
     component.email = 'test@example.com';
     component.password = 'password123';
     component.onSubmit();
