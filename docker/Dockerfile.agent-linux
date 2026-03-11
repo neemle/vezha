@@ -37,12 +37,28 @@ RUN apk add --no-cache \
     libxkbcommon-static \
     libxfixes-dev \
     libxinerama-dev \
+    libxdmcp-dev \
     libbsd-static \
     xdotool-dev \
     perl \
     make \
     gcc \
-    wget
+    wget \
+    xz \
+    autoconf \
+    automake \
+    libtool \
+    xorgproto \
+    util-macros
+
+# Build libXau as a static library (no Alpine -static package exists)
+RUN cd /tmp && \
+    wget -q https://xorg.freedesktop.org/archive/individual/lib/libXau-1.0.11.tar.xz && \
+    tar xf libXau-1.0.11.tar.xz && \
+    cd libXau-1.0.11 && \
+    ./configure --prefix=/usr --enable-static --disable-shared && \
+    make && make install && \
+    rm -rf /tmp/libXau*
 
 # Build libxdo as a static library (no Alpine -static package exists)
 RUN cd /tmp && \
@@ -64,7 +80,8 @@ RUN RUST_TARGET="" && \
 
 ENV OPENSSL_STATIC=1 \
     OPENSSL_DIR=/usr \
-    CARGO_HTTP_CHECK_REVOKE=false
+    CARGO_HTTP_CHECK_REVOKE=false \
+    RUSTFLAGS="-C link-arg=-lX11 -C link-arg=-lxcb -C link-arg=-lXau -C link-arg=-lXdmcp -C link-arg=-lXinerama -C link-arg=-lXi -C link-arg=-lXext -C link-arg=-lXfixes -C link-arg=-lXtst -C link-arg=-lxkbcommon -C link-arg=-lxcb-shm -C link-arg=-lxcb-randr"
 
 COPY proto/ /build/proto/
 COPY agent/Cargo.toml agent/Cargo.lock agent/build.rs /build/agent/
