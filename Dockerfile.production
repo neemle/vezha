@@ -72,6 +72,7 @@ WORKDIR /app
 COPY --from=backend-build /out/vezha-backend /app/vezha-backend
 COPY --from=frontend-build /src/frontend/dist/vezha/browser/ /app/wwwroot/
 COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY docker/geoip/*.mmdb /app/geoip/
 
 ENV PORT=8080
 ENV WWWROOT_PATH=/app/wwwroot

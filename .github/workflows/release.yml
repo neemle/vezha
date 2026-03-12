@@ -91,8 +91,10 @@ jobs:
         include:
           - platform: linux/amd64
             suffix: linux-musl-x86_64
+            xsfx_target: x86_64-unknown-linux-musl
           # - platform: linux/arm64
           #   suffix: linux-musl-aarch64
+          #   xsfx_target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
 
@@ -119,6 +121,25 @@ jobs:
           chmod +x vezha-agent-${{ matrix.suffix }}
           ls -lh vezha-agent-${{ matrix.suffix }}
 
+      - name: Install Rust (for xsfx)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache xsfx
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: xsfx-linux
+
+      - name: Install xsfx
+        run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+
+      - name: Compress with xsfx
+        run: |
+          ls -lh vezha-agent-${{ matrix.suffix }}
+          xsfx vezha-agent-${{ matrix.suffix }} vezha-agent-${{ matrix.suffix }}.sfx --target ${{ matrix.xsfx_target }}
+          mv vezha-agent-${{ matrix.suffix }}.sfx vezha-agent-${{ matrix.suffix }}
+          chmod +x vezha-agent-${{ matrix.suffix }}
+          ls -lh vezha-agent-${{ matrix.suffix }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: vezha-agent-${{ matrix.suffix }}
@@ -136,9 +157,11 @@ jobs:
           - runner: macos-14
             target: x86_64-apple-darwin
             suffix: x86_64
+            xsfx_target: x86_64-apple-darwin
           - runner: macos-14
             target: aarch64-apple-darwin
             suffix: aarch64
+            xsfx_target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
@@ -165,6 +188,17 @@ jobs:
         run: |
           cp agent/target/${{ matrix.target }}/release/vezha-agent \
              vezha-agent-macos-${{ matrix.suffix }}
+          chmod +x vezha-agent-macos-${{ matrix.suffix }}
+          ls -lh vezha-agent-macos-${{ matrix.suffix }}
+
+      - name: Install xsfx
+        run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+
+      - name: Compress with xsfx
+        run: |
+          ls -lh vezha-agent-macos-${{ matrix.suffix }}
+          xsfx vezha-agent-macos-${{ matrix.suffix }} vezha-agent-macos-${{ matrix.suffix }}.sfx --target ${{ matrix.xsfx_target }}
+          mv vezha-agent-macos-${{ matrix.suffix }}.sfx vezha-agent-macos-${{ matrix.suffix }}
           chmod +x vezha-agent-macos-${{ matrix.suffix }}
           ls -lh vezha-agent-macos-${{ matrix.suffix }}
 
@@ -205,6 +239,17 @@ jobs:
         run: |
           cp agent/target/x86_64-pc-windows-msvc/release/vezha-agent.exe \
              vezha-agent-windows-x86_64.exe
+          ls -lh vezha-agent-windows-x86_64.exe
+
+      - name: Install xsfx
+        run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+
+      - name: Compress with xsfx
+        shell: bash
+        run: |
+          ls -lh vezha-agent-windows-x86_64.exe
+          xsfx vezha-agent-windows-x86_64.exe vezha-agent-windows-x86_64.exe.sfx --target x86_64-pc-windows-msvc
+          mv vezha-agent-windows-x86_64.exe.sfx vezha-agent-windows-x86_64.exe
           ls -lh vezha-agent-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v4

@@ -1,0 +1,167 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>Install Vezha Agent</h1>
+    <p class="subtitle">
+      Download and install the monitoring agent on your servers to start collecting metrics.
+    </p>
+  </div>
+
+  @if (recommended()) {
+    <nz-alert
+      nzType="info"
+      [nzMessage]="'Detected platform: ' + recommended()!.label"
+      nzShowIcon
+      class="platform-alert">
+    </nz-alert>
+  }
+
+  <!-- Download cards -->
+  <div class="download-grid">
+    @for (dl of downloads(); track dl.filename) {
+      <nz-card
+        class="download-card"
+        [class.recommended]="dl.platform === detectedPlatform()">
+        <div class="download-card-content">
+          <span nz-icon [nzType]="dl.icon" class="platform-icon"></span>
+          <h3>{{ dl.label }}</h3>
+          <nz-tag [nzColor]="dl.platform === detectedPlatform() ? 'blue' : 'default'">
+            {{ dl.arch }}
+          </nz-tag>
+          <a [href]="downloadUrl(dl)"
+             nz-button nzType="primary" nzSize="large"
+             class="download-btn">
+            <span nz-icon nzType="download"></span>
+            Download
+          </a>
+        </div>
+      </nz-card>
+    }
+  </div>
+
+  <!-- Installation instructions -->
+  <nz-card nzTitle="Installation Instructions" class="instructions-card">
+    <nz-tabs>
+      <nz-tab nzTitle="Linux">
+        <div class="step">
+          <h4>1. Download &amp; install</h4>
+          <div class="code-block">
+            <pre>{{ linuxInstallCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(linuxInstallCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>2. Enroll the agent</h4>
+          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <div class="code-block">
+            <pre>{{ enrollCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(enrollCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>3. Install as service &amp; run</h4>
+          <div class="code-block">
+            <pre>{{ serviceCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(serviceCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+      </nz-tab>
+
+      <nz-tab nzTitle="macOS">
+        <div class="step">
+          <h4>1. Download &amp; install</h4>
+          <div class="code-block">
+            <pre>{{ macosInstallCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(macosInstallCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>2. Enroll the agent</h4>
+          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <div class="code-block">
+            <pre>{{ enrollCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(enrollCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>3. Install as service &amp; run</h4>
+          <div class="code-block">
+            <pre>{{ serviceCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(serviceCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+      </nz-tab>
+
+      <nz-tab nzTitle="Windows">
+        <div class="step">
+          <h4>1. Download (PowerShell)</h4>
+          <div class="code-block">
+            <pre>{{ windowsInstallCmd() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard(windowsInstallCmd())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>2. Enroll the agent</h4>
+          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <div class="code-block">
+            <pre>.\vezha-agent.exe join `
+  --cluster-id &lt;CLUSTER_ID&gt; `
+  --otp &lt;OTP&gt; `
+  --endpoint {{ grpcEndpoint() }} `
+  --ingress-endpoint {{ grpcEndpoint() }}</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard('vezha-agent.exe join --cluster-id <CLUSTER_ID> --otp <OTP> --endpoint ' + grpcEndpoint() + ' --ingress-endpoint ' + grpcEndpoint())">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="step">
+          <h4>3. Install as service &amp; run</h4>
+          <div class="code-block">
+            <pre>.\vezha-agent.exe install
+.\vezha-agent.exe run</pre>
+            <button nz-button nzType="text" nzSize="small"
+                    class="copy-btn"
+                    (click)="copyToClipboard('vezha-agent.exe install\nvezha-agent.exe run')">
+              <span nz-icon nzType="copy"></span>
+            </button>
+          </div>
+        </div>
+      </nz-tab>
+    </nz-tabs>
+  </nz-card>
+</div>

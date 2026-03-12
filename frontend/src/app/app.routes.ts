@@ -296,6 +296,15 @@ export const routes: Routes = [
     data: { breadcrumb: 'Prometheus' },
   },
   {
+    path: 'agent',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/agent/agent.component').then(
+        (m) => m.AgentComponent,
+      ),
+    data: { breadcrumb: 'Agent' },
+  },
+  {
     path: '**',
     redirectTo: 'dashboard',
   },

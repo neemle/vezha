@@ -97,6 +97,6 @@ describe('App Routes', () => {
     const lazyRoutes = routes.filter(
       (r) => r.loadComponent !== undefined,
     );
-    expect(lazyRoutes.length).toBe(27);
+    expect(lazyRoutes.length).toBe(28);
   });
 });
