@@ -82,7 +82,7 @@ jobs:
 
   # ── Agent: Linux musl (x86_64 + aarch64) ───────────────────────────
   build-agent-linux:
-    name: Agent Linux ${{ matrix.suffix }}
+    name: Agent ${{ matrix.suffix }}
     needs: [test-backend]
     runs-on: ubuntu-latest
     strategy:
@@ -90,9 +90,9 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            suffix: x86_64
+            suffix: linux-musl-x86_64
           - platform: linux/arm64
-            suffix: aarch64
+            suffix: linux-musl-aarch64
     steps:
       - uses: actions/checkout@v4
 
@@ -110,19 +110,19 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: output
           outputs: type=local,dest=./out
-          cache-from: type=gha,scope=agent-linux-${{ matrix.suffix }}
-          cache-to: type=gha,mode=max,scope=agent-linux-${{ matrix.suffix }}
+          cache-from: type=gha,scope=agent-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=agent-${{ matrix.suffix }}
 
       - name: Rename binary
         run: |
-          mv out/vezha-agent vezha-agent-linux-${{ matrix.suffix }}
-          chmod +x vezha-agent-linux-${{ matrix.suffix }}
-          ls -lh vezha-agent-linux-${{ matrix.suffix }}
+          mv out/vezha-agent vezha-agent-${{ matrix.suffix }}
+          chmod +x vezha-agent-${{ matrix.suffix }}
+          ls -lh vezha-agent-${{ matrix.suffix }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vezha-agent-linux-${{ matrix.suffix }}
-          path: vezha-agent-linux-${{ matrix.suffix }}
+          name: vezha-agent-${{ matrix.suffix }}
+          path: vezha-agent-${{ matrix.suffix }}
 
   # ── Agent: macOS (x86_64 + aarch64, native runners) ────────────────
   build-agent-macos:
@@ -287,8 +287,8 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            artifacts/vezha-agent-linux-x86_64
-            artifacts/vezha-agent-linux-aarch64
+            artifacts/vezha-agent-linux-musl-x86_64
+            artifacts/vezha-agent-linux-musl-aarch64
             artifacts/vezha-agent-macos-x86_64
             artifacts/vezha-agent-macos-aarch64
             artifacts/vezha-agent-windows-x86_64.exe
