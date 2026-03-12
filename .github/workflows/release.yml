@@ -86,6 +86,7 @@ jobs:
     needs: [test-backend]
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: linux/amd64
@@ -129,9 +130,10 @@ jobs:
     needs: [test-backend]
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - runner: macos-13
+          - runner: macos-14
             target: x86_64-apple-darwin
             suffix: x86_64
           - runner: macos-14
@@ -232,7 +234,7 @@ jobs:
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.CR_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Docker metadata
         id: meta
@@ -260,6 +262,11 @@ jobs:
   # ── GitHub Release ──────────────────────────────────────────────────
   release:
     name: Create GitHub Release
+    if: >-
+      ${{ !cancelled()
+          && needs.build-agent-linux.result == 'success'
+          && needs.build-agent-macos.result == 'success'
+          && needs.build-agent-windows.result == 'success' }}
     needs:
       - build-agent-linux
       - build-agent-macos
