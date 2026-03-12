@@ -10,7 +10,7 @@ RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
       cat /tmp/certs/custom-ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
     fi && rm -rf /tmp/certs
 
-COPY frontend/.npmrc frontend/package.json frontend/package-lock.json ./
+COPY frontend/.npmrc* frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
