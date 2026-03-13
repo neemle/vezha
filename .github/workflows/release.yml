@@ -123,6 +123,11 @@ jobs:
 
       - name: Install Rust (for xsfx)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.xsfx_target }}
+
+      - name: Install musl-tools
+        run: sudo apt-get install -y musl-tools
 
       - name: Cache xsfx
         uses: Swatinem/rust-cache@v2
@@ -131,6 +136,8 @@ jobs:
 
       - name: Install xsfx
         run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+        env:
+          XSFX_TARGETS: ${{ matrix.xsfx_target }}
 
       - name: Compress with xsfx
         run: |
@@ -193,6 +200,8 @@ jobs:
 
       - name: Install xsfx
         run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+        env:
+          XSFX_TARGETS: ${{ matrix.xsfx_target }}
 
       - name: Compress with xsfx
         run: |
@@ -243,6 +252,8 @@ jobs:
 
       - name: Install xsfx
         run: cargo install --git https://github.com/ratushnyi-labs/xsfx
+        env:
+          XSFX_TARGETS: x86_64-pc-windows-msvc
 
       - name: Compress with xsfx
         shell: bash
