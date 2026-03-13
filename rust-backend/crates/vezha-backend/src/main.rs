@@ -1830,6 +1830,7 @@ async fn run_business_api() -> Result<()> {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/health", get(health))
+        .route("/api/downloads/{filename}", get(serve_agent_download))
         .route("/metrics", get(metrics_stub))
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
@@ -2492,6 +2493,40 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str
         }
     } else {
         (StatusCode::OK, "ok_in_memory")
+    }
+}
+
+async fn serve_agent_download(
+    axum::extract::Path(filename): axum::extract::Path<String>,
+) -> Response {
+    // Validate filename: only allow known agent binary names
+    let allowed: &[&str] = &[
+        "vezha-agent-linux-musl-x86_64",
+        "vezha-agent-macos-x86_64",
+        "vezha-agent-macos-aarch64",
+        "vezha-agent-windows-x86_64.exe",
+    ];
+    if !allowed.contains(&filename.as_str()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let path = PathBuf::from("/app/downloads").join(&filename);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mut response = bytes.into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            );
+            response
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

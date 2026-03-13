@@ -81,6 +81,10 @@ async fn build_channel(
         } else {
             endpoint = endpoint.tls_config(tls)?;
         }
+    } else if url.starts_with("https://") {
+        // No mTLS creds yet but endpoint requires TLS (e.g. behind Traefik)
+        let tls = tonic::transport::ClientTlsConfig::new();
+        endpoint = endpoint.tls_config(tls)?;
     }
 
     // Note: gRPC proxy support in tonic uses system env vars

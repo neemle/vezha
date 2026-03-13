@@ -82,14 +82,16 @@ async fn build_enrollment_channel(
 ) -> Result<Channel, Box<dyn std::error::Error>> {
     let mut endpoint = Channel::from_shared(config.endpoint.clone())?;
 
+    let tls = tonic::transport::ClientTlsConfig::new();
     if !config.tls.custom_ca_path.is_empty() {
         if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
-            let tls = tonic::transport::ClientTlsConfig::new()
-                .ca_certificate(
-                    tonic::transport::Certificate::from_pem(&custom_ca),
-                );
+            let tls = tls.ca_certificate(
+                tonic::transport::Certificate::from_pem(&custom_ca),
+            );
             endpoint = endpoint.tls_config(tls)?;
         }
+    } else if config.endpoint.starts_with("https://") {
+        endpoint = endpoint.tls_config(tls)?;
     }
 
     Ok(endpoint.connect().await?)

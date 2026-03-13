@@ -16,8 +16,7 @@ interface AgentDownload {
   label: string;
 }
 
-const DOWNLOADS_BASE =
-  'https://github.com/neemle/vezha/releases/latest/download';
+const DOWNLOADS_BASE = '/api/downloads';
 
 const AGENT_DOWNLOADS: AgentDownload[] = [
   {

@@ -48,8 +48,8 @@ describe('SidebarComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should have 5 navigation items', () => {
-    expect(component.navItems().length).toBe(5);
+  it('should have 6 navigation items', () => {
+    expect(component.navItems().length).toBe(6);
   });
 
   it('should have 5 admin navigation items', () => {

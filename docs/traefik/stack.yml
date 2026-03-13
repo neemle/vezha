@@ -202,13 +202,13 @@ services:
       - "traefik.http.routers.${VEZHA_SERVICE}-grpc_http.middlewares=${VEZHA_SERVICE}-grpc_https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.scheme=https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.permanent=true"
-      # Secure routing and load balancing
-      - "traefik.http.routers.${VEZHA_SERVICE}-grpc.rule=Host(`${VEZHA_GRPC_HOST}`)"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grpc.entrypoints=${TRAEFIK_ENTRYPOINT}"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grpc.tls=true"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grpc.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
-      - "traefik.http.services.${VEZHA_SERVICE}-grpc.loadbalancer.server.port=8080"
-      - "traefik.http.services.${VEZHA_SERVICE}-grpc.loadbalancer.server.scheme=h2c"
+      # Enrollment gRPC (join/reconnect/mint-cert)
+      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.rule=Host(`${VEZHA_GRPC_HOST}`) && PathPrefix(`/vezha.v1.Enrollment`)"
+      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.entrypoints=${TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.tls=true"
+      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      - "traefik.http.services.${VEZHA_SERVICE}-enrollment.loadbalancer.server.port=8080"
+      - "traefik.http.services.${VEZHA_SERVICE}-enrollment.loadbalancer.server.scheme=h2c"
     networks:
       - internal
       - traefik-net
@@ -228,8 +228,19 @@ services:
         Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK}"
+      # Ingress gRPC (agent metric streaming)
+      - "traefik.http.routers.${VEZHA_SERVICE}-ingress.rule=Host(`${VEZHA_GRPC_HOST}`) && PathPrefix(`/vezha.v1.AgentControl`)"
+      - "traefik.http.routers.${VEZHA_SERVICE}-ingress.entrypoints=${TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.${VEZHA_SERVICE}-ingress.tls=true"
+      - "traefik.http.routers.${VEZHA_SERVICE}-ingress.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      - "traefik.http.services.${VEZHA_SERVICE}-ingress.loadbalancer.server.port=8080"
+      - "traefik.http.services.${VEZHA_SERVICE}-ingress.loadbalancer.server.scheme=h2c"
     networks:
       - internal
+      - traefik-net
     deploy:
       restart_policy:
         condition: any

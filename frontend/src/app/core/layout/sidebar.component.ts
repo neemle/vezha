@@ -24,6 +24,8 @@ const ALL_NAV_ITEMS: NavItem[] = [
     icon: 'mail', adminOnly: false },
   { label: 'Prometheus', route: '/prometheus',
     icon: 'bar-chart', adminOnly: false },
+  { label: 'Install Agent', route: '/agent',
+    icon: 'download', adminOnly: false },
 ];
 
 const ADMIN_NAV_ITEMS: NavItem[] = [
