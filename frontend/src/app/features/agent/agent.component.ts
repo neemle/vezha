@@ -88,7 +88,7 @@ export class AgentComponent {
   }
 
   linuxInstallCmd(): string {
-    const url = `${DOWNLOADS_BASE}/vezha-agent-linux-musl-x86_64`;
+    const url = `${window.location.origin}${DOWNLOADS_BASE}/vezha-agent-linux-musl-x86_64`;
     return [
       `curl -LO ${url}`,
       'chmod +x vezha-agent-linux-musl-x86_64',
@@ -97,7 +97,7 @@ export class AgentComponent {
   }
 
   macosInstallCmd(): string {
-    const url = `${DOWNLOADS_BASE}/vezha-agent-macos-aarch64`;
+    const url = `${window.location.origin}${DOWNLOADS_BASE}/vezha-agent-macos-aarch64`;
     return [
       `curl -LO ${url}`,
       'chmod +x vezha-agent-macos-aarch64',
@@ -106,7 +106,7 @@ export class AgentComponent {
   }
 
   windowsInstallCmd(): string {
-    const url = `${DOWNLOADS_BASE}/vezha-agent-windows-x86_64.exe`;
+    const url = `${window.location.origin}${DOWNLOADS_BASE}/vezha-agent-windows-x86_64.exe`;
     return [
       `Invoke-WebRequest -Uri ${url} -OutFile vezha-agent.exe`,
     ].join('\n');
