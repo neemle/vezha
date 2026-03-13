@@ -1,0 +1,323 @@
+# Vezha Deployment Guide (Docker Swarm / Portainer)
+
+This guide walks you through deploying the full Vezha stack behind Traefik on a Docker Swarm cluster managed by Portainer.
+
+---
+
+## Prerequisites
+
+- Docker Swarm initialized (`docker swarm init`)
+- Portainer installed and accessible
+- Traefik running as a Swarm service with:
+  - Entrypoint `web` on port 80
+  - Entrypoint `websecure` on port 443
+  - Docker provider with `swarmMode: true`
+  - A TLS certificate resolver (Let's Encrypt or embedded)
+- An external Docker network for Traefik (default: `traefik-net`)
+- DNS records configured (see below)
+
+---
+
+## 1. DNS Records
+
+Create **A records** pointing to your Swarm node IP:
+
+| Subdomain | Example | Purpose |
+|-----------|---------|---------|
+| `app` | `app.vezha.io` | Frontend + Business API |
+| `auth` | `auth.app.vezha.io` | Keycloak identity provider |
+| `grpc` | `grpc.app.vezha.io` | Agent enrollment gRPC endpoint |
+| `grafana` | `grafana.app.vezha.io` | Grafana observability dashboard |
+
+---
+
+## 2. Create the Traefik Network
+
+If Traefik's external network doesn't exist yet:
+
+```bash
+docker network create --driver overlay --attachable traefik-net
+```
+
+---
+
+## 3. Create Docker Swarm Configs
+
+In Portainer go to **Configs** and create the following entries.
+Use the content from the reference files in `docs/traefik/configs/`.
+
+| Config Name | Source File |
+|---|---|
+| `vezha-realm` | `docs/traefik/vezha-realm.json` (or `docker/keycloak/vezha-realm.json`) |
+| `prometheus-config` | `docs/traefik/configs/prometheus.yml` |
+| `loki-config` | `docs/traefik/configs/loki.yml` |
+| `promtail-config` | `docs/traefik/configs/promtail.yml` |
+| `grafana-datasources` | `docs/traefik/configs/grafana-datasources.yml` |
+
+> **Note on loki-config:** The Loki config uses environment variable placeholders
+> (`${S3_ENDPOINT}`, `${S3_ACCESS_KEY}`, etc.). Paste the file as-is.
+> Loki expands these at runtime via the `-config.expand-env=true` flag.
+
+---
+
+## 4. Configure Environment Variables
+
+Copy `stack.env` and edit it for your environment. Every value marked
+`CHANGE` below **must** be customized before deployment.
+
+### Credentials (CHANGE these)
+
+| Variable | Description |
+|---|---|
+| `VEZHA_POSTGRES_PASSWORD` | PostgreSQL password for Vezha databases |
+| `VEZHA_S3_ACCESS_KEY` | MinIO root user |
+| `VEZHA_S3_SECRET_KEY` | MinIO root password |
+| `VEZHA_JWT_SECRET` | JWT signing secret (min 32 chars) |
+| `VEZHA_KEYCLOAK_ADMIN_PASSWORD` | Keycloak admin console password |
+| `VEZHA_KEYCLOAK_DB_PASSWORD` | PostgreSQL password for Keycloak database |
+| `VEZHA_SMTP_HOST` | SMTP server hostname |
+| `VEZHA_SMTP_PORT` | SMTP server port |
+| `VEZHA_SMTP_USER` | SMTP username |
+| `VEZHA_SMTP_PASS` | SMTP password |
+| `VEZHA_SMTP_FROM` | Sender email address |
+| `VEZHA_TELEGRAM_BOT_TOKEN` | Telegram bot token for notifications |
+| `VEZHA_GRAFANA_ADMIN_PASSWORD` | Grafana initial admin password |
+| `VEZHA_GRAFANA_OIDC_SECRET` | Grafana OIDC client secret (from Keycloak, see step 6) |
+
+### Hostnames (CHANGE these)
+
+| Variable | Description |
+|---|---|
+| `VEZHA_HOST` | Main app hostname (e.g. `app.vezha.io`) |
+| `VEZHA_AUTH_HOST` | Keycloak hostname (e.g. `auth.app.vezha.io`) |
+| `VEZHA_GRPC_HOST` | gRPC endpoint hostname (e.g. `grpc.app.vezha.io`) |
+| `VEZHA_GRAFANA_HOST` | Grafana hostname (e.g. `grafana.app.vezha.io`) |
+
+### Traefik Integration
+
+| Variable | Default | Description |
+|---|---|---|
+| `TRAEFIK_ENTRYPOINT` | `websecure` | Traefik HTTPS entrypoint name |
+| `TRAEFIK_CERT_RESOLVER` | `embedded` | TLS cert resolver (`letsencrypt` or `embedded`) |
+| `TRAEFIK_NETWORK` | `traefik-net` | Name of the external Traefik overlay network |
+
+### Defaults (usually fine as-is)
+
+| Variable | Default | Description |
+|---|---|---|
+| `VEZHA_IMAGE` | `ghcr.io/neemle/vezha:0.0.2` | Docker image tag |
+| `VEZHA_S3_AUDIT_BUCKET` | `vezha-audit` | S3 bucket for audit log exports |
+| `VEZHA_S3_LOKI_BUCKET` | `vezha-loki` | S3 bucket for Loki log chunks |
+| `VEZHA_LOG_LEVEL` | `info` | Application log level |
+| `VEZHA_TOPN_DEFAULT` | `500` | Default top-N query limit |
+| `VEZHA_AUDIT_DB_RETENTION_DAYS` | `30` | Audit record retention |
+| `VEZHA_TIMESCALE_RETENTION_DAYS` | `7` | TimescaleDB metric retention |
+
+---
+
+## 5. Deploy the Stack
+
+### Option A: Portainer UI
+
+1. Go to **Stacks > Add stack**
+2. Paste the contents of `stack.yml`
+3. Under **Environment variables**, either:
+   - Upload `stack.env` using "Load variables from .env file", or
+   - Add each variable manually
+4. Click **Deploy the stack**
+
+### Option B: CLI
+
+```bash
+# Load env vars and deploy
+export $(grep -v '^#' stack.env | xargs)
+docker stack deploy -c stack.yml vezha
+```
+
+---
+
+## 6. Post-Deployment: Create Grafana OIDC Client in Keycloak
+
+Grafana authenticates users via Keycloak's **master** realm.
+
+1. Open Keycloak admin console: `https://<VEZHA_AUTH_HOST>/admin/`
+2. Log in with `VEZHA_KEYCLOAK_ADMIN` / `VEZHA_KEYCLOAK_ADMIN_PASSWORD`
+3. Select the **master** realm (top-left dropdown)
+4. Go to **Clients > Create client**:
+   - **Client ID:** `grafana`
+   - **Client type:** OpenID Connect
+   - **Client authentication:** ON (confidential)
+5. In the client settings:
+   - **Valid redirect URIs:** `https://<VEZHA_GRAFANA_HOST>/*`
+   - **Web origins:** `https://<VEZHA_GRAFANA_HOST>`
+6. Go to the **Credentials** tab, copy the **Client Secret**
+7. Update `VEZHA_GRAFANA_OIDC_SECRET` in your stack environment and redeploy
+
+---
+
+## 7. Verify Deployment
+
+After deployment, verify each service:
+
+```bash
+# Check all services are running
+docker stack services vezha
+
+# Check for any failing services
+docker stack ps vezha --no-trunc --filter "desired-state=running"
+```
+
+| Service | Health Check |
+|---|---|
+| Frontend + API | `https://<VEZHA_HOST>` should load the login page |
+| Keycloak | `https://<VEZHA_AUTH_HOST>` should show Keycloak welcome |
+| Grafana | `https://<VEZHA_GRAFANA_HOST>` should show Grafana login |
+| gRPC | Agents should be able to `vezha-agent join ...` |
+
+### Check Logs
+
+```bash
+# Business API logs
+docker service logs vezha_business-api --tail 50
+
+# Keycloak logs
+docker service logs vezha_keycloak --tail 50
+
+# MinIO init (should show bucket creation)
+docker service logs vezha_minio-init --tail 20
+```
+
+---
+
+## 8. Installing Agents
+
+Once the stack is running, navigate to `https://<VEZHA_HOST>/agent` in the UI
+for platform-specific download links and installation instructions.
+
+The general flow is:
+
+1. **Download** the agent binary for your platform
+2. **Enroll** using a one-time password generated from the Servers page:
+   ```bash
+   vezha-agent join \
+     --cluster-id <CLUSTER_ID> \
+     --otp <OTP> \
+     --endpoint https://<VEZHA_GRPC_HOST> \
+     --ingress-endpoint https://<VEZHA_GRPC_HOST>
+   ```
+3. **Install as a system service** and start:
+   ```bash
+   sudo vezha-agent install
+   sudo vezha-agent run
+   ```
+
+---
+
+## Architecture Overview
+
+```
+                          Internet
+                             |
+                         [ Traefik ]
+                        /    |     \            \
+                       /     |      \            \
+             app.vezha.io  auth.*  grpc.*   grafana.*
+                  |          |       |           |
+            business-api  keycloak enrollment  grafana
+                  |                   |          |
+     +-----------+-----------+       |     +---------+
+     |           |           |       |     |         |
+  postgres  timescaledb    redis   ingress prometheus loki
+     |                       |             |         |
+  keycloak-db              nats        promtail    minio
+                                      (global)   (S3 storage)
+```
+
+### Services
+
+| Service | Purpose |
+|---|---|
+| `business-api` | REST API + SPA frontend (port 8080) |
+| `enrollment` | gRPC agent enrollment service |
+| `ingress` | gRPC agent metric ingestion |
+| `live-view` | Real-time metric streaming via NATS |
+| `alert-evaluator` | Evaluates alert rules against metrics |
+| `notifications` | Sends email/Telegram alert notifications |
+| `audit-export` | Exports audit logs to S3 on schedule |
+| `keycloak` | Identity provider (OIDC) |
+| `prometheus` | Metrics collection |
+| `loki` | Log aggregation (S3-backed) |
+| `promtail` | Docker log collector (global mode) |
+| `grafana` | Dashboards & log viewer |
+| `minio` | S3-compatible object storage |
+| `minio-init` | One-shot bucket creation |
+
+### Storage
+
+All persistent data uses either databases or S3. No service writes to local filesystem.
+
+| Data | Storage |
+|---|---|
+| Business data | PostgreSQL (`postgres`) |
+| Time-series metrics | TimescaleDB (`timescaledb`) |
+| Keycloak users/realms | PostgreSQL (`keycloak-db`) |
+| Cache / sessions | Redis |
+| Event streaming | NATS JetStream |
+| Audit log exports | MinIO S3 (`vezha-audit` bucket) |
+| Log chunks & index | MinIO S3 (`vezha-loki` bucket) |
+| Prometheus TSDB | Docker volume (`prometheus-data`) |
+| Grafana state | Docker volume (`grafana-data`) |
+
+---
+
+## Updating
+
+To update Vezha to a new version:
+
+1. Change `VEZHA_IMAGE` in your environment to the new tag
+   (e.g. `ghcr.io/neemle/vezha:0.0.3`)
+2. Redeploy the stack in Portainer or run:
+   ```bash
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_business-api
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_enrollment
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_ingress
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_live-view
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_alert-evaluator
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_notifications
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_audit-export
+   ```
+
+---
+
+## Troubleshooting
+
+### Keycloak: "Failed to create user in identity provider"
+
+The `vezha` realm is missing. Ensure:
+- The `vezha-realm` Docker config exists with correct content
+- Keycloak command includes `--import-realm`
+- Restart the keycloak service after creating the config
+
+### Agents: Cannot connect to gRPC
+
+- Verify DNS for `grpc.<domain>` resolves to the Swarm node
+- Verify Traefik routes the gRPC host with h2c scheme
+- Check `docker service logs vezha_enrollment`
+
+### Loki: S3 connection errors
+
+- Check `docker service logs vezha_loki` for S3 errors
+- Verify `minio-init` ran successfully: `docker service logs vezha_minio-init`
+- Ensure the `vezha-loki` bucket exists in MinIO
+
+### Grafana: OIDC login fails
+
+- Verify the `grafana` client exists in Keycloak **master** realm
+- Ensure `VEZHA_GRAFANA_OIDC_SECRET` matches the client secret
+- Check that `GF_AUTH_GENERIC_OAUTH_AUTH_URL` uses the **external** Keycloak URL
+- Token and userinfo URLs should use the **internal** URL (`http://keycloak:8080`)
+
+### GeoIP: "Failed to load GeoIP database"
+
+Ensure the Docker image is `v0.0.2` or later. Earlier images did not include
+the GeoLite2-Country.mmdb in the production build.

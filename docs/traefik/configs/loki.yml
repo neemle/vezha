@@ -7,9 +7,13 @@ server:
 common:
   path_prefix: /loki
   storage:
-    filesystem:
-      chunks_directory: /loki/chunks
-      rules_directory: /loki/rules
+    s3:
+      endpoint: ${S3_ENDPOINT}
+      bucketnames: ${S3_LOKI_BUCKET}
+      access_key_id: ${S3_ACCESS_KEY}
+      secret_access_key: ${S3_SECRET_KEY}
+      insecure: true
+      s3forcepathstyle: true
   replication_factor: 1
   ring:
     kvstore:
@@ -19,7 +23,7 @@ schema_config:
   configs:
     - from: "2024-01-01"
       store: tsdb
-      object_store: filesystem
+      object_store: s3
       schema: v13
       index:
         prefix: index_

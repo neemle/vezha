@@ -49,6 +49,26 @@ services:
     networks:
       - internal
 
+  minio-init:
+    image: minio/mc:latest
+    entrypoint: >
+      /bin/sh -c "
+      sleep 5;
+      mc alias set myminio http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
+      mc mb --ignore-existing myminio/${VEZHA_S3_AUDIT_BUCKET};
+      mc mb --ignore-existing myminio/${VEZHA_S3_LOKI_BUCKET};
+      exit 0;
+      "
+    environment:
+      MINIO_ROOT_USER: ${VEZHA_S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${VEZHA_S3_SECRET_KEY}
+    networks:
+      - internal
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 5
+
   keycloak-db:
     image: postgres:18-alpine
     environment:
@@ -288,7 +308,12 @@ services:
     configs:
       - source: loki-config
         target: /etc/loki/local-config.yaml
-    command: ["-config.file=/etc/loki/local-config.yaml"]
+    command: ["-config.file=/etc/loki/local-config.yaml", "-config.expand-env=true"]
+    environment:
+      S3_ENDPOINT: minio:9000
+      S3_ACCESS_KEY: ${VEZHA_S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${VEZHA_S3_SECRET_KEY}
+      S3_LOKI_BUCKET: ${VEZHA_S3_LOKI_BUCKET}
     volumes:
       - loki-data:/loki
     networks:
@@ -305,6 +330,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - internal
+    deploy:
+      mode: global
 
   grafana:
     image: grafana/grafana:latest
