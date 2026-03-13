@@ -175,6 +175,10 @@ services:
     networks:
       - internal
       - traefik-net
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   enrollment:
     image: ${VEZHA_IMAGE}
@@ -208,6 +212,10 @@ services:
     networks:
       - internal
       - traefik-net
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   ingress:
     image: ${VEZHA_IMAGE}
@@ -222,6 +230,10 @@ services:
       NATS_URL: ${VEZHA_NATS_URL}
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   live-view:
     image: ${VEZHA_IMAGE}
@@ -235,6 +247,10 @@ services:
       NATS_URL: ${VEZHA_NATS_URL}
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   alert-evaluator:
     image: ${VEZHA_IMAGE}
@@ -249,6 +265,10 @@ services:
       GEOIP_DB_PATH: ${VEZHA_GEOIP_DB_PATH}
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   notifications:
     image: ${VEZHA_IMAGE}
@@ -268,6 +288,10 @@ services:
       TELEGRAM_BOT_TOKEN: ${VEZHA_TELEGRAM_BOT_TOKEN}
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   audit-export:
     image: ${VEZHA_IMAGE}
@@ -285,6 +309,10 @@ services:
       S3_AUDIT_BUCKET: ${VEZHA_S3_AUDIT_BUCKET}
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   # ── Observability ─────────────────────────────────────────────────────
 

@@ -1023,11 +1023,28 @@ async fn run_utility_command() -> Result<bool> {
 }
 
 fn run_healthcheck() -> Result<()> {
+    use std::io::{Read, Write};
+
     let port = resolve_port().context("failed to resolve healthcheck port")?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, StdDuration::from_secs(2))
+    let mut stream = TcpStream::connect_timeout(&addr, StdDuration::from_secs(2))
         .with_context(|| format!("healthcheck tcp connect failed for {addr}"))?;
-    Ok(())
+    stream.set_read_timeout(Some(StdDuration::from_secs(3)))?;
+    write!(stream, "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .context("healthcheck write failed")?;
+
+    let mut buf = vec![0u8; 256];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let response = String::from_utf8_lossy(&buf[..n]);
+
+    if response.contains("200") {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "healthcheck failed: {}",
+            response.lines().next().unwrap_or("no response")
+        );
+    }
 }
 
 async fn run_migrate(args: Vec<String>) -> Result<()> {
@@ -1812,6 +1829,7 @@ async fn run_business_api() -> Result<()> {
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/health", get(health))
         .route("/metrics", get(metrics_stub))
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
@@ -2464,6 +2482,17 @@ fn parse_port(value: &str) -> Result<u16> {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if let Some(client) = state.business_db.as_deref() {
+        match client.execute("SELECT 1", &[]).await {
+            Ok(_) => (StatusCode::OK, "ok"),
+            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
+        }
+    } else {
+        (StatusCode::OK, "ok_in_memory")
+    }
 }
 
 async fn metrics_stub() -> (StatusCode, &'static str) {
