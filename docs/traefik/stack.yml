@@ -202,8 +202,8 @@ services:
       - "traefik.http.routers.${VEZHA_SERVICE}-grpc_http.middlewares=${VEZHA_SERVICE}-grpc_https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.scheme=https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.permanent=true"
-      # Enrollment gRPC (join/reconnect/mint-cert)
-      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.rule=Host(`${VEZHA_GRPC_HOST}`) && PathPrefix(`/vezha.v1.Enrollment`)"
+      # Enrollment gRPC — catch-all for grpc host (lower priority than ingress PathPrefix)
+      - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.rule=Host(`${VEZHA_GRPC_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.tls=true"
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
