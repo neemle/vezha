@@ -1,3 +1,4 @@
+use std::error::Error;
 use tonic::transport::Channel;
 
 use super::proto::{
@@ -13,7 +14,9 @@ pub async fn join_with_otp(
     cluster_id: &str,
     otp: &str,
 ) -> Result<JoinWithOtpResponse, Box<dyn std::error::Error>> {
+    tracing::debug!("Connecting to enrollment endpoint: {}", config.endpoint);
     let channel = build_enrollment_channel(config).await?;
+    tracing::debug!("Channel established, sending JoinWithOtp RPC");
 
     let mut client = EnrollmentClient::new(channel);
 
@@ -26,7 +29,24 @@ pub async fn join_with_otp(
             os_version: get_os_version(),
             arch: std::env::consts::ARCH.to_string(),
         })
-        .await?;
+        .await
+        .map_err(|e| {
+            tracing::error!("JoinWithOtp RPC failed: code={}, message={}", e.code(), e.message());
+            if let Some(source) = e.source() {
+                tracing::error!("  source: {source}");
+            }
+            for kv in e.metadata().iter() {
+                match kv {
+                    tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
+                        tracing::error!("  header: {}={}", k, v.to_str().unwrap_or("?"));
+                    }
+                    tonic::metadata::KeyAndValueRef::Binary(k, v) => {
+                        tracing::error!("  header: {}=<binary {} bytes>", k, v.as_encoded_bytes().len());
+                    }
+                }
+            }
+            e
+        })?;
 
     Ok(response.into_inner())
 }
@@ -36,6 +56,7 @@ pub async fn reconnect_with_otp(
     server_id: &str,
     otp: &str,
 ) -> Result<ReconnectWithOtpResponse, Box<dyn std::error::Error>> {
+    tracing::debug!("Connecting to enrollment endpoint for reconnect: {}", config.endpoint);
     let channel = build_enrollment_channel(config).await?;
 
     let mut client = EnrollmentClient::new(channel);
@@ -54,6 +75,7 @@ pub async fn mint_cert(
     config: &AgentConfig,
     bootstrap_token: &str,
 ) -> Result<MintCertResponse, Box<dyn std::error::Error>> {
+    tracing::debug!("Connecting to enrollment endpoint for cert minting");
     let channel = build_enrollment_channel(config).await?;
 
     let mut client = EnrollmentClient::new(channel);
@@ -80,10 +102,12 @@ fn get_os_version() -> String {
 async fn build_enrollment_channel(
     config: &AgentConfig,
 ) -> Result<Channel, Box<dyn std::error::Error>> {
+    tracing::debug!("Building channel to {}", config.endpoint);
     let mut endpoint = Channel::from_shared(config.endpoint.clone())?;
 
     let tls = tonic::transport::ClientTlsConfig::new();
     if !config.tls.custom_ca_path.is_empty() {
+        tracing::debug!("Using custom CA from {}", config.tls.custom_ca_path);
         if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
             let tls = tls.ca_certificate(
                 tonic::transport::Certificate::from_pem(&custom_ca),
@@ -91,8 +115,18 @@ async fn build_enrollment_channel(
             endpoint = endpoint.tls_config(tls)?;
         }
     } else if config.endpoint.starts_with("https://") {
+        tracing::debug!("Using default TLS with system/webpki root CAs");
         endpoint = endpoint.tls_config(tls)?;
+    } else {
+        tracing::debug!("Using plaintext (no TLS)");
     }
 
-    Ok(endpoint.connect().await?)
+    tracing::debug!("Connecting...");
+    let channel = endpoint.connect().await.map_err(|e| {
+        tracing::error!("Failed to connect to {}: {}", config.endpoint, e);
+        e
+    })?;
+    tracing::debug!("Connected successfully");
+
+    Ok(channel)
 }

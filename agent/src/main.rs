@@ -15,6 +15,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "vezha-agent", version, about = "Vezha server monitoring agent")]
 struct Cli {
+    /// Enable verbose (debug) logging
+    #[arg(short, long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -29,11 +32,11 @@ enum Commands {
         /// OTP code
         #[arg(long)]
         otp: String,
-        /// Enrollment service endpoint (protocol://host:port)
-        #[arg(long, default_value = "http://localhost:5101")]
+        /// Enrollment service endpoint (protocol://host)
+        #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (protocol://host:port)
-        #[arg(long, default_value = "http://localhost:5102")]
+        /// Ingress service endpoint (protocol://host)
+        #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
     },
     /// Reconnect an existing server using reconnect OTP
@@ -44,11 +47,11 @@ enum Commands {
         /// Reconnect OTP code
         #[arg(long)]
         otp: String,
-        /// Enrollment service endpoint (protocol://host:port)
-        #[arg(long, default_value = "http://localhost:5101")]
+        /// Enrollment service endpoint (protocol://host)
+        #[arg(long, default_value = "https://grpc.app.vezha.io")]
         endpoint: String,
-        /// Ingress service endpoint (protocol://host:port)
-        #[arg(long, default_value = "http://localhost:5102")]
+        /// Ingress service endpoint (protocol://host)
+        #[arg(long, default_value = "https://grpc.app.vezha.io")]
         ingress_endpoint: String,
     },
     /// Run the agent (normal service mode)
@@ -65,15 +68,18 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("vezha_agent=info".parse()?))
-        .init();
-
     let cli = Cli::parse();
+
+    let default_level = if cli.verbose { "vezha_agent=debug" } else { "vezha_agent=info" };
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive(default_level.parse()?))
+        .init();
 
     match cli.command {
         Commands::Join { cluster_id, otp, endpoint, ingress_endpoint } => {
             tracing::info!("Joining cluster {} with OTP", cluster_id);
+            tracing::info!("Enrollment endpoint: {}", endpoint);
+            tracing::info!("Ingress endpoint: {}", ingress_endpoint);
             let cfg = config::AgentConfig::new_for_join(&endpoint);
             let result = grpc::client::join_with_otp(&cfg, &cluster_id, &otp).await?;
             tracing::info!("Joined as server_id={}", result.server_id);
