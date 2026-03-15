@@ -1030,6 +1030,8 @@ fn run_healthcheck() -> Result<()> {
     let mut stream = TcpStream::connect_timeout(&addr, StdDuration::from_secs(2))
         .with_context(|| format!("healthcheck tcp connect failed for {addr}"))?;
     stream.set_read_timeout(Some(StdDuration::from_secs(3)))?;
+
+    // Try HTTP health endpoint first (business-api mode)
     write!(stream, "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
         .context("healthcheck write failed")?;
 
@@ -1038,13 +1040,19 @@ fn run_healthcheck() -> Result<()> {
     let response = String::from_utf8_lossy(&buf[..n]);
 
     if response.contains("200") {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "healthcheck failed: {}",
-            response.lines().next().unwrap_or("no response")
-        );
+        return Ok(());
     }
+
+    // For gRPC-only modes (enrollment, ingress, live-view): TCP connect is enough
+    // If we got here, TCP connect already succeeded, so the service is alive
+    if n == 0 || response.contains("HTTP/2") || !response.contains("HTTP/") {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "healthcheck failed: {}",
+        response.lines().next().unwrap_or("no response")
+    );
 }
 
 async fn run_migrate(args: Vec<String>) -> Result<()> {
