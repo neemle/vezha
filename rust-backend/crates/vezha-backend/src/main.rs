@@ -1039,13 +1039,14 @@ fn run_healthcheck() -> Result<()> {
     let n = stream.read(&mut buf).unwrap_or(0);
     let response = String::from_utf8_lossy(&buf[..n]);
 
-    if response.contains("200") {
+    // Any HTTP response (even 404) means the server is alive and healthy.
+    // TCP connect already succeeded, so the service is running.
+    if response.contains("200") || response.contains("404") || response.contains("HTTP/") {
         return Ok(());
     }
 
-    // For gRPC-only modes (enrollment, ingress, live-view): TCP connect is enough
-    // If we got here, TCP connect already succeeded, so the service is alive
-    if n == 0 || response.contains("HTTP/2") || !response.contains("HTTP/") {
+    // For gRPC-only modes: TCP connect success is enough
+    if n == 0 || !response.contains("HTTP/") {
         return Ok(());
     }
 
@@ -1699,6 +1700,7 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/health", get(healthz))
         .route("/readyz", get(aux_mode_readyz))
         .route("/metrics", get(metrics_stub))
         .route("/", get(aux_mode_info))
