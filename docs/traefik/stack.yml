@@ -345,7 +345,7 @@ services:
   loki:
     image: grafana/loki:latest
     configs:
-      - source: loki-config
+      - source: loki-config2
         target: /etc/loki/local-config.yaml
     command: ["-config.file=/etc/loki/local-config.yaml", "-config.expand-env=true"]
     environment:
@@ -357,6 +357,22 @@ services:
       - loki-data:/loki
     networks:
       - internal
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/host/root"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    networks:
+      - internal
+    deploy:
+      mode: global
 
   promtail:
     image: grafana/promtail:latest
@@ -377,6 +393,10 @@ services:
     configs:
       - source: grafana-datasources
         target: /etc/grafana/provisioning/datasources/datasources.yml
+      - source: grafana-dashboards
+        target: /etc/grafana/provisioning/dashboards/dashboards.yml
+      - source: grafana-dashboard-vezha
+        target: /etc/grafana/provisioning/dashboards/json/vezha-overview.json
     environment:
       GF_SERVER_ROOT_URL: https://${VEZHA_GRAFANA_HOST}
       GF_SECURITY_ADMIN_PASSWORD: ${VEZHA_GRAFANA_ADMIN_PASSWORD}
@@ -420,11 +440,15 @@ configs:
     external: true
   prometheus-config:
     external: true
-  loki-config:
+  loki-config2:
     external: true
   promtail-config:
     external: true
   grafana-datasources:
+    external: true
+  grafana-dashboards:
+    external: true
+  grafana-dashboard-vezha:
     external: true
 
 networks:

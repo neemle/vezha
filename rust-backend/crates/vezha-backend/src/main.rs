@@ -28,7 +28,10 @@ use tokio_postgres::error::SqlState;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+mod alert_eval;
 mod grpc_modes;
+mod metrics;
+mod notify;
 mod proto;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,15 @@ struct AuxModeProfile {
 }
 
 #[derive(Clone)]
+struct SmtpConfig {
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    from: String,
+}
+
+#[derive(Clone)]
 struct AppState {
     web_root: PathBuf,
     oidc: Arc<OidcConfig>,
@@ -83,6 +95,8 @@ struct AppState {
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     redis_conn: Option<redis::aio::MultiplexedConnection>,
     nats_client: Option<async_nats::Client>,
+    metrics: Arc<metrics::VezhaMetrics>,
+    smtp_config: Option<SmtpConfig>,
 }
 
 #[derive(Clone)]
@@ -108,8 +122,8 @@ struct Store {
     clusters: HashMap<Uuid, Cluster>,
     cluster_members: HashMap<Uuid, HashMap<Uuid, String>>,
     servers: HashMap<Uuid, Server>,
-    cluster_join_otps: HashMap<Uuid, OtpRecord>,
-    server_reconnect_otps: HashMap<Uuid, OtpRecord>,
+    /// Unified OTP store: (otp_type, subject_id) -> OtpRecord
+    otps: HashMap<(String, Uuid), OtpRecord>,
     alert_rules: HashMap<Uuid, AlertRule>,
     incidents: HashMap<Uuid, Incident>,
     notification_channels: HashMap<Uuid, NotificationChannel>,
@@ -594,7 +608,10 @@ struct IncidentEventResponse {
 struct CreateNotificationChannelRequest {
     #[serde(rename = "type")]
     channel_type: String,
+    #[serde(default)]
     config_json: String,
+    email: Option<String>,
+    display_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1681,6 +1698,23 @@ CREATE TABLE IF NOT EXISTS server_license_assignments (
     deactivated_at DATE NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS otps (
+    otp_type TEXT NOT NULL,
+    subject_id UUID NOT NULL,
+    otp TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (otp_type, subject_id)
+);
+
+CREATE TABLE IF NOT EXISTS telegram_link_tokens (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ NULL
+);
 "#;
 
 const METRICS_SCHEMA_SQL: &str = r#"
@@ -1698,11 +1732,14 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
     let aux_state = Arc::new(build_aux_mode_state(mode).await?);
     let mode_name = aux_state.mode;
 
+    // Spawn mode-specific background workers
+    spawn_aux_workers(mode).await;
+
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/health", get(healthz))
         .route("/readyz", get(aux_mode_readyz))
-        .route("/metrics", get(metrics_stub))
+        .route("/metrics", get(metrics_empty))
         .route("/", get(aux_mode_info))
         .with_state(aux_state.clone());
 
@@ -1715,6 +1752,115 @@ async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .with_context(|| format!("auxiliary mode {mode_name} terminated with error"))
+}
+
+async fn spawn_aux_workers(mode: ServiceMode) {
+    match mode {
+        ServiceMode::AlertEvaluator => {
+            let business_conn = match required_business_connection_string() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "AlertEvaluator: missing business DB");
+                    return;
+                }
+            };
+            let metrics_conn = match required_metrics_connection_string() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "AlertEvaluator: missing metrics DB");
+                    return;
+                }
+            };
+            let business_db = match connect_postgres(&business_conn, "business").await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "AlertEvaluator: failed to connect business DB");
+                    return;
+                }
+            };
+            let metrics_db = match connect_postgres(&metrics_conn, "metrics").await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "AlertEvaluator: failed to connect metrics DB");
+                    return;
+                }
+            };
+            let redis = match connect_redis().await {
+                Some(c) => c,
+                None => {
+                    error!("AlertEvaluator: failed to connect Redis");
+                    return;
+                }
+            };
+            let nats = match connect_nats().await {
+                Some(c) => c,
+                None => {
+                    error!("AlertEvaluator: failed to connect NATS");
+                    return;
+                }
+            };
+            tokio::spawn(alert_eval::run(business_db, metrics_db, redis, nats));
+            info!("AlertEvaluator worker spawned");
+        }
+        ServiceMode::Notifications => {
+            let business_conn = match required_business_connection_string() {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "Notifications: missing business DB");
+                    return;
+                }
+            };
+            let business_db = match connect_postgres(&business_conn, "business").await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(%e, "Notifications: failed to connect business DB");
+                    return;
+                }
+            };
+            let nats = match connect_nats().await {
+                Some(c) => c,
+                None => {
+                    error!("Notifications: failed to connect NATS");
+                    return;
+                }
+            };
+            let smtp_config = match (
+                std::env::var("SMTP_HOST").ok(),
+                std::env::var("SMTP_FROM").ok(),
+            ) {
+                (Some(host), Some(from)) => Some(SmtpConfig {
+                    host,
+                    port: std::env::var("SMTP_PORT")
+                        .ok()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(587),
+                    user: std::env::var("SMTP_USER").unwrap_or_default(),
+                    pass: std::env::var("SMTP_PASS").unwrap_or_default(),
+                    from,
+                }),
+                _ => None,
+            };
+            let tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
+            let tg_token2 = tg_token.clone();
+
+            // Spawn dispatcher
+            tokio::spawn(notify::run(business_db, nats, smtp_config, tg_token));
+
+            // Spawn Telegram poller (needs its own DB connection)
+            if tg_token2.is_some() {
+                let tg_db = match connect_postgres(&business_conn, "business-tg").await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!(%e, "Notifications: failed to connect DB for Telegram poller");
+                        return;
+                    }
+                };
+                tokio::spawn(notify::telegram_poll(tg_db, tg_token2));
+            }
+            info!("Notifications workers spawned");
+        }
+        _ => {}
+    }
 }
 
 async fn aux_mode_readyz() -> &'static str {
@@ -1841,7 +1987,7 @@ async fn run_business_api() -> Result<()> {
         .route("/healthz", get(healthz))
         .route("/api/health", get(health))
         .route("/api/downloads/{filename}", get(serve_agent_download))
-        .route("/metrics", get(metrics_stub))
+        .route("/metrics", get(serve_metrics))
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/refresh", post(refresh))
@@ -1967,6 +2113,14 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/notifications/telegram/link",
             post(create_telegram_link),
+        )
+        .route(
+            "/api/notifications/channels/{channel_id}/send-otp",
+            post(send_channel_otp),
+        )
+        .route(
+            "/api/notifications/channels/{channel_id}/verify-otp",
+            post(verify_channel_otp),
         )
         .route("/api/audit/cluster/{cluster_id}", get(get_audit_by_cluster))
         .route("/api/platform-admin/users", get(list_admin_users))
@@ -2142,6 +2296,32 @@ async fn build_app_state(
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
     let nats_client = connect_nats().await;
+    let vezha_metrics = metrics::VezhaMetrics::new();
+
+    let smtp_config = match (
+        std::env::var("SMTP_HOST").ok(),
+        std::env::var("SMTP_FROM").ok(),
+    ) {
+        (Some(host), Some(from)) => {
+            // Docker env files don't strip quotes, so trim them
+            let from = from.trim_matches('"').to_string();
+            info!(host = %host, from = %from, "SMTP configured");
+            Some(SmtpConfig {
+                host,
+                port: std::env::var("SMTP_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(587),
+                user: std::env::var("SMTP_USER").unwrap_or_default(),
+                pass: std::env::var("SMTP_PASS").unwrap_or_default(),
+                from,
+            })
+        }
+        _ => {
+            warn!("SMTP env vars not configured; email sending disabled");
+            None
+        }
+    };
 
     Ok(Arc::new(AppState {
         web_root,
@@ -2152,6 +2332,8 @@ async fn build_app_state(
         geoip_reader,
         redis_conn,
         nats_client,
+        metrics: vezha_metrics,
+        smtp_config,
     }))
 }
 
@@ -2303,8 +2485,7 @@ async fn hydrate_store_from_business_db(
     store.clusters.clear();
     store.cluster_members.clear();
     store.servers.clear();
-    store.cluster_join_otps.clear();
-    store.server_reconnect_otps.clear();
+    store.otps.clear();
 
     let users = client
         .query(
@@ -2385,6 +2566,7 @@ async fn hydrate_store_from_business_db(
         store.servers.insert(server.id, server);
     }
 
+    // Backwards-compat: hydrate from legacy cluster_join_otps table
     let cluster_otps = client
         .query(
             "SELECT cluster_id, otp, expires_at FROM cluster_join_otps",
@@ -2398,9 +2580,10 @@ async fn hydrate_store_from_business_db(
             otp: row.get("otp"),
             expires_at: row.get("expires_at"),
         };
-        store.cluster_join_otps.insert(cluster_id, record);
+        store.otps.insert(("cluster_join".to_string(), cluster_id), record);
     }
 
+    // Backwards-compat: hydrate from legacy server_reconnect_otps table
     let reconnect_otps = client
         .query(
             "SELECT server_id, otp, expires_at FROM server_reconnect_otps",
@@ -2414,7 +2597,26 @@ async fn hydrate_store_from_business_db(
             otp: row.get("otp"),
             expires_at: row.get("expires_at"),
         };
-        store.server_reconnect_otps.insert(server_id, record);
+        store.otps.insert(("server_reconnect".to_string(), server_id), record);
+    }
+
+    // Hydrate from unified otps table (overwrites legacy if present)
+    if let Ok(unified_otps) = client
+        .query(
+            "SELECT otp_type, subject_id, otp, expires_at FROM otps",
+            &[],
+        )
+        .await
+    {
+        for row in unified_otps {
+            let otp_type: String = row.get("otp_type");
+            let subject_id: Uuid = row.get("subject_id");
+            let record = OtpRecord {
+                otp: row.get("otp"),
+                expires_at: row.get("expires_at"),
+            };
+            store.otps.insert((otp_type, subject_id), record);
+        }
     }
 
     let global_blocks = client
@@ -2540,8 +2742,47 @@ async fn serve_agent_download(
     }
 }
 
-async fn metrics_stub() -> (StatusCode, &'static str) {
-    (StatusCode::NOT_IMPLEMENTED, "metrics not implemented")
+async fn serve_metrics(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String) {
+    // Update connected agents gauge from AgentHub
+    let agent_count = state.agent_hub.connected_count().await;
+    state.metrics.connected_agents.set(agent_count as i64);
+
+    // Update DB-derived gauges
+    if let Some(db) = &state.business_db {
+        if let Ok(row) = db
+            .query_one(
+                "SELECT \
+                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
+                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
+                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
+                &[],
+            )
+            .await
+        {
+            let servers: i64 = row.get("servers");
+            let clusters: i64 = row.get("clusters");
+            let users: i64 = row.get("users");
+            state.metrics.total_servers.set(servers);
+            state.metrics.total_clusters.set(clusters);
+            state.metrics.total_users.set(users);
+        }
+    }
+
+    let body = state.metrics.encode();
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+async fn metrics_empty() -> (StatusCode, &'static str) {
+    (StatusCode::OK, "")
 }
 
 fn should_expose_swagger_ui() -> bool {
@@ -3316,7 +3557,7 @@ async fn delete_cluster(
         let mut store = state.store.write().await;
         store.clusters.remove(&cluster_id);
         store.cluster_members.remove(&cluster_id);
-        store.cluster_join_otps.remove(&cluster_id);
+        store.otps.remove(&("cluster_join".to_string(), cluster_id));
         store
             .alert_rules
             .retain(|_, rule| rule.cluster_id != cluster_id);
@@ -3348,7 +3589,7 @@ async fn delete_cluster(
 
     store.clusters.remove(&cluster_id);
     store.cluster_members.remove(&cluster_id);
-    store.cluster_join_otps.remove(&cluster_id);
+    store.otps.remove(&("cluster_join".to_string(), cluster_id));
     store
         .alert_rules
         .retain(|_, rule| rule.cluster_id != cluster_id);
@@ -3870,6 +4111,7 @@ async fn generate_join_otp(
 
         let otp = generate_numeric_otp();
         let expires_at = Utc::now() + Duration::minutes(10);
+        // Write to legacy table for backwards compat with grpc_modes.rs
         client
             .execute(
                 "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
@@ -3878,10 +4120,20 @@ async fn generate_join_otp(
             )
             .await
             .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
+        // Write to unified otps table
+        let _ = client
+            .execute(
+                "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+                 VALUES ('cluster_join', $1, $2, $3) \
+                 ON CONFLICT (otp_type, subject_id) DO UPDATE \
+                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                &[&cluster_id, &otp, &expires_at],
+            )
+            .await;
 
         let mut store = state.store.write().await;
-        store.cluster_join_otps.insert(
-            cluster_id,
+        store.otps.insert(
+            ("cluster_join".to_string(), cluster_id),
             OtpRecord {
                 otp: otp.clone(),
                 expires_at,
@@ -3906,8 +4158,8 @@ async fn generate_join_otp(
 
     let otp = generate_numeric_otp();
     let expires_at = Utc::now() + Duration::minutes(10);
-    store.cluster_join_otps.insert(
-        cluster_id,
+    store.otps.insert(
+        ("cluster_join".to_string(), cluster_id),
         OtpRecord {
             otp: otp.clone(),
             expires_at,
@@ -3961,6 +4213,7 @@ async fn generate_reconnect_otp(
 
         let otp = generate_numeric_otp();
         let expires_at = Utc::now() + Duration::minutes(10);
+        // Write to legacy table for backwards compat with grpc_modes.rs
         client
             .execute(
                 "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
@@ -3969,10 +4222,20 @@ async fn generate_reconnect_otp(
             )
             .await
             .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
+        // Write to unified otps table
+        let _ = client
+            .execute(
+                "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+                 VALUES ('server_reconnect', $1, $2, $3) \
+                 ON CONFLICT (otp_type, subject_id) DO UPDATE \
+                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                &[&server_id, &otp, &expires_at],
+            )
+            .await;
 
         let mut store = state.store.write().await;
-        store.server_reconnect_otps.insert(
-            server_id,
+        store.otps.insert(
+            ("server_reconnect".to_string(), server_id),
             OtpRecord {
                 otp: otp.clone(),
                 expires_at,
@@ -4003,8 +4266,8 @@ async fn generate_reconnect_otp(
 
     let otp = generate_numeric_otp();
     let expires_at = Utc::now() + Duration::minutes(10);
-    store.server_reconnect_otps.insert(
-        server_id,
+    store.otps.insert(
+        ("server_reconnect".to_string(), server_id),
         OtpRecord {
             otp: otp.clone(),
             expires_at,
@@ -4662,14 +4925,32 @@ async fn create_notification_channel(
         return Err(ApiError::bad_request("invalid notification channel type"));
     }
 
+    // For Email channels, auto-build config_json from email field
+    let config_json = if payload.channel_type == "Email" {
+        if let Some(ref email) = payload.email {
+            if !email.contains('@') || !email.contains('.') {
+                return Err(ApiError::bad_request("invalid email address"));
+            }
+            format!("{{\"email\":\"{}\"}}", email.replace('"', ""))
+        } else if !payload.config_json.is_empty() {
+            payload.config_json.clone()
+        } else {
+            return Err(ApiError::bad_request(
+                "email address is required for Email channels",
+            ));
+        }
+    } else {
+        payload.config_json.clone()
+    };
+
     if let Some(client) = state.business_db.as_deref() {
         ensure_legacy_user_row(client, auth.user_id).await?;
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
             user_id: auth.user_id,
             channel_type: payload.channel_type,
-            config_json: payload.config_json,
-            display_name: None,
+            config_json,
+            display_name: payload.display_name.clone(),
             verified: false,
             created_at: Utc::now(),
         };
@@ -4828,8 +5109,8 @@ async fn create_notification_channel(
         id: Uuid::new_v4(),
         user_id: auth.user_id,
         channel_type: payload.channel_type,
-        config_json: payload.config_json,
-        display_name: None,
+        config_json,
+        display_name: payload.display_name,
         verified: false,
         created_at: Utc::now(),
     };
@@ -4932,14 +5213,239 @@ async fn create_telegram_link(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<TelegramLinkResponse>, ApiError> {
-    let _ = require_user(&headers, &state).await?;
-
+    let auth = require_user(&headers, &state).await?;
     let expires_at = Utc::now() + Duration::minutes(15);
     let token = Uuid::new_v4().simple().to_string();
+    let id = Uuid::new_v4();
+
+    if let Some(client) = state.business_db.as_deref() {
+        client
+            .execute(
+                "INSERT INTO telegram_link_tokens \
+                 (id, user_id, token, expires_at) \
+                 VALUES ($1, $2, $3, $4)",
+                &[&id, &auth.user_id, &token, &expires_at],
+            )
+            .await
+            .map_err(|err| {
+                db_error("failed to persist telegram link token", err)
+            })?;
+    }
 
     Ok(Json(TelegramLinkResponse {
         token,
         expires_at: to_rfc3339(expires_at),
+    }))
+}
+
+#[derive(Deserialize)]
+struct VerifyOtpRequest {
+    otp: String,
+}
+
+#[derive(Serialize)]
+struct MessageResponse {
+    message: String,
+}
+
+async fn send_channel_otp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(channel_id): AxumPath<String>,
+) -> Result<Json<MessageResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let channel_id = parse_uuid(&channel_id)?;
+
+    let smtp_config = state.smtp_config.as_ref().ok_or_else(|| {
+        ApiError::internal("SMTP not configured".to_string())
+    })?;
+
+    let client = state.business_db.as_deref().ok_or_else(|| {
+        ApiError::internal("database not available".to_string())
+    })?;
+
+    let row = client
+        .query_opt(
+            "SELECT id, user_id, type, config_json, verified \
+             FROM notification_channels WHERE id = $1",
+            &[&channel_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load channel", e))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found("channel not found"));
+    };
+    let ch_user_id: Uuid = row.get("user_id");
+    if ch_user_id != auth.user_id {
+        return Err(ApiError::forbidden("channel access denied"));
+    }
+    let ch_type: String = row.get("type");
+    if ch_type != "Email" {
+        return Err(ApiError::bad_request(
+            "OTP verification only for Email channels",
+        ));
+    }
+    let verified: bool = row.get("verified");
+    if verified {
+        return Err(ApiError::bad_request("channel already verified"));
+    }
+    let config_json: String = row.get("config_json");
+
+    // Rate limit: check if OTP was sent recently
+    {
+        let store = state.store.read().await;
+        let key = ("email_verify".to_string(), channel_id);
+        if let Some(existing) = store.otps.get(&key) {
+            let cooldown = existing.expires_at - Duration::minutes(8);
+            if Utc::now() < cooldown {
+                return Err(ApiError::bad_request(
+                    "verification code already sent, please wait",
+                ));
+            }
+        }
+    }
+
+    // Extract email from config_json
+    let email: String = serde_json::from_str::<serde_json::Value>(
+        &config_json,
+    )
+    .ok()
+    .and_then(|v| v.get("email")?.as_str().map(String::from))
+    .ok_or_else(|| {
+        ApiError::bad_request("no email in channel config")
+    })?;
+
+    let otp = generate_numeric_otp();
+    let expires_at = Utc::now() + Duration::minutes(10);
+
+    // Persist OTP
+    client
+        .execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+             VALUES ('email_verify', $1, $2, $3) \
+             ON CONFLICT (otp_type, subject_id) DO UPDATE \
+             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+            &[&channel_id, &otp, &expires_at],
+        )
+        .await
+        .map_err(|e| db_error("failed to persist OTP", e))?;
+
+    {
+        let mut store = state.store.write().await;
+        store.otps.insert(
+            ("email_verify".to_string(), channel_id),
+            OtpRecord {
+                otp: otp.clone(),
+                expires_at,
+            },
+        );
+    }
+
+    // Send email
+    let body = format!(
+        "Your Vezha verification code is: {otp}\n\n\
+         This code expires in 10 minutes."
+    );
+    send_email(smtp_config, &email, "Vezha Email Verification", &body)
+        .await?;
+
+    Ok(Json(MessageResponse {
+        message: "Verification code sent".to_string(),
+    }))
+}
+
+async fn verify_channel_otp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(channel_id): AxumPath<String>,
+    Json(payload): Json<VerifyOtpRequest>,
+) -> Result<Json<NotificationChannelResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let channel_id = parse_uuid(&channel_id)?;
+
+    let client = state.business_db.as_deref().ok_or_else(|| {
+        ApiError::internal("database not available".to_string())
+    })?;
+
+    // Load channel
+    let row = client
+        .query_opt(
+            "SELECT id, user_id, type, config_json, display_name, \
+             verified, created_at \
+             FROM notification_channels WHERE id = $1",
+            &[&channel_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to load channel", e))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found("channel not found"));
+    };
+    let ch_user_id: Uuid = row.get("user_id");
+    if ch_user_id != auth.user_id {
+        return Err(ApiError::forbidden("channel access denied"));
+    }
+
+    // Validate OTP from store
+    let valid = {
+        let store = state.store.read().await;
+        let key = ("email_verify".to_string(), channel_id);
+        if let Some(record) = store.otps.get(&key) {
+            record.otp == payload.otp && record.expires_at > Utc::now()
+        } else {
+            false
+        }
+    };
+
+    if !valid {
+        return Err(ApiError::bad_request(
+            "invalid or expired verification code",
+        ));
+    }
+
+    // Mark channel as verified
+    client
+        .execute(
+            "UPDATE notification_channels SET verified = true \
+             WHERE id = $1",
+            &[&channel_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to verify channel", e))?;
+
+    // Consume OTP
+    let _ = client
+        .execute(
+            "DELETE FROM otps \
+             WHERE otp_type = 'email_verify' AND subject_id = $1",
+            &[&channel_id],
+        )
+        .await;
+
+    {
+        let mut store = state.store.write().await;
+        store
+            .otps
+            .remove(&("email_verify".to_string(), channel_id));
+        if let Some(ch) = store.notification_channels.get_mut(&channel_id) {
+            ch.verified = true;
+        }
+    }
+
+    // Return updated channel
+    let ch_type: String = row.get("type");
+    let config_json: String = row.get("config_json");
+    let display_name: Option<String> =
+        row.try_get("display_name").ok().flatten();
+    let created_at: DateTime<Utc> = row.get("created_at");
+
+    Ok(Json(NotificationChannelResponse {
+        id: channel_id.to_string(),
+        user_id: auth.user_id.to_string(),
+        channel_type: ch_type,
+        config_json,
+        display_name,
+        verified: true,
+        created_at: to_rfc3339(created_at),
     }))
 }
 
@@ -7292,7 +7798,7 @@ async fn delete_server(
 
         let mut store = state.store.write().await;
         store.servers.remove(&server_id);
-        store.server_reconnect_otps.remove(&server_id);
+        store.otps.remove(&("server_reconnect".to_string(), server_id));
         store
             .incidents
             .retain(|_, inc| inc.server_id != Some(server_id));
@@ -7313,7 +7819,7 @@ async fn delete_server(
         return Err(ApiError::forbidden("server access denied"));
     }
     store.servers.remove(&server_id);
-    store.server_reconnect_otps.remove(&server_id);
+    store.otps.remove(&("server_reconnect".to_string(), server_id));
     store
         .incidents
         .retain(|_, inc| inc.server_id != Some(server_id));
@@ -9024,6 +9530,48 @@ fn parse_optional_datetime(input: Option<&str>) -> Result<Option<DateTime<Utc>>,
 fn generate_numeric_otp() -> String {
     let value: u32 = rand::random_range(100_000..1_000_000);
     format!("{value:06}")
+}
+
+async fn send_email(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    use lettre::message::header::ContentType;
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+    let email = lettre::Message::builder()
+        .from(config.from.parse().map_err(|e| {
+            ApiError::internal(format!("invalid from address: {e}"))
+        })?)
+        .to(to.parse().map_err(|e| {
+            ApiError::internal(format!("invalid to address: {e}"))
+        })?)
+        .subject(subject)
+        .header(ContentType::TEXT_PLAIN)
+        .body(body.to_string())
+        .map_err(|e| {
+            ApiError::internal(format!("failed to build email: {e}"))
+        })?;
+    let creds = Credentials::new(
+        config.user.clone(),
+        config.pass.clone(),
+    );
+    let mailer =
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
+            .map_err(|e| {
+                ApiError::internal(format!("SMTP relay error: {e}"))
+            })?
+            .port(config.port)
+            .credentials(creds)
+            .build();
+    mailer.send(email).await.map_err(|e| {
+        error!(%to, %subject, %e, "failed to send email");
+        ApiError::internal(format!("failed to send email: {e}"))
+    })?;
+    info!(%to, %subject, "email sent");
+    Ok(())
 }
 
 fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {

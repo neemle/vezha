@@ -3,23 +3,117 @@ pub mod topn;
 pub mod docker;
 pub mod services;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::grpc::proto::{
     MetricPoint, ProcessEntry, ProcessGroupKind, ProcessGroupSample,
     ProcessWatch,
 };
 use sysinfo::System;
 
+/// Parsed cgroup info for a single process, extracted from one read
+/// of /proc/<pid>/cgroup. Avoids repeated filesystem reads.
+#[cfg(target_os = "linux")]
+struct CgroupInfo {
+    is_container: bool,
+    systemd_unit: String,
+}
+
+/// Read /proc/<pid>/cgroup once and extract both the container status
+/// and systemd unit name. This replaces the separate is_docker_process()
+/// and detect_systemd_unit() calls that each read the same file.
+#[cfg(target_os = "linux")]
+fn read_cgroup_info(pid: u32) -> CgroupInfo {
+    let path = format!("/proc/{}/cgroup", pid);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return CgroupInfo {
+            is_container: false,
+            systemd_unit: String::new(),
+        };
+    };
+
+    let mut is_container = false;
+    let mut systemd_unit = String::new();
+
+    for line in content.lines() {
+        let parts: Vec<&str> = line.splitn(3, ':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let cgroup_path = parts[2];
+
+        // Check for container markers
+        if !is_container
+            && (cgroup_path.contains("/docker/")
+                || cgroup_path.contains("/containerd/")
+                || cgroup_path.contains("/podman/"))
+        {
+            is_container = true;
+        }
+
+        // Extract systemd unit name
+        if systemd_unit.is_empty() {
+            for segment in cgroup_path.rsplit('/') {
+                if segment.ends_with(".service") {
+                    systemd_unit = segment.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    CgroupInfo {
+        is_container,
+        systemd_unit,
+    }
+}
+
+/// Build a set of container PIDs and a map of systemd units for all
+/// processes in one pass. Each /proc/<pid>/cgroup is read exactly once.
+#[cfg(target_os = "linux")]
+pub fn build_process_metadata(
+    sys: &System,
+) -> (HashSet<u32>, HashMap<u32, String>) {
+    let mut container_pids = HashSet::new();
+    let mut systemd_units = HashMap::new();
+
+    for pid in sys.processes().keys() {
+        let pid_u32 = pid.as_u32();
+        let info = read_cgroup_info(pid_u32);
+        if info.is_container {
+            container_pids.insert(pid_u32);
+        }
+        if !info.systemd_unit.is_empty() {
+            systemd_units.insert(pid_u32, info.systemd_unit);
+        }
+    }
+
+    (container_pids, systemd_units)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn build_process_metadata(
+    _sys: &System,
+) -> (HashSet<u32>, HashMap<u32, String>) {
+    (HashSet::new(), HashMap::new())
+}
+
 /// Collect all host process groups without TOPN truncation.
 /// Returns the full aggregated list so watches can be applied externally.
 /// On Linux, filters out containerized processes (Docker/Podman).
+/// Collect all host process groups and a per-PID iowait cache.
+/// The iowait cache is returned so `collect_all_process_entries` can
+/// reuse it without re-reading /proc/<pid>/stat for every process.
 pub fn collect_all_process_groups(
     sys: &System,
-) -> Vec<ProcessGroupSample> {
+    container_pids: &HashSet<u32>,
+    systemd_units: &HashMap<u32, String>,
+) -> (Vec<ProcessGroupSample>, HashMap<u32, u64>) {
     let mut groups: HashMap<String, ProcessGroupSample> = HashMap::new();
+    let mut iowait_cache: HashMap<u32, u64> = HashMap::new();
 
     for (pid, process) in sys.processes() {
-        if is_docker_process(pid.as_u32()) {
+        let pid_u32 = pid.as_u32();
+        if container_pids.contains(&pid_u32) {
             continue;
         }
         let exe = process.exe()
@@ -30,9 +124,8 @@ pub fn collect_all_process_groups(
 
         let entry = groups.entry(group_id.clone()).or_insert_with(|| {
             let mut labels = HashMap::from([("exe".to_string(), exe)]);
-            let unit = detect_systemd_unit(pid.as_u32());
-            if !unit.is_empty() {
-                labels.insert("systemd_unit".to_string(), unit);
+            if let Some(unit) = systemd_units.get(&pid_u32) {
+                labels.insert("systemd_unit".to_string(), unit.clone());
             }
             ProcessGroupSample {
                 group_kind: ProcessGroupKind::Host as i32,
@@ -45,12 +138,12 @@ pub fn collect_all_process_groups(
 
         let cpu_usage = process.cpu_usage() as f64;
         let rss_mib = process.memory() as f64 / (1024.0 * 1024.0);
-        let iowait = read_process_iowait_ticks(pid.as_u32())
-            .unwrap_or(0) as f64;
+        let iowait_val = read_process_iowait_ticks(pid_u32).unwrap_or(0);
+        iowait_cache.insert(pid_u32, iowait_val);
 
         aggregate_metric(entry, "proc.cpu_pct", cpu_usage);
         aggregate_metric(entry, "proc.rss_mib", rss_mib);
-        aggregate_metric(entry, "proc.iowait_ticks", iowait);
+        aggregate_metric(entry, "proc.iowait_ticks", iowait_val as f64);
     }
 
     // Add disk I/O stub metrics (sysinfo lacks per-process I/O
@@ -60,7 +153,7 @@ pub fn collect_all_process_groups(
         ensure_metric_exists(entry, "proc.write_kib_s");
     }
 
-    groups.into_values().collect()
+    (groups.into_values().collect(), iowait_cache)
 }
 
 /// Sort groups by CPU descending, truncate to `topn`, then append
@@ -169,17 +262,20 @@ fn ensure_metric_exists(entry: &mut ProcessGroupSample, key: &str) {
 /// Collect individual process entries sorted by CPU descending.
 /// `refresh_secs` is the interval between sysinfo refreshes (for I/O rate).
 /// On Linux, filters out containerized processes (Docker/Podman).
+/// Accepts pre-computed container PIDs to avoid re-reading /proc/<pid>/cgroup.
 pub fn collect_all_process_entries(
     sys: &System,
     limit: usize,
     users: &sysinfo::Users,
     refresh_secs: f64,
+    container_pids: &HashSet<u32>,
+    iowait_cache: &HashMap<u32, u64>,
 ) -> Vec<ProcessEntry> {
     let mut entries: Vec<ProcessEntry> = sys
         .processes()
         .values()
-        .filter(|p| !is_docker_process(p.pid().as_u32()))
-        .map(|p| build_process_entry(p, users, refresh_secs))
+        .filter(|p| !container_pids.contains(&p.pid().as_u32()))
+        .map(|p| build_process_entry(p, users, refresh_secs, iowait_cache))
         .collect();
 
     entries.sort_by(|a, b| {
@@ -195,10 +291,12 @@ fn build_process_entry(
     p: &sysinfo::Process,
     users: &sysinfo::Users,
     refresh_secs: f64,
+    iowait_cache: &HashMap<u32, u64>,
 ) -> ProcessEntry {
     let disk = p.disk_usage();
+    let pid = p.pid().as_u32();
     ProcessEntry {
-        pid: p.pid().as_u32(),
+        pid,
         ppid: p.parent().map(|pp| pp.as_u32()).unwrap_or(0),
         name: p.name().to_string(),
         exe: p.exe()
@@ -213,8 +311,7 @@ fn build_process_entry(
         read_bytes_sec: disk.read_bytes as f64 / refresh_secs,
         write_bytes_sec: disk.written_bytes as f64 / refresh_secs,
         start_time: p.start_time(),
-        iowait_ticks: read_process_iowait_ticks(p.pid().as_u32())
-            .unwrap_or(0),
+        iowait_ticks: iowait_cache.get(&pid).copied().unwrap_or(0),
     }
 }
 
@@ -239,67 +336,9 @@ fn read_process_iowait_ticks(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Check if a process is running inside a Docker/Podman container.
-/// On Linux, reads /proc/<pid>/cgroup and checks for container markers.
-/// On other platforms, returns false (Docker Desktop uses a VM).
-#[cfg(target_os = "linux")]
-fn is_docker_process(pid: u32) -> bool {
-    let path = format!("/proc/{}/cgroup", pid);
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    for line in content.lines() {
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let cgroup_path = parts[2];
-        if cgroup_path.contains("/docker/")
-            || cgroup_path.contains("/containerd/")
-            || cgroup_path.contains("/podman/")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_docker_process(_pid: u32) -> bool {
-    false
-}
-
 fn resolve_user(p: &sysinfo::Process, users: &sysinfo::Users) -> String {
     p.user_id()
         .and_then(|uid| users.iter().find(|u| u.id() == uid))
         .map(|u| u.name().to_string())
         .unwrap_or_default()
-}
-
-/// On Linux, read /proc/<pid>/cgroup and extract the systemd service name
-/// if any cgroup path contains a `*.service` entry.
-#[cfg(target_os = "linux")]
-fn detect_systemd_unit(pid: u32) -> String {
-    let path = format!("/proc/{}/cgroup", pid);
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return String::new();
-    };
-    for line in content.lines() {
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let cgroup_path = parts[2];
-        for segment in cgroup_path.rsplit('/') {
-            if segment.ends_with(".service") {
-                return segment.to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detect_systemd_unit(_pid: u32) -> String {
-    String::new()
 }

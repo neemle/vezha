@@ -77,6 +77,33 @@
   margin-top: 8px;
 }
 
+.verify-section {
+  margin-top: 8px;
+  padding: 8px;
+  background: rgba(250, 173, 20, 0.06);
+  border: 1px dashed rgba(250, 173, 20, 0.3);
+  border-radius: 4px;
+}
+
+.otp-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.otp-input {
+  width: 140px;
+  font-family: monospace;
+  letter-spacing: 4px;
+  text-align: center;
+}
+
+.form-hint {
+  font-size: 13px;
+  opacity: 0.6;
+  margin: 8px 0;
+}
+
 .channel-actions {
   margin-top: 8px;
   border-top: 1px solid var(--vzh-border-subtle);

@@ -10,6 +10,8 @@ export interface NotificationChannel {
 export interface CreateChannelDto {
   type: string;
   configJson?: string;
+  email?: string;
+  displayName?: string;
 }
 
 export interface TelegramLinkResponse {

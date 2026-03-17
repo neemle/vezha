@@ -18,7 +18,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sysinfo = "0.30"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 rustls = "0.22"
 rustls-pemfile = "2"
 tokio-rustls = "0.25"
@@ -38,11 +38,15 @@ http-body-util = "0.1"
 portable-pty = "0.8"
 x509-parser = "0.16"
 walkdir = "2"
-enigo = { version = "0.2", features = [] }
+# enigo requires libxdo on Linux (not available on headless/musl).
+# VNC input injection is only used on desktop platforms.
+enigo = { version = "0.2", features = [], optional = true }
 image = { version = "0.24", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["user", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 scrap = "0.5"
 
 [target.'cfg(windows)'.dependencies]

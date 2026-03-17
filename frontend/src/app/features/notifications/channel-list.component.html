@@ -37,19 +37,45 @@
             </nz-select>
           </nz-form-control>
         </nz-form-item>
-        <nz-form-item>
-          <nz-form-label>Configuration (JSON)</nz-form-label>
-          <nz-form-control>
-            <textarea nz-input
-                      [(ngModel)]="newChannelConfig"
-                      name="config"
-                      [nzAutosize]="{ minRows: 3, maxRows: 6 }"
-                      placeholder='e.g. {"email": "user@example.com"}'></textarea>
-          </nz-form-control>
-        </nz-form-item>
+        @if (newChannelType === 'Email') {
+          <nz-form-item>
+            <nz-form-label>Email Address</nz-form-label>
+            <nz-form-control>
+              <input nz-input
+                     [(ngModel)]="newChannelEmail"
+                     name="email"
+                     type="email"
+                     placeholder="you@example.com" />
+            </nz-form-control>
+          </nz-form-item>
+          <nz-form-item>
+            <nz-form-label>Alias (optional)</nz-form-label>
+            <nz-form-control>
+              <input nz-input
+                     [(ngModel)]="newChannelAlias"
+                     name="alias"
+                     placeholder="e.g. Work email" />
+            </nz-form-control>
+          </nz-form-item>
+        } @else if (newChannelType === 'Telegram') {
+          <p class="form-hint">Use the "Link Telegram" button instead.</p>
+        } @else if (newChannelType) {
+          <nz-form-item>
+            <nz-form-label>Configuration (JSON)</nz-form-label>
+            <nz-form-control>
+              <textarea nz-input
+                        [(ngModel)]="newChannelConfig"
+                        name="config"
+                        [nzAutosize]="{ minRows: 3, maxRows: 6 }"
+                        placeholder="Channel configuration JSON"></textarea>
+            </nz-form-control>
+          </nz-form-item>
+        }
         <div class="form-actions">
-          <button nz-button type="button" (click)="showCreateForm.set(false)">Cancel</button>
-          <button nz-button nzType="primary" type="submit" [disabled]="creating()">Create</button>
+          <button nz-button type="button"
+                  (click)="showCreateForm.set(false)">Cancel</button>
+          <button nz-button nzType="primary" type="submit"
+                  [disabled]="creating() || newChannelType === 'Telegram'">Create</button>
         </div>
       </form>
     </nz-card>
@@ -88,6 +114,28 @@
               <nz-tag nzColor="orange">Unverified</nz-tag>
             }
           </div>
+          @if (!channel.verified && channel.type === 'Email') {
+            <div class="verify-section">
+              @if (verifyingChannelId === channel.id) {
+                <div class="otp-row">
+                  <input nz-input
+                         [(ngModel)]="otpCode"
+                         placeholder="Enter code"
+                         class="otp-input" />
+                  <button nz-button nzType="primary" nzSize="small"
+                          [disabled]="verifyingOtp()"
+                          (click)="verifyOtp(channel.id)">Verify</button>
+                </div>
+              } @else {
+                <button nz-button nzType="dashed" nzSize="small"
+                        [disabled]="sendingOtp()"
+                        (click)="sendOtp(channel)">
+                  <span nz-icon nzType="safety-certificate"></span>
+                  Send Verification Code
+                </button>
+              }
+            </div>
+          }
           <div class="channel-actions">
             @if (channel.type === 'Telegram') {
               <button nz-button nzType="text" (click)="editAlias(channel)">
@@ -99,6 +147,10 @@
                 Unlink
               </button>
             } @else {
+              <button nz-button nzType="text" (click)="editAlias(channel)">
+                <span nz-icon nzType="edit"></span>
+                Alias
+              </button>
               <button nz-button nzDanger nzType="text" (click)="onDelete(channel)">
                 <span nz-icon nzType="delete"></span>
                 Delete
@@ -110,3 +162,10 @@
     </div>
   }
 </div>
+
+<ng-template #aliasModalContent>
+  <input nz-input
+         [(ngModel)]="editAliasValue"
+         placeholder="Enter alias"
+         style="width:100%;margin-top:8px" />
+</ng-template>

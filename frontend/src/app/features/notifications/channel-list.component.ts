@@ -1,4 +1,4 @@
-import { Component, inject, signal, OnInit, OnDestroy } from '@angular/core';
+import { Component, inject, signal, OnInit, OnDestroy, ViewChild, TemplateRef } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -45,6 +45,8 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
 
+  @ViewChild('aliasModalContent') aliasModalContent!: TemplateRef<void>;
+
   readonly channels = signal<NotificationChannel[]>([]);
   readonly loading = signal(false);
   readonly creating = signal(false);
@@ -56,6 +58,13 @@ export class ChannelListComponent implements OnInit, OnDestroy {
 
   newChannelType = '';
   newChannelConfig = '';
+  newChannelEmail = '';
+  newChannelAlias = '';
+  editAliasValue = '';
+  verifyingChannelId = '';
+  otpCode = '';
+  sendingOtp = signal(false);
+  verifyingOtp = signal(false);
 
   ngOnInit(): void {
     this.loadChannels();
@@ -101,37 +110,100 @@ export class ChannelListComponent implements OnInit, OnDestroy {
 
     const dto: CreateChannelDto = {
       type: this.newChannelType,
-      configJson: this.newChannelConfig || undefined,
     };
+
+    if (this.newChannelType === 'Email') {
+      if (!this.newChannelEmail) {
+        this.creating.set(false);
+        this.message.error('Email address is required');
+        return;
+      }
+      dto.email = this.newChannelEmail;
+      dto.displayName = this.newChannelAlias || undefined;
+    } else {
+      dto.configJson = this.newChannelConfig || undefined;
+    }
 
     this.notificationService.createChannel(dto).subscribe({
       next: () => {
         this.creating.set(false);
         this.showCreateForm.set(false);
-        this.newChannelType = '';
-        this.newChannelConfig = '';
+        this.resetForm();
         this.message.success('Channel created');
         this.loadChannels();
       },
       error: (err: unknown) => {
         this.creating.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(getApiErrorMessage(err.error, 'Failed to create channel'));
+          this.message.error(
+            getApiErrorMessage(err.error, 'Failed to create channel'),
+          );
         }
       },
     });
   }
 
+  sendOtp(channel: NotificationChannel): void {
+    this.sendingOtp.set(true);
+    this.notificationService.sendVerifyOtp(channel.id).subscribe({
+      next: () => {
+        this.sendingOtp.set(false);
+        this.verifyingChannelId = channel.id;
+        this.otpCode = '';
+        this.message.success('Verification code sent');
+      },
+      error: (err: unknown) => {
+        this.sendingOtp.set(false);
+        if (err instanceof HttpErrorResponse) {
+          this.message.error(
+            getApiErrorMessage(err.error, 'Failed to send code'),
+          );
+        }
+      },
+    });
+  }
+
+  verifyOtp(channelId: string): void {
+    if (!this.otpCode.trim()) {
+      return;
+    }
+    this.verifyingOtp.set(true);
+    this.notificationService
+      .verifyChannelOtp(channelId, this.otpCode.trim())
+      .subscribe({
+        next: () => {
+          this.verifyingOtp.set(false);
+          this.verifyingChannelId = '';
+          this.otpCode = '';
+          this.message.success('Channel verified');
+          this.loadChannels();
+        },
+        error: (err: unknown) => {
+          this.verifyingOtp.set(false);
+          if (err instanceof HttpErrorResponse) {
+            this.message.error(
+              getApiErrorMessage(err.error, 'Verification failed'),
+            );
+          }
+        },
+      });
+  }
+
+  private resetForm(): void {
+    this.newChannelType = '';
+    this.newChannelConfig = '';
+    this.newChannelEmail = '';
+    this.newChannelAlias = '';
+  }
+
   editAlias(channel: NotificationChannel): void {
-    const current = channel.displayName || '';
+    this.editAliasValue = channel.displayName || '';
     this.modal.confirm({
       nzTitle: 'Set Display Alias',
-      nzContent: `<input id="alias-input" value="${current}"
-        placeholder="Enter alias" style="width:100%;padding:8px;margin-top:8px" />`,
+      nzContent: this.aliasModalContent,
       nzOkText: 'Save',
       nzOnOk: () => {
-        const input = document.getElementById('alias-input') as HTMLInputElement;
-        const name = input?.value?.trim();
+        const name = this.editAliasValue.trim();
         if (!name) return;
         this.notificationService.updateDisplayName(channel.id, name).subscribe({
           next: () => {

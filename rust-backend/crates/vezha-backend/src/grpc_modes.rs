@@ -52,6 +52,10 @@ impl AgentHub {
         self.connections.read().await.contains_key(&server_id)
     }
 
+    pub async fn connected_count(&self) -> usize {
+        self.connections.read().await.len()
+    }
+
     pub async fn store_telemetry(&self, sid: Uuid, sample: grpc::TelemetrySample) {
         self.latest_telemetry.write().await.insert(sid, sample);
     }
@@ -589,6 +593,7 @@ async fn handle_agent_message(
         grpc::agent_to_server::Payload::Telemetry(sample) => {
             hub.store_telemetry(server_id, sample.clone()).await;
             publish_telemetry_to_redis(redis, server_id, &sample).await;
+            publish_telemetry_to_nats(nats, server_id, &sample).await;
         }
         grpc::agent_to_server::Payload::CommandResult(result) => {
             let cid = result.command_id.clone();
@@ -626,6 +631,35 @@ async fn publish_telemetry_to_redis(
     if let Err(e) = result {
         warn!(%e, %server_id, "failed to publish telemetry to Redis");
     }
+}
+
+/// Publish telemetry to NATS for the AlertEvaluator to consume.
+/// Serialises the protobuf sample as JSON with server_id and session metadata.
+async fn publish_telemetry_to_nats(
+    nats: &Option<async_nats::Client>,
+    server_id: Uuid,
+    sample: &grpc::TelemetrySample,
+) {
+    let Some(nats) = nats else { return };
+    let metrics: Vec<serde_json::Value> = sample
+        .metrics
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "metric_key": m.metric_key,
+                "labels": m.labels,
+                "value": m.value,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "server_id": server_id,
+        "session_id": sample.session_id,
+        "seq": sample.seq,
+        "metrics": metrics,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let _ = nats.publish("vezha.telemetry.accepted", bytes.into()).await;
 }
 
 async fn relay_tunnel_to_nats(

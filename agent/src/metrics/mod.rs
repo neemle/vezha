@@ -5,13 +5,13 @@ pub mod disk;
 pub mod filesystem;
 pub mod ssl;
 
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 use crate::grpc::proto::{
     ContainerInfo, ProcessEntry, ProcessGroupSample, ProcessWatch, ServiceInfo, TelemetrySample,
 };
 use crate::process;
-use sysinfo::System;
-use std::sync::Mutex;
+use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 
 /// Cached host process groups, updated by background OS thread.
 static HOST_PROCESS_CACHE: Mutex<Vec<ProcessGroupSample>> = Mutex::new(Vec::new());
@@ -28,23 +28,61 @@ static CONTAINER_INFO_CACHE: Mutex<Vec<ContainerInfo>> = Mutex::new(Vec::new());
 /// Cached service info (systemd/launchd), updated by background OS thread.
 static SERVICE_INFO_CACHE: Mutex<Vec<ServiceInfo>> = Mutex::new(Vec::new());
 
-/// Start background collectors for process groups. Call once.
+/// Guard to ensure background collectors are spawned exactly once.
+static COLLECTORS_INIT: Once = Once::new();
+
+/// Start background collectors for process groups.
+/// Uses `Once` so repeated calls (e.g. on gRPC reconnect) are no-ops.
 /// Host processes refresh on a dedicated OS thread (~2 s cycle).
-/// Docker containers refresh via async task (~2 s, 800 ms timeout).
+/// Docker containers refresh via async task (~2 s, 5 s timeout).
 pub fn start_process_collectors() {
+    COLLECTORS_INIT.call_once(|| {
+        spawn_host_process_collector();
+        spawn_docker_group_collector();
+        spawn_container_info_collector();
+        spawn_service_info_collector();
+    });
+}
+
+/// Dedicated OS thread: refreshes sysinfo processes, builds groups
+/// and entries, writes to caches every 2 s.
+fn spawn_host_process_collector() {
     std::thread::spawn(|| {
         let mut sys = System::new_all();
         let users = sysinfo::Users::new_with_refreshed_list();
         let refresh_secs = 2.0_f64;
         let max_entries = 500_usize;
+        let mut cycle = 0u32;
+        let refresh_kind = ProcessRefreshKind::new()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_user(UpdateKind::OnlyIfNotSet);
         loop {
-            sys.refresh_all();
-            let groups = process::collect_all_process_groups(&sys);
+            cycle = cycle.wrapping_add(1);
+
+            // Recreate System every 30 cycles (~60 s) to flush
+            // dead/zombie processes that sysinfo 0.30 never removes.
+            if cycle % 30 == 0 {
+                sys = System::new_all();
+            } else {
+                sys.refresh_processes_specifics(refresh_kind);
+            }
+
+            let (container_pids, systemd_units) =
+                process::build_process_metadata(&sys);
+            let (groups, iowait_cache) =
+                process::collect_all_process_groups(
+                    &sys, &container_pids, &systemd_units,
+                );
             if let Ok(mut cache) = HOST_PROCESS_CACHE.lock() {
                 *cache = groups;
             }
             let entries = process::collect_all_process_entries(
                 &sys, max_entries, &users, refresh_secs,
+                &container_pids, &iowait_cache,
             );
             if let Ok(mut cache) = HOST_PROCESS_ENTRY_CACHE.lock() {
                 *cache = entries;
@@ -52,7 +90,9 @@ pub fn start_process_collectors() {
             std::thread::sleep(Duration::from_secs(2));
         }
     });
+}
 
+fn spawn_docker_group_collector() {
     tokio::spawn(async {
         loop {
             let groups = match tokio::time::timeout(
@@ -73,7 +113,9 @@ pub fn start_process_collectors() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
+}
 
+fn spawn_container_info_collector() {
     tokio::spawn(async {
         loop {
             let infos = match tokio::time::timeout(
@@ -84,7 +126,7 @@ pub fn start_process_collectors() {
             {
                 Ok(i) => i,
                 Err(_) => {
-                    tracing::debug!("Container info collection timed out");
+                    tracing::debug!("Container info timed out");
                     Vec::new()
                 }
             };
@@ -94,8 +136,9 @@ pub fn start_process_collectors() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
+}
 
-    // Service info collector (systemd on Linux, launchd on macOS)
+fn spawn_service_info_collector() {
     std::thread::spawn(|| {
         loop {
             let services = process::services::collect_services();
@@ -127,7 +170,7 @@ pub fn collect_telemetry_sample(
     metrics.extend(filesystem::collect_filesystem_metrics());
     metrics.extend(ssl::collect_ssl_metrics());
 
-    let host_groups = HOST_PROCESS_CACHE
+    let all_host_groups = HOST_PROCESS_CACHE
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default();
@@ -137,7 +180,7 @@ pub fn collect_telemetry_sample(
         .unwrap_or_default();
 
     let mut process_groups =
-        process::apply_topn_and_watches(host_groups, topn, watches);
+        process::apply_topn_and_watches(all_host_groups.clone(), topn, watches);
     let docker_final =
         process::apply_topn_and_watches(docker_groups, topn, watches);
     process_groups.extend(docker_final);
@@ -145,7 +188,7 @@ pub fn collect_telemetry_sample(
     // Ensure favorite cmdline groups are always included
     if !favorite_cmdlines.is_empty() {
         append_favorite_groups(
-            &mut process_groups, favorite_cmdlines,
+            &mut process_groups, favorite_cmdlines, &all_host_groups,
         );
     }
 
@@ -169,21 +212,18 @@ pub fn collect_telemetry_sample(
 }
 
 /// Ensure process groups matching favorite cmdline patterns are present.
-/// Re-reads the full cache and appends groups whose exe/cmdline match.
+/// Reuses the already-cloned host_groups to avoid a second cache clone.
 fn append_favorite_groups(
     result: &mut Vec<ProcessGroupSample>,
     favorites: &[String],
+    all_groups: &[ProcessGroupSample],
 ) {
     let existing_ids: std::collections::HashSet<String> = result
         .iter()
         .map(|g| g.group_id.clone())
         .collect();
 
-    let all_groups = HOST_PROCESS_CACHE
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default();
-
+    let mut to_add = Vec::new();
     for group in all_groups {
         if existing_ids.contains(&group.group_id) {
             continue;
@@ -191,14 +231,16 @@ fn append_favorite_groups(
         let exe = group.labels.get("exe").map(|s| s.as_str())
             .unwrap_or("");
         let matches = favorites.iter().any(|pat| {
-            exe.contains(pat.as_str()) || group.group_id.contains(pat.as_str())
+            exe.contains(pat.as_str())
+                || group.group_id.contains(pat.as_str())
         });
         if matches {
-            let mut fav = group;
+            let mut fav = group.clone();
             fav.is_watched = true;
-            result.push(fav);
+            to_add.push(fav);
         }
     }
+    result.extend(to_add);
 }
 
 fn read_process_entries(limit: usize) -> Vec<ProcessEntry> {

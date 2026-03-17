@@ -69,6 +69,29 @@ async fn build_container_info(
     };
 
     let docker_labels = &info["Labels"];
+    // Docker Compose uses com.docker.compose.{project,service}
+    // Docker Swarm uses com.docker.stack.namespace + container name pattern
+    let stack_name = docker_labels["com.docker.compose.project"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| docker_labels["com.docker.stack.namespace"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let service_name = docker_labels["com.docker.compose.service"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            // Swarm service name from com.docker.swarm.service.name
+            // Format is typically "stack_service", strip the stack prefix
+            docker_labels["com.docker.swarm.service.name"]
+                .as_str()
+                .map(|sn| {
+                    sn.strip_prefix(&format!("{}_", stack_name))
+                        .unwrap_or(sn)
+                })
+        })
+        .unwrap_or_default()
+        .to_string();
     Ok(ContainerInfo {
         container_id: id.to_string(),
         name: container_name(info),
@@ -76,14 +99,8 @@ async fn build_container_info(
         state,
         status: info["Status"].as_str().unwrap_or_default().to_string(),
         created: info["Created"].as_i64().unwrap_or(0),
-        stack_name: docker_labels["com.docker.compose.project"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        service_name: docker_labels["com.docker.compose.service"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
+        stack_name,
+        service_name,
         ports: parse_ports(info),
         cpu_pct,
         memory_mib: mem_mib,
@@ -348,10 +365,27 @@ fn extract_labels(info: &serde_json::Value) -> HashMap<String, String> {
         labels.insert("image".to_string(), image.to_string());
     }
     let docker_labels = &info["Labels"];
-    if let Some(stack) = docker_labels["com.docker.compose.project"].as_str() {
+    // Compose labels, with Swarm label fallbacks
+    let stack = docker_labels["com.docker.compose.project"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| docker_labels["com.docker.stack.namespace"].as_str());
+    if let Some(stack) = stack {
         labels.insert("stack".to_string(), stack.to_string());
     }
-    if let Some(service) = docker_labels["com.docker.compose.service"].as_str() {
+    let service = docker_labels["com.docker.compose.service"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            docker_labels["com.docker.swarm.service.name"]
+                .as_str()
+                .map(|sn| {
+                    stack
+                        .and_then(|st| sn.strip_prefix(&format!("{}_", st)))
+                        .unwrap_or(sn)
+                })
+        });
+    if let Some(service) = service {
         labels.insert("service".to_string(), service.to_string());
     }
     labels

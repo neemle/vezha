@@ -119,10 +119,10 @@ enum GrabStatus {
 }
 
 // ---------------------------------------------------------------------------
-// Unix backend: scrap (X11 / Quartz)
+// macOS backend: scrap (Quartz)
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 struct FrameGrabber {
     capturer: scrap::Capturer,
     logical_w: usize,
@@ -131,7 +131,7 @@ struct FrameGrabber {
     bgra_buf: Vec<u8>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 impl FrameGrabber {
     fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let display = scrap::Display::primary()
@@ -193,7 +193,7 @@ impl FrameGrabber {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn detect_frame_dims(
     frame_len: usize,
     logical_w: usize,
@@ -238,6 +238,27 @@ fn detect_frame_dims(
     } else {
         (logical_w, logical_h)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Linux stub: headless servers have no display to capture
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+struct FrameGrabber;
+
+#[cfg(target_os = "linux")]
+impl FrameGrabber {
+    fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Err("Screen capture is not supported on headless Linux".into())
+    }
+    fn width(&self) -> usize { 0 }
+    fn height(&self) -> usize { 0 }
+    fn bgra(&self) -> &[u8] { &[] }
+    fn grab(&mut self) -> GrabStatus {
+        GrabStatus::Error("Not supported".into())
+    }
+    fn cleanup(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------

@@ -44,4 +44,21 @@ export class NotificationService {
       {},
     );
   }
+
+  sendVerifyOtp(channelId: string): Observable<{ message: string }> {
+    return this.api.post<{ message: string }>(
+      `${this.basePath}/channels/${channelId}/send-otp`,
+      {},
+    );
+  }
+
+  verifyChannelOtp(
+    channelId: string,
+    otp: string,
+  ): Observable<NotificationChannel> {
+    return this.api.post<NotificationChannel>(
+      `${this.basePath}/channels/${channelId}/verify-otp`,
+      { otp },
+    );
+  }
 }

@@ -4,7 +4,8 @@ use sysinfo::{CpuRefreshKind, System};
 use crate::grpc::proto::MetricPoint;
 
 thread_local! {
-    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new_all());
+    // Use System::new() — we only need CPU data, not a full process snapshot.
+    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new());
 }
 
 /// Collect CPU total average, per-core usage, and per-core iowait.

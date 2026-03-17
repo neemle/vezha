@@ -1,4 +1,5 @@
 mod capture;
+#[cfg(feature = "enigo")]
 mod input;
 
 use std::collections::HashMap;
@@ -73,11 +74,19 @@ impl VncManager {
     }
 
     pub async fn handle_input(&self, session_id: &str, data: &[u8]) {
-        let sessions = self.sessions.read().await;
-        if sessions.contains_key(session_id) {
-            if let Err(e) = input::inject_input(data) {
-                tracing::debug!("Failed to inject input for {}: {}", session_id, e);
+        #[cfg(feature = "enigo")]
+        {
+            let sessions = self.sessions.read().await;
+            if sessions.contains_key(session_id) {
+                if let Err(e) = input::inject_input(data) {
+                    tracing::debug!("Failed to inject input for {}: {}", session_id, e);
+                }
             }
+        }
+        #[cfg(not(feature = "enigo"))]
+        {
+            let _ = (session_id, data);
+            tracing::debug!("VNC input injection not available (enigo feature disabled)");
         }
     }
 

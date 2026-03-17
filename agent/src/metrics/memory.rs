@@ -4,7 +4,8 @@ use sysinfo::System;
 use crate::grpc::proto::MetricPoint;
 
 thread_local! {
-    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new_all());
+    // Use System::new() — we only need memory data, not a full process snapshot.
+    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new());
 }
 
 /// Collect RAM used and total in MiB.
