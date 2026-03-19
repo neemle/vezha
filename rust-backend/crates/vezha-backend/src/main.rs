@@ -115,6 +115,9 @@ struct OidcConfig {
     admin_username: String,
     admin_password: String,
     realm: String,
+    /// Service account client credentials (preferred over admin user/password)
+    service_client_id: Option<String>,
+    service_client_secret: Option<String>,
 }
 
 #[derive(Default)]
@@ -156,6 +159,7 @@ struct Cluster {
     offline_threshold_seconds: i32,
     metric_window_config_json: Option<String>,
     selected_charts_json: Option<String>,
+    enabled_collectors_json: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -338,6 +342,7 @@ struct UpdateClusterRequest {
     offline_threshold_seconds: Option<i32>,
     metric_window_config_json: Option<String>,
     selected_charts: Option<Vec<String>>,
+    enabled_collectors: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -348,6 +353,7 @@ struct ClusterResponse {
     name: String,
     offline_threshold_seconds: i32,
     selected_charts: Option<Vec<String>>,
+    enabled_collectors: Option<Vec<String>>,
     created_at: String,
 }
 
@@ -1249,19 +1255,35 @@ fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
 }
 
 async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
-    let token_url = format!(
-        "{}/realms/master/protocol/openid-connect/token",
-        oidc.admin_base_url,
-    );
+    // Prefer service account (client credentials) over admin user/password
+    let (token_url, form_params) =
+        if let (Some(cid), Some(csecret)) = (&oidc.service_client_id, &oidc.service_client_secret) {
+            let url = format!(
+                "{}/realms/{}/protocol/openid-connect/token",
+                oidc.admin_base_url, oidc.realm,
+            );
+            (url, vec![
+                ("grant_type", "client_credentials"),
+                ("client_id", cid.as_str()),
+                ("client_secret", csecret.as_str()),
+            ])
+        } else {
+            let url = format!(
+                "{}/realms/master/protocol/openid-connect/token",
+                oidc.admin_base_url,
+            );
+            (url, vec![
+                ("grant_type", "password"),
+                ("client_id", "admin-cli"),
+                ("username", oidc.admin_username.as_str()),
+                ("password", oidc.admin_password.as_str()),
+            ])
+        };
+
     let response = oidc
         .http_client
         .post(&token_url)
-        .form(&[
-            ("grant_type", "password"),
-            ("client_id", "admin-cli"),
-            ("username", &oidc.admin_username),
-            ("password", &oidc.admin_password),
-        ])
+        .form(&form_params)
         .send()
         .await
         .map_err(|err| {
@@ -1269,6 +1291,9 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
             ApiError::internal("identity provider unavailable")
         })?;
     if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        error!(%status, %body, "Keycloak admin token request failed");
         return Err(ApiError::internal("failed to authenticate with identity provider admin"));
     }
     let body: serde_json::Value = response.json().await.map_err(|err| {
@@ -1392,10 +1417,17 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
         .build()
         .context("failed to build OIDC HTTP client")?;
 
+    let service_client_id = first_present_env(&["KEYCLOAK_SERVICE_CLIENT_ID"]);
+    let service_client_secret = first_present_env(&["KEYCLOAK_SERVICE_CLIENT_SECRET"]);
+
     let admin_username = first_present_env(&["KEYCLOAK_ADMIN"])
-        .ok_or_else(|| anyhow!("missing KEYCLOAK_ADMIN"))?;
+        .unwrap_or_default();
     let admin_password = first_present_env(&["KEYCLOAK_ADMIN_PASSWORD"])
-        .ok_or_else(|| anyhow!("missing KEYCLOAK_ADMIN_PASSWORD"))?;
+        .unwrap_or_default();
+
+    if service_client_id.is_none() && admin_username.is_empty() {
+        return Err(anyhow!("missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"));
+    }
 
     let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
 
@@ -1411,6 +1443,8 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
         admin_username,
         admin_password,
         realm,
+        service_client_id,
+        service_client_secret,
     }))
 }
 
@@ -1582,6 +1616,7 @@ CREATE TABLE IF NOT EXISTS clusters (
 
 ALTER TABLE clusters ADD COLUMN IF NOT EXISTS metric_window_config_json TEXT NULL;
 ALTER TABLE clusters ADD COLUMN IF NOT EXISTS selected_charts_json TEXT NULL;
+ALTER TABLE clusters ADD COLUMN IF NOT EXISTS enabled_collectors_json TEXT NULL;
 
 CREATE TABLE IF NOT EXISTS cluster_members (
     cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
@@ -2056,6 +2091,10 @@ async fn run_business_api() -> Result<()> {
     let web_root = resolve_web_root();
     let agent_hub = grpc_modes::AgentHub::new();
     let state = build_app_state(web_root, agent_hub.clone()).await?;
+    // Set NATS client on hub for config relay (business-api → ingress)
+    if let Some(ref nats) = state.nats_client {
+        agent_hub.set_nats_for_config(nats.clone()).await;
+    }
     start_embedded_grpc(&state, agent_hub).await;
     let expose_swagger = should_expose_swagger_ui();
 
@@ -2631,7 +2670,8 @@ async fn hydrate_store_from_business_db(
     let clusters = client
         .query(
             "SELECT id, owner_id, name, offline_threshold_seconds, \
-                    metric_window_config_json, selected_charts_json, created_at \
+                    metric_window_config_json, selected_charts_json, \
+                    enabled_collectors_json, created_at \
              FROM clusters",
             &[],
         )
@@ -3341,6 +3381,7 @@ async fn create_cluster(
             offline_threshold_seconds: payload.offline_threshold_seconds.unwrap_or(120),
             metric_window_config_json: None,
             selected_charts_json: None,
+            enabled_collectors_json: None,
             created_at: Utc::now(),
         };
 
@@ -3375,6 +3416,7 @@ async fn create_cluster(
         offline_threshold_seconds: payload.offline_threshold_seconds.unwrap_or(120),
         metric_window_config_json: None,
         selected_charts_json: None,
+        enabled_collectors_json: None,
         created_at: Utc::now(),
     };
 
@@ -3405,11 +3447,11 @@ async fn list_clusters(
                  FROM clusters c \
                  LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
                  LEFT JOIN cluster_access_grants cag ON cag.cluster_id = c.id AND cag.user_id = $1 \
-                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL \
+                 WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL \
                     OR cag.user_id IS NOT NULL) \
-                    AND ($3::TEXT IS NULL OR c.name ILIKE '%' || $3 || '%') \
+                    AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
                  ORDER BY c.created_at ASC",
-                &[&auth.user_id, &auth.is_admin, &search_term],
+                &[&auth.user_id, &search_term],
             )
             .await
         {
@@ -3420,10 +3462,10 @@ async fn list_clusters(
                             c.metric_window_config_json, c.selected_charts_json, c.created_at \
                      FROM clusters c \
                      LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
-                     WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL) \
-                     AND ($3::TEXT IS NULL OR c.name ILIKE '%' || $3 || '%') \
+                     WHERE (c.owner_id = $1 OR cm.user_id IS NOT NULL) \
+                     AND ($2::TEXT IS NULL OR c.name ILIKE '%' || $2 || '%') \
                      ORDER BY c.created_at ASC",
-                    &[&auth.user_id, &auth.is_admin, &search_term],
+                    &[&auth.user_id, &search_term],
                 )
                 .await
                 .map_err(|fallback_err| db_error("failed to list clusters", fallback_err))?,
@@ -3522,6 +3564,7 @@ async fn update_cluster(
         offline_threshold_seconds,
         metric_window_config_json,
         selected_charts,
+        enabled_collectors,
     } = payload;
     let invalid_chart_ids = selected_charts
         .as_deref()
@@ -3538,6 +3581,11 @@ async fn update_cluster(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|err| ApiError::internal(format!("failed to serialize selected charts: {err}")))?;
+    let enabled_collectors_json = enabled_collectors
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("failed to serialize enabled collectors: {err}")))?;
 
     if let Some(client) = state.business_db.as_deref() {
         let owner_row = client
@@ -3561,16 +3609,19 @@ async fn update_cluster(
                  SET name = COALESCE($2, name), \
                      offline_threshold_seconds = COALESCE($3, offline_threshold_seconds), \
                      metric_window_config_json = COALESCE($4, metric_window_config_json), \
-                     selected_charts_json = COALESCE($5, selected_charts_json) \
+                     selected_charts_json = COALESCE($5, selected_charts_json), \
+                     enabled_collectors_json = COALESCE($6, enabled_collectors_json) \
                  WHERE id = $1 \
                  RETURNING id, owner_id, name, offline_threshold_seconds, \
-                           metric_window_config_json, selected_charts_json, created_at",
+                           metric_window_config_json, selected_charts_json, \
+                           enabled_collectors_json, created_at",
                 &[
                     &cluster_id,
                     &name,
                     &offline_threshold_seconds,
                     &metric_window_config_json,
                     &selected_charts_json,
+                    &enabled_collectors_json,
                 ],
             )
             .await
@@ -7201,7 +7252,7 @@ async fn build_admin_dashboard_snapshot(
     state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
     if let Some(client) = state.business_db.as_deref() {
-        return build_admin_dashboard_snapshot_db(client).await;
+        return build_admin_dashboard_snapshot_db(client, state).await;
     }
 
     let store = state.store.read().await;
@@ -7242,6 +7293,7 @@ async fn build_admin_dashboard_snapshot(
 
 async fn build_admin_dashboard_snapshot_db(
     client: &tokio_postgres::Client,
+    state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
     let total_users = query_count(
         client,
@@ -7286,15 +7338,55 @@ async fn build_admin_dashboard_snapshot_db(
         );
     }
 
+    // Count online servers from metrics DB (recent activity within 120s)
+    let online_servers = if let Some(guard) = get_metrics_client(state).await {
+        if let Some(ref mdb) = *guard {
+            mdb.query_one(
+                "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                 FROM metric_samples \
+                 WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
+                &[],
+            )
+            .await
+            .map(|r| r.get::<_, i64>("cnt"))
+            .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    // Count active terminal/VNC sessions from audit log (open but not closed)
+    let active_terminal_sessions = client
+        .query_one(
+            "SELECT COUNT(*)::BIGINT AS cnt FROM audit_log \
+             WHERE action = 'TerminalOpen' \
+             AND created_at > NOW() - INTERVAL '24 hours' \
+             AND id NOT IN ( \
+                SELECT o.id FROM audit_log o \
+                JOIN audit_log c ON c.action = 'TerminalClose' \
+                  AND c.actor_id = o.actor_id \
+                  AND c.resource_id = o.resource_id \
+                  AND c.created_at > o.created_at \
+                WHERE o.action = 'TerminalOpen' \
+                  AND o.created_at > NOW() - INTERVAL '24 hours' \
+             )",
+            &[],
+        )
+        .await
+        .map(|r| r.get::<_, i64>("cnt"))
+        .unwrap_or(0);
+
     Ok(AdminDashboardSnapshotResponse {
         total_users,
         total_admins,
         total_customers,
         total_clusters,
         total_servers,
-        online_servers: 0,
+        online_servers,
         servers_by_license,
-        active_terminal_sessions: 0,
+        active_terminal_sessions,
         active_vnc_sessions: 0,
     })
 }
@@ -10026,6 +10118,7 @@ fn cluster_from_row(row: &tokio_postgres::Row) -> Cluster {
         offline_threshold_seconds: row.get("offline_threshold_seconds"),
         metric_window_config_json: row.try_get("metric_window_config_json").ok().flatten(),
         selected_charts_json: row.try_get("selected_charts_json").ok().flatten(),
+        enabled_collectors_json: row.try_get("enabled_collectors_json").ok().flatten(),
         created_at: row.get("created_at"),
     }
 }
@@ -10541,6 +10634,8 @@ fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
         name: cluster.name.clone(),
         offline_threshold_seconds: cluster.offline_threshold_seconds,
         selected_charts: deserialize_selected_charts(cluster.selected_charts_json.as_deref()),
+        enabled_collectors: cluster.enabled_collectors_json.as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
         created_at: to_rfc3339(cluster.created_at),
     }
 }
@@ -10735,6 +10830,7 @@ fn to_rfc3339(timestamp: DateTime<Utc>) -> String {
 #[serde(rename_all = "camelCase")]
 struct LiveTelemetryQuery {
     token: Option<String>,
+    include_processes: Option<bool>,
     include_services: Option<bool>,
     include_containers: Option<bool>,
 }
@@ -10872,10 +10968,43 @@ async fn stream_live_telemetry(
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
     let redis = state.redis_conn.clone();
+    let incl_proc = query.include_processes.unwrap_or(false);
     let incl_svc = query.include_services.unwrap_or(false);
     let incl_ctr = query.include_containers.unwrap_or(false);
-    let s = telemetry_event_stream(hub, redis, server_id, incl_svc, incl_ctr);
+
+    // Register viewer presence for on-demand features
+    let mut features: Vec<&'static str> = Vec::new();
+    if incl_proc { features.push("processes"); }
+    if incl_svc { features.push("services"); }
+    if incl_ctr { features.push("containers"); }
+    for &f in &features {
+        hub.increment_viewers(server_id, f).await;
+    }
+
+    let s = telemetry_event_stream(
+        hub.clone(), redis, server_id, incl_svc, incl_ctr, features, server_id,
+    );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+}
+
+/// Guard that decrements viewer counts when dropped (SSE client disconnects).
+struct ViewerGuard {
+    hub: Arc<grpc_modes::AgentHub>,
+    server_id: Uuid,
+    features: Vec<&'static str>,
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        let hub = self.hub.clone();
+        let server_id = self.server_id;
+        let features = self.features.clone();
+        tokio::spawn(async move {
+            for f in features {
+                hub.decrement_viewers(server_id, f).await;
+            }
+        });
+    }
 }
 
 fn telemetry_event_stream(
@@ -10884,14 +11013,21 @@ fn telemetry_event_stream(
     server_id: Uuid,
     include_services: bool,
     include_containers: bool,
+    features: Vec<&'static str>,
+    _viewer_server_id: Uuid,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
-    stream::unfold((hub, redis), move |(hub, redis)| async move {
+    let guard = Arc::new(ViewerGuard {
+        hub: hub.clone(),
+        server_id,
+        features,
+    });
+    stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
         tokio::time::sleep(StdDuration::from_secs(1)).await;
         let event = build_sse_event(
             &hub, &redis, server_id, include_services, include_containers,
         )
         .await;
-        Some((Ok(event), (hub, redis)))
+        Some((Ok(event), (hub, redis, guard)))
     })
 }
 

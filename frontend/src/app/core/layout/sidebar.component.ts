@@ -63,8 +63,6 @@ export class SidebarComponent {
   readonly themeService = inject(ThemeService);
   readonly navItemClicked = output<void>();
 
-  readonly navItems = computed(() => {
-    return this.authService.isPlatformAdmin() ? [] : ALL_NAV_ITEMS;
-  });
+  readonly navItems = computed(() => ALL_NAV_ITEMS);
   readonly adminNavItems = ADMIN_NAV_ITEMS;
 }

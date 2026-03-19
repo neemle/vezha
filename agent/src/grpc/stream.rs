@@ -205,8 +205,16 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     let terminal_mgr = TerminalManager::new(tx.clone());
     let vnc_mgr = VncManager::new(tx.clone());
 
-    // Start background process collectors (host + Docker)
-    metrics::start_process_collectors();
+    // Create collector manager for on-demand collection
+    let collector_mgr = Arc::new(metrics::CollectorManager::new());
+
+    // Apply initial config (start all collectors by default)
+    if let Some(ref cfg) = welcome.metric_config {
+        collector_mgr.apply_active_collectors(&cfg.active_collectors);
+    } else {
+        // No config = start everything
+        collector_mgr.apply_active_collectors(&[]);
+    }
 
     // Spawn telemetry/heartbeat sender
     let tx_clone = tx.clone();
@@ -217,6 +225,12 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     let watches_handle = Arc::clone(&shared_watches);
     let entry_limit_handle = Arc::clone(&shared_entry_limit);
     let favorites_handle = Arc::clone(&shared_favorites);
+    let shared_active_features: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(
+        welcome.metric_config.as_ref()
+            .map(|c| c.active_collectors.clone())
+            .unwrap_or_default(),
+    ));
+    let features_handle = Arc::clone(&shared_active_features);
 
     tokio::spawn(async move {
         let mut seq: u64 = 0;
@@ -241,9 +255,13 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                     let guard = favorites_handle.lock().unwrap_or_else(|e| e.into_inner());
                     guard.clone()
                 };
+                let active_features = {
+                    let guard = features_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
                 let sample = metrics::collect_telemetry_sample(
                     &server_id, &sid, seq, topn, &active_watches,
-                    entry_limit, &active_favorites,
+                    entry_limit, &active_favorites, &active_features,
                 );
 
                 if tx_clone
@@ -315,6 +333,18 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                         *guard = cfg.favorite_cmdlines;
                     }
                     tracing::info!("Favorite cmdlines updated: {} patterns", fav_count);
+
+                    // Apply active collectors (start/stop on-demand collectors)
+                    tracing::info!(
+                        "Active collectors updated: {:?}",
+                        cfg.active_collectors,
+                    );
+                    collector_mgr.apply_active_collectors(&cfg.active_collectors);
+                    {
+                        let mut guard = shared_active_features.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard = cfg.active_collectors;
+                    }
                 }
             }
             Some(server_to_agent::Payload::Command(cmd)) => {

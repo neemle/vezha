@@ -5,10 +5,13 @@ pub mod disk;
 pub mod filesystem;
 pub mod ssl;
 
-use std::sync::{Mutex, Once};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use crate::grpc::proto::{
-    ContainerInfo, ProcessEntry, ProcessGroupSample, ProcessWatch, ServiceInfo, TelemetrySample,
+    CollectionFeature, ContainerInfo, ProcessEntry, ProcessGroupSample,
+    ProcessWatch, ServiceInfo, TelemetrySample,
 };
 use crate::process;
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
@@ -28,26 +31,91 @@ static CONTAINER_INFO_CACHE: Mutex<Vec<ContainerInfo>> = Mutex::new(Vec::new());
 /// Cached service info (systemd/launchd), updated by background OS thread.
 static SERVICE_INFO_CACHE: Mutex<Vec<ServiceInfo>> = Mutex::new(Vec::new());
 
-/// Guard to ensure background collectors are spawned exactly once.
-static COLLECTORS_INIT: Once = Once::new();
+/// Manages on-demand background collectors. Each collector can be
+/// independently started/stopped based on viewer presence.
+pub struct CollectorManager {
+    process_running: Arc<AtomicBool>,
+    docker_running: Arc<AtomicBool>,
+    container_running: Arc<AtomicBool>,
+    service_running: Arc<AtomicBool>,
+}
 
-/// Start background collectors for process groups.
-/// Uses `Once` so repeated calls (e.g. on gRPC reconnect) are no-ops.
-/// Host processes refresh on a dedicated OS thread (~2 s cycle).
-/// Docker containers refresh via async task (~2 s, 5 s timeout).
-pub fn start_process_collectors() {
-    COLLECTORS_INIT.call_once(|| {
-        spawn_host_process_collector();
-        spawn_docker_group_collector();
-        spawn_container_info_collector();
-        spawn_service_info_collector();
-    });
+impl CollectorManager {
+    pub fn new() -> Self {
+        Self {
+            process_running: Arc::new(AtomicBool::new(false)),
+            docker_running: Arc::new(AtomicBool::new(false)),
+            container_running: Arc::new(AtomicBool::new(false)),
+            service_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Apply the active_collectors list from a ConfigUpdate.
+    /// Empty list = start all collectors.
+    /// Non-empty = start only listed, stop unlisted.
+    pub fn apply_active_collectors(&self, features: &[i32]) {
+        let set: HashSet<i32> = features.iter().copied().collect();
+        let all = features.is_empty();
+
+        let want_processes = all || set.contains(&(CollectionFeature::Processes as i32));
+        let want_containers = all || set.contains(&(CollectionFeature::Containers as i32));
+        let want_services = all || set.contains(&(CollectionFeature::Services as i32));
+
+        // Processes (host process thread + docker group task)
+        if want_processes && !self.process_running.load(Ordering::Relaxed) {
+            tracing::info!("Starting process collector");
+            self.process_running.store(true, Ordering::Relaxed);
+            self.docker_running.store(true, Ordering::Relaxed);
+            spawn_host_process_collector(self.process_running.clone());
+            spawn_docker_group_collector(self.docker_running.clone());
+        } else if !want_processes && self.process_running.load(Ordering::Relaxed) {
+            tracing::info!("Stopping process collector");
+            self.process_running.store(false, Ordering::Relaxed);
+            self.docker_running.store(false, Ordering::Relaxed);
+            // Clear caches immediately
+            if let Ok(mut c) = HOST_PROCESS_CACHE.lock() { c.clear(); }
+            if let Ok(mut c) = DOCKER_PROCESS_CACHE.lock() { c.clear(); }
+            if let Ok(mut c) = HOST_PROCESS_ENTRY_CACHE.lock() { c.clear(); }
+        }
+
+        // Containers
+        if want_containers && !self.container_running.load(Ordering::Relaxed) {
+            tracing::info!("Starting container collector");
+            self.container_running.store(true, Ordering::Relaxed);
+            spawn_container_info_collector(self.container_running.clone());
+        } else if !want_containers && self.container_running.load(Ordering::Relaxed) {
+            tracing::info!("Stopping container collector");
+            self.container_running.store(false, Ordering::Relaxed);
+            if let Ok(mut c) = CONTAINER_INFO_CACHE.lock() { c.clear(); }
+        }
+
+        // Services
+        if want_services && !self.service_running.load(Ordering::Relaxed) {
+            tracing::info!("Starting service collector");
+            self.service_running.store(true, Ordering::Relaxed);
+            spawn_service_info_collector(self.service_running.clone());
+        } else if !want_services && self.service_running.load(Ordering::Relaxed) {
+            tracing::info!("Stopping service collector");
+            self.service_running.store(false, Ordering::Relaxed);
+            if let Ok(mut c) = SERVICE_INFO_CACHE.lock() { c.clear(); }
+        }
+    }
+
+    pub fn processes_active(&self) -> bool {
+        self.process_running.load(Ordering::Relaxed)
+    }
+    pub fn containers_active(&self) -> bool {
+        self.container_running.load(Ordering::Relaxed)
+    }
+    pub fn services_active(&self) -> bool {
+        self.service_running.load(Ordering::Relaxed)
+    }
 }
 
 /// Dedicated OS thread: refreshes sysinfo processes, builds groups
-/// and entries, writes to caches every 2 s.
-fn spawn_host_process_collector() {
-    std::thread::spawn(|| {
+/// and entries, writes to caches every 2 s. Exits when running flag is false.
+fn spawn_host_process_collector(running: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
         let mut sys = System::new_all();
         let users = sysinfo::Users::new_with_refreshed_list();
         let refresh_secs = 2.0_f64;
@@ -60,11 +128,9 @@ fn spawn_host_process_collector() {
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_cmd(UpdateKind::OnlyIfNotSet)
             .with_user(UpdateKind::OnlyIfNotSet);
-        loop {
+        while running.load(Ordering::Relaxed) {
             cycle = cycle.wrapping_add(1);
 
-            // Recreate System every 30 cycles (~60 s) to flush
-            // dead/zombie processes that sysinfo 0.30 never removes.
             if cycle % 30 == 0 {
                 sys = System::new_all();
             } else {
@@ -89,12 +155,16 @@ fn spawn_host_process_collector() {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+        // Clear caches on exit
+        if let Ok(mut c) = HOST_PROCESS_CACHE.lock() { c.clear(); }
+        if let Ok(mut c) = HOST_PROCESS_ENTRY_CACHE.lock() { c.clear(); }
+        tracing::info!("Host process collector stopped");
     });
 }
 
-fn spawn_docker_group_collector() {
-    tokio::spawn(async {
-        loop {
+fn spawn_docker_group_collector(running: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while running.load(Ordering::Relaxed) {
             let groups = match tokio::time::timeout(
                 Duration::from_millis(5000),
                 process::docker::collect_docker_groups(),
@@ -112,12 +182,14 @@ fn spawn_docker_group_collector() {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        if let Ok(mut c) = DOCKER_PROCESS_CACHE.lock() { c.clear(); }
+        tracing::info!("Docker group collector stopped");
     });
 }
 
-fn spawn_container_info_collector() {
-    tokio::spawn(async {
-        loop {
+fn spawn_container_info_collector(running: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while running.load(Ordering::Relaxed) {
             let infos = match tokio::time::timeout(
                 Duration::from_millis(5000),
                 process::docker::collect_container_infos(),
@@ -135,23 +207,28 @@ fn spawn_container_info_collector() {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        if let Ok(mut c) = CONTAINER_INFO_CACHE.lock() { c.clear(); }
+        tracing::info!("Container info collector stopped");
     });
 }
 
-fn spawn_service_info_collector() {
-    std::thread::spawn(|| {
-        loop {
+fn spawn_service_info_collector(running: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        while running.load(Ordering::Relaxed) {
             let services = process::services::collect_services();
             if let Ok(mut cache) = SERVICE_INFO_CACHE.lock() {
                 *cache = services;
             }
             std::thread::sleep(Duration::from_secs(10));
         }
+        if let Ok(mut c) = SERVICE_INFO_CACHE.lock() { c.clear(); }
+        tracing::info!("Service collector stopped");
     });
 }
 
-/// Collect a complete telemetry sample. Fast metrics are collected
-/// synchronously (<10 ms). Process groups use cached background data.
+/// Collect a complete telemetry sample. System metrics are always collected.
+/// Process/container/service data comes from cached background collectors
+/// (empty when collectors are stopped).
 pub fn collect_telemetry_sample(
     server_id: &str,
     session_id: &str,
@@ -160,41 +237,72 @@ pub fn collect_telemetry_sample(
     watches: &[ProcessWatch],
     process_entry_limit: usize,
     favorite_cmdlines: &[String],
+    active_features: &[i32],
 ) -> TelemetrySample {
+    let feature_set: HashSet<i32> = active_features.iter().copied().collect();
+    let all = active_features.is_empty();
+
     let mut metrics = Vec::new();
 
-    metrics.extend(cpu::collect_cpu_metrics());
-    metrics.extend(memory::collect_memory_metrics());
-    metrics.extend(network::collect_network_metrics());
-    metrics.extend(disk::collect_disk_metrics());
-    metrics.extend(filesystem::collect_filesystem_metrics());
-    metrics.extend(ssl::collect_ssl_metrics());
-
-    let all_host_groups = HOST_PROCESS_CACHE
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default();
-    let docker_groups = DOCKER_PROCESS_CACHE
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default();
-
-    let mut process_groups =
-        process::apply_topn_and_watches(all_host_groups.clone(), topn, watches);
-    let docker_final =
-        process::apply_topn_and_watches(docker_groups, topn, watches);
-    process_groups.extend(docker_final);
-
-    // Ensure favorite cmdline groups are always included
-    if !favorite_cmdlines.is_empty() {
-        append_favorite_groups(
-            &mut process_groups, favorite_cmdlines, &all_host_groups,
-        );
+    // System metrics — collect based on active features (or all if empty)
+    if all || feature_set.contains(&(CollectionFeature::Cpu as i32)) {
+        metrics.extend(cpu::collect_cpu_metrics());
+    }
+    if all || feature_set.contains(&(CollectionFeature::Memory as i32)) {
+        metrics.extend(memory::collect_memory_metrics());
+    }
+    if all || feature_set.contains(&(CollectionFeature::Network as i32)) {
+        metrics.extend(network::collect_network_metrics());
+    }
+    if all || feature_set.contains(&(CollectionFeature::DiskIo as i32)) {
+        metrics.extend(disk::collect_disk_metrics());
+    }
+    if all || feature_set.contains(&(CollectionFeature::Filesystem as i32)) {
+        metrics.extend(filesystem::collect_filesystem_metrics());
+    }
+    if all || feature_set.contains(&(CollectionFeature::Ssl as i32)) {
+        metrics.extend(ssl::collect_ssl_metrics());
     }
 
-    let process_entries = read_process_entries(process_entry_limit);
-    let containers = read_container_infos();
-    let services = read_service_infos();
+    // Process data — from caches (empty when collector is stopped)
+    let want_processes = all || feature_set.contains(&(CollectionFeature::Processes as i32));
+    let (process_groups, process_entries) = if want_processes {
+        let all_host_groups = HOST_PROCESS_CACHE
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let docker_groups = DOCKER_PROCESS_CACHE
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+
+        let mut groups =
+            process::apply_topn_and_watches(all_host_groups.clone(), topn, watches);
+        let docker_final =
+            process::apply_topn_and_watches(docker_groups, topn, watches);
+        groups.extend(docker_final);
+
+        if !favorite_cmdlines.is_empty() {
+            append_favorite_groups(&mut groups, favorite_cmdlines, &all_host_groups);
+        }
+
+        let entries = read_process_entries(process_entry_limit);
+        (groups, entries)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let containers = if all || feature_set.contains(&(CollectionFeature::Containers as i32)) {
+        read_container_infos()
+    } else {
+        Vec::new()
+    };
+
+    let services = if all || feature_set.contains(&(CollectionFeature::Services as i32)) {
+        read_service_infos()
+    } else {
+        Vec::new()
+    };
 
     TelemetrySample {
         server_id: server_id.to_string(),
@@ -212,7 +320,6 @@ pub fn collect_telemetry_sample(
 }
 
 /// Ensure process groups matching favorite cmdline patterns are present.
-/// Reuses the already-cloned host_groups to avoid a second cache clone.
 fn append_favorite_groups(
     result: &mut Vec<ProcessGroupSample>,
     favorites: &[String],

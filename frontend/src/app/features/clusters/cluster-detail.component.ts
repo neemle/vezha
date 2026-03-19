@@ -70,6 +70,19 @@ export class ClusterDetailComponent implements OnInit {
 
   readonly chartGroups = CHART_GROUPS;
 
+  // Monitored metrics (system collectors)
+  readonly ALL_COLLECTORS = ['cpu', 'memory', 'disk_io', 'network', 'filesystem', 'ssl'];
+  readonly collectorOptions = [
+    { id: 'cpu', label: 'CPU' },
+    { id: 'memory', label: 'Memory' },
+    { id: 'disk_io', label: 'Disk I/O' },
+    { id: 'network', label: 'Network' },
+    { id: 'filesystem', label: 'Filesystem' },
+    { id: 'ssl', label: 'SSL Certificates' },
+  ];
+  readonly enabledCollectorSet = signal<Set<string>>(new Set(this.ALL_COLLECTORS));
+  readonly savingCollectors = signal(false);
+
   editName = '';
   editOfflineThreshold: number | null = null;
   inviteEmail = '';
@@ -226,6 +239,39 @@ export class ClusterDetailComponent implements OnInit {
     });
   }
 
+  toggleCollector(id: string, checked: boolean): void {
+    const current = new Set(this.enabledCollectorSet());
+    if (checked) {
+      current.add(id);
+    } else {
+      current.delete(id);
+    }
+    this.enabledCollectorSet.set(current);
+  }
+
+  saveCollectors(): void {
+    const clusterId = this.id();
+    const enabled = [...this.enabledCollectorSet()];
+
+    this.savingCollectors.set(true);
+
+    this.clusterService
+      .update(clusterId, { enabledCollectors: enabled })
+      .subscribe({
+        next: (updated) => {
+          this.cluster.set(updated);
+          this.savingCollectors.set(false);
+          this.message.success('Metric selection saved');
+        },
+        error: (err: unknown) => {
+          this.savingCollectors.set(false);
+          if (err instanceof HttpErrorResponse) {
+            this.message.error(`Failed to save: ${err.statusText}`);
+          }
+        },
+      });
+  }
+
   toggleChart(chartId: string, checked: boolean): void {
     const current = new Set(this.selectedChartSet());
     if (checked) {
@@ -272,6 +318,9 @@ export class ClusterDetailComponent implements OnInit {
         this.editOfflineThreshold = cluster.offlineThresholdSeconds;
         this.selectedChartSet.set(
           new Set(cluster.selectedCharts ?? DEFAULT_CHART_IDS),
+        );
+        this.enabledCollectorSet.set(
+          new Set(cluster.enabledCollectors ?? this.ALL_COLLECTORS),
         );
         this.loading.set(false);
       },

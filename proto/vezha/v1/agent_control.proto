@@ -81,6 +81,25 @@ message Welcome {
   MetricConfig metric_config = 11;
 }
 
+// Features that can be selectively enabled/disabled for collection.
+// The cluster admin selects which metric categories to monitor (stored in DB).
+// On-demand features (processes, containers, services) are enabled only when
+// someone is viewing the corresponding page.
+enum CollectionFeature {
+  COLLECTION_FEATURE_UNSPECIFIED = 0;
+  // ── On-demand (viewer-driven) ──
+  COLLECTION_FEATURE_PROCESSES = 1;   // process groups + entries + docker groups
+  COLLECTION_FEATURE_CONTAINERS = 2;  // Docker container info
+  COLLECTION_FEATURE_SERVICES = 3;    // systemd/launchd services
+  // ── System metrics (cluster-configured, always-on when enabled) ──
+  COLLECTION_FEATURE_CPU = 10;
+  COLLECTION_FEATURE_MEMORY = 11;
+  COLLECTION_FEATURE_DISK_IO = 12;
+  COLLECTION_FEATURE_NETWORK = 13;
+  COLLECTION_FEATURE_FILESYSTEM = 14;
+  COLLECTION_FEATURE_SSL = 15;
+}
+
 // Metric/telemetry configuration pushed to agent
 message MetricConfig {
   int32 topn_size = 1;
@@ -89,6 +108,11 @@ message MetricConfig {
   int32 watch_ttl_seconds = 4;
   int32 process_entry_limit = 5;          // max individual process entries (0 = disabled)
   repeated string favorite_cmdlines = 6;  // persistent cmdline patterns for process favorites
+  // Active collection features. When empty: collect everything.
+  // When non-empty: collect only the listed features.
+  // System features (10-15) come from cluster config.
+  // On-demand features (1-3) are added/removed by viewer presence.
+  repeated CollectionFeature active_collectors = 7;
 }
 
 // A process watch (drill-down)

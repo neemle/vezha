@@ -3,6 +3,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
@@ -19,6 +20,23 @@ use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
 
+/// Per-server viewer counts for on-demand collection features.
+pub struct ViewerCounts {
+    pub processes: AtomicU32,
+    pub containers: AtomicU32,
+    pub services: AtomicU32,
+}
+
+impl ViewerCounts {
+    fn new() -> Self {
+        Self {
+            processes: AtomicU32::new(0),
+            containers: AtomicU32::new(0),
+            services: AtomicU32::new(0),
+        }
+    }
+}
+
 /// Shared registry for connected agents, telemetry, and command routing.
 pub struct AgentHub {
     connections: RwLock<HashMap<Uuid, AgentTx>>,
@@ -26,10 +44,17 @@ pub struct AgentHub {
     command_waiters: RwLock<HashMap<String, oneshot::Sender<grpc::CommandResult>>>,
     tunnel_senders: RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>,
     /// Tracks which servers have an active NATS relay.
-    /// The CancellationToken can be used to stop it if the server is fully removed.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
     license_days: RwLock<HashMap<Uuid, f64>>,
+    /// Per-server viewer counts for on-demand collection features.
+    viewer_counts: RwLock<HashMap<Uuid, Arc<ViewerCounts>>>,
+    /// Debounce timers for stopping collectors (cancel if viewer reconnects within 5s).
+    stop_debounce: RwLock<HashMap<(Uuid, &'static str), tokio_util::sync::CancellationToken>>,
+    /// Optional NATS client for config relay in business-api mode.
+    nats_for_config: RwLock<Option<async_nats::Client>>,
+    /// Per-server cluster-level enabled collectors (updated by policy loop).
+    cluster_collectors: RwLock<HashMap<Uuid, Vec<String>>>,
 }
 
 impl AgentHub {
@@ -41,7 +66,190 @@ impl AgentHub {
             tunnel_senders: RwLock::new(HashMap::new()),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
+            viewer_counts: RwLock::new(HashMap::new()),
+            stop_debounce: RwLock::new(HashMap::new()),
+            nats_for_config: RwLock::new(None),
+            cluster_collectors: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Get or create viewer counts for a server.
+    async fn get_viewer_counts(&self, server_id: Uuid) -> Arc<ViewerCounts> {
+        {
+            let map = self.viewer_counts.read().await;
+            if let Some(counts) = map.get(&server_id) {
+                return counts.clone();
+            }
+        }
+        let mut map = self.viewer_counts.write().await;
+        map.entry(server_id)
+            .or_insert_with(|| Arc::new(ViewerCounts::new()))
+            .clone()
+    }
+
+    /// Increment viewer count for a feature. Returns the new count.
+    pub async fn increment_viewers(
+        self: &Arc<Self>,
+        server_id: Uuid,
+        feature: &'static str,
+    ) -> u32 {
+        let counts = self.get_viewer_counts(server_id).await;
+        let counter = match feature {
+            "processes" => &counts.processes,
+            "containers" => &counts.containers,
+            "services" => &counts.services,
+            _ => return 0,
+        };
+        let new_val = counter.fetch_add(1, Ordering::Relaxed) + 1;
+
+        // Cancel any pending stop debounce for this feature
+        {
+            let mut debounce = self.stop_debounce.write().await;
+            if let Some(token) = debounce.remove(&(server_id, feature)) {
+                token.cancel();
+            }
+        }
+
+        // If this is the first viewer (0→1), send ConfigUpdate immediately
+        if new_val == 1 {
+            self.push_collection_config(server_id).await;
+        }
+        new_val
+    }
+
+    /// Decrement viewer count for a feature. If count reaches 0,
+    /// debounce for 5 seconds before sending ConfigUpdate to stop collector.
+    pub async fn decrement_viewers(
+        self: &Arc<Self>,
+        server_id: Uuid,
+        feature: &'static str,
+    ) {
+        let counts = self.get_viewer_counts(server_id).await;
+        let counter = match feature {
+            "processes" => &counts.processes,
+            "containers" => &counts.containers,
+            "services" => &counts.services,
+            _ => return,
+        };
+        let prev = counter.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 1 {
+            // Went to 0 — debounce before stopping
+            counter.store(0, Ordering::Relaxed); // clamp to 0
+            let hub = self.clone();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            {
+                let mut debounce = self.stop_debounce.write().await;
+                if let Some(old) = debounce.insert((server_id, feature), cancel.clone()) {
+                    old.cancel();
+                }
+            }
+            let cancel_clone = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(StdDuration::from_secs(5)) => {
+                        // No new viewer in 5s — send config update to stop collector
+                        hub.push_collection_config(server_id).await;
+                        hub.stop_debounce.write().await.remove(&(server_id, feature));
+                    }
+                    _ = cancel_clone.cancelled() => {
+                        // Cancelled — a new viewer connected, don't stop
+                    }
+                }
+            });
+        }
+    }
+
+    /// Build and send a ConfigUpdate to the agent with current active collectors
+    /// based on cluster config + viewer counts.
+    async fn push_collection_config(&self, server_id: Uuid) {
+        let counts = self.get_viewer_counts(server_id).await;
+
+        // Start with cluster-level enabled system metrics
+        let cluster_cfg = self.cluster_collectors.read().await;
+        let cluster_collectors = cluster_cfg.get(&server_id);
+
+        let mut active: Vec<i32> = Vec::new();
+
+        // Map string collector names to proto enum values
+        let name_to_feature = |name: &str| -> Option<i32> {
+            match name {
+                "cpu" => Some(grpc::CollectionFeature::Cpu as i32),
+                "memory" => Some(grpc::CollectionFeature::Memory as i32),
+                "disk_io" => Some(grpc::CollectionFeature::DiskIo as i32),
+                "network" => Some(grpc::CollectionFeature::Network as i32),
+                "filesystem" => Some(grpc::CollectionFeature::Filesystem as i32),
+                "ssl" => Some(grpc::CollectionFeature::Ssl as i32),
+                _ => None,
+            }
+        };
+
+        if let Some(collectors) = cluster_collectors {
+            // Use cluster-configured metrics only
+            for name in collectors {
+                if let Some(f) = name_to_feature(name) {
+                    active.push(f);
+                }
+            }
+        } else {
+            // No cluster config = enable all system metrics
+            active.push(grpc::CollectionFeature::Cpu as i32);
+            active.push(grpc::CollectionFeature::Memory as i32);
+            active.push(grpc::CollectionFeature::DiskIo as i32);
+            active.push(grpc::CollectionFeature::Network as i32);
+            active.push(grpc::CollectionFeature::Filesystem as i32);
+            active.push(grpc::CollectionFeature::Ssl as i32);
+        }
+
+        // On-demand features based on viewer presence
+        if counts.processes.load(Ordering::Relaxed) > 0 {
+            active.push(grpc::CollectionFeature::Processes as i32);
+        }
+        if counts.containers.load(Ordering::Relaxed) > 0 {
+            active.push(grpc::CollectionFeature::Containers as i32);
+        }
+        if counts.services.load(Ordering::Relaxed) > 0 {
+            active.push(grpc::CollectionFeature::Services as i32);
+        }
+
+        let config_update = grpc::ServerToAgent {
+            payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
+                grpc::ConfigUpdate {
+                    metric_config: Some(grpc::MetricConfig {
+                        active_collectors: active.clone(),
+                        ..Default::default()
+                    }),
+                },
+            )),
+        };
+
+        // Send via direct gRPC connection (ingress mode)
+        let conns = self.connections.read().await;
+        if let Some(tx) = conns.get(&server_id) {
+            let _ = tx.send(Ok(config_update)).await;
+        } else {
+            // No direct connection — relay via NATS (business-api mode)
+            let nats_guard = self.nats_for_config.read().await;
+            if let Some(ref nats) = *nats_guard {
+                let payload = serde_json::json!({
+                    "active_collectors": active,
+                });
+                let subject = format!("vezha.config.{server_id}");
+                let _ = nats.publish(
+                    subject,
+                    serde_json::to_vec(&payload).unwrap_or_default().into(),
+                ).await;
+            }
+        }
+    }
+
+    /// Store cluster-level enabled collectors for a server.
+    pub async fn set_cluster_collectors(&self, server_id: Uuid, collectors: Vec<String>) {
+        self.cluster_collectors.write().await.insert(server_id, collectors);
+    }
+
+    /// Set the NATS client for config relay (called during init).
+    pub async fn set_nats_for_config(&self, nats: async_nats::Client) {
+        *self.nats_for_config.write().await = Some(nats);
     }
 
     pub async fn set_license_days(&self, server_id: Uuid, days: f64) {
@@ -571,6 +779,7 @@ async fn resolve_admission(
                 200,
             ),
             favorite_cmdlines: Vec::new(),
+            active_collectors: Vec::new(), // empty = collect all (initial state)
         }),
     };
     Ok((Some(server_id), welcome))
@@ -742,14 +951,19 @@ async fn run_nats_command_listener(
         return;
     };
     let cmd_cancel = cancel.clone();
+    let cfg_cancel = cancel.clone();
     let cmd_task = tokio::spawn(
         run_nats_cmd_sub(nats.clone(), hub.clone(), server_id, cmd_cancel),
     );
     let tun_task = tokio::spawn(
-        run_nats_tunnel_sub(nats, hub, server_id, cancel),
+        run_nats_tunnel_sub(nats.clone(), hub.clone(), server_id, cancel),
+    );
+    let cfg_task = tokio::spawn(
+        run_nats_config_sub(nats, hub, server_id, cfg_cancel),
     );
     let _ = cmd_task.await;
     let _ = tun_task.await;
+    let _ = cfg_task.await;
 }
 
 async fn run_nats_cmd_sub(
@@ -800,6 +1014,54 @@ async fn run_nats_tunnel_sub(
         }
     }
     info!(%server_id, "NATS tunnel relay stopped");
+    let _ = sub.unsubscribe().await;
+}
+
+/// Subscribe to `vezha.config.{server_id}` for config updates from business-api.
+/// Forwards as ConfigUpdate to the agent via gRPC.
+async fn run_nats_config_sub(
+    nats: async_nats::Client,
+    hub: Arc<AgentHub>,
+    server_id: Uuid,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let subject = format!("vezha.config.{server_id}");
+    let Ok(mut sub) = nats.subscribe(subject.clone()).await else {
+        warn!(%server_id, "failed to subscribe to NATS config subject");
+        return;
+    };
+    info!(%server_id, %subject, "NATS config relay active");
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            msg = sub.next() => {
+                let Some(msg) = msg else { break };
+                // Parse the JSON payload: { "active_collectors": [10, 11, 12, 1, ...] }
+                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&msg.payload) {
+                    let active: Vec<i32> = payload
+                        .get("active_collectors")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i32)).collect())
+                        .unwrap_or_default();
+                    let config_update = grpc::ServerToAgent {
+                        payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
+                            grpc::ConfigUpdate {
+                                metric_config: Some(grpc::MetricConfig {
+                                    active_collectors: active,
+                                    ..Default::default()
+                                }),
+                            },
+                        )),
+                    };
+                    let conns = hub.connections.read().await;
+                    if let Some(tx) = conns.get(&server_id) {
+                        let _ = tx.send(Ok(config_update)).await;
+                    }
+                }
+            }
+        }
+    }
+    info!(%server_id, "NATS config relay stopped");
     let _ = sub.unsubscribe().await;
 }
 
@@ -901,6 +1163,7 @@ struct ServerPolicy {
     ip_mismatch_policy: i32,
     effective_ip: String,
     pinned_ip: String,
+    enabled_collectors: Vec<String>,
 }
 
 async fn resolve_server_policy(
@@ -913,7 +1176,8 @@ async fn resolve_server_policy(
         .query_opt(
             "SELECT s.cluster_id, s.platform_paused, \
                     COALESCE(s.pinned_ip, '') AS pinned_ip, \
-                    s.ingest_mode, c.owner_id \
+                    s.ingest_mode, c.owner_id, \
+                    c.enabled_collectors_json \
              FROM servers s \
              JOIN clusters c ON c.id = s.cluster_id \
              WHERE s.id = $1",
@@ -927,6 +1191,11 @@ async fn resolve_server_policy(
     let platform_paused: bool = row.get("platform_paused");
     let pinned_ip: String = row.get("pinned_ip");
     let db_ingest: String = row.get("ingest_mode");
+    let enabled_collectors_raw: Option<String> =
+        row.try_get("enabled_collectors_json").ok().flatten();
+    let enabled_collectors: Vec<String> = enabled_collectors_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
 
     let mut mode = 1i32; // Active
     let mut reasons: Vec<i32> = Vec::new();
@@ -976,6 +1245,7 @@ async fn resolve_server_policy(
         ip_mismatch_policy: ip_policy,
         effective_ip,
         pinned_ip,
+        enabled_collectors,
     })
 }
 
@@ -1183,6 +1453,10 @@ async fn run_policy_loop(
         // Cache license days for live-view injection
         let days = compute_license_days(db, server_id).await;
         hub.set_license_days(server_id, days).await;
+
+        // Update cluster-level enabled collectors and push config if changed
+        hub.set_cluster_collectors(server_id, policy.enabled_collectors.clone()).await;
+        hub.push_collection_config(server_id).await;
 
         let update = grpc::PolicyUpdate {
             ingest_mode: policy.ingest_mode,

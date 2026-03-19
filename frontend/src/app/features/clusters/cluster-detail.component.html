@@ -87,6 +87,27 @@
       </div>
     </nz-card>
 
+    <!-- Monitored Metrics Section -->
+    <nz-card nzTitle="Monitored Metrics" class="metrics-card">
+      <p class="charts-hint">Select which system metrics the agent collects. Unchecked metrics won't be monitored or stored.</p>
+      <div class="chart-checkboxes">
+        @for (item of collectorOptions; track item.id) {
+          <label nz-checkbox
+                 [nzChecked]="enabledCollectorSet().has(item.id)"
+                 (nzCheckedChange)="toggleCollector(item.id, $event)">
+            {{ item.label }}
+          </label>
+        }
+      </div>
+      <div class="form-actions">
+        <button nz-button nzType="primary"
+                (click)="saveCollectors()"
+                [disabled]="savingCollectors()">
+          Save Metric Selection
+        </button>
+      </div>
+    </nz-card>
+
     <!-- Members Section -->
     <nz-card [nzTitle]="'clusters.members' | translate" class="members-card">
       @if (members().length > 0) {

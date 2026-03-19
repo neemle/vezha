@@ -5,6 +5,7 @@ export interface Cluster {
   offlineThresholdSeconds: number;
   createdAt: string;
   selectedCharts: string[] | null;
+  enabledCollectors: string[] | null;
 }
 
 export interface CreateClusterDto {
@@ -17,6 +18,7 @@ export interface UpdateClusterDto {
   offlineThresholdSeconds?: number;
   metricWindowConfigJson?: string;
   selectedCharts?: string[];
+  enabledCollectors?: string[];
 }
 
 export interface ClusterMember {
