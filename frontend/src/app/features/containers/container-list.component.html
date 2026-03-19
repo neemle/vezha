@@ -1,28 +1,28 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server info..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (licenseError()) {
     <div class="error-card">
       <nz-card>
         <span nz-icon nzType="lock" class="error-icon"></span>
-        <h2>License Required</h2>
-        <p>Total license required for Docker container management.</p>
+        <h2>{{ 'containers.licenseRequired' | translate }}</h2>
+        <p>{{ 'containers.licenseHint' | translate }}</p>
       </nz-card>
     </div>
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Containers: {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'containers.title' | translate }} {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
       <div class="header-actions">
         <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
-          {{ connected() ? 'Live' : 'Connecting...' }}
+          {{ connected() ? ('containers.live' | translate) : ('containers.connecting' | translate) }}
         </nz-tag>
-        <nz-tag nzColor="blue">{{ containers().length }} containers</nz-tag>
+        <nz-tag nzColor="blue">{{ containers().length }} {{ 'containers.containerCount' | translate }}</nz-tag>
         <button nz-button nzType="default"
                 [nzLoading]="pruneLoading()"
                 (click)="onPruneImages()">
-          <span nz-icon nzType="delete"></span> Prune Unused Images
+          <span nz-icon nzType="delete"></span> {{ 'containers.pruneImages' | translate }}
         </button>
       </div>
     </div>
@@ -30,7 +30,7 @@
     <div class="toolbar">
       <nz-input-group nzPrefixIcon="search" class="search-field">
         <input nz-input
-               placeholder="Filter by name, image, stack..."
+               [placeholder]="'containers.filterHint' | translate"
                [(ngModel)]="searchTermValue"
                (input)="onSearchChange()"
                name="search" />
@@ -40,7 +40,7 @@
     @for (group of groupedContainers(); track group.stackName) {
       <nz-collapse class="stack-group">
         <nz-collapse-panel
-          [nzHeader]="group.stackName || 'Standalone'"
+          [nzHeader]="group.stackName || ('containers.standalone' | translate)"
           [nzActive]="true"
           [nzExtra]="groupExtra">
           <ng-template #groupExtra>
@@ -54,15 +54,15 @@
             class="container-table">
             <thead>
               <tr>
-                <th>Name</th>
-                <th>Image</th>
-                <th>State</th>
-                <th>Status</th>
-                <th>CPU%</th>
-                <th>Memory</th>
-                <th>Ports</th>
-                <th>Health</th>
-                <th nzWidth="240px">Actions</th>
+                <th>{{ 'containers.name' | translate }}</th>
+                <th>{{ 'containers.image' | translate }}</th>
+                <th>{{ 'containers.state' | translate }}</th>
+                <th>{{ 'containers.status' | translate }}</th>
+                <th>{{ 'containers.cpuPct' | translate }}</th>
+                <th>{{ 'containers.memory' | translate }}</th>
+                <th>{{ 'containers.ports' | translate }}</th>
+                <th>{{ 'containers.health' | translate }}</th>
+                <th nzWidth="240px">{{ 'containers.actions' | translate }}</th>
               </tr>
             </thead>
             <tbody>
@@ -81,7 +81,7 @@
                     {{ c.memoryMib | number:'1.0-0' }}
                     @if (c.memoryLimitMib > 0) {
                       / {{ c.memoryLimitMib | number:'1.0-0' }}
-                    } MiB
+                    } {{ 'containers.mib' | translate }}
                   </td>
                   <td>{{ formatPorts(c.ports) }}</td>
                   <td>
@@ -96,21 +96,21 @@
                       @if (c.state !== 'running') {
                         <button nz-button nzSize="small" nzType="primary"
                                 [nzLoading]="actionLoading() === c.containerId + ':start'"
-                                (click)="onStart(c)">Start</button>
+                                (click)="onStart(c)">{{ 'containers.start' | translate }}</button>
                       }
                       @if (c.state === 'running') {
                         <button nz-button nzSize="small" nzDanger
                                 [nzLoading]="actionLoading() === c.containerId + ':stop'"
-                                (click)="onStop(c)">Stop</button>
+                                (click)="onStop(c)">{{ 'containers.stop' | translate }}</button>
                       }
                       <button nz-button nzSize="small"
                               [nzLoading]="actionLoading() === c.containerId + ':restart'"
-                              (click)="onRestart(c)">Restart</button>
+                              (click)="onRestart(c)">{{ 'containers.restart' | translate }}</button>
                       <button nz-button nzSize="small"
-                              (click)="onViewLogs(c)">Logs</button>
+                              (click)="onViewLogs(c)">{{ 'containers.logs' | translate }}</button>
                       @if (c.state === 'running') {
                         <button nz-button nzSize="small" nzType="primary"
-                                (click)="onExec(c)">Exec</button>
+                                (click)="onExec(c)">{{ 'containers.exec' | translate }}</button>
                       }
                     </div>
                   </td>
@@ -124,20 +124,20 @@
 
     <nz-drawer
       [nzVisible]="logsVisible()"
-      [nzTitle]="'Logs: ' + (logsContainerName() || '')"
+      [nzTitle]="('containers.logsTitle' | translate) + ' ' + (logsContainerName() || '')"
       nzPlacement="right"
       [nzWidth]="720"
       (nzOnClose)="closeLogs()">
       <ng-container *nzDrawerContent>
         @if (logsLoading()) {
-          <app-loading-spinner message="Loading logs..." />
+          <app-loading-spinner [message]="'containers.loadingLogs' | translate" />
         } @else {
           <div class="logs-toolbar">
             <button nz-button nzSize="small" (click)="refreshLogs()">
-              <span nz-icon nzType="reload"></span> Refresh
+              <span nz-icon nzType="reload"></span> {{ 'containers.refresh' | translate }}
             </button>
             <button nz-button nzSize="small" (click)="copyLogs()">
-              <span nz-icon nzType="copy"></span> Copy
+              <span nz-icon nzType="copy"></span> {{ 'containers.copy' | translate }}
             </button>
           </div>
           <pre class="logs-output">{{ logsContent() }}</pre>

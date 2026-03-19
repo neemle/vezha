@@ -13,9 +13,10 @@ import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzIconModule } from 'ng-zorro-antd/icon';
-import { NzDatePickerModule } from 'ng-zorro-antd/date-picker';
 import { NzSelectModule } from 'ng-zorro-antd/select';
+import { NzProgressModule } from 'ng-zorro-antd/progress';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import {
   Chart,
   ChartConfiguration,
@@ -40,15 +41,20 @@ import {
 
 Chart.register(...registerables, Filler);
 
-interface IntervalOption {
-  label: string;
-  value: number;
-}
-
 interface BucketValues {
   avg: number;
   min: number;
   max: number;
+}
+
+interface IntervalOption {
+  labelKey: string;
+  value: number;
+}
+
+interface TimeRangeOption {
+  labelKey: string;
+  hours: number;
 }
 
 @Component({
@@ -59,8 +65,9 @@ interface BucketValues {
     NzCardModule,
     NzButtonModule,
     NzIconModule,
-    NzDatePickerModule,
     NzSelectModule,
+    NzProgressModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
   ],
@@ -72,6 +79,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   private readonly clusterService = inject(ClusterService);
   private readonly themeService = inject(ThemeService);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
   readonly chartCanvases =
     viewChildren<ElementRef<HTMLCanvasElement>>('chartCanvas');
@@ -83,39 +91,26 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   readonly noData = signal(false);
   readonly chartsReady = signal(false);
   readonly activeGroups = signal<ChartGroupDef[]>([]);
+  readonly loadProgress = signal(0);
 
-  dateRange: Date[] = [];
-  selectedInterval = 5;
-  metricsEarliest: Date | null = null;
-  metricsLatest: Date | null = null;
+  selectedInterval = 1;
+  selectedTimeRange = 1;
 
   readonly intervalOptions: IntervalOption[] = [
-    { label: '1 minute', value: 1 },
-    { label: '5 minutes', value: 5 },
-    { label: '15 minutes', value: 15 },
-    { label: '30 minutes', value: 30 },
-    { label: '1 hour', value: 60 },
+    { labelKey: 'historical.1min', value: 1 },
+    { labelKey: 'historical.5min', value: 5 },
+    { labelKey: 'historical.15min', value: 15 },
+    { labelKey: 'historical.30min', value: 30 },
+    { labelKey: 'historical.1hour', value: 60 },
   ];
 
-  disabledDate = (current: Date): boolean => {
-    if (!this.metricsEarliest || !this.metricsLatest) return false;
-    const startOfDay = new Date(
-      current.getFullYear(),
-      current.getMonth(),
-      current.getDate(),
-    );
-    const earliestDay = new Date(
-      this.metricsEarliest.getFullYear(),
-      this.metricsEarliest.getMonth(),
-      this.metricsEarliest.getDate(),
-    );
-    const latestDay = new Date(
-      this.metricsLatest.getFullYear(),
-      this.metricsLatest.getMonth(),
-      this.metricsLatest.getDate(),
-    );
-    return startOfDay < earliestDay || startOfDay > latestDay;
-  };
+  readonly timeRangeOptions: TimeRangeOption[] = [
+    { labelKey: 'historical.range1h', hours: 1 },
+    { labelKey: 'historical.range6h', hours: 6 },
+    { labelKey: 'historical.range24h', hours: 24 },
+    { labelKey: 'historical.range7d', hours: 168 },
+    { labelKey: 'historical.range30d', hours: 720 },
+  ];
 
   private charts = new Map<string, Chart>();
 
@@ -134,9 +129,6 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
-    const now = new Date();
-    const oneHourAgo = new Date(now.getTime() - 3600_000);
-    this.dateRange = [oneHourAgo, now];
     this.loadServer();
   }
 
@@ -145,41 +137,110 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   loadData(): void {
-    if (this.dateRange.length < 2) return;
+    const rangeHours = this.selectedTimeRange;
+    const chunkHours = this.computeChunkHours(rangeHours);
+    const now = new Date();
+    const rangeStart = new Date(
+      now.getTime() - rangeHours * 60 * 60 * 1000,
+    );
 
-    const from = this.dateRange[0].toISOString();
-    const to = this.dateRange[1].toISOString();
+    const chunks: { from: Date; to: Date }[] = [];
+    let cursor = new Date(now.getTime());
+    while (cursor > rangeStart) {
+      const chunkStart = new Date(
+        Math.max(
+          cursor.getTime() - chunkHours * 60 * 60 * 1000,
+          rangeStart.getTime(),
+        ),
+      );
+      chunks.push({ from: chunkStart, to: new Date(cursor.getTime()) });
+      cursor = chunkStart;
+    }
 
     this.fetching.set(true);
     this.noData.set(false);
     this.chartsReady.set(false);
+    this.loadProgress.set(0);
     this.destroyCharts();
+
+    const allMetrics: HistoricalHostMetricDto[] = [];
+    this.loadChunks(chunks, 0, allMetrics);
+  }
+
+  private computeChunkHours(rangeHours: number): number {
+    if (rangeHours <= 6) return rangeHours;
+    if (rangeHours <= 24) return 6;
+    if (rangeHours <= 168) return 24;
+    return 72;
+  }
+
+  private loadChunks(
+    chunks: { from: Date; to: Date }[],
+    index: number,
+    accumulated: HistoricalHostMetricDto[],
+  ): void {
+    if (index >= chunks.length) {
+      this.fetching.set(false);
+      this.loadProgress.set(100);
+      if (accumulated.length === 0) {
+        this.noData.set(true);
+        return;
+      }
+      this.chartsReady.set(true);
+      const resp: HistoricalMetricsResponse = {
+        intervalMinutes: this.selectedInterval,
+        hostMetrics: accumulated,
+        processMetrics: null,
+      };
+      setTimeout(() => this.populateCharts(resp), 0);
+      return;
+    }
+
+    const chunk = chunks[index];
+    const fromStr = chunk.from.toISOString();
+    const toStr = chunk.to.toISOString();
 
     this.serverService
       .getHistoricalMetrics(
+        this.clusterId(),
         this.serverId(),
-        from,
-        to,
         this.selectedInterval,
+        fromStr,
+        toStr,
       )
       .subscribe({
         next: (resp) => {
-          this.fetching.set(false);
-          if (!resp.hostMetrics || resp.hostMetrics.length === 0) {
-            this.noData.set(true);
-            return;
+          if (resp.hostMetrics) {
+            accumulated.push(...resp.hostMetrics);
           }
-          this.chartsReady.set(true);
-          setTimeout(() => this.populateCharts(resp), 0);
+          const progress = Math.round(
+            ((index + 1) / chunks.length) * 100,
+          );
+          this.loadProgress.set(progress);
+
+          if (index === 0 && accumulated.length > 0) {
+            this.chartsReady.set(true);
+            const partial: HistoricalMetricsResponse = {
+              intervalMinutes: this.selectedInterval,
+              hostMetrics: [...accumulated],
+              processMetrics: null,
+            };
+            setTimeout(() => this.populateCharts(partial), 0);
+          }
+
+          this.loadChunks(chunks, index + 1, accumulated);
         },
         error: (err: unknown) => {
           this.fetching.set(false);
+          this.loadProgress.set(0);
           if (err instanceof HttpErrorResponse) {
             this.errorMessage.set(
               `Failed to load metrics: ${err.error?.error ?? err.statusText}`,
             );
           } else {
-            this.errorMessage.set('Failed to load historical metrics.');
+            this.errorMessage.set(
+              'Failed to load historical metrics.',
+            );
           }
         },
       });
@@ -189,11 +250,10 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.serverId()).subscribe({
+    this.serverService.getById(this.clusterId(), this.serverId()).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
-        this.loadMetricsRange();
         this.clusterService.getById(server.clusterId).subscribe({
           next: (cluster) => {
             this.activeGroups.set(
@@ -224,23 +284,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     });
   }
 
-  private loadMetricsRange(): void {
-    this.serverService.getMetricsRange(this.serverId()).subscribe({
-      next: (range) => {
-        if (range.earliest) {
-          this.metricsEarliest = new Date(range.earliest);
-        }
-        if (range.latest) {
-          this.metricsLatest = new Date(range.latest);
-        }
-      },
-    });
-  }
-
   private populateCharts(resp: HistoricalMetricsResponse): void {
     this.initChartsFromCanvases();
-
-    const isMultiDay = this.isMultiDayRange();
 
     for (const group of this.activeGroups()) {
       const chart = this.charts.get(group.id);
@@ -251,23 +296,21 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         group,
       );
       const sortedBuckets = [...bucketMap.keys()].sort();
-      const labels = sortedBuckets.map((b) =>
-        this.formatBucketLabel(b, isMultiDay),
-      );
+      const labels = sortedBuckets.map((b) => this.formatLabel(b));
 
       chart.data.labels = labels;
 
       let dsIdx = 0;
       for (const dsDef of group.datasets) {
         const key = dsDef.metricKey;
-        const avgData = sortedBuckets.map(
-          (b) => bucketMap.get(b)?.get(key)?.avg ?? 0,
+        const maxData = sortedBuckets.map(
+          (b) => bucketMap.get(b)?.get(key)?.max ?? 0,
         );
         const minData = sortedBuckets.map(
           (b) => bucketMap.get(b)?.get(key)?.min ?? 0,
         );
-        const maxData = sortedBuckets.map(
-          (b) => bucketMap.get(b)?.get(key)?.max ?? 0,
+        const avgData = sortedBuckets.map(
+          (b) => bucketMap.get(b)?.get(key)?.avg ?? 0,
         );
 
         chart.data.datasets[dsIdx].data = maxData;
@@ -327,32 +370,15 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
     return bucketMap;
   }
 
-  private isMultiDayRange(): boolean {
-    if (this.dateRange.length < 2) return false;
-    const from = this.dateRange[0];
-    const to = this.dateRange[1];
-    return (
-      from.getFullYear() !== to.getFullYear() ||
-      from.getMonth() !== to.getMonth() ||
-      from.getDate() !== to.getDate()
-    );
-  }
-
-  private formatBucketLabel(
-    bucket: string,
-    multiDay: boolean,
-  ): string {
+  private formatLabel(bucket: string): string {
     const d = new Date(bucket);
-    if (multiDay) {
-      return d.toLocaleString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
-    }
-    return d.toLocaleTimeString('en-US', { hour12: false });
+    return d.toLocaleString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
   }
 
   private initChartsFromCanvases(): void {
@@ -375,7 +401,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
           label: `${ds.label} max`,
           data: [],
           borderColor: 'transparent',
-          backgroundColor: `${ds.color}22`,
+          backgroundColor: `${ds.color}30`,
           fill: '+1',
           tension: 0.3,
           pointRadius: 0,
@@ -392,13 +418,13 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
           borderWidth: 0,
         });
         datasets.push({
-          label: `${ds.label} avg`,
+          label: ds.label,
           data: [],
           borderColor: ds.color,
           backgroundColor: `${ds.color}33`,
           fill: false,
           tension: 0.3,
-          pointRadius: 1,
+          pointRadius: 0,
           borderWidth: 2,
         });
       }
@@ -439,13 +465,15 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
               labels: {
                 color: this.getCssVar('--vzh-chart-legend'),
                 filter: (item) => {
-                  return item.text?.endsWith(' avg') ?? true;
+                  const l = item.text ?? '';
+                  return !l.endsWith(' max') && !l.endsWith(' min');
                 },
               },
             },
             tooltip: {
               filter: (item) => {
-                return item.dataset.label?.endsWith(' avg') ?? true;
+                const l = item.dataset.label ?? '';
+                return !l.endsWith(' max') && !l.endsWith(' min');
               },
             },
           },
@@ -468,12 +496,10 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         if (axis && typeof axis === 'object') {
           const a = axis as Record<string, unknown>;
           if (a['grid'] && typeof a['grid'] === 'object') {
-            (a['grid'] as Record<string, unknown>)['color'] =
-              grid;
+            (a['grid'] as Record<string, unknown>)['color'] = grid;
           }
           if (a['ticks'] && typeof a['ticks'] === 'object') {
-            (a['ticks'] as Record<string, unknown>)['color'] =
-              tick;
+            (a['ticks'] as Record<string, unknown>)['color'] = tick;
           }
         }
       }

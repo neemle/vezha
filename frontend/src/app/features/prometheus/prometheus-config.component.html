@@ -1,47 +1,86 @@
   <div class="page-container">
     <div class="page-header">
-      <h1>Prometheus Export</h1>
+      <h1>{{ 'prometheus.title' | translate }}</h1>
     </div>
 
     <nz-card class="endpoint-card">
+      <div class="filter-row">
+        <div class="filter-item">
+          <label>{{ 'prometheus.cluster' | translate }}</label>
+          <nz-select [ngModel]="selectedClusterId()"
+                     (ngModelChange)="onClusterChange($event)"
+                     [nzPlaceHolder]="'prometheus.selectCluster' | translate"
+                     style="width: 220px">
+            @for (c of clusters(); track c.id) {
+              <nz-option [nzValue]="c.id" [nzLabel]="c.name" />
+            }
+          </nz-select>
+        </div>
+        <div class="filter-item">
+          <label>{{ 'prometheus.server' | translate }}</label>
+          <nz-select [ngModel]="selectedServerId()"
+                     (ngModelChange)="onServerChange($event)"
+                     [nzPlaceHolder]="'prometheus.selectServer' | translate"
+                     [nzDisabled]="servers().length === 0"
+                     style="width: 220px">
+            @for (s of servers(); track s.id) {
+              <nz-option [nzValue]="s.id" [nzLabel]="s.alias || s.name" />
+            }
+          </nz-select>
+        </div>
+        <div class="filter-item">
+          <label>{{ 'prometheus.timeWindow' | translate }}</label>
+          <nz-select [ngModel]="selectedMinutes()"
+                     (ngModelChange)="onMinutesChange($event)"
+                     style="width: 120px">
+            <nz-option [nzValue]="5" nzLabel="5 min" />
+            <nz-option [nzValue]="10" nzLabel="10 min" />
+            <nz-option [nzValue]="15" nzLabel="15 min" />
+            <nz-option [nzValue]="20" nzLabel="20 min" />
+            <nz-option [nzValue]="30" nzLabel="30 min" />
+          </nz-select>
+        </div>
+      </div>
+
       <p class="description">
-        Add this endpoint to your Prometheus configuration to scrape Vezha metrics.
+        {{ 'prometheus.configHint' | translate }}
       </p>
       <div class="endpoint-row">
         <code class="endpoint-url">{{ scrapeUrl() }}</code>
-        <button nz-button nzType="text" nz-tooltip="Copy URL"
+        <button nz-button nzType="text" [nz-tooltip]="'prometheus.copyUrl' | translate"
                 (click)="copyUrl()">
           <span nz-icon nzType="copy"></span>
         </button>
       </div>
       <div class="config-example">
-        <p class="config-label">prometheus.yml</p>
+        <p class="config-label">{{ 'prometheus.prometheusYml' | translate }}</p>
         <pre class="config-block">scrape_configs:
 - job_name: 'vezha'
   scheme: https
   bearer_token: '&lt;your-api-token&gt;'
   static_configs:
-    - targets: ['your-vezha-host']
-  metrics_path: '{{ scrapeUrl() }}'</pre>
+    - targets: ['{{ hostname }}']
+  metrics_path: '{{ scrapePath() }}'</pre>
       </div>
       <div class="actions-row">
         <button nz-button nzType="primary"
                 (click)="testScrape()"
-                [nzLoading]="metricsLoading()">
+                [nzLoading]="metricsLoading()"
+                [disabled]="!selectedServerId()">
           <span nz-icon nzType="api"></span>
-          Test Scrape
+          {{ 'prometheus.testScrape' | translate }}
         </button>
       </div>
     </nz-card>
 
     @if (metricsLoading()) {
-      <app-loading-spinner message="Fetching metrics..." />
+      <app-loading-spinner [message]="'prometheus.fetching' | translate" />
     } @else if (metricsError()) {
       <nz-card>
         <div class="error-message">{{ metricsError() }}</div>
       </nz-card>
     } @else if (metrics().length > 0) {
-      <nz-card nzTitle="Metrics" [nzExtra]="countTpl" class="metrics-card">
+      <nz-card [nzTitle]="'prometheus.metrics' | translate" [nzExtra]="countTpl" class="metrics-card">
         <ng-template #countTpl>
           <nz-tag>{{ metrics().length }} metrics</nz-tag>
         </ng-template>
@@ -52,10 +91,10 @@
                   [nzShowSizeChanger]="true">
           <thead>
             <tr>
-              <th>Metric</th>
-              <th>Labels</th>
-              <th nzWidth="120px" nzAlign="right">Value</th>
-              <th>Type</th>
+              <th>{{ 'prometheus.metric' | translate }}</th>
+              <th>{{ 'prometheus.labels' | translate }}</th>
+              <th nzWidth="120px" nzAlign="right">{{ 'prometheus.value' | translate }}</th>
+              <th>{{ 'prometheus.type' | translate }}</th>
             </tr>
           </thead>
           <tbody>

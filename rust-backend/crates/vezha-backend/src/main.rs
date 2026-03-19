@@ -90,6 +90,9 @@ struct AppState {
     web_root: PathBuf,
     oidc: Arc<OidcConfig>,
     business_db: Option<Arc<tokio_postgres::Client>>,
+    business_db_conn_str: Option<String>,
+    metrics_db: Arc<tokio::sync::RwLock<Option<tokio_postgres::Client>>>,
+    metrics_db_conn_str: Option<String>,
     store: Arc<RwLock<Store>>,
     agent_hub: Arc<grpc_modes::AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
@@ -203,6 +206,8 @@ struct Incident {
     started_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
     metadata_json: Option<String>,
+    acknowledged_at: Option<DateTime<Utc>>,
+    acknowledged_by: Option<Uuid>,
     created_at: DateTime<Utc>,
 }
 
@@ -534,8 +539,10 @@ struct CreateAlertRuleRequest {
     dimension_filter_json: Option<String>,
     comparator: String,
     warn_enabled: bool,
+    #[serde(default)]
     warn_threshold: i32,
     crit_enabled: bool,
+    #[serde(default)]
     crit_threshold: i32,
     cooldown_seconds: Option<i32>,
     channels_json: Option<String>,
@@ -584,6 +591,7 @@ struct IncidentResponse {
     id: String,
     cluster_id: String,
     server_id: Option<String>,
+    server_name: Option<String>,
     #[serde(rename = "type")]
     incident_type: String,
     severity: String,
@@ -591,7 +599,18 @@ struct IncidentResponse {
     started_at: Option<String>,
     ended_at: Option<String>,
     metadata_json: Option<String>,
+    acknowledged_at: Option<String>,
+    acknowledged_by: Option<String>,
     created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncidentListResponse {
+    total: i64,
+    page: i64,
+    page_size: i64,
+    items: Vec<IncidentResponse>,
 }
 
 #[derive(Serialize)]
@@ -601,6 +620,15 @@ struct IncidentEventResponse {
     event_type: String,
     message: String,
     created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncidentMetricSnapshotResponse {
+    metric_key: String,
+    labels_json: Option<String>,
+    metric_value: f64,
+    recorded_at: String,
 }
 
 #[derive(Deserialize)]
@@ -642,6 +670,23 @@ struct AuditQuery {
     page_size: Option<u32>,
     from: Option<String>,
     to: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncidentListQuery {
+    page: Option<i64>,
+    #[serde(rename = "pageSize")]
+    page_size: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterStatsResponse {
+    total_servers: i64,
+    online_servers: i64,
+    unacknowledged_incidents: i64,
+    active_incidents: i64,
 }
 
 #[derive(Serialize)]
@@ -921,8 +966,8 @@ struct DailyLicenseLogResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsQuery {
-    from: String,
-    to: String,
+    from: Option<String>,
+    to: Option<String>,
     #[serde(default = "default_interval_minutes")]
     interval_minutes: i32,
 }
@@ -934,8 +979,6 @@ fn default_interval_minutes() -> i32 {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsResponse {
-    from: String,
-    to: String,
     interval_minutes: i32,
     host_metrics: Vec<MetricBucket>,
     process_metrics: Vec<ProcessMetricBucket>,
@@ -1392,7 +1435,7 @@ async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()>
     Ok(())
 }
 
-async fn connect_postgres(connection: &str, label: &str) -> Result<tokio_postgres::Client> {
+pub(crate) async fn connect_postgres(connection: &str, label: &str) -> Result<tokio_postgres::Client> {
     let normalized = normalize_pg_connection_string(connection)?;
     let (client, task) = tokio_postgres::connect(&normalized, NoTls)
         .await
@@ -1632,6 +1675,8 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS is_global BOOLEAN NOT NULL DEFAUL
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS metadata_json TEXT NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by UUID NULL;
 
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS display_name TEXT NULL;
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE;
@@ -1715,6 +1760,35 @@ CREATE TABLE IF NOT EXISTS telegram_link_tokens (
     expires_at TIMESTAMPTZ NOT NULL,
     used_at TIMESTAMPTZ NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL DEFAULT 'User',
+    actor_id UUID NOT NULL,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id UUID NULL,
+    metadata JSONB NULL,
+    ip TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_cluster_created
+    ON audit_log (cluster_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS incident_metric_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    server_id UUID NOT NULL,
+    metric_key TEXT NOT NULL,
+    labels_json TEXT NULL,
+    metric_value DOUBLE PRECISION NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_incident_metric_snapshots_incident
+    ON incident_metric_snapshots (incident_id, recorded_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incident_metric_snapshots_unique
+    ON incident_metric_snapshots (incident_id, metric_key, COALESCE(labels_json, ''), recorded_at);
 "#;
 
 const METRICS_SCHEMA_SQL: &str = r#"
@@ -1723,8 +1797,10 @@ CREATE TABLE IF NOT EXISTS metric_samples (
     server_id TEXT NOT NULL,
     metric_key TEXT NOT NULL,
     metric_value DOUBLE PRECISION NOT NULL,
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    labels_json TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE metric_samples ADD COLUMN IF NOT EXISTS labels_json TEXT NOT NULL DEFAULT '';
 "#;
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
@@ -2017,86 +2093,89 @@ async fn run_business_api() -> Result<()> {
             "/api/clusters/{cluster_id}/invitations/{invitation_id}",
             put(update_cluster_invitation).delete(cancel_cluster_invitation),
         )
+        // -- Servers (nested under clusters) --
         .route(
-            "/api/servers/cluster/{cluster_id}",
+            "/api/clusters/{cluster_id}/servers",
             get(list_servers_by_cluster),
         )
         .route(
-            "/api/servers/{server_id}",
+            "/api/clusters/{cluster_id}/servers/{server_id}",
             get(get_server).put(update_server).delete(delete_server),
         )
-        .route("/api/servers/{server_id}/pause", put(pause_server))
+        .route("/api/clusters/{cluster_id}/servers/{server_id}/pause", put(pause_server))
         .route(
-            "/api/servers/{cluster_id}/generate-otp",
+            "/api/clusters/{cluster_id}/servers/generate-otp",
             post(generate_join_otp),
         )
         .route(
-            "/api/servers/{server_id}/reconnect-otp",
+            "/api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp",
             post(generate_reconnect_otp),
         )
         .route(
-            "/api/servers/{server_id}/license-assignments",
+            "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
             get(list_server_license_assignments)
                 .post(assign_license_to_server),
         )
         .route(
-            "/api/servers/{server_id}/license-log",
+            "/api/clusters/{cluster_id}/servers/{server_id}/license-log",
             get(get_server_license_log),
         )
         .route(
-            "/api/servers/{server_id}/metrics-range",
+            "/api/clusters/{cluster_id}/servers/{server_id}/metrics-range",
             get(get_metrics_range),
         )
         .route(
-            "/api/servers/{server_id}/historical-metrics",
+            "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics",
             get(get_historical_metrics),
         )
+        // -- Alert rules (nested under clusters, except user-scoped list) --
+        .route("/api/alert-rules", get(list_my_alert_rules))
         .route(
-            "/api/alert-rules",
-            post(create_alert_rule).get(list_my_alert_rules),
+            "/api/clusters/{cluster_id}/alert-rules",
+            post(create_alert_rule).get(list_alert_rules_by_cluster),
         )
         .route(
-            "/api/alert-rules/{rule_id}",
+            "/api/clusters/{cluster_id}/alert-rules/{rule_id}",
             put(update_alert_rule).delete(delete_alert_rule),
         )
+        // -- Alert rule groups (nested under clusters) --
         .route(
-            "/api/alert-rules/cluster/{cluster_id}",
-            get(list_alert_rules_by_cluster),
+            "/api/clusters/{cluster_id}/alert-rule-groups",
+            post(create_alert_rule_group).get(list_alert_rule_groups),
         )
         .route(
-            "/api/alert-rule-groups",
-            post(create_alert_rule_group),
-        )
-        .route(
-            "/api/alert-rule-groups/{group_id}",
+            "/api/clusters/{cluster_id}/alert-rule-groups/{group_id}",
             get(get_alert_rule_group)
                 .put(update_alert_rule_group)
                 .delete(delete_alert_rule_group),
         )
+        // -- Process favorites (nested under clusters) --
         .route(
-            "/api/alert-rule-groups/cluster/{cluster_id}",
-            get(list_alert_rule_groups),
+            "/api/clusters/{cluster_id}/process-favorites",
+            post(create_process_favorite).get(list_process_favorites),
         )
         .route(
-            "/api/process-favorites",
-            post(create_process_favorite),
-        )
-        .route(
-            "/api/process-favorites/{favorite_id}",
+            "/api/clusters/{cluster_id}/process-favorites/{favorite_id}",
             delete(delete_process_favorite),
         )
+        // -- Incidents (nested under clusters) --
         .route(
-            "/api/process-favorites/cluster/{cluster_id}",
-            get(list_process_favorites),
-        )
-        .route(
-            "/api/incidents/cluster/{cluster_id}",
+            "/api/clusters/{cluster_id}/incidents",
             get(list_incidents_by_cluster),
         )
-        .route("/api/incidents/{incident_id}", get(get_incident))
+        .route("/api/clusters/{cluster_id}/incidents/{incident_id}", get(get_incident))
         .route(
-            "/api/incidents/{incident_id}/events",
+            "/api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge",
+            post(acknowledge_incident),
+        )
+        .route("/api/clusters/{cluster_id}/stats", get(get_cluster_stats))
+        .route(
+            "/api/clusters/{cluster_id}/incidents/{incident_id}/events",
             get(get_incident_events),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/incidents/{incident_id}/metrics",
+            get(get_incident_metric_snapshots),
         )
         .route(
             "/api/notifications/channels",
@@ -2122,7 +2201,7 @@ async fn run_business_api() -> Result<()> {
             "/api/notifications/channels/{channel_id}/verify-otp",
             post(verify_channel_otp),
         )
-        .route("/api/audit/cluster/{cluster_id}", get(get_audit_by_cluster))
+        .route("/api/clusters/{cluster_id}/audit", get(get_audit_by_cluster))
         .route("/api/platform-admin/users", get(list_admin_users))
         .route("/api/platform-admin/clusters", get(list_admin_clusters))
         .route("/api/platform-admin/servers", get(list_admin_servers))
@@ -2213,36 +2292,40 @@ async fn run_business_api() -> Result<()> {
             get(get_prometheus_user_metrics),
         )
         .route(
-            "/api/servers/{server_id}/live-telemetry",
+            "/api/prometheus/server/{server_id}",
+            get(get_prometheus_server_metrics),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry",
             get(stream_live_telemetry),
         )
-        .route("/api/servers/{server_id}/services", get(list_services))
+        .route("/api/clusters/{cluster_id}/servers/{server_id}/services", get(list_services))
         .route(
-            "/api/servers/{server_id}/services/{service_name}/{action}",
+            "/api/clusters/{cluster_id}/servers/{server_id}/services/{service_name}/{action}",
             post(control_service),
         )
         .route(
-            "/api/servers/{server_id}/docker/containers",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers",
             get(list_containers),
         )
         .route(
-            "/api/servers/{server_id}/docker/containers/{container_id}/{action}",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/{action}",
             post(control_container),
         )
         .route(
-            "/api/servers/{server_id}/docker/containers/{container_id}/logs",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/logs",
             get(get_container_logs),
         )
         .route(
-            "/api/servers/{server_id}/docker/containers/{container_id}/exec",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/exec",
             get(ws_docker_exec),
         )
         .route(
-            "/api/servers/{server_id}/docker/images/prune",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune",
             post(prune_docker_images),
         )
-        .route("/api/servers/{server_id}/terminal", get(ws_terminal))
-        .route("/api/servers/{server_id}/vnc", get(ws_vnc))
+        .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
+        .route("/api/clusters/{cluster_id}/servers/{server_id}/vnc", get(ws_vnc))
         .fallback(spa_fallback);
 
     if expose_swagger {
@@ -2278,8 +2361,9 @@ async fn build_app_state(
     );
 
     let mut store = Store::default();
-    let business_db = if let Some(connection) = optional_business_connection_string() {
-        let mut client = connect_postgres(&connection, "business").await?;
+    let business_conn_str = optional_business_connection_string();
+    let business_db = if let Some(ref connection) = business_conn_str {
+        let mut client = connect_postgres(connection, "business").await?;
         client
             .batch_execute(BUSINESS_SCHEMA_SQL)
             .await
@@ -2292,6 +2376,20 @@ async fn build_app_state(
         warn!("business DB connection string is missing; using in-memory persistence");
         None
     };
+
+    let metrics_db_conn_str = optional_metrics_connection_string();
+    let metrics_db_client =
+        if let Some(ref conn) = metrics_db_conn_str {
+            match connect_postgres(conn, "metrics").await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    warn!(%e, "metrics DB connection failed; prometheus endpoint will be unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
@@ -2327,6 +2425,9 @@ async fn build_app_state(
         web_root,
         oidc,
         business_db,
+        business_db_conn_str: business_conn_str,
+        metrics_db: Arc::new(tokio::sync::RwLock::new(metrics_db_client)),
+        metrics_db_conn_str,
         store: Arc::new(RwLock::new(store)),
         agent_hub,
         geoip_reader,
@@ -4023,7 +4124,7 @@ async fn list_servers_by_cluster(
 async fn get_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -4175,7 +4276,7 @@ async fn generate_join_otp(
 async fn generate_reconnect_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<OtpResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -4283,10 +4384,11 @@ async fn generate_reconnect_otp(
 async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
     Json(payload): Json<CreateAlertRuleRequest>,
 ) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&payload.cluster_id)?;
+    let cluster_id = parse_uuid(&cluster_id)?;
 
     if let Some(client) = state.business_db.as_deref() {
         let cluster_row = client
@@ -4449,7 +4551,7 @@ async fn list_my_alert_rules(
 async fn update_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(rule_id): AxumPath<String>,
+    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleRequest>,
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -4605,7 +4707,7 @@ async fn update_alert_rule(
 async fn delete_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(rule_id): AxumPath<String>,
+    AxumPath((_cluster_id, rule_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
@@ -4716,9 +4818,13 @@ async fn list_incidents_by_cluster(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(cluster_id): AxumPath<String>,
-) -> Result<Json<Vec<IncidentResponse>>, ApiError> {
+    Query(query): Query<IncidentListQuery>,
+) -> Result<Json<IncidentListResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * page_size;
 
     if let Some(client) = state.business_db.as_deref() {
         let cluster_row = client
@@ -4734,27 +4840,131 @@ async fn list_incidents_by_cluster(
         };
         let cluster = cluster_from_row(&cluster_row);
 
-        let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
-        }
+        let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
+            .await?
+            .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
 
-        let rows = client
-            .query(
-                "SELECT * FROM incidents WHERE cluster_id = $1 ORDER BY created_at DESC",
-                &[&cluster_id],
-            )
-            .await
-            .map_err(|err| db_error("failed to list incidents", err))?;
+        // Role-based filtering:
+        // Viewer: only global incidents
+        // Manager: global + own server incidents
+        // Admin/Owner: all
+        let (total, rows) = match role.as_str() {
+            "Viewer" => {
+                let t = client
+                    .query_one(
+                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+                         WHERE cluster_id = $1 AND is_global = TRUE",
+                        &[&cluster_id],
+                    )
+                    .await
+                    .map_err(|err| db_error("count incidents", err))?;
+                let r = client
+                    .query(
+                        "SELECT * FROM incidents \
+                         WHERE cluster_id = $1 AND is_global = TRUE \
+                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                        &[&cluster_id, &page_size, &offset],
+                    )
+                    .await
+                    .map_err(|err| db_error("list incidents", err))?;
+                (t.get::<_, i64>("total"), r)
+            }
+            "Manager" => {
+                let user_id = auth.user_id;
+                let t = client
+                    .query_one(
+                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+                         WHERE cluster_id = $1 AND (is_global = TRUE \
+                         OR server_id IN ( \
+                           SELECT DISTINCT s.id FROM servers s \
+                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
+                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
+                        &[&cluster_id, &user_id],
+                    )
+                    .await
+                    .map_err(|err| db_error("count incidents", err))?;
+                let r = client
+                    .query(
+                        "SELECT * FROM incidents \
+                         WHERE cluster_id = $1 AND (is_global = TRUE \
+                         OR server_id IN ( \
+                           SELECT DISTINCT s.id FROM servers s \
+                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
+                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
+                         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                        &[&cluster_id, &user_id, &page_size, &offset],
+                    )
+                    .await
+                    .map_err(|err| db_error("list incidents", err))?;
+                (t.get::<_, i64>("total"), r)
+            }
+            _ => {
+                let t = client
+                    .query_one(
+                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+                         WHERE cluster_id = $1",
+                        &[&cluster_id],
+                    )
+                    .await
+                    .map_err(|err| db_error("count incidents", err))?;
+                let r = client
+                    .query(
+                        "SELECT * FROM incidents WHERE cluster_id = $1 \
+                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                        &[&cluster_id, &page_size, &offset],
+                    )
+                    .await
+                    .map_err(|err| db_error("list incidents", err))?;
+                (t.get::<_, i64>("total"), r)
+            }
+        };
 
-        let incidents = rows
+        let mut items: Vec<IncidentResponse> = rows
             .iter()
             .map(incident_from_row)
             .map(|incident| incident_to_response(&incident))
             .collect();
-        return Ok(Json(incidents));
+
+        // Resolve server display names
+        let server_ids: Vec<Uuid> = items
+            .iter()
+            .filter_map(|i| i.server_id.as_ref())
+            .filter_map(|s| Uuid::parse_str(s).ok())
+            .collect();
+        if !server_ids.is_empty() {
+            let name_rows = client
+                .query(
+                    "SELECT id, COALESCE(alias, hostname, name) AS display_name \
+                     FROM servers WHERE id = ANY($1)",
+                    &[&server_ids],
+                )
+                .await
+                .unwrap_or_default();
+            let name_map: HashMap<String, String> = name_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.get::<_, Uuid>("id").to_string(),
+                        r.get::<_, String>("display_name"),
+                    )
+                })
+                .collect();
+            for item in &mut items {
+                if let Some(ref sid) = item.server_id {
+                    item.server_name = name_map.get(sid).cloned();
+                }
+            }
+        }
+
+        return Ok(Json(IncidentListResponse {
+            total,
+            page,
+            page_size,
+            items,
+        }));
     }
 
+    // In-memory fallback (no DB)
     let store = state.store.read().await;
     let cluster = store
         .clusters
@@ -4765,20 +4975,31 @@ async fn list_incidents_by_cluster(
         return Err(ApiError::forbidden("cluster access denied"));
     }
 
-    let mut incidents = Vec::new();
-    for incident in store.incidents.values() {
-        if incident.cluster_id == cluster_id {
-            incidents.push(incident_to_response(incident));
-        }
-    }
+    let all: Vec<_> = store
+        .incidents
+        .values()
+        .filter(|i| i.cluster_id == cluster_id)
+        .collect();
+    let total = all.len() as i64;
+    let items = all
+        .into_iter()
+        .skip(offset as usize)
+        .take(page_size as usize)
+        .map(|i| incident_to_response(i))
+        .collect();
 
-    Ok(Json(incidents))
+    Ok(Json(IncidentListResponse {
+        total,
+        page,
+        page_size,
+        items,
+    }))
 }
 
 async fn get_incident(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(incident_id): AxumPath<String>,
+    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<IncidentResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -4814,7 +5035,17 @@ async fn get_incident(
             return Err(ApiError::forbidden("incident access denied"));
         }
 
-        return Ok(Json(incident_to_response(&incident)));
+        let mut resp = incident_to_response(&incident);
+        // Resolve server alias/name
+        if let Some(sid) = incident.server_id {
+            if let Ok(Some(srow)) = client.query_opt(
+                "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name FROM servers WHERE id = $1",
+                &[&sid],
+            ).await {
+                resp.server_name = Some(srow.get::<_, String>("display_name"));
+            }
+        }
+        return Ok(Json(resp));
     }
 
     let store = state.store.read().await;
@@ -4838,7 +5069,7 @@ async fn get_incident(
 async fn get_incident_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(incident_id): AxumPath<String>,
+    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<IncidentEventResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
@@ -4912,6 +5143,249 @@ async fn get_incident_events(
     }
 
     Ok(Json(Vec::new()))
+}
+
+async fn get_incident_metric_snapshots(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, incident_id)): AxumPath<(String, String)>,
+) -> Result<Json<Vec<IncidentMetricSnapshotResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let incident_id = parse_uuid(&incident_id)?;
+
+    let client = state
+        .business_db
+        .as_deref()
+        .ok_or_else(|| ApiError::internal("no database"))?;
+
+    let incident_row = client
+        .query_opt(
+            "SELECT * FROM incidents WHERE id = $1",
+            &[&incident_id],
+        )
+        .await
+        .map_err(|e| db_error("load incident for metrics", e))?;
+    let Some(incident_row) = incident_row else {
+        return Err(ApiError::not_found("incident not found"));
+    };
+    let incident = incident_from_row(&incident_row);
+
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, \
+             created_at FROM clusters WHERE id = $1",
+            &[&incident.cluster_id],
+        )
+        .await
+        .map_err(|e| db_error("load cluster for metrics", e))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found("cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
+
+    let has_access = has_cluster_access_db(
+        client, cluster.id, cluster.owner_id, &auth,
+    )
+    .await?;
+    if !has_access {
+        return Err(ApiError::forbidden("incident access denied"));
+    }
+
+    let rows = client
+        .query(
+            "SELECT metric_key, labels_json, metric_value, \
+             recorded_at FROM incident_metric_snapshots \
+             WHERE incident_id = $1 ORDER BY recorded_at ASC",
+            &[&incident_id],
+        )
+        .await
+        .map_err(|e| db_error("list metric snapshots", e))?;
+
+    let snapshots: Vec<IncidentMetricSnapshotResponse> = rows
+        .iter()
+        .map(|row| IncidentMetricSnapshotResponse {
+            metric_key: row.get("metric_key"),
+            labels_json: row.get("labels_json"),
+            metric_value: row.get("metric_value"),
+            recorded_at: to_rfc3339(row.get("recorded_at")),
+        })
+        .collect();
+
+    Ok(Json(snapshots))
+}
+
+async fn acknowledge_incident(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((cluster_id, incident_id)): AxumPath<(String, String)>,
+) -> Result<Json<IncidentResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    let incident_id = parse_uuid(&incident_id)?;
+
+    let client = state
+        .business_db
+        .as_deref()
+        .ok_or_else(|| ApiError::internal("no database"))?;
+
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found("cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
+
+    let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+
+    // Load the incident
+    let incident_row = client
+        .query_opt("SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
+            &[&incident_id, &cluster_id])
+        .await
+        .map_err(|err| db_error("failed to load incident", err))?;
+    let Some(incident_row) = incident_row else {
+        return Err(ApiError::not_found("incident not found"));
+    };
+    let incident = incident_from_row(&incident_row);
+
+    // Check acknowledge permissions:
+    // Admin can acknowledge any incident
+    // Manager can only acknowledge incidents that are not global
+    // (i.e. their own server incidents based on target_user_id rules)
+    // Viewer cannot acknowledge
+    match role.as_str() {
+        "Viewer" => return Err(ApiError::forbidden("viewers cannot acknowledge incidents")),
+        "Manager" if incident.is_global => {
+            return Err(ApiError::forbidden("managers cannot acknowledge global incidents"));
+        }
+        _ => {}
+    }
+
+    client
+        .execute(
+            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1 \
+             WHERE id = $2 AND acknowledged_at IS NULL",
+            &[&auth.user_id, &incident_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to acknowledge incident", err))?;
+
+    // Re-read updated incident
+    let updated_row = client
+        .query_one("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+        .await
+        .map_err(|err| db_error("failed to reload incident", err))?;
+    let updated = incident_from_row(&updated_row);
+
+    // Audit log
+    let ip = extract_client_ip(&headers);
+    write_audit_log(
+        client, cluster_id, auth.user_id,
+        "AcknowledgeIncident", "Incident",
+        Some(incident_id), None, ip.as_deref(),
+    ).await;
+
+    Ok(Json(incident_to_response(&updated)))
+}
+
+async fn get_cluster_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+) -> Result<Json<ClusterStatsResponse>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+
+    let client = state
+        .business_db
+        .as_deref()
+        .ok_or_else(|| ApiError::internal("no database"))?;
+
+    let cluster_row = client
+        .query_opt(
+            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+             FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster for stats", err))?;
+    let Some(cluster_row) = cluster_row else {
+        return Err(ApiError::not_found("cluster not found"));
+    };
+    let cluster = cluster_from_row(&cluster_row);
+
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden("cluster access denied"));
+    }
+
+    let stats_row = client
+        .query_one(
+            "SELECT \
+                 (SELECT COUNT(*) FROM servers WHERE cluster_id = $1)::BIGINT AS total_servers, \
+                 (SELECT COUNT(*) FROM incidents WHERE cluster_id = $1 \
+                  AND ended_at IS NULL AND acknowledged_at IS NULL)::BIGINT \
+                  AS unacknowledged_incidents, \
+                 (SELECT COUNT(*) FROM incidents WHERE cluster_id = $1 \
+                  AND ended_at IS NULL)::BIGINT \
+                  AS active_incidents",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to load cluster stats", err))?;
+
+    // Count online servers via recent metrics in the metrics DB
+    let server_rows = client
+        .query(
+            "SELECT id FROM servers WHERE cluster_id = $1",
+            &[&cluster_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to list servers for online count", err))?;
+
+    let sids: Vec<String> = server_rows
+        .iter()
+        .map(|r| r.get::<_, Uuid>("id").to_string())
+        .collect();
+    let threshold = cluster.offline_threshold_seconds as f64;
+    let online_count: i64 = if sids.is_empty() {
+        0
+    } else {
+        // Try up to 2 times (first attempt + one reconnect)
+        let mut count = 0i64;
+        if let Some(guard) = get_metrics_client(&state).await {
+            if let Some(ref mdb) = *guard {
+                match mdb.query_one(
+                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                     FROM metric_samples \
+                     WHERE server_id = ANY($1) \
+                     AND recorded_at > NOW() - make_interval(secs => $2)",
+                    &[&sids, &threshold],
+                ).await {
+                    Ok(r) => { count = r.get("cnt"); }
+                    Err(e) => {
+                        warn!(%e, "online servers query failed");
+                    }
+                }
+            }
+        }
+        count
+    };
+
+    Ok(Json(ClusterStatsResponse {
+        total_servers: stats_row.get("total_servers"),
+        online_servers: online_count,
+        unacknowledged_incidents: stats_row.get("unacknowledged_incidents"),
+        active_incidents: stats_row.get("active_incidents"),
+    }))
 }
 
 async fn create_notification_channel(
@@ -5510,14 +5984,16 @@ async fn get_audit_by_cluster(
 
         let rows = client
             .query(
-                "SELECT id::TEXT AS id, actor_type, actor_id::TEXT AS actor_id, action, \
-                 resource_type, resource_id::TEXT AS resource_id, \
-                 COALESCE(metadata::TEXT, '{}') AS metadata, ip, created_at \
-                 FROM audit_log \
-                 WHERE cluster_id = $1 \
-                 AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
-                 AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3) \
-                 ORDER BY created_at DESC \
+                "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
+                 a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
+                 COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
+                 u.email AS actor_email \
+                 FROM audit_log a \
+                 LEFT JOIN app_users u ON u.id = a.actor_id \
+                 WHERE a.cluster_id = $1 \
+                 AND ($2::TIMESTAMPTZ IS NULL OR a.created_at >= $2) \
+                 AND ($3::TIMESTAMPTZ IS NULL OR a.created_at <= $3) \
+                 ORDER BY a.created_at DESC \
                  LIMIT $4 OFFSET $5",
                 &[&cluster_id, &from, &to, &limit, &offset],
             )
@@ -5530,10 +6006,12 @@ async fn get_audit_by_cluster(
                 let metadata_raw: String = row.get("metadata");
                 let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
                     .unwrap_or(serde_json::Value::Null);
+                let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
                 serde_json::json!({
                     "id": row.get::<_, String>("id"),
                     "actorType": row.get::<_, Option<String>>("actor_type"),
-                    "actorId": row.get::<_, Option<String>>("actor_id"),
+                    "actorId": actor_email.as_deref()
+                        .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
                     "action": row.get::<_, String>("action"),
                     "resourceType": row.get::<_, Option<String>>("resource_type"),
                     "resourceId": row.get::<_, Option<String>>("resource_id"),
@@ -7286,26 +7764,356 @@ async fn update_user_role(
     Ok(Json(admin_user_to_response(user)))
 }
 
+/// Query parameters for the Prometheus scrape endpoint.
+#[derive(Debug, Deserialize)]
+struct PrometheusQuery {
+    #[serde(default = "default_prometheus_minutes")]
+    minutes: i64,
+}
+
+fn default_prometheus_minutes() -> i64 {
+    5
+}
+
+/// Authenticate for Prometheus endpoints.
+/// Supports both OIDC tokens and static Prometheus bearer tokens.
+/// For static tokens, the user_id in the URL path is trusted (the token just proves the
+/// caller is authorised to scrape).
+async fn require_prometheus_auth(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<AuthContext, ApiError> {
+    // Try OIDC first
+    let token = extract_bearer_token(headers)
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+
+    // Check if this is a static Prometheus token
+    if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
+        if !static_token.is_empty() && token == static_token {
+            // Static token matches — return a synthetic admin auth context
+            // The caller is responsible for scoping by user_id / server_id in the URL
+            return Ok(AuthContext {
+                user_id: Uuid::nil(),
+                is_admin: true,
+            });
+        }
+    }
+
+    // Fall back to normal OIDC auth
+    require_user_from_token(state, token).await
+}
+
+/// Get a working metrics DB client, reconnecting if the previous connection was lost.
+async fn get_metrics_client(
+    state: &AppState,
+) -> Option<tokio::sync::RwLockReadGuard<'_, Option<tokio_postgres::Client>>> {
+    // Fast path: check if connection is alive
+    {
+        let guard = state.metrics_db.read().await;
+        if let Some(ref client) = *guard {
+            if !client.is_closed() {
+                return Some(guard);
+            }
+        } else if state.metrics_db_conn_str.is_none() {
+            return None; // No connection string configured
+        }
+        // else: client is None but conn_str exists → fall through to reconnect
+    }
+
+    // Slow path: reconnect
+    if let Some(ref conn_str) = state.metrics_db_conn_str {
+        let mut guard = state.metrics_db.write().await;
+        // Double-check after acquiring write lock
+        if guard.as_ref().map_or(true, |c| c.is_closed()) {
+            match connect_postgres(conn_str, "metrics-reconnect").await {
+                Ok(c) => {
+                    info!("metrics DB reconnected");
+                    *guard = Some(c);
+                }
+                Err(e) => {
+                    warn!(%e, "metrics DB reconnect failed");
+                    *guard = None;
+                }
+            }
+        }
+        drop(guard);
+        let guard = state.metrics_db.read().await;
+        if guard.is_some() {
+            Some(guard)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 async fn get_prometheus_user_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(user_id): AxumPath<String>,
+    Query(params): Query<PrometheusQuery>,
 ) -> Result<Response, ApiError> {
-    let auth = require_user(&headers, &state).await?;
+    let auth = require_prometheus_auth(&headers, &state).await?;
     let target_user_id = parse_uuid(&user_id)?;
 
     if auth.user_id != target_user_id && !auth.is_admin {
         return Err(ApiError::forbidden("prometheus access denied"));
     }
 
-    let body = "# HELP vezha_dummy Dummy metric\n# TYPE vezha_dummy gauge\nvezha_dummy 1\n";
+    let minutes = params.minutes.clamp(1, 60);
 
-    let mut response = body.to_string().into_response();
+    let biz = state.business_db.as_deref();
+    let met_guard = get_metrics_client(&state).await;
+
+    let body = if let (Some(biz_client), Some(met_lock)) = (biz, &met_guard) {
+        let met_client = met_lock.as_ref().unwrap();
+        // 1) Collect all server IDs the user can access (business DB)
+        let server_rows = biz_client
+            .query(
+                "SELECT DISTINCT s.id, s.name, s.alias, c.name AS cluster_name \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN cluster_members cm ON cm.cluster_id = c.id AND cm.user_id = $1 \
+                 WHERE ($2::BOOLEAN OR c.owner_id = $1 OR cm.user_id IS NOT NULL)",
+                &[&target_user_id, &auth.is_admin],
+            )
+            .await
+            .map_err(|e| db_error("list servers for prometheus", e))?;
+
+        if server_rows.is_empty() {
+            "# No servers found\n".to_string()
+        } else {
+            // Build a map of server_id -> (display_name, cluster_name)
+            let mut server_map: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            let mut server_ids: Vec<String> = Vec::new();
+            for row in &server_rows {
+                let id: Uuid = row.get("id");
+                let name: String = row.get("name");
+                let alias: Option<String> = row.try_get("alias").ok().flatten();
+                let cluster_name: String = row.get("cluster_name");
+                let display = alias.unwrap_or(name);
+                let id_str = id.to_string();
+                server_ids.push(id_str.clone());
+                server_map.insert(id_str, (display, cluster_name));
+            }
+
+            // 2) Query raw metrics from TimescaleDB (no grouping)
+            let cutoff = Utc::now() - chrono::Duration::minutes(minutes);
+            let metric_rows = met_client
+                .query(
+                    "SELECT server_id, metric_key, labels_json, \
+                            metric_value, \
+                            EXTRACT(EPOCH FROM recorded_at)::BIGINT * 1000 AS ts_ms \
+                     FROM metric_samples \
+                     WHERE server_id = ANY($1) AND recorded_at >= $2 \
+                     ORDER BY server_id, metric_key, labels_json, recorded_at DESC",
+                    &[&server_ids, &cutoff],
+                )
+                .await
+                .map_err(|e| db_error("query prometheus metrics", e))?;
+
+            // 3) Build Prometheus exposition format with timestamps
+            let mut out = String::new();
+            let mut seen_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for row in &metric_rows {
+                let server_id: String = row.get("server_id");
+                let metric_key: String = row.get("metric_key");
+                let labels_json: String = row.get("labels_json");
+                let value: f64 = row.get("metric_value");
+                let ts_ms: i64 = row.get("ts_ms");
+
+                let prom_key = format!(
+                    "vezha_{}",
+                    metric_key.replace(['.', '-', '/'], "_")
+                );
+
+                if !seen_keys.contains(&prom_key) {
+                    out.push_str(&format!(
+                        "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
+                        prom_key, metric_key, prom_key,
+                    ));
+                    seen_keys.insert(prom_key.clone());
+                }
+
+                let (display_name, cluster_name) = server_map
+                    .get(&server_id)
+                    .cloned()
+                    .unwrap_or_else(|| (server_id.clone(), "unknown".to_string()));
+
+                let mut label_parts = vec![
+                    format!("server_id=\"{}\"", server_id),
+                    format!("server=\"{}\"", display_name.replace('"', "\\\"")),
+                    format!("cluster=\"{}\"", cluster_name.replace('"', "\\\"")),
+                ];
+
+                if !labels_json.is_empty() {
+                    if let Ok(labels) =
+                        serde_json::from_str::<std::collections::HashMap<String, String>>(&labels_json)
+                    {
+                        let mut sorted: Vec<_> = labels.into_iter().collect();
+                        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (k, v) in sorted {
+                            label_parts.push(format!(
+                                "{}=\"{}\"",
+                                k.replace(['.', '-'], "_"),
+                                v.replace('"', "\\\""),
+                            ));
+                        }
+                    }
+                }
+
+                out.push_str(&format!(
+                    "{}{{{}}} {} {}\n",
+                    prom_key,
+                    label_parts.join(","),
+                    value,
+                    ts_ms,
+                ));
+            }
+
+            if out.is_empty() {
+                "# No metrics in the requested time window\n".to_string()
+            } else {
+                out
+            }
+        }
+    } else {
+        "# No database configured\n".to_string()
+    };
+
+    let mut response = body.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
 
+    Ok(response)
+}
+
+async fn get_prometheus_server_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+    Query(params): Query<PrometheusQuery>,
+) -> Result<Response, ApiError> {
+    let auth = require_prometheus_auth(&headers, &state).await?;
+    let server_uuid = parse_uuid(&server_id)?;
+    let minutes = params.minutes.clamp(1, 60);
+
+    let biz = state.business_db.as_deref();
+    let met_guard = get_metrics_client(&state).await;
+
+    let body = if let (Some(biz_client), Some(met_lock)) = (biz, &met_guard) {
+        let met_client = met_lock.as_ref().unwrap();
+        // Verify user can access this server (skip for static token — already admin)
+        if !auth.is_admin || auth.user_id != Uuid::nil() {
+            require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+        }
+
+        let srow = biz_client
+            .query_one(
+                "SELECT s.name, s.alias, c.name AS cluster_name \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 WHERE s.id = $1",
+                &[&server_uuid],
+            )
+            .await
+            .map_err(|e| db_error("load server info", e))?;
+
+        let server_name: String = srow.get("name");
+        let alias: Option<String> = srow.try_get("alias").ok().flatten();
+        let cluster_name: String = srow.get("cluster_name");
+        let display = alias.unwrap_or(server_name);
+        let sid = server_uuid.to_string();
+
+        let cutoff = Utc::now() - chrono::Duration::minutes(minutes);
+        let metric_rows = met_client
+            .query(
+                "SELECT metric_key, labels_json, \
+                        metric_value, \
+                        EXTRACT(EPOCH FROM recorded_at)::BIGINT * 1000 AS ts_ms \
+                 FROM metric_samples \
+                 WHERE server_id = $1 AND recorded_at >= $2 \
+                 ORDER BY metric_key, labels_json, recorded_at DESC",
+                &[&sid, &cutoff],
+            )
+            .await
+            .map_err(|e| db_error("query server prometheus metrics", e))?;
+
+        let mut out = String::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let esc_display = display.replace('"', "\\\"");
+        let esc_cluster = cluster_name.replace('"', "\\\"");
+
+        for row in &metric_rows {
+            let metric_key: String = row.get("metric_key");
+            let labels_json: String = row.get("labels_json");
+            let value: f64 = row.get("metric_value");
+            let ts_ms: i64 = row.get("ts_ms");
+
+            let prom_key = format!(
+                "vezha_{}",
+                metric_key.replace(['.', '-', '/'], "_")
+            );
+
+            if !seen_keys.contains(&prom_key) {
+                out.push_str(&format!(
+                    "# HELP {} Vezha metric: {}\n# TYPE {} gauge\n",
+                    prom_key, metric_key, prom_key,
+                ));
+                seen_keys.insert(prom_key.clone());
+            }
+
+            let mut label_parts = vec![
+                format!("server_id=\"{}\"", sid),
+                format!("server=\"{}\"", esc_display),
+                format!("cluster=\"{}\"", esc_cluster),
+            ];
+
+            if !labels_json.is_empty() {
+                if let Ok(labels) =
+                    serde_json::from_str::<std::collections::HashMap<String, String>>(&labels_json)
+                {
+                    let mut sorted: Vec<_> = labels.into_iter().collect();
+                    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (k, v) in sorted {
+                        label_parts.push(format!(
+                            "{}=\"{}\"",
+                            k.replace(['.', '-'], "_"),
+                            v.replace('"', "\\\""),
+                        ));
+                    }
+                }
+            }
+
+            out.push_str(&format!(
+                "{}{{{}}} {} {}\n",
+                prom_key,
+                label_parts.join(","),
+                value,
+                ts_ms,
+            ));
+        }
+
+        if out.is_empty() {
+            "# No metrics in the requested time window\n".to_string()
+        } else {
+            out
+        }
+    } else {
+        "# No database configured\n".to_string()
+    };
+
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
     Ok(response)
 }
 
@@ -7600,7 +8408,7 @@ async fn cancel_cluster_invitation(
 async fn update_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -7694,7 +8502,7 @@ async fn update_server(
 async fn pause_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<PauseServerRequest>,
 ) -> Result<Json<ServerResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -7737,7 +8545,7 @@ async fn pause_server(
 async fn delete_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -7945,7 +8753,7 @@ async fn list_alert_rule_groups(
 async fn get_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(group_id): AxumPath<String>,
+    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -8008,10 +8816,11 @@ async fn get_alert_rule_group(
 async fn create_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
     Json(payload): Json<CreateAlertRuleGroupRequest>,
 ) -> Result<(StatusCode, Json<AlertRuleGroupResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&payload.cluster_id)?;
+    let cluster_id = parse_uuid(&cluster_id)?;
     let cooldown = payload.cooldown_seconds.unwrap_or(300);
 
     let Some(client) = state.business_db.as_deref() else {
@@ -8077,7 +8886,7 @@ async fn create_alert_rule_group(
 async fn update_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(group_id): AxumPath<String>,
+    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
     Json(payload): Json<UpdateAlertRuleGroupRequest>,
 ) -> Result<Json<AlertRuleGroupResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -8140,7 +8949,7 @@ async fn update_alert_rule_group(
 async fn delete_alert_rule_group(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(group_id): AxumPath<String>,
+    AxumPath((_cluster_id, group_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
@@ -8237,10 +9046,11 @@ async fn list_process_favorites(
 async fn create_process_favorite(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
     Json(payload): Json<CreateProcessFavoriteRequest>,
 ) -> Result<(StatusCode, Json<ProcessFavoriteResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = parse_uuid(&payload.cluster_id)?;
+    let cluster_id = parse_uuid(&cluster_id)?;
 
     let Some(client) = state.business_db.as_deref() else {
         return Err(ApiError::internal("DB required for favorites"));
@@ -8314,7 +9124,7 @@ async fn create_process_favorite(
 async fn delete_process_favorite(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(favorite_id): AxumPath<String>,
+    AxumPath((_cluster_id, favorite_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let favorite_id = parse_uuid(&favorite_id)?;
@@ -8597,7 +9407,7 @@ async fn issue_license_to_server(
 async fn list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
@@ -8648,7 +9458,7 @@ async fn list_server_license_assignments(
 async fn assign_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
     Json(payload): Json<AssignLicenseRequest>,
 ) -> Result<(StatusCode, Json<ServerLicenseAssignmentResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -8726,7 +9536,7 @@ async fn assign_license_to_server(
 async fn get_server_license_log(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Vec<DailyLicenseLogResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -8825,32 +9635,34 @@ struct MetricsRangeResponse {
 async fn get_metrics_range(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
 ) -> Result<Json<MetricsRangeResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let _server_id = parse_uuid(&server_id)?;
+    let server_uuid = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(biz_client) = state.business_db.as_deref() else {
         return Ok(Json(MetricsRangeResponse {
             earliest: None,
             latest: None,
         }));
     };
 
-    require_server_cluster_admin_db(client, _server_id, &auth).await?;
+    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
 
-    if !table_exists(client, "metric_samples").await? {
+    let met_guard = get_metrics_client(&state).await;
+    let Some(ref met_lock) = met_guard else {
         return Ok(Json(MetricsRangeResponse {
             earliest: None,
             latest: None,
         }));
-    }
+    };
+    let met_client = met_lock.as_ref().unwrap();
 
-    let row = client
+    let row = met_client
         .query_one(
             "SELECT \
-                 MIN(sampled_at) AS earliest, \
-                 MAX(sampled_at) AS latest \
+                 MIN(recorded_at) AS earliest, \
+                 MAX(recorded_at) AS latest \
              FROM metric_samples \
              WHERE server_id = $1",
             &[&server_id],
@@ -8872,78 +9684,97 @@ async fn get_metrics_range(
 async fn get_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<String>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
     Query(params): Query<HistoricalMetricsQuery>,
 ) -> Result<Json<HistoricalMetricsResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let server_id_str = server_id.clone();
-    let _server_id = parse_uuid(&server_id)?;
+    let server_uuid = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let interval = params.interval_minutes.clamp(1, 60);
+
+    let Some(biz_client) = state.business_db.as_deref() else {
         return Ok(Json(HistoricalMetricsResponse {
-            from: params.from.clone(),
-            to: params.to.clone(),
-            interval_minutes: params.interval_minutes,
+            interval_minutes: interval,
             host_metrics: vec![],
             process_metrics: vec![],
         }));
     };
 
-    require_server_cluster_admin_db(client, _server_id, &auth).await?;
+    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
 
-    let from_dt = chrono::DateTime::parse_from_rfc3339(&params.from)
-        .map(|d| d.with_timezone(&Utc))
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(&params.from, "%Y-%m-%dT%H:%M:%S")
-                .map(|d| d.and_utc())
-        })
-        .map_err(|_| ApiError::bad_request("invalid 'from' datetime"))?;
-    let to_dt = chrono::DateTime::parse_from_rfc3339(&params.to)
-        .map(|d| d.with_timezone(&Utc))
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(&params.to, "%Y-%m-%dT%H:%M:%S")
-                .map(|d| d.and_utc())
-        })
-        .map_err(|_| ApiError::bad_request("invalid 'to' datetime"))?;
-
-    let interval = params.interval_minutes.clamp(1, 60);
-    let max_range = chrono::Duration::days(7);
-    if to_dt - from_dt > max_range {
-        return Err(ApiError::bad_request(
-            "date range must not exceed 7 days",
-        ));
-    }
-
-    // Check if metric_samples table exists
-    if !table_exists(client, "metric_samples").await? {
+    let met_guard = get_metrics_client(&state).await;
+    let Some(ref met_lock) = met_guard else {
         return Ok(Json(HistoricalMetricsResponse {
-            from: params.from,
-            to: params.to,
             interval_minutes: interval,
             host_metrics: vec![],
             process_metrics: vec![],
         }));
-    }
+    };
+    let met_client = met_lock.as_ref().unwrap();
 
-    let rows = client
-        .query(
-            "SELECT \
-                 date_trunc('hour', sampled_at) \
-                   + (EXTRACT(MINUTE FROM sampled_at)::int / $4) \
-                     * ($4 || ' minutes')::interval AS bucket, \
-                 metric_key, \
-                 AVG(metric_value) AS avg_val, \
-                 MIN(metric_value) AS min_val, \
-                 MAX(metric_value) AS max_val \
-             FROM metric_samples \
-             WHERE server_id = $1 \
-               AND sampled_at >= $2 AND sampled_at <= $3 \
-             GROUP BY bucket, metric_key \
-             ORDER BY bucket ASC, metric_key ASC",
-            &[&server_id_str, &from_dt, &to_dt, &interval],
-        )
-        .await
-        .map_err(|e| db_error("failed to query historical metrics", e))?;
+    // Parse optional from/to; if absent, query all data for this server
+    let parse_dt = |s: &str| -> Result<chrono::DateTime<Utc>, ApiError> {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .or_else(|_| {
+                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+                    .map(|d| d.and_utc())
+            })
+            .map_err(|_| ApiError::bad_request("invalid datetime"))
+    };
+
+    let from_dt = match &params.from {
+        Some(s) if !s.is_empty() => Some(parse_dt(s)?),
+        _ => None,
+    };
+    let to_dt = match &params.to {
+        Some(s) if !s.is_empty() => Some(parse_dt(s)?),
+        _ => None,
+    };
+
+    let rows = match (from_dt, to_dt) {
+        (Some(f), Some(t)) => {
+            met_client
+                .query(
+                    "SELECT \
+                         date_trunc('hour', recorded_at) \
+                           + (EXTRACT(MINUTE FROM recorded_at)::int / $4) \
+                             * ($4 || ' minutes')::interval AS bucket, \
+                         metric_key, \
+                         AVG(metric_value) AS avg_val, \
+                         MIN(metric_value) AS min_val, \
+                         MAX(metric_value) AS max_val \
+                     FROM metric_samples \
+                     WHERE server_id = $1 \
+                       AND recorded_at >= $2 AND recorded_at <= $3 \
+                     GROUP BY bucket, metric_key \
+                     ORDER BY bucket ASC, metric_key ASC",
+                    &[&server_id_str, &f, &t, &interval],
+                )
+                .await
+        }
+        _ => {
+            met_client
+                .query(
+                    "SELECT \
+                         date_trunc('hour', recorded_at) \
+                           + (EXTRACT(MINUTE FROM recorded_at)::int / $2) \
+                             * ($2 || ' minutes')::interval AS bucket, \
+                         metric_key, \
+                         AVG(metric_value) AS avg_val, \
+                         MIN(metric_value) AS min_val, \
+                         MAX(metric_value) AS max_val \
+                     FROM metric_samples \
+                     WHERE server_id = $1 \
+                     GROUP BY bucket, metric_key \
+                     ORDER BY bucket ASC, metric_key ASC",
+                    &[&server_id_str, &interval],
+                )
+                .await
+        }
+    }
+    .map_err(|e| db_error("failed to query historical metrics", e))?;
 
     let host_metrics: Vec<MetricBucket> = rows
         .iter()
@@ -8957,8 +9788,6 @@ async fn get_historical_metrics(
         .collect();
 
     Ok(Json(HistoricalMetricsResponse {
-        from: params.from,
-        to: params.to,
         interval_minutes: interval,
         host_metrics,
         process_metrics: vec![],
@@ -8988,6 +9817,113 @@ async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthCont
     }
 
     Ok(auth)
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+}
+
+async fn write_audit_log(
+    db: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    let result = exec_audit_insert(
+        db, cluster_id, actor_id, action, resource_type,
+        resource_id, metadata_json, ip,
+    ).await;
+
+    if let Err(e) = result {
+        warn!(%e, %action, "audit_log write failed on primary connection");
+    }
+}
+
+/// Write audit log with reconnect fallback — used by WebSocket handlers
+/// that run for a long time and may outlive the original DB connection.
+async fn write_audit_log_with_reconnect(
+    db: &tokio_postgres::Client,
+    conn_str: Option<&str>,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    // Try the existing connection first
+    let result = exec_audit_insert(
+        db, cluster_id, actor_id, action, resource_type,
+        resource_id, metadata_json, ip,
+    ).await;
+    if result.is_ok() {
+        return;
+    }
+
+    // Connection dead — try a fresh one
+    warn!(%action, "audit_log primary connection dead, attempting reconnect");
+    if let Some(conn_str) = conn_str {
+        match connect_postgres(conn_str, "audit-reconnect").await {
+            Ok(fresh) => {
+                match exec_audit_insert(
+                    &fresh, cluster_id, actor_id, action, resource_type,
+                    resource_id, metadata_json, ip,
+                ).await {
+                    Ok(_) => info!(%action, "audit_log written via reconnect"),
+                    Err(e) => error!(%e, %action, "audit_log write failed on reconnected connection"),
+                }
+            }
+            Err(e) => {
+                error!(%e, %action, "audit_log reconnect failed");
+            }
+        }
+    }
+}
+
+async fn exec_audit_insert(
+    db: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) -> Result<u64, tokio_postgres::Error> {
+    // Convert metadata_json string to Option<String> to avoid JSONB cast issues with NULL &str
+    let metadata_str: Option<String> = metadata_json.map(|s| s.to_string());
+    let ip_str: Option<String> = ip.map(|s| s.to_string());
+    db.execute(
+        "INSERT INTO audit_log \
+             (id, cluster_id, actor_id, action, resource_type, \
+              resource_id, metadata, ip) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, \
+                 CASE WHEN $6::TEXT IS NOT NULL THEN $6::TEXT::JSONB ELSE NULL END, $7)",
+        &[
+            &cluster_id,
+            &actor_id,
+            &(action.to_string()),
+            &(resource_type.to_string()),
+            &resource_id,
+            &metadata_str,
+            &ip_str,
+        ],
+    ).await
 }
 
 fn decode_legacy_password_hash(
@@ -9156,6 +10092,8 @@ fn incident_from_row(row: &tokio_postgres::Row) -> Incident {
         started_at: row.try_get("started_at").ok().flatten(),
         ended_at: row.try_get("ended_at").ok().flatten(),
         metadata_json: row.try_get("metadata_json").ok().flatten(),
+        acknowledged_at: row.try_get("acknowledged_at").ok().flatten(),
+        acknowledged_by: row.try_get("acknowledged_by").ok().flatten(),
         created_at: row.get("created_at"),
     }
 }
@@ -9248,6 +10186,28 @@ async fn has_cluster_access_db(
             err,
         )),
     }
+}
+
+/// Returns the member role for a user in a cluster.
+/// Owner gets "Admin". Platform admins get "Admin".
+/// Returns None if the user has no access.
+async fn get_member_role_db(
+    client: &tokio_postgres::Client,
+    cluster_id: Uuid,
+    owner_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Option<String>, ApiError> {
+    if auth.is_admin || owner_id == auth.user_id {
+        return Ok(Some("Admin".to_string()));
+    }
+    let row = client
+        .query_opt(
+            "SELECT role FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await
+        .map_err(|err| db_error("failed to get member role", err))?;
+    Ok(row.map(|r| r.get::<_, String>("role")))
 }
 
 async fn ensure_legacy_user_row(
@@ -9649,12 +10609,15 @@ fn incident_to_response(incident: &Incident) -> IncidentResponse {
         id: incident.id.to_string(),
         cluster_id: incident.cluster_id.to_string(),
         server_id: incident.server_id.map(|id| id.to_string()),
+        server_name: None,
         incident_type: incident.incident_type.clone(),
         severity: incident.severity.clone(),
         is_global: incident.is_global,
         started_at: incident.started_at.map(to_rfc3339),
         ended_at: incident.ended_at.map(to_rfc3339),
         metadata_json: incident.metadata_json.clone(),
+        acknowledged_at: incident.acknowledged_at.map(to_rfc3339),
+        acknowledged_by: incident.acknowledged_by.map(|id| id.to_string()),
         created_at: to_rfc3339(incident.created_at),
     }
 }
@@ -9900,7 +10863,7 @@ fn is_resize_json(data: &[u8]) -> bool {
 async fn stream_live_telemetry(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
@@ -10099,7 +11062,7 @@ async fn get_telemetry_sample(
 async fn list_services(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ServiceInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -10114,7 +11077,7 @@ async fn list_services(
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((server_id, service_name, action)): AxumPath<(Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, service_name, action)): AxumPath<(String, Uuid, String, String)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -10143,7 +11106,7 @@ async fn is_agent_service(state: &AppState, server_id: Uuid, name: &str) -> bool
 async fn list_containers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<Vec<ContainerInfoDto>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -10158,7 +11121,7 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((server_id, container_id, action)): AxumPath<(Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, container_id, action)): AxumPath<(String, Uuid, String, String)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -10175,7 +11138,7 @@ async fn control_container(
 async fn get_container_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((server_id, container_id)): AxumPath<(Uuid, String)>,
+    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -10191,7 +11154,7 @@ async fn get_container_logs(
 async fn prune_docker_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -10285,7 +11248,7 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
 async fn ws_terminal(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((cluster_id, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -10295,8 +11258,59 @@ async fn ws_terminal(
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    Ok(ws.on_upgrade(move |socket| {
-        run_tunnel_session(hub, nats, server_id, socket, 8, 9, "terminal")
+    let cluster_uuid = parse_uuid(&cluster_id)?;
+    let user_id = auth.user_id;
+    let ip = extract_client_ip(&headers);
+    let biz_db: Option<Arc<tokio_postgres::Client>> =
+        state.business_db.clone();
+    let biz_conn_str = state.business_db_conn_str.clone();
+    Ok(ws.on_upgrade(move |socket| async move {
+        // Resolve user email for audit metadata
+        let user_email = if let Some(ref db) = biz_db {
+            db.query_opt(
+                "SELECT email FROM app_users WHERE id = $1",
+                &[&user_id],
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get::<_, String>("email"))
+            .unwrap_or_else(|| user_id.to_string())
+        } else {
+            user_id.to_string()
+        };
+        let audit_ctx = TerminalAuditCtx {
+            db: biz_db.clone(),
+            conn_str: biz_conn_str.clone(),
+            cluster_id: cluster_uuid,
+            user_id,
+            server_id,
+            ip: ip.clone(),
+            user_email: user_email.clone(),
+            cmd_buf: String::new(),
+            in_escape: false,
+        };
+        let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
+        if let Some(ref db) = biz_db {
+            write_audit_log_with_reconnect(
+                db, biz_conn_str.as_deref(),
+                cluster_uuid, user_id,
+                "TerminalOpen", "Server",
+                Some(server_id), Some(&open_meta), ip.as_deref(),
+            ).await;
+        }
+        run_terminal_session_with_audit(
+            hub, nats, server_id, socket, audit_ctx,
+        ).await;
+        let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
+        if let Some(ref db) = biz_db {
+            write_audit_log_with_reconnect(
+                db, biz_conn_str.as_deref(),
+                cluster_uuid, user_id,
+                "TerminalClose", "Server",
+                Some(server_id), Some(&close_meta), ip.as_deref(),
+            ).await;
+        }
     }))
 }
 
@@ -10305,7 +11319,7 @@ async fn ws_terminal(
 async fn ws_vnc(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(server_id): AxumPath<Uuid>,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -10325,7 +11339,7 @@ async fn ws_vnc(
 async fn ws_docker_exec(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((server_id, container_id)): AxumPath<(Uuid, String)>,
+    AxumPath((_cluster_id, server_id, container_id)): AxumPath<(String, Uuid, String)>,
     Query(query): Query<StreamingTokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -10338,6 +11352,267 @@ async fn ws_docker_exec(
     Ok(ws.on_upgrade(move |socket| {
         run_docker_exec_session(hub, nats, server_id, container_id, socket)
     }))
+}
+
+// ───── Terminal command audit ─────
+
+struct TerminalAuditCtx {
+    db: Option<Arc<tokio_postgres::Client>>,
+    conn_str: Option<String>,
+    cluster_id: Uuid,
+    user_id: Uuid,
+    server_id: Uuid,
+    ip: Option<String>,
+    user_email: String,
+    cmd_buf: String,
+    in_escape: bool,
+}
+
+impl TerminalAuditCtx {
+    /// Flush the buffered command to audit log in a background task (non-blocking).
+    fn flush_command(&mut self) {
+        let cmd = self.cmd_buf.trim().to_string();
+        self.cmd_buf.clear();
+        if cmd.is_empty() { return; }
+        let Some(ref db) = self.db else { return };
+
+        let db = db.clone();
+        let conn_str = self.conn_str.clone();
+        let cluster_id = self.cluster_id;
+        let user_id = self.user_id;
+        let server_id = self.server_id;
+        let ip = self.ip.clone();
+        let email = self.user_email.clone();
+
+        // Fire-and-forget — don't block the relay loop
+        tokio::spawn(async move {
+            let metadata = serde_json::json!({
+                "command": cmd,
+                "user_email": email,
+            }).to_string();
+
+            write_audit_log_with_reconnect(
+                &db, conn_str.as_deref(),
+                cluster_id, user_id,
+                "TerminalCommand", "Server",
+                Some(server_id),
+                Some(&metadata),
+                ip.as_deref(),
+            ).await;
+        });
+    }
+
+    fn ingest(&mut self, data: &[u8]) {
+        for &b in data {
+            // Skip ESC sequences: ESC [ ... letter, ESC O letter, CSI mouse etc.
+            if b == 0x1b {
+                self.in_escape = true;
+                continue;
+            }
+            if self.in_escape {
+                // ESC O <letter> — arrow keys etc
+                if b == b'O' || b == b'[' {
+                    continue;
+                }
+                // Still in params (digits, ;, ?, <, >, =)
+                if b.is_ascii_digit() || b == b';' || b == b'?'
+                    || b == b'<' || b == b'>' || b == b'='
+                {
+                    continue;
+                }
+                // Final byte ends the sequence
+                self.in_escape = false;
+                continue; // discard the final byte too
+            }
+            if b == b'\r' || b == b'\n' {
+                // Enter — will flush
+            } else if b == 0x7f || b == 0x08 {
+                self.cmd_buf.pop();
+            } else if b == 0x03 {
+                // Ctrl+C
+                self.cmd_buf.clear();
+            } else if b == 0x09 {
+                // Tab — ignore (completion)
+            } else if b >= 0x20 && b < 0x7f {
+                self.cmd_buf.push(b as char);
+            }
+            // else ignore control chars
+        }
+    }
+
+    fn has_enter(data: &[u8]) -> bool {
+        data.contains(&b'\r') || data.contains(&b'\n')
+    }
+}
+
+async fn run_terminal_session_with_audit(
+    hub: Arc<grpc_modes::AgentHub>,
+    nats: Option<async_nats::Client>,
+    server_id: Uuid,
+    mut socket: WebSocket,
+    mut audit: TerminalAuditCtx,
+) {
+    if hub.is_online(server_id).await {
+        run_terminal_local_with_audit(
+            &hub, server_id, &mut socket, &mut audit,
+        ).await;
+    } else if let Some(nats) = nats {
+        run_terminal_nats_with_audit(
+            &nats, server_id, &mut socket, &mut audit,
+        ).await;
+    } else {
+        let _ = socket.close().await;
+    }
+}
+
+async fn run_terminal_local_with_audit(
+    hub: &grpc_modes::AgentHub,
+    server_id: Uuid,
+    socket: &mut WebSocket,
+    audit: &mut TerminalAuditCtx,
+) {
+    let session_id = Uuid::new_v4().to_string();
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+    if hub.fire_command(server_id, 8, params).await.is_err() {
+        let _ = socket.close().await;
+    } else {
+        let mut ping_interval = tokio::time::interval(
+            tokio::time::Duration::from_secs(15),
+        );
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                data = tunnel_rx.recv() => {
+                    match data {
+                        Some(bytes) => {
+                            if socket.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                        }
+                        None => break,
+                    }
+                }
+                msg = socket.next() => {
+                    match msg {
+                        Some(Ok(Message::Binary(data))) => {
+                            if is_resize_json(&data) {
+                                let _ = hub.send_terminal_data(
+                                    server_id, &session_id, data.to_vec(), 2,
+                                ).await;
+                            } else {
+                                audit.ingest(&data);
+                                if TerminalAuditCtx::has_enter(&data) {
+                                    audit.flush_command();
+                                }
+                                if !hub.send_terminal_data(
+                                    server_id, &session_id, data.to_vec(), 1,
+                                ).await.is_ok() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(r) = serde_json::from_str::<ResizeCommand>(&text) {
+                                if r.action == "resize" {
+                                    let _ = hub.send_terminal_data(
+                                        server_id, &session_id, text.as_bytes().to_vec(), 2,
+                                    ).await;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                }
+            }
+        }
+    }
+    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+    let _ = hub.fire_command(server_id, 9, stop_params).await;
+    hub.deregister_tunnel(&session_id).await;
+}
+
+async fn run_terminal_nats_with_audit(
+    nats: &async_nats::Client,
+    server_id: Uuid,
+    socket: &mut WebSocket,
+    audit: &mut TerminalAuditCtx,
+) {
+    let session_id = Uuid::new_v4().to_string();
+    let out_subject = format!("vezha.tunnel-out.{session_id}.>");
+    let Ok(mut sub) = nats.subscribe(out_subject).await else {
+        let _ = socket.close().await;
+        return;
+    };
+    let start_subj = format!(
+        "vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal"
+    );
+    if nats.publish(start_subj, Vec::new().into()).await.is_err() {
+        let _ = sub.unsubscribe().await;
+        let _ = socket.close().await;
+        return;
+    }
+    // Relay loop with command capture
+    let mut ping_interval = tokio::time::interval(
+        tokio::time::Duration::from_secs(15),
+    );
+    ping_interval.tick().await;
+    loop {
+        tokio::select! {
+            msg = sub.next() => {
+                let Some(msg) = msg else { break };
+                if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                    break;
+                }
+            }
+            ws_msg = socket.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        let suffix = if is_resize_json(&data) {
+                            "terminal-resize"
+                        } else {
+                            audit.ingest(&data);
+                            if TerminalAuditCtx::has_enter(&data) {
+                                audit.flush_command();
+                            }
+                            "terminal-data"
+                        };
+                        let subj = format!(
+                            "vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}"
+                        );
+                        if !nats.publish(subj, data.to_vec().into()).await.is_ok() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(r) = serde_json::from_str::<ResizeCommand>(&text) {
+                            if r.action == "resize" {
+                                let subj = format!(
+                                    "vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize"
+                                );
+                                let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+        }
+    }
+    let stop_subj = format!(
+        "vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal"
+    );
+    let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    let _ = sub.unsubscribe().await;
 }
 
 // ───── Tunnel session helpers ─────
@@ -10400,6 +11675,10 @@ async fn relay_local_loop(
     mut tunnel_rx: mpsc::Receiver<Vec<u8>>,
     kind: &str,
 ) {
+    let mut ping_interval = tokio::time::interval(
+        tokio::time::Duration::from_secs(15),
+    );
+    ping_interval.tick().await; // skip immediate first tick
     loop {
         tokio::select! {
             data = tunnel_rx.recv() => {
@@ -10412,6 +11691,9 @@ async fn relay_local_loop(
             }
             msg = socket.next() => {
                 if !handle_ws_to_local(hub, server_id, session_id, msg, kind).await { break; }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
         }
     }
@@ -10440,6 +11722,7 @@ async fn handle_ws_to_local(
         Some(Ok(Message::Text(text))) => {
             handle_ws_text_to_local(hub, server_id, session_id, &text, kind).await
         }
+        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
         _ => true,
     }
@@ -10499,6 +11782,10 @@ async fn relay_nats_loop(
     socket: &mut WebSocket,
     sub: &mut async_nats::Subscriber,
 ) {
+    let mut ping_interval = tokio::time::interval(
+        tokio::time::Duration::from_secs(15),
+    );
+    ping_interval.tick().await;
     loop {
         tokio::select! {
             msg = sub.next() => {
@@ -10509,6 +11796,9 @@ async fn relay_nats_loop(
             }
             ws_msg = socket.next() => {
                 if !handle_ws_to_nats(nats, server_id, session_id, kind, ws_msg).await { break; }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
         }
     }
@@ -10534,6 +11824,7 @@ async fn handle_ws_to_nats(
         Some(Ok(Message::Text(text))) => {
             handle_ws_text_to_nats(nats, server_id, session_id, kind, &text).await
         }
+        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
         _ => true,
     }

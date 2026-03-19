@@ -11,6 +11,7 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzDropDownModule } from 'ng-zorro-antd/dropdown';
 import { NzMenuModule } from 'ng-zorro-antd/menu';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -32,6 +33,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     NzInputModule,
     NzDropDownModule,
     NzMenuModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,
@@ -70,7 +72,7 @@ export class ServerListComponent implements OnInit {
   }
 
   navigateToLiveView(serverId: string): void {
-    void this.router.navigate(['/live-view', serverId]);
+    void this.router.navigate(['/clusters', this.id(), 'servers', serverId, 'live-view']);
   }
 
   hasLicense720(server: Server): boolean {
@@ -83,12 +85,7 @@ export class ServerListComponent implements OnInit {
       this.showLicenseRequiredModal(action);
       return;
     }
-    const routes: Record<string, string> = {
-      processes: '/processes',
-      terminal: '/terminal',
-      vnc: '/vnc',
-    };
-    void this.router.navigate([routes[action], server.id]);
+    void this.router.navigate(['/clusters', this.id(), 'servers', server.id, action]);
   }
 
   onSearch(): void {
@@ -99,7 +96,7 @@ export class ServerListComponent implements OnInit {
   }
 
   togglePause(server: Server): void {
-    this.serverService.togglePause(server.id, { platformPaused: !server.platformPaused }).subscribe({
+    this.serverService.togglePause(this.id(), server.id, { platformPaused: !server.platformPaused }).subscribe({
       next: () => {
         this.message.success(server.platformPaused ? 'Server unpaused' : 'Server paused');
         this.loadServers();
@@ -136,7 +133,7 @@ export class ServerListComponent implements OnInit {
   }
 
   generateReconnectOtp(serverId: string): void {
-    this.serverService.generateReconnectOtp(serverId).subscribe({
+    this.serverService.generateReconnectOtp(this.id(), serverId).subscribe({
       next: (result) => {
         this.otpResult.set(result);
       },
@@ -163,7 +160,7 @@ export class ServerListComponent implements OnInit {
   }
 
   private deleteServer(id: string): void {
-    this.serverService.delete(id).subscribe({
+    this.serverService.delete(this.id(), id).subscribe({
       next: () => {
         this.message.success('Server deleted');
         this.loadServers();

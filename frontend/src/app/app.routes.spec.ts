@@ -44,7 +44,7 @@ describe('App Routes', () => {
   });
 
   it('should have protected live-view route', () => {
-    const route = routes.find((r) => r.path === 'live-view/:serverId');
+    const route = routes.find((r) => r.path === 'clusters/:clusterId/servers/:serverId/live-view');
     expect(route).toBeTruthy();
     expect(route?.canActivate).toBeTruthy();
   });
@@ -56,8 +56,8 @@ describe('App Routes', () => {
   });
 
   it('should have protected incident routes', () => {
-    const listRoute = routes.find((r) => r.path === 'incidents/cluster/:id');
-    const detailRoute = routes.find((r) => r.path === 'incidents/:id');
+    const listRoute = routes.find((r) => r.path === 'clusters/:id/incidents');
+    const detailRoute = routes.find((r) => r.path === 'clusters/:clusterId/incidents/:id');
     expect(listRoute?.canActivate).toBeTruthy();
     expect(detailRoute?.canActivate).toBeTruthy();
   });
@@ -69,7 +69,7 @@ describe('App Routes', () => {
   });
 
   it('should have protected audit route', () => {
-    const route = routes.find((r) => r.path === 'audit/cluster/:id');
+    const route = routes.find((r) => r.path === 'clusters/:id/audit');
     expect(route).toBeTruthy();
     expect(route?.canActivate).toBeTruthy();
   });

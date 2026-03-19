@@ -1,31 +1,31 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server info..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (licenseError()) {
     <div class="error-card">
       <nz-card>
         <span nz-icon nzType="lock" class="error-icon"></span>
-        <h2>License Required</h2>
-        <p>License Level 720+ required for service management.</p>
+        <h2>{{ 'services.licenseRequired' | translate }}</h2>
+        <p>{{ 'services.licenseHint' | translate }}</p>
       </nz-card>
     </div>
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Services: {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'services.title' | translate }} {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
       <div class="status-tags">
         <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
-          {{ connected() ? 'Live' : 'Connecting...' }}
+          {{ connected() ? ('services.live' | translate) : ('services.connecting' | translate) }}
         </nz-tag>
-        <nz-tag nzColor="blue">{{ services().length }} services</nz-tag>
+        <nz-tag nzColor="blue">{{ services().length }} {{ 'services.serviceCount' | translate }}</nz-tag>
       </div>
     </div>
 
     <div class="toolbar">
       <nz-input-group nzPrefixIcon="search" class="search-field">
         <input nz-input
-               placeholder="Filter by name, description..."
+               [placeholder]="'services.filterHint' | translate"
                [(ngModel)]="searchTermValue"
                (input)="onSearchChange()"
                name="search" />
@@ -41,11 +41,11 @@
       class="service-table">
       <thead>
         <tr>
-          <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
-          <th nzColumnKey="status" [nzSortFn]="sortByStatus">Status</th>
-          <th nzColumnKey="enabled" [nzSortFn]="sortByEnabled">Enabled</th>
-          <th>Description</th>
-          <th nzWidth="200px">Actions</th>
+          <th nzColumnKey="name" [nzSortFn]="sortByName">{{ 'services.name' | translate }}</th>
+          <th nzColumnKey="status" [nzSortFn]="sortByStatus">{{ 'services.status' | translate }}</th>
+          <th nzColumnKey="enabled" [nzSortFn]="sortByEnabled">{{ 'services.enabled' | translate }}</th>
+          <th>{{ 'services.description' | translate }}</th>
+          <th nzWidth="200px">{{ 'services.actions' | translate }}</th>
         </tr>
       </thead>
       <tbody>
@@ -54,7 +54,7 @@
             <td>
               {{ svc.displayName || svc.name }}
               @if (svc.isAgent) {
-                <nz-tag nzColor="purple">Agent</nz-tag>
+                <nz-tag nzColor="purple">{{ 'services.agent' | translate }}</nz-tag>
               }
             </td>
             <td>
@@ -64,7 +64,7 @@
             </td>
             <td>
               <nz-tag [nzColor]="svc.enabled ? 'green' : 'default'">
-                {{ svc.enabled ? 'Yes' : 'No' }}
+                {{ svc.enabled ? ('services.yes' | translate) : ('services.no' | translate) }}
               </nz-tag>
             </td>
             <td>{{ svc.description }}</td>
@@ -74,22 +74,22 @@
                   <button nz-button nzSize="small" nzType="primary"
                           [nzLoading]="actionLoading() === svc.name + ':start'"
                           (click)="onStart(svc)">
-                    <span nz-icon nzType="play-circle"></span> Start
+                    <span nz-icon nzType="play-circle"></span> {{ 'services.start' | translate }}
                   </button>
                 }
                 @if (svc.status === 'running') {
                   <button nz-button nzSize="small" nzDanger
                           [disabled]="svc.isAgent"
-                          [nz-tooltip]="svc.isAgent ? 'Cannot stop agent service' : ''"
+                          [nz-tooltip]="svc.isAgent ? ('services.cannotStopAgent' | translate) : ''"
                           [nzLoading]="actionLoading() === svc.name + ':stop'"
                           (click)="onStop(svc)">
-                    <span nz-icon nzType="stop"></span> Stop
+                    <span nz-icon nzType="stop"></span> {{ 'services.stop' | translate }}
                   </button>
                 }
                 <button nz-button nzSize="small"
                         [nzLoading]="actionLoading() === svc.name + ':restart'"
                         (click)="onRestart(svc)">
-                  <span nz-icon nzType="reload"></span> Restart
+                  <span nz-icon nzType="reload"></span> {{ 'services.restart' | translate }}
                 </button>
               </div>
             </td>

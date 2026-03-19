@@ -1,40 +1,49 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server info..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Historical View: {{ server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'historical.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
       <div class="controls">
-        <nz-range-picker
-          [(ngModel)]="dateRange"
-          [nzShowTime]="true"
-          [nzDisabledDate]="disabledDate"
-          nzFormat="yyyy-MM-dd HH:mm" />
+        <nz-select [(ngModel)]="selectedTimeRange" style="width: 140px">
+          @for (opt of timeRangeOptions; track opt.hours) {
+            <nz-option
+              [nzValue]="opt.hours"
+              [nzLabel]="opt.labelKey | translate" />
+          }
+        </nz-select>
         <nz-select [(ngModel)]="selectedInterval" style="width: 140px">
           @for (opt of intervalOptions; track opt.value) {
             <nz-option
               [nzValue]="opt.value"
-              [nzLabel]="opt.label" />
+              [nzLabel]="opt.labelKey | translate" />
           }
         </nz-select>
         <button nz-button nzType="primary"
                 (click)="loadData()"
                 [disabled]="fetching()">
-          <span nz-icon nzType="search"></span> Load
+          <span nz-icon nzType="search"></span> {{ 'historical.load' | translate }}
         </button>
       </div>
     </div>
 
     @if (fetching()) {
-      <app-loading-spinner message="Loading historical data..." />
+      <div class="progress-container">
+        <nz-progress
+          [nzPercent]="loadProgress()"
+          nzStatus="active"
+          [nzShowInfo]="true" />
+      </div>
     } @else if (noData()) {
       <app-empty-state
         icon="bar-chart"
-        title="No data"
-        message="No metrics found for the selected time range." />
-    } @else if (chartsReady()) {
+        [title]="'historical.noData' | translate"
+        [message]="'historical.noDataHint' | translate" />
+    }
+
+    @if (chartsReady()) {
       <div class="charts-grid">
         @for (group of activeGroups(); track group.id) {
           <nz-card [nzTitle]="group.title" class="chart-card">

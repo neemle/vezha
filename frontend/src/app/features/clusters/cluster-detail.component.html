@@ -1,6 +1,6 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading cluster..." />
+    <app-loading-spinner [message]="'dashboard.loadingClusters' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (cluster()) {
@@ -9,50 +9,46 @@
       <div class="actions">
         <button nz-button (click)="navigateToServers()">
           <span nz-icon nzType="database"></span>
-          Servers
+          {{ 'dashboard.servers' | translate }}
         </button>
         <button nz-button (click)="navigateToIncidents()">
           <span nz-icon nzType="warning"></span>
-          Incidents
+          {{ 'dashboard.incidents' | translate }}
         </button>
         <button nz-button (click)="navigateToAudit()">
           <span nz-icon nzType="clock-circle"></span>
-          Audit Log
+          {{ 'audit.title' | translate }}
         </button>
       </div>
     </div>
 
-    <nz-card nzTitle="Cluster Details" class="detail-card">
+    <nz-card [nzTitle]="'clusters.details' | translate" class="detail-card">
       <div class="detail-grid">
         <div class="detail-item">
-          <span class="detail-label">ID</span>
+          <span class="detail-label">{{ 'clusters.id' | translate }}</span>
           <span class="detail-value">{{ cluster()!.id }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Owner ID</span>
-          <span class="detail-value">{{ cluster()!.ownerId }}</span>
-        </div>
-        <div class="detail-item">
-          <span class="detail-label">Created</span>
+          <span class="detail-label">{{ 'common.created' | translate }}</span>
           <span class="detail-value">{{ cluster()!.createdAt | relativeTime }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Offline Threshold</span>
-          <span class="detail-value">{{ cluster()!.offlineThresholdSeconds }} seconds</span>
+          <span class="detail-label">{{ 'clusters.offlineThreshold' | translate }}</span>
+          <span class="detail-value">{{ cluster()!.offlineThresholdSeconds }} {{ 'clusters.seconds' | translate }}</span>
         </div>
       </div>
     </nz-card>
 
-    <nz-card nzTitle="Update Cluster" class="edit-card">
+    <nz-card [nzTitle]="'clusters.updateCluster' | translate" class="edit-card">
       <form (ngSubmit)="onUpdate()">
         <nz-form-item>
-          <nz-form-label>Name</nz-form-label>
+          <nz-form-label>{{ 'clusters.name' | translate }}</nz-form-label>
           <nz-form-control>
             <input nz-input [(ngModel)]="editName" name="name" />
           </nz-form-control>
         </nz-form-item>
         <nz-form-item>
-          <nz-form-label>Offline Threshold (seconds)</nz-form-label>
+          <nz-form-label>{{ 'clusters.offlineThresholdSec' | translate }}</nz-form-label>
           <nz-form-control>
             <input nz-input
                    type="number"
@@ -62,14 +58,14 @@
         </nz-form-item>
         <div class="form-actions">
           <button nz-button nzType="primary" type="submit" [disabled]="saving()">
-            Save Changes
+            {{ 'clusters.saveChanges' | translate }}
           </button>
         </div>
       </form>
     </nz-card>
 
-    <nz-card nzTitle="Live View Charts" class="charts-card">
-      <p class="charts-hint">Select which charts to display on the server live view page.</p>
+    <nz-card [nzTitle]="'clusters.liveViewCharts' | translate" class="charts-card">
+      <p class="charts-hint">{{ 'clusters.chartsHint' | translate }}</p>
       <div class="charts-grid">
         @for (group of chartGroups; track group.id) {
           <label nz-checkbox
@@ -81,18 +77,18 @@
       </div>
       <div class="form-actions">
         <button nz-button (click)="resetCharts()" [disabled]="savingCharts()">
-          Reset to Defaults
+          {{ 'clusters.resetDefaults' | translate }}
         </button>
         <button nz-button nzType="primary"
                 (click)="saveChartSelection()"
                 [disabled]="savingCharts()">
-          Save Chart Selection
+          {{ 'clusters.saveChartSelection' | translate }}
         </button>
       </div>
     </nz-card>
 
     <!-- Members Section -->
-    <nz-card nzTitle="Members" class="members-card">
+    <nz-card [nzTitle]="'clusters.members' | translate" class="members-card">
       @if (members().length > 0) {
         <nz-table
           #memberTable
@@ -102,10 +98,10 @@
           class="data-table">
           <thead>
             <tr>
-              <th>Email</th>
-              <th>Name</th>
-              <th>Role</th>
-              <th>Actions</th>
+              <th>{{ 'clusters.emailCol' | translate }}</th>
+              <th>{{ 'clusters.nameCol' | translate }}</th>
+              <th>{{ 'clusters.roleCol' | translate }}</th>
+              <th>{{ 'clusters.actionsCol' | translate }}</th>
             </tr>
           </thead>
           <tbody>
@@ -128,28 +124,28 @@
 
       <nz-divider />
 
-      <h3>Invite Member</h3>
+      <h3>{{ 'clusters.inviteMember' | translate }}</h3>
       <form (ngSubmit)="onInvite()" class="invite-form">
         <input nz-input
-               placeholder="Email"
+               [placeholder]="'clusters.invitePlaceholder' | translate"
                [(ngModel)]="inviteEmail"
                name="inviteEmail"
                type="email"
                required />
         <nz-select [(ngModel)]="inviteRole" name="inviteRole" style="min-width: 120px">
-          <nz-option nzValue="Admin" nzLabel="Admin" />
-          <nz-option nzValue="Manager" nzLabel="Manager" />
-          <nz-option nzValue="Viewer" nzLabel="Viewer" />
+          <nz-option nzValue="Admin" [nzLabel]="'clusters.admin' | translate" />
+          <nz-option nzValue="Manager" [nzLabel]="'clusters.manager' | translate" />
+          <nz-option nzValue="Viewer" [nzLabel]="'clusters.viewer' | translate" />
         </nz-select>
         <button nz-button nzType="primary" type="submit" [disabled]="inviting()">
-          Invite
+          {{ 'clusters.invite' | translate }}
         </button>
       </form>
     </nz-card>
 
     <!-- Pending Invitations -->
     @if (invitations().length > 0) {
-      <nz-card nzTitle="Pending Invitations" class="invitations-card">
+      <nz-card [nzTitle]="'clusters.pendingInvitations' | translate" class="invitations-card">
         <nz-table
           #invitationTable
           [nzData]="invitations()"
@@ -158,10 +154,10 @@
           class="data-table">
           <thead>
             <tr>
-              <th>Email</th>
-              <th>Role</th>
-              <th>Created</th>
-              <th>Actions</th>
+              <th>{{ 'clusters.emailCol' | translate }}</th>
+              <th>{{ 'clusters.roleCol' | translate }}</th>
+              <th>{{ 'common.created' | translate }}</th>
+              <th>{{ 'clusters.actionsCol' | translate }}</th>
             </tr>
           </thead>
           <tbody>
@@ -173,9 +169,9 @@
                              (ngModelChange)="updateInvitationRole(inv.id, $event)"
                              [ngModelOptions]="{ standalone: true }"
                              style="min-width: 100px">
-                    <nz-option nzValue="Admin" nzLabel="Admin" />
-                    <nz-option nzValue="Manager" nzLabel="Manager" />
-                    <nz-option nzValue="Viewer" nzLabel="Viewer" />
+                    <nz-option nzValue="Admin" [nzLabel]="'clusters.admin' | translate" />
+                    <nz-option nzValue="Manager" [nzLabel]="'clusters.manager' | translate" />
+                    <nz-option nzValue="Viewer" [nzLabel]="'clusters.viewer' | translate" />
                   </nz-select>
                 </td>
                 <td>{{ inv.createdAt | relativeTime }}</td>
@@ -193,10 +189,10 @@
     }
 
     <!-- Danger Zone -->
-    <nz-card nzTitle="Danger Zone" class="danger-card">
-      <p>Deleting this cluster will permanently remove all associated data.</p>
+    <nz-card [nzTitle]="'clusters.dangerZone' | translate" class="danger-card">
+      <p>{{ 'clusters.dangerText' | translate }}</p>
       <button nz-button nzDanger nzType="primary" (click)="confirmDeleteCluster()">
-        Delete Cluster
+        {{ 'clusters.deleteCluster' | translate }}
       </button>
     </nz-card>
   }

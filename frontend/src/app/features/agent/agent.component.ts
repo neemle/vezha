@@ -5,6 +5,7 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzAlertModule } from 'ng-zorro-antd/alert';
 import { NzTagModule } from 'ng-zorro-antd/tag';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { inject } from '@angular/core';
 
@@ -59,6 +60,7 @@ const AGENT_DOWNLOADS: AgentDownload[] = [
     NzTabsModule,
     NzAlertModule,
     NzTagModule,
+    TranslateModule,
   ],
   templateUrl: './agent.component.html',
   styleUrl: './agent.component.scss',

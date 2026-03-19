@@ -13,6 +13,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -76,6 +77,7 @@ interface RuleFormState {
     NzTagModule,
     NzTabsModule,
     NzDividerModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,
@@ -345,7 +347,7 @@ export class AlertRuleListComponent implements OnInit {
     };
 
     this.submitting.set(true);
-    this.groupService.create(dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    this.groupService.create(this.groupFormState.clusterId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.submitting.set(false);
         this.showGroupForm.set(false);
@@ -371,7 +373,7 @@ export class AlertRuleListComponent implements OnInit {
       cooldownSeconds: this.groupFormState.cooldownSeconds,
     };
 
-    this.groupService.update(groupId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    this.groupService.update(this.groupFormState.clusterId, groupId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.submitting.set(false);
         this.showGroupForm.set(false);
@@ -396,7 +398,7 @@ export class AlertRuleListComponent implements OnInit {
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
-        this.groupService.delete(group.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        this.groupService.delete(group.clusterId, group.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
           next: () => {
             this.message.success('Group deleted');
             this.loadGroups();
@@ -498,7 +500,7 @@ export class AlertRuleListComponent implements OnInit {
         ? JSON.stringify(channelIds) : undefined,
     };
 
-    this.alertRuleService.create(dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    this.alertRuleService.create(this.formState.clusterId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.submitting.set(false);
         this.showForm.set(false);
@@ -546,7 +548,7 @@ export class AlertRuleListComponent implements OnInit {
         ? JSON.stringify(updateChannelIds) : undefined,
     };
 
-    this.alertRuleService.update(ruleId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    this.alertRuleService.update(this.formState.clusterId, ruleId, dto).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.submitting.set(false);
         this.showForm.set(false);
@@ -572,7 +574,7 @@ export class AlertRuleListComponent implements OnInit {
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
-        this.alertRuleService.delete(rule.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        this.alertRuleService.delete(rule.clusterId, rule.id).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
           next: () => {
             this.message.success('Rule deleted');
             this.loadRules();

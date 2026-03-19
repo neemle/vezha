@@ -124,7 +124,7 @@ describe('DashboardComponent', () => {
     component.navigateToIncidents('cluster-1', event);
 
     expect(event.stopPropagation).toHaveBeenCalled();
-    expect(router.navigate).toHaveBeenCalledWith(['/incidents/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'incidents']);
   });
 
   it('should navigate to audit and stop event propagation', () => {
@@ -135,6 +135,6 @@ describe('DashboardComponent', () => {
     component.navigateToAudit('cluster-1', event);
 
     expect(event.stopPropagation).toHaveBeenCalled();
-    expect(router.navigate).toHaveBeenCalledWith(['/audit/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'audit']);
   });
 });

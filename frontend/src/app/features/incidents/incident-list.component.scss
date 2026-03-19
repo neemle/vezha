@@ -1,40 +1,14 @@
-.active-incident {
-  border-left: 3px solid #ff4d4f;
+.clickable-row {
+  cursor: pointer;
 }
 
-.incident-header {
+.clickable-row:hover td {
+  background-color: var(--vzh-hover-bg, rgba(0, 0, 0, 0.02));
+}
+
+.filter-bar {
   display: flex;
   gap: 12px;
-  align-items: center;
-  margin-bottom: 12px;
-}
-
-.incident-icon {
-  font-size: 24px;
-}
-
-.severity-warn { color: #faad14; }
-.severity-crit { color: #ff4d4f; }
-
-.incident-type {
-  font-size: 16px;
-  font-weight: 500;
-}
-
-.incident-started {
-  font-size: 13px;
-  opacity: 0.6;
-}
-
-.incident-tags {
-  display: flex;
-  gap: 4px;
+  margin-bottom: 16px;
   flex-wrap: wrap;
-}
-
-.server-id {
-  font-size: 13px;
-  opacity: 0.6;
-  margin-top: 8px;
-  font-family: monospace;
 }

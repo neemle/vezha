@@ -73,7 +73,7 @@ pub async fn run(
                 if let Some(ref token) = telegram_bot_token {
                     let chat_id = resolve_telegram_chat_id(&req.config_json);
                     if let Some(chat_id) = chat_id {
-                        let text = format!("{}\n\n{}", req.subject, req.body);
+                        let text = format_telegram_html(&req.subject, &req.body);
                         if let Err(e) =
                             send_telegram(&http, token, chat_id, &text).await
                         {
@@ -110,6 +110,81 @@ fn lookup_user_email(db: &PgClient, user_id: Uuid) -> Option<String> {
     // The email should already be in config_json for Email channels.
     let _ = (db, user_id);
     None
+}
+
+fn format_telegram_html(subject: &str, body: &str) -> String {
+    // Determine icon based on subject content
+    let icon = if subject.starts_with("Resolved") {
+        "✅"
+    } else if subject.contains("Critical") {
+        "🔴"
+    } else if subject.contains("Warning") {
+        "🟡"
+    } else {
+        "🔔"
+    };
+
+    let mut html = format!("{icon} <b>{}</b>\n", escape_html(subject));
+    html.push_str("━━━━━━━━━━━━━━━━━━\n");
+
+    // Parse body lines into structured fields
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Server ") {
+            // "Server entrypoint: cpu.total_pct avg=80.88, threshold=80"
+            if let Some(colon) = line.find(": ") {
+                let server = &line[7..colon]; // skip "Server "
+                let details = &line[colon + 2..];
+                html.push_str(&format!(
+                    "🖥 <b>Server:</b> <code>{}</code>\n",
+                    escape_html(server)
+                ));
+                // Parse metric details
+                if let Some(avg_pos) = details.find("avg=") {
+                    let metric = details[..details.find(" avg").unwrap_or(details.len())].trim();
+                    html.push_str(&format!(
+                        "📊 <b>Metric:</b> <code>{}</code>\n",
+                        escape_html(metric)
+                    ));
+                    // Extract avg and threshold
+                    let rest = &details[avg_pos..];
+                    html.push_str(&format!(
+                        "📈 <b>Values:</b> {}\n",
+                        escape_html(rest)
+                    ));
+                } else {
+                    html.push_str(&format!(
+                        "📊 {}\n",
+                        escape_html(details)
+                    ));
+                }
+            } else {
+                html.push_str(&format!("🖥 {}\n", escape_html(line)));
+            }
+        } else if line.starts_with("Incident ID:") {
+            let id = line.strip_prefix("Incident ID:").unwrap_or("").trim();
+            html.push_str(&format!(
+                "🔗 <b>Incident:</b> <code>{}</code>\n",
+                escape_html(id)
+            ));
+        } else if line.contains("returned to normal") {
+            html.push_str(&format!("📊 {}\n", escape_html(line)));
+        } else {
+            html.push_str(&format!("{}\n", escape_html(line)));
+        }
+    }
+
+    html.push_str("\n<i>— Vezha Monitoring</i>");
+    html
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 async fn send_telegram(

@@ -5,20 +5,20 @@
 
   <nz-input-group nzPrefixIcon="search" class="search-box">
     <input nz-input
-           placeholder="Filter by alias, cluster or customer..."
+           [placeholder]="'admin.filterServers' | translate"
            [ngModel]="searchTerm()"
            (ngModelChange)="onSearchInput($event)" />
   </nz-input-group>
 
   @if (loading()) {
-    <app-loading-spinner message="Loading servers..." />
+    <app-loading-spinner [message]="'admin.loadingServers' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (filteredServers().length === 0) {
     <app-empty-state
       icon="hdd"
-      title="No servers"
-      message="No servers match your search." />
+      [title]="'admin.servers' | translate"
+      [message]="'admin.noServersMatch' | translate" />
   } @else {
     <nz-card>
       <nz-table
@@ -29,16 +29,16 @@
         [nzScroll]="{ x: '1200px' }">
         <thead>
           <tr>
-            <th>Alias</th>
-            <th>Cluster</th>
-            <th>Customer</th>
-            <th>Status</th>
-            <th>Active License</th>
-            <th>Days Left</th>
-            <th nz-tooltip nzTooltipTitle="IP Stick Mode">IP Stick</th>
-            <th>SSH</th>
-            <th>VNC</th>
-            <th>Actions</th>
+            <th>{{ 'admin.alias' | translate }}</th>
+            <th>{{ 'admin.cluster' | translate }}</th>
+            <th>{{ 'admin.customer' | translate }}</th>
+            <th>{{ 'admin.status' | translate }}</th>
+            <th>{{ 'admin.activeLicense' | translate }}</th>
+            <th>{{ 'admin.daysLeft' | translate }}</th>
+            <th [nz-tooltip]="'admin.ipStick' | translate">{{ 'admin.ipStick' | translate }}</th>
+            <th>{{ 'admin.ssh' | translate }}</th>
+            <th>{{ 'admin.vnc' | translate }}</th>
+            <th>{{ 'admin.actions' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -59,16 +59,16 @@
               </td>
               <td>
                 @if (server.platformPaused) {
-                  <nz-tag nzColor="red">Blocked</nz-tag>
+                  <nz-tag nzColor="red">{{ 'admin.blocked' | translate }}</nz-tag>
                 } @else {
-                  <nz-tag nzColor="green">Active</nz-tag>
+                  <nz-tag nzColor="green">{{ 'admin.active' | translate }}</nz-tag>
                 }
               </td>
               <td>
                 @if (server.activeLicenseLevel) {
                   <nz-tag nzColor="blue">{{ server.activeLicenseLevel }}</nz-tag>
                 } @else {
-                  <span class="text-muted">None</span>
+                  <span class="text-muted">{{ 'admin.none' | translate }}</span>
                 }
               </td>
               <td>
@@ -85,8 +85,8 @@
                 <nz-switch
                   [ngModel]="server.ipStickMode"
                   (ngModelChange)="toggleIpStickMode(server)"
-                  nzCheckedChildren="Yes"
-                  nzUnCheckedChildren="No"
+                  [nzCheckedChildren]="'common.yes' | translate"
+                  [nzUnCheckedChildren]="'common.no' | translate"
                   nzSize="small">
                 </nz-switch>
               </td>
@@ -109,12 +109,12 @@
               <td class="actions-cell">
                 <a routerLink="/admin/servers/{{ server.id }}/licenses"
                    nz-button nzType="link" nzSize="small">
-                  Licenses
+                  {{ 'admin.licenses' | translate }}
                 </a>
                 <button nz-button nzType="link" nzSize="small"
                         [nzDanger]="!server.platformPaused"
                         (click)="toggleBlock(server)">
-                  {{ server.platformPaused ? 'Unblock' : 'Block' }}
+                  {{ server.platformPaused ? ('admin.unblock' | translate) : ('admin.block' | translate) }}
                 </button>
               </td>
             </tr>

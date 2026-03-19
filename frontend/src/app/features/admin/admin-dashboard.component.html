@@ -1,8 +1,8 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Platform Dashboard</h1>
+    <h1>{{ 'admin.dashboard' | translate }}</h1>
     <nz-tag [nzColor]="connected() ? 'green' : 'red'">
-      {{ connected() ? 'Live' : 'Disconnected' }}
+      {{ connected() ? ('admin.live' | translate) : ('admin.disconnected' | translate) }}
     </nz-tag>
   </div>
 
@@ -10,7 +10,7 @@
     <div nz-row [nzGutter]="[16, 16]">
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
-          <nz-statistic nzTitle="Total Users" [nzValue]="snap.totalUsers">
+          <nz-statistic [nzTitle]="'admin.totalUsers' | translate" [nzValue]="snap.totalUsers">
             <ng-template #nzPrefix>
               <span nz-icon nzType="team" nzTheme="outline"></span>
             </ng-template>
@@ -19,7 +19,7 @@
       </div>
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
-          <nz-statistic nzTitle="Admins" [nzValue]="snap.totalAdmins">
+          <nz-statistic [nzTitle]="'admin.admins' | translate" [nzValue]="snap.totalAdmins">
             <ng-template #nzPrefix>
               <span nz-icon nzType="crown" nzTheme="outline"></span>
             </ng-template>
@@ -28,7 +28,7 @@
       </div>
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
-          <nz-statistic nzTitle="Customers" [nzValue]="snap.totalCustomers">
+          <nz-statistic [nzTitle]="'admin.customers' | translate" [nzValue]="snap.totalCustomers">
             <ng-template #nzPrefix>
               <span nz-icon nzType="shop" nzTheme="outline"></span>
             </ng-template>
@@ -37,7 +37,7 @@
       </div>
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
-          <nz-statistic nzTitle="Clusters" [nzValue]="snap.totalClusters">
+          <nz-statistic [nzTitle]="'dashboard.clusters' | translate" [nzValue]="snap.totalClusters">
             <ng-template #nzPrefix>
               <span nz-icon nzType="cluster" nzTheme="outline"></span>
             </ng-template>
@@ -47,7 +47,7 @@
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
           <nz-statistic
-            nzTitle="Servers"
+            [nzTitle]="'admin.activeServers' | translate"
             [nzValue]="snap.onlineServers + ' / ' + snap.totalServers">
             <ng-template #nzPrefix>
               <span nz-icon nzType="cloud-server" nzTheme="outline"></span>
@@ -58,7 +58,7 @@
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
           <nz-statistic
-            nzTitle="Terminal Sessions"
+            [nzTitle]="'admin.terminalSessions' | translate"
             [nzValue]="snap.activeTerminalSessions">
             <ng-template #nzPrefix>
               <span nz-icon nzType="code" nzTheme="outline"></span>
@@ -69,7 +69,7 @@
       <div nz-col [nzXs]="12" [nzSm]="8" [nzMd]="6">
         <nz-card>
           <nz-statistic
-            nzTitle="VNC Sessions"
+            [nzTitle]="'admin.vncSessions' | translate"
             [nzValue]="snap.activeVncSessions">
             <ng-template #nzPrefix>
               <span nz-icon nzType="desktop" nzTheme="outline"></span>
@@ -93,6 +93,6 @@
       }
     </div>
   } @else {
-    <p>Connecting to dashboard...</p>
+    <p>{{ 'admin.connectingDashboard' | translate }}</p>
   }
 </div>

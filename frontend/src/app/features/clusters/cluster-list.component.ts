@@ -7,6 +7,7 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzFormModule } from 'ng-zorro-antd/form';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
@@ -28,6 +29,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     NzTableModule,
     NzInputModule,
     NzFormModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,

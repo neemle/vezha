@@ -1,64 +1,78 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading incident..." />
+    <app-loading-spinner [message]="'incidents.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (incident()) {
     <div class="page-header">
-      <h1>Incident: {{ incident()!.type }}</h1>
+      <h1>{{ 'incidents.title' | translate }}: {{ incident()!.type }}</h1>
       <div class="header-tags">
         <nz-tag [nzColor]="incident()!.severity === 'Critical' ? 'red' : 'orange'">
           {{ incident()!.severity }}
         </nz-tag>
         @if (!incident()!.endedAt) {
-          <nz-tag nzColor="red">Active</nz-tag>
+          <nz-tag nzColor="red">{{ 'incidents.active' | translate }}</nz-tag>
         } @else {
-          <nz-tag nzColor="green">Resolved</nz-tag>
+          <nz-tag nzColor="green">{{ 'incidents.resolved' | translate }}</nz-tag>
         }
       </div>
     </div>
 
-    <nz-card nzTitle="Details" class="detail-card">
+    <nz-card [nzTitle]="'incidents.details' | translate" class="detail-card">
       <div class="detail-grid">
         <div class="detail-item">
-          <span class="detail-label">Incident ID</span>
+          <span class="detail-label">{{ 'incidents.incidentId' | translate }}</span>
           <span class="detail-value monospace">{{ incident()!.id }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Cluster ID</span>
-          <span class="detail-value monospace">{{ incident()!.clusterId }}</span>
+          <span class="detail-label">{{ 'incidents.cluster' | translate }}</span>
+          <span class="detail-value">{{ clusterName() || incident()!.clusterId }}</span>
         </div>
         @if (incident()!.serverId) {
           <div class="detail-item">
-            <span class="detail-label">Server ID</span>
-            <span class="detail-value monospace">{{ incident()!.serverId }}</span>
+            <span class="detail-label">{{ 'incidents.server' | translate }}</span>
+            <span class="detail-value">{{ incident()!.serverName || incident()!.serverId }}</span>
           </div>
         }
         <div class="detail-item">
-          <span class="detail-label">Started</span>
+          <span class="detail-label">{{ 'incidents.started' | translate }}</span>
           <span class="detail-value">{{ incident()!.startedAt | relativeTime }}</span>
         </div>
         @if (incident()!.endedAt) {
           <div class="detail-item">
-            <span class="detail-label">Ended</span>
+            <span class="detail-label">{{ 'incidents.ended' | translate }}</span>
             <span class="detail-value">{{ incident()!.endedAt | relativeTime }}</span>
           </div>
         }
         <div class="detail-item">
-          <span class="detail-label">Global</span>
-          <span class="detail-value">{{ incident()!.isGlobal ? 'Yes' : 'No' }}</span>
+          <span class="detail-label">{{ 'incidents.global' | translate }}</span>
+          <span class="detail-value">{{ incident()!.isGlobal ? ('incidents.yes' | translate) : ('incidents.no' | translate) }}</span>
         </div>
       </div>
     </nz-card>
 
-    <nz-card nzTitle="Events Timeline" class="events-card">
+    @if (metricsLoading()) {
+      <app-loading-spinner [message]="'incidents.loadingMetrics' | translate" size="small" />
+    } @else if (metricSeries().length > 0) {
+      <div class="metrics-grid">
+        @for (series of metricSeries(); track series.displayLabel; let idx = $index) {
+          <nz-card [nzTitle]="series.displayLabel" class="chart-card">
+            <div class="chart-container">
+              <canvas [attr.data-series-idx]="idx" #metricCanvas></canvas>
+            </div>
+          </nz-card>
+        }
+      </div>
+    }
+
+    <nz-card [nzTitle]="'incidents.eventsTimeline' | translate" class="events-card">
       @if (eventsLoading()) {
-        <app-loading-spinner message="Loading events..." size="small" />
+        <app-loading-spinner [message]="'incidents.loadingEvents' | translate" size="small" />
       } @else if (events().length === 0) {
         <app-empty-state
           icon="file-text"
-          title="No events"
-          message="No events have been recorded." />
+          [title]="'incidents.noEvents' | translate"
+          [message]="'incidents.noEventsHint' | translate" />
       } @else {
         <nz-list nzSize="small">
           @for (event of events(); track event.id) {

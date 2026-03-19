@@ -102,6 +102,6 @@ describe('IncidentListComponent', () => {
   it('should navigate to incident detail', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.navigateToDetail('inc-1');
-    expect(router.navigate).toHaveBeenCalledWith(['/incidents', 'inc-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'incidents', 'inc-1']);
   });
 });

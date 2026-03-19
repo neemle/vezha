@@ -1,41 +1,41 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server info..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (licenseError()) {
     <div class="error-card">
       <nz-card>
         <span nz-icon nzType="lock" class="error-icon"></span>
-        <h2>License Required</h2>
-        <p>License Level 720+ required for process monitoring.</p>
+        <h2>{{ 'processes.licenseRequired' | translate }}</h2>
+        <p>{{ 'processes.licenseHint' | translate }}</p>
       </nz-card>
     </div>
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Processes: {{ server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'processes.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
       <div class="status-tags">
         <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
-          {{ connected() ? 'Live' : 'Connecting...' }}
+          {{ connected() ? ('processes.live' | translate) : ('processes.connecting' | translate) }}
         </nz-tag>
-        <nz-tag nzColor="blue">{{ processes().length }} processes</nz-tag>
+        <nz-tag nzColor="blue">{{ processes().length }} {{ 'processes.processCount' | translate }}</nz-tag>
       </div>
     </div>
 
     <div class="toolbar">
       <nz-input-group nzPrefixIcon="search" class="search-field">
         <input nz-input
-               placeholder="Filter by name, exe, user, cmdline..."
+               [placeholder]="'processes.filterHint' | translate"
                [(ngModel)]="searchTermValue"
                (input)="onSearchChange()"
                name="search" />
       </nz-input-group>
       <div class="toolbar-right">
         @if (favorites().length > 0) {
-          <nz-tag nzColor="gold">{{ favorites().length }} favorites</nz-tag>
+          <nz-tag nzColor="gold">{{ favorites().length }} {{ 'processes.favorites' | translate }}</nz-tag>
         }
         <div class="view-toggle">
-          <span>Tree View</span>
+          <span>{{ 'processes.treeView' | translate }}</span>
           <nz-switch [(ngModel)]="treeViewValue"
                      (ngModelChange)="onViewModeChange()"></nz-switch>
         </div>
@@ -52,15 +52,15 @@
         class="process-table">
         <thead>
           <tr>
-            <th nzWidth="70px" nzColumnKey="pid" [nzSortFn]="sortByPid">PID</th>
-            <th nzColumnKey="name" [nzSortFn]="sortByName">Name</th>
-            <th nzColumnKey="user" [nzSortFn]="sortByUser">User</th>
-            <th nzColumnKey="status" [nzSortFn]="sortByStatus">Status</th>
-            <th nzWidth="90px" nzColumnKey="cpu" [nzSortFn]="sortByCpu" nzSortOrder="descend">CPU %</th>
-            <th nzWidth="100px" nzColumnKey="rss" [nzSortFn]="sortByRss">RSS MiB</th>
-            <th nzWidth="100px" nzColumnKey="virt" [nzSortFn]="sortByVirt">Virt MiB</th>
-            <th nzWidth="100px" nzColumnKey="read" [nzSortFn]="sortByRead">Read B/s</th>
-            <th nzWidth="100px" nzColumnKey="write" [nzSortFn]="sortByWrite">Write B/s</th>
+            <th nzWidth="70px" nzColumnKey="pid" [nzSortFn]="sortByPid">{{ 'processes.pid' | translate }}</th>
+            <th nzColumnKey="name" [nzSortFn]="sortByName">{{ 'processes.name' | translate }}</th>
+            <th nzColumnKey="user" [nzSortFn]="sortByUser">{{ 'processes.user' | translate }}</th>
+            <th nzColumnKey="status" [nzSortFn]="sortByStatus">{{ 'processes.status' | translate }}</th>
+            <th nzWidth="90px" nzColumnKey="cpu" [nzSortFn]="sortByCpu" nzSortOrder="descend">{{ 'processes.cpuPct' | translate }}</th>
+            <th nzWidth="100px" nzColumnKey="rss" [nzSortFn]="sortByRss">{{ 'processes.rssMib' | translate }}</th>
+            <th nzWidth="100px" nzColumnKey="virt" [nzSortFn]="sortByVirt">{{ 'processes.virtMib' | translate }}</th>
+            <th nzWidth="100px" nzColumnKey="read" [nzSortFn]="sortByRead">{{ 'processes.readBs' | translate }}</th>
+            <th nzWidth="100px" nzColumnKey="write" [nzSortFn]="sortByWrite">{{ 'processes.writeBs' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -83,23 +83,23 @@
                 <td colspan="9">
                   <div class="detail-panel">
                     <nz-descriptions nzBordered nzSize="small" [nzColumn]="3">
-                      <nz-descriptions-item nzTitle="PID">{{ proc.pid }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="PPID">{{ proc.ppid }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="User">{{ proc.user || 'N/A' }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Executable" [nzSpan]="3">
-                        <code>{{ proc.exe || 'N/A' }}</code>
+                      <nz-descriptions-item [nzTitle]="'processes.pid' | translate">{{ proc.pid }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.ppid' | translate">{{ proc.ppid }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.user' | translate">{{ proc.user || ('common.na' | translate) }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.executable' | translate" [nzSpan]="3">
+                        <code>{{ proc.exe || ('common.na' | translate) }}</code>
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Command Line" [nzSpan]="3">
-                        <code class="cmdline">{{ proc.cmdline || 'N/A' }}</code>
+                      <nz-descriptions-item [nzTitle]="'processes.cmdline' | translate" [nzSpan]="3">
+                        <code class="cmdline">{{ proc.cmdline || ('common.na' | translate) }}</code>
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Status">{{ proc.status }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Started">
-                        {{ proc.startTime ? (proc.startTime * 1000 | date:'medium') : 'N/A' }}
+                      <nz-descriptions-item [nzTitle]="'processes.status' | translate">{{ proc.status }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.started' | translate">
+                        {{ proc.startTime ? (proc.startTime * 1000 | date:'medium') : ('common.na' | translate) }}
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="CPU %">{{ proc.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="RSS">{{ proc.rssMib | number:'1.2-2' }} MiB</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Virtual Memory">{{ proc.virtMib | number:'1.0-0' }} MiB</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Disk I/O">
+                      <nz-descriptions-item [nzTitle]="'processes.cpuPct' | translate">{{ proc.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="RSS">{{ proc.rssMib | number:'1.2-2' }} {{ 'containers.mib' | translate }}</nz-descriptions-item>
+                      <nz-descriptions-item nzTitle="Virtual Memory">{{ proc.virtMib | number:'1.0-0' }} {{ 'containers.mib' | translate }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.diskIo' | translate">
                         R: {{ formatBytes(proc.readBytesPerSec) }}/s
                         W: {{ formatBytes(proc.writeBytesPerSec) }}/s
                       </nz-descriptions-item>
@@ -107,7 +107,7 @@
                     @if (getSparkline(proc.pid); as spark) {
                       <div class="sparkline-section">
                         <div class="sparkline-chart">
-                          <span class="sparkline-label">CPU (last {{ spark.cpu.length }}s)</span>
+                          <span class="sparkline-label">{{ 'processes.cpuPct' | translate }} (last {{ spark.cpu.length }}s)</span>
                           <div class="sparkline-bars">
                             @for (val of spark.cpu; track $index) {
                               <div class="spark-bar"
@@ -117,12 +117,12 @@
                           </div>
                         </div>
                         <div class="sparkline-chart">
-                          <span class="sparkline-label">RSS MiB (last {{ spark.rss.length }}s)</span>
+                          <span class="sparkline-label">{{ 'processes.rssMib' | translate }} (last {{ spark.rss.length }}s)</span>
                           <div class="sparkline-bars">
                             @for (val of normalizeRss(spark.rss); track $index) {
                               <div class="spark-bar spark-bar-mem"
                                    [style.height.%]="val"
-                                   [nz-tooltip]="(spark.rss[$index] | number:'1.1-1') + ' MiB'"></div>
+                                   [nz-tooltip]="(spark.rss[$index] | number:'1.1-1') + ' ' + ('containers.mib' | translate)"></div>
                             }
                           </div>
                         </div>
@@ -133,13 +133,13 @@
                         <button nz-button nzType="default" nzDanger
                                 (click)="onRemoveFavorite(fav.id); $event.stopPropagation()">
                           <span nz-icon nzType="star" nzTheme="fill"></span>
-                          Remove Favorite
+                          {{ 'processes.removeFavorite' | translate }}
                         </button>
                       } @else {
                         <button nz-button nzType="default"
                                 (click)="onAddFavorite(proc); $event.stopPropagation()">
                           <span nz-icon nzType="star" nzTheme="outline"></span>
-                          Add to Favorites
+                          {{ 'processes.addFavorite' | translate }}
                         </button>
                       }
                     </div>
@@ -159,14 +159,14 @@
         class="process-table">
         <thead>
           <tr>
-            <th nzWidth="250px">Name</th>
-            <th nzWidth="70px">PID</th>
-            <th nzWidth="70px">PPID</th>
-            <th>User</th>
-            <th nzWidth="90px">CPU %</th>
-            <th nzWidth="100px">RSS MiB</th>
-            <th nzWidth="100px">Read B/s</th>
-            <th nzWidth="100px">Write B/s</th>
+            <th nzWidth="250px">{{ 'processes.name' | translate }}</th>
+            <th nzWidth="70px">{{ 'processes.pid' | translate }}</th>
+            <th nzWidth="70px">{{ 'processes.ppid' | translate }}</th>
+            <th>{{ 'processes.user' | translate }}</th>
+            <th nzWidth="90px">{{ 'processes.cpuPct' | translate }}</th>
+            <th nzWidth="100px">{{ 'processes.rssMib' | translate }}</th>
+            <th nzWidth="100px">{{ 'processes.readBs' | translate }}</th>
+            <th nzWidth="100px">{{ 'processes.writeBs' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -199,33 +199,33 @@
                 <td colspan="8">
                   <div class="detail-panel">
                     <nz-descriptions nzBordered nzSize="small" [nzColumn]="3">
-                      <nz-descriptions-item nzTitle="PID">{{ node.process.pid }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="PPID">{{ node.process.ppid }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="User">{{ node.process.user || 'N/A' }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Executable" [nzSpan]="3">
-                        <code>{{ node.process.exe || 'N/A' }}</code>
+                      <nz-descriptions-item [nzTitle]="'processes.pid' | translate">{{ node.process.pid }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.ppid' | translate">{{ node.process.ppid }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.user' | translate">{{ node.process.user || ('common.na' | translate) }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.executable' | translate" [nzSpan]="3">
+                        <code>{{ node.process.exe || ('common.na' | translate) }}</code>
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Command Line" [nzSpan]="3">
-                        <code class="cmdline">{{ node.process.cmdline || 'N/A' }}</code>
+                      <nz-descriptions-item [nzTitle]="'processes.cmdline' | translate" [nzSpan]="3">
+                        <code class="cmdline">{{ node.process.cmdline || ('common.na' | translate) }}</code>
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Status">{{ node.process.status }}</nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="Started">
-                        {{ node.process.startTime ? (node.process.startTime * 1000 | date:'medium') : 'N/A' }}
+                      <nz-descriptions-item [nzTitle]="'processes.status' | translate">{{ node.process.status }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.started' | translate">
+                        {{ node.process.startTime ? (node.process.startTime * 1000 | date:'medium') : ('common.na' | translate) }}
                       </nz-descriptions-item>
-                      <nz-descriptions-item nzTitle="CPU %">{{ node.process.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
+                      <nz-descriptions-item [nzTitle]="'processes.cpuPct' | translate">{{ node.process.cpuPct | number:'1.2-2' }}</nz-descriptions-item>
                     </nz-descriptions>
                     <div class="detail-actions">
                       @if (getFavoriteForProcess(node.process); as fav) {
                         <button nz-button nzType="default" nzDanger
                                 (click)="onRemoveFavorite(fav.id); $event.stopPropagation()">
                           <span nz-icon nzType="star" nzTheme="fill"></span>
-                          Remove Favorite
+                          {{ 'processes.removeFavorite' | translate }}
                         </button>
                       } @else {
                         <button nz-button nzType="default"
                                 (click)="onAddFavorite(node.process); $event.stopPropagation()">
                           <span nz-icon nzType="star" nzTheme="outline"></span>
-                          Add to Favorites
+                          {{ 'processes.addFavorite' | translate }}
                         </button>
                       }
                     </div>

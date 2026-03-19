@@ -7,8 +7,6 @@ import { AuditLogPage } from '../models/audit-log.model';
 @Injectable({ providedIn: 'root' })
 export class AuditService {
   private readonly api: ApiService;
-  private readonly basePath = '/api/audit';
-
   constructor(api: ApiService) {
     this.api = api;
   }
@@ -32,7 +30,7 @@ export class AuditService {
     }
 
     return this.api.get<AuditLogPage>(
-      `${this.basePath}/cluster/${clusterId}`,
+      `/api/clusters/${clusterId}/audit`,
       params,
     );
   }

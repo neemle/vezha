@@ -4,6 +4,7 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzStatisticModule } from 'ng-zorro-antd/statistic';
 import { NzGridModule } from 'ng-zorro-antd/grid';
 import { NzTagModule } from 'ng-zorro-antd/tag';
+import { TranslateModule } from '@ngx-translate/core';
 import { KeyValuePipe } from '@angular/common';
 import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
 import { AdminDashboardSnapshot } from '../../core/models/admin-dashboard.model';
@@ -17,6 +18,7 @@ import { AdminDashboardSnapshot } from '../../core/models/admin-dashboard.model'
     NzStatisticModule,
     NzGridModule,
     NzTagModule,
+    TranslateModule,
     KeyValuePipe,
   ],
   templateUrl: './admin-dashboard.component.html',

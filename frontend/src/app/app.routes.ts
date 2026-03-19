@@ -49,7 +49,9 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Cluster Details',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+      ],
     },
   },
   {
@@ -61,7 +63,9 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Servers',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+      ],
     },
   },
   {
@@ -73,11 +77,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Server Details',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'live-view/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/live-view',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/live-view/live-view.component').then(
@@ -85,11 +92,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Live View',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'historical/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/historical',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/historical-view/historical-view.component').then(
@@ -97,11 +107,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Historical View',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'terminal/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/terminal',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/terminal/terminal.component').then(
@@ -109,21 +122,27 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Terminal',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'vnc/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/vnc',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/vnc/vnc.component').then((m) => m.VncComponent),
     data: {
       breadcrumb: 'Remote Desktop',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'processes/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/processes',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/processes/process-list.component').then(
@@ -131,11 +150,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Processes',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'services/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/services',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/services/service-list.component').then(
@@ -143,11 +165,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Services',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'containers/:serverId',
+    path: 'clusters/:clusterId/servers/:serverId/containers',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/containers/container-list.component').then(
@@ -155,11 +180,14 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Containers',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
-    path: 'docker-exec/:serverId/:containerId',
+    path: 'clusters/:clusterId/servers/:serverId/docker-exec/:containerId',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/containers/container-exec.component').then(
@@ -167,7 +195,10 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Docker Exec',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
     },
   },
   {
@@ -180,7 +211,7 @@ export const routes: Routes = [
     data: { breadcrumb: 'Alert Rules' },
   },
   {
-    path: 'incidents/cluster/:id',
+    path: 'clusters/:id/incidents',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/incidents/incident-list.component').then(
@@ -188,11 +219,13 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Incidents',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+      ],
     },
   },
   {
-    path: 'incidents/:id',
+    path: 'clusters/:clusterId/incidents/:id',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/incidents/incident-detail.component').then(
@@ -200,7 +233,10 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Incident Details',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Incidents', path: '/clusters/:clusterId/incidents' },
+      ],
     },
   },
   {
@@ -213,7 +249,7 @@ export const routes: Routes = [
     data: { breadcrumb: 'Notifications' },
   },
   {
-    path: 'audit/cluster/:id',
+    path: 'clusters/:id/audit',
     canActivate: [authGuard],
     loadComponent: () =>
       import('./features/audit/audit-list.component').then(
@@ -221,7 +257,9 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Audit Log',
-      parent: { label: 'Clusters', path: '/clusters' },
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+      ],
     },
   },
   {
@@ -265,7 +303,9 @@ export const routes: Routes = [
       ),
     data: {
       breadcrumb: 'Server Licenses',
-      parent: { label: 'Admin Servers', path: '/admin/servers' },
+      parents: [
+        { label: 'Admin Servers', path: '/admin/servers' },
+      ],
     },
   },
   {
@@ -303,6 +343,15 @@ export const routes: Routes = [
         (m) => m.AgentComponent,
       ),
     data: { breadcrumb: 'Agent' },
+  },
+  {
+    path: 'settings',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/settings/settings.component').then(
+        (m) => m.SettingsComponent,
+      ),
+    data: { breadcrumb: 'Settings' },
   },
   {
     path: '**',

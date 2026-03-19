@@ -9,7 +9,6 @@ import {
 @Injectable({ providedIn: 'root' })
 export class ProcessFavoriteService {
   private readonly api: ApiService;
-  private readonly basePath = '/api/process-favorites';
 
   constructor(api: ApiService) {
     this.api = api;
@@ -17,15 +16,15 @@ export class ProcessFavoriteService {
 
   getByCluster(clusterId: string): Observable<ProcessFavorite[]> {
     return this.api.get<ProcessFavorite[]>(
-      `${this.basePath}/cluster/${clusterId}`,
+      `/api/clusters/${clusterId}/process-favorites`,
     );
   }
 
-  create(dto: CreateProcessFavoriteDto): Observable<ProcessFavorite> {
-    return this.api.post<ProcessFavorite>(this.basePath, dto);
+  create(clusterId: string, dto: CreateProcessFavoriteDto): Observable<ProcessFavorite> {
+    return this.api.post<ProcessFavorite>(`/api/clusters/${clusterId}/process-favorites`, dto);
   }
 
-  delete(id: string): Observable<void> {
-    return this.api.delete<void>(`${this.basePath}/${id}`);
+  delete(clusterId: string, id: string): Observable<void> {
+    return this.api.delete<void>(`/api/clusters/${clusterId}/process-favorites/${id}`);
   }
 }

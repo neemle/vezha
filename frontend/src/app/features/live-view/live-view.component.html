@@ -1,14 +1,14 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server info..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Live View: {{ server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'liveView.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
       <div class="status-tags">
         <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
-          {{ connected() ? 'Live' : 'Connecting...' }}
+          {{ connected() ? ('liveView.live' | translate) : ('liveView.connecting' | translate) }}
         </nz-tag>
         <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
           {{ server()!.ingestMode }}
@@ -19,8 +19,8 @@
     @if (server()!.ingestMode !== 'Active') {
       <app-empty-state
         icon="pause-circle"
-        title="Ingest is not active"
-        message="This server is not actively ingesting telemetry. Live view data is unavailable." />
+        [title]="'liveView.ingestNotActive' | translate"
+        [message]="'liveView.ingestHint' | translate" />
     } @else {
       <div class="charts-grid">
         @for (group of activeGroups(); track group.id) {
@@ -31,7 +31,7 @@
           </nz-card>
         }
       </div>
-      <p class="live-note">Charts update in real time as telemetry arrives.</p>
+      <p class="live-note">{{ 'liveView.liveNote' | translate }}</p>
     }
   }
 </div>

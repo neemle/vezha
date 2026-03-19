@@ -1,59 +1,122 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Incidents</h1>
+    <h1>{{ 'incidents.title' | translate }}</h1>
   </div>
 
   @if (loading()) {
-    <app-loading-spinner message="Loading incidents..." />
+    <app-loading-spinner [message]="'incidents.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
-  } @else if (incidents().length === 0) {
+  } @else if (incidents().length === 0 && total() === 0) {
     <app-empty-state
       icon="check-circle"
-      title="No incidents"
-      message="No incidents have been recorded for this cluster." />
+      [title]="'incidents.noIncidents' | translate"
+      [message]="'incidents.noIncidentsHint' | translate" />
   } @else {
-    <div class="card-grid">
-      @for (incident of incidents(); track incident.id) {
-        <nz-card class="incident-card"
-                 [nzHoverable]="true"
-                 [class.active-incident]="!incident.endedAt"
-                 (click)="navigateToDetail(incident.id)">
-          <div class="incident-header">
-            <span nz-icon
-                  [nzType]="incident.isGlobal ? 'global' : 'user'"
-                  nzTheme="outline"
-                  [class.severity-warn]="incident.severity === 'Warn'"
-                  [class.severity-crit]="incident.severity === 'Critical'"
-                  class="incident-icon">
-            </span>
-            <div>
-              <div class="incident-type">{{ incident.type }}</div>
-              <div class="incident-started">
-                Started {{ incident.startedAt | relativeTime }}
-              </div>
-            </div>
-          </div>
-          <div class="incident-tags">
-            <nz-tag [nzColor]="incident.severity === 'Critical' ? 'red' : 'orange'">
-              {{ incident.severity }}
-            </nz-tag>
-            @if (incident.isGlobal) {
-              <nz-tag>Global</nz-tag>
-            }
-            @if (!incident.endedAt) {
-              <nz-tag nzColor="red">Active</nz-tag>
-            } @else {
-              <nz-tag nzColor="green">
-                Resolved {{ incident.endedAt | relativeTime }}
-              </nz-tag>
-            }
-          </div>
-          @if (incident.serverId) {
-            <p class="server-id">Server: {{ incident.serverId }}</p>
+    <div class="filter-bar">
+      <nz-select
+        [ngModel]="statusFilter()"
+        (ngModelChange)="onStatusFilterChange($event)"
+        style="min-width: 160px">
+        <nz-option nzValue="all" [nzLabel]="'incidents.filterAll' | translate" />
+        <nz-option nzValue="new" [nzLabel]="'incidents.filterNew' | translate" />
+        <nz-option nzValue="acknowledged" [nzLabel]="'incidents.filterAcknowledged' | translate" />
+      </nz-select>
+      @if (serverOptions().length > 0) {
+        <nz-select
+          [ngModel]="serverFilter()"
+          (ngModelChange)="onServerFilterChange($event)"
+          [nzAllowClear]="true"
+          [nzPlaceHolder]="'incidents.filterByServer' | translate"
+          style="min-width: 180px">
+          @for (name of serverOptions(); track name) {
+            <nz-option [nzValue]="name" [nzLabel]="name" />
           }
-        </nz-card>
+        </nz-select>
       }
     </div>
+
+    <nz-table
+      #incidentTable
+      [nzData]="filteredIncidents()"
+      [nzFrontPagination]="false"
+      [nzTotal]="total()"
+      [nzPageIndex]="page()"
+      [nzPageSize]="pageSize()"
+      [nzShowSizeChanger]="true"
+      [nzPageSizeOptions]="[10, 20, 50]"
+      (nzPageIndexChange)="onPageChange($event)"
+      (nzPageSizeChange)="onPageSizeChange($event)"
+      nzSize="small">
+      <thead>
+        <tr>
+          <th nzWidth="100px">{{ 'incidents.statusCol' | translate }}</th>
+          <th>{{ 'incidents.typeCol' | translate }}</th>
+          <th>{{ 'incidents.severity' | translate }}</th>
+          <th>{{ 'incidents.started' | translate }}</th>
+          <th>{{ 'incidents.ended' | translate }}</th>
+          <th>{{ 'incidents.server' | translate }}</th>
+          <th nzWidth="120px">{{ 'common.actions' | translate }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (incident of incidentTable.data; track incident.id) {
+          <tr class="clickable-row" (click)="navigateToDetail(incident.id)">
+            <td>
+              @if (isNew(incident) && isActive(incident)) {
+                <nz-tag nzColor="red">New</nz-tag>
+              } @else if (isActive(incident)) {
+                <nz-tag nzColor="orange">{{ 'incidents.active' | translate }}</nz-tag>
+              } @else if (isNew(incident)) {
+                <nz-tag nzColor="blue">New</nz-tag>
+              } @else {
+                <nz-tag nzColor="green">{{ 'incidents.resolved' | translate }}</nz-tag>
+              }
+            </td>
+            <td>
+              @if (incident.isGlobal) {
+                <span nz-icon nzType="global" nzTheme="outline"
+                      style="margin-right: 4px;"></span>
+              }
+              {{ incident.type }}
+            </td>
+            <td>
+              <nz-tag [nzColor]="incident.severity === 'Critical' ? 'red' : 'orange'">
+                {{ incident.severity }}
+              </nz-tag>
+            </td>
+            <td>{{ incident.startedAt | relativeTime }}</td>
+            <td>
+              @if (incident.endedAt) {
+                {{ incident.endedAt | relativeTime }}
+              } @else {
+                —
+              }
+            </td>
+            <td>
+              @if (incident.serverName) {
+                {{ incident.serverName }}
+              } @else if (incident.serverId) {
+                {{ incident.serverId }}
+              } @else {
+                —
+              }
+            </td>
+            <td>
+              @if (isNew(incident)) {
+                <button nz-button nzType="primary" nzSize="small"
+                        (click)="acknowledge(incident, $event)">
+                  <span nz-icon nzType="check" nzTheme="outline"></span>
+                  {{ 'incidents.acknowledge' | translate }}
+                </button>
+              } @else if (incident.acknowledgedAt) {
+                <span nz-icon nzType="check-circle" nzTheme="outline"
+                      style="color: #52c41a;"></span>
+              }
+            </td>
+          </tr>
+        }
+      </tbody>
+    </nz-table>
   }
 </div>

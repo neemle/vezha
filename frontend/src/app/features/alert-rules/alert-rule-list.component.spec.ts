@@ -215,6 +215,7 @@ describe('AlertRuleListComponent', () => {
     };
     component.onCreate();
     expect(alertRuleServiceSpy['create']).toHaveBeenCalledWith(
+      'cluster-1',
       expect.objectContaining({
         metricKey: 'proc.cpu_pct',
         dimensionFilterJson: '{"cmdline":"/usr/sbin/mysqld"}',
@@ -249,6 +250,7 @@ describe('AlertRuleListComponent', () => {
     component.formState.warnThreshold = 85;
     component.onSubmit();
     expect(alertRuleServiceSpy['update']).toHaveBeenCalledWith(
+      'cluster-1',
       'rule-1',
       expect.objectContaining({ warnThreshold: 85 }),
     );
@@ -397,6 +399,7 @@ describe('AlertRuleListComponent', () => {
     component.groupFormState.cooldownSeconds = 120;
     component.onGroupFormSubmit();
     expect(groupServiceSpy['update']).toHaveBeenCalledWith(
+      'cluster-1',
       'group-1',
       expect.objectContaining({ name: 'Updated Group', cooldownSeconds: 120 }),
     );
@@ -482,6 +485,7 @@ describe('AlertRuleListComponent', () => {
     };
     component.onCreate();
     expect(alertRuleServiceSpy['create']).toHaveBeenCalledWith(
+      'cluster-1',
       expect.objectContaining({ targetUserId: 'other-user' }),
     );
   });
@@ -504,6 +508,7 @@ describe('AlertRuleListComponent', () => {
     };
     component.onCreate();
     expect(alertRuleServiceSpy['create']).toHaveBeenCalledWith(
+      'cluster-1',
       expect.objectContaining({ channelsJson: '["ch-1","ch-2"]' }),
     );
   });
@@ -525,7 +530,7 @@ describe('AlertRuleListComponent', () => {
       channelIds: [],
     };
     component.onCreate();
-    const callArg = alertRuleServiceSpy['create'].mock.calls[0][0];
+    const callArg = alertRuleServiceSpy['create'].mock.calls[0][1];
     expect(callArg.channelsJson).toBeUndefined();
   });
 

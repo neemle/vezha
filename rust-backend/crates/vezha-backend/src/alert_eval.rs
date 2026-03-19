@@ -95,6 +95,13 @@ pub async fn run(
 ) {
     info!("AlertEvaluator worker starting");
 
+    // Spawn retention cleanup task
+    let retention_days: i64 = std::env::var("VEZHA_TIMESCALE_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    info!(retention_days, "metrics retention configured");
+
     let sub = match nats.subscribe("vezha.telemetry.accepted").await {
         Ok(s) => s,
         Err(e) => {
@@ -102,6 +109,41 @@ pub async fn run(
             return;
         }
     };
+
+    // Run retention cleanup every hour
+    {
+        let metrics_db_conn = std::env::var("METRICS_DB_CONNECTION")
+            .ok()
+            .or_else(|| std::env::var("ConnectionStrings__MetricsDb").ok());
+        if let Some(conn_str) = metrics_db_conn {
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+                loop {
+                    interval.tick().await;
+                    match crate::connect_postgres(&conn_str, "retention").await {
+                        Ok(client) => {
+                            let cutoff = format!("{} days", retention_days);
+                            match client
+                                .execute(
+                                    "DELETE FROM metric_samples WHERE recorded_at < NOW() - $1::INTERVAL",
+                                    &[&cutoff],
+                                )
+                                .await
+                            {
+                                Ok(deleted) => {
+                                    if deleted > 0 {
+                                        info!(deleted, retention_days, "retention cleanup completed");
+                                    }
+                                }
+                                Err(e) => warn!(%e, "retention cleanup failed"),
+                            }
+                        }
+                        Err(e) => warn!(%e, "retention cleanup: failed to connect to metrics DB"),
+                    }
+                }
+            });
+        }
+    }
 
     let mut sub = sub;
     let mut rule_cache: Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)> = None;
@@ -132,7 +174,10 @@ pub async fn run(
         }
         let cluster_id = telemetry.cluster_id.unwrap();
 
-        // Write metrics to metrics DB
+        // Inject synthetic license metric (computed server-side)
+        inject_license_metric(&business_db, &mut telemetry).await;
+
+        // Write metrics to metrics DB (including synthetic ones)
         if let Err(e) = write_metrics(&metrics_db, &telemetry).await {
             warn!(%e, "failed to write metrics");
         }
@@ -152,6 +197,7 @@ pub async fn run(
         // Evaluate
         if let Err(e) = evaluate(
             &business_db,
+            &metrics_db,
             &mut redis,
             &nats,
             &telemetry,
@@ -164,6 +210,46 @@ pub async fn run(
     }
 
     info!("AlertEvaluator NATS subscription ended");
+}
+
+/// Inject a synthetic `license.days_until_expiry` metric into telemetry.
+/// Computes days remaining from the server's active license assignment end_date.
+async fn inject_license_metric(
+    db: &PgClient,
+    telemetry: &mut TelemetryAccepted,
+) {
+    let row = db
+        .query_opt(
+            "SELECT MIN(l.end_date) AS min_end \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = $1 \
+             AND sla.deactivated_at IS NULL \
+             AND l.is_active = TRUE \
+             AND l.end_date >= CURRENT_DATE",
+            &[&telemetry.server_id],
+        )
+        .await;
+
+    let days = match row {
+        Ok(Some(r)) => {
+            let end_date: Option<chrono::NaiveDate> = r.get("min_end");
+            match end_date {
+                Some(end) => {
+                    let today = Utc::now().date_naive();
+                    (end - today).num_days() as f64
+                }
+                None => -1.0, // no active license
+            }
+        }
+        _ => -1.0,
+    };
+
+    telemetry.metrics.push(MetricPoint {
+        metric_key: "license.days_until_expiry".to_string(),
+        labels: HashMap::new(),
+        value: days,
+    });
 }
 
 async fn resolve_server_cluster(
@@ -185,13 +271,19 @@ async fn write_metrics(
     telemetry: &TelemetryAccepted,
 ) -> Result<(), tokio_postgres::Error> {
     for m in &telemetry.metrics {
+        let labels_json = if m.labels.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&m.labels).unwrap_or_default()
+        };
         db.execute(
-            "INSERT INTO metric_samples (server_id, metric_key, metric_value) \
-             VALUES ($1, $2, $3)",
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, labels_json) \
+             VALUES ($1, $2, $3, $4)",
             &[
                 &telemetry.server_id.to_string(),
                 &m.metric_key,
                 &m.value,
+                &labels_json,
             ],
         )
         .await?;
@@ -263,6 +355,7 @@ async fn load_rules(
 
 async fn evaluate(
     db: &PgClient,
+    metrics_db: &PgClient,
     redis: &mut redis::aio::MultiplexedConnection,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
@@ -322,6 +415,7 @@ async fn evaluate(
         let cid = telemetry.cluster_id.unwrap_or_default();
         fire_incident(
             db,
+            metrics_db,
             nats,
             &trigger.rule,
             telemetry.server_id,
@@ -334,6 +428,9 @@ async fn evaluate(
 
     // AND-group logic
     evaluate_groups(db, nats, rules, &triggers, telemetry).await;
+
+    // Auto-resolve incidents past cooldown that are no longer triggering
+    resolve_stale_incidents(db, metrics_db, nats, telemetry, &triggers).await;
 
     Ok(())
 }
@@ -461,6 +558,7 @@ fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
 
 async fn fire_incident(
     db: &PgClient,
+    metrics_db: &PgClient,
     nats: &async_nats::Client,
     rule: &AlertRule,
     server_id: Uuid,
@@ -560,6 +658,19 @@ async fn fire_incident(
         )
         .await;
 
+    // Resolve server display name
+    let server_display = db
+        .query_opt(
+            "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
+             FROM servers WHERE id = $1",
+            &[&server_id],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.get::<_, String>("display_name"))
+        .unwrap_or_else(|| server_id.to_string());
+
     // Request notifications for all user's verified channels
     send_notification_requests(
         db,
@@ -567,11 +678,72 @@ async fn fire_incident(
         rule.user_id,
         &format!("Alert: {} {} threshold", rule.metric_key, severity_str),
         &format!(
-            "Server {}: {} avg={:.2}, threshold={}",
-            server_id, rule.metric_key, avg_value, threshold
+            "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}",
+            server_display, rule.metric_key, avg_value, threshold, incident_id
         ),
     )
     .await;
+
+    // Copy recent metric samples to business DB for incident context
+    copy_metric_snapshots(
+        db, metrics_db, incident_id, server_id, &rule.metric_key,
+        rule.cooldown_seconds,
+    )
+    .await;
+}
+
+async fn copy_metric_snapshots(
+    biz_db: &PgClient,
+    metrics_db: &PgClient,
+    incident_id: Uuid,
+    server_id: Uuid,
+    metric_key: &str,
+    cooldown_seconds: i32,
+) {
+    // Copy cooldown worth of data (covers before + after incident)
+    let secs = (cooldown_seconds.max(60)) as f64;
+    let sid = server_id.to_string();
+    let rows = metrics_db
+        .query(
+            "SELECT server_id, metric_key, labels_json, \
+                    metric_value, recorded_at \
+             FROM metric_samples \
+             WHERE server_id = $1 AND metric_key = $2 \
+             AND recorded_at > NOW() - make_interval(secs => $3) \
+             ORDER BY recorded_at",
+            &[&sid, &metric_key, &secs],
+        )
+        .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(%e, "failed to read metric snapshots");
+            return;
+        }
+    };
+    for row in &rows {
+        let labels: String = row.try_get("labels_json").unwrap_or_default();
+        let value: f64 = row.get("metric_value");
+        let recorded: DateTime<Utc> = row.get("recorded_at");
+        let _ = biz_db
+            .execute(
+                "INSERT INTO incident_metric_snapshots \
+                 (incident_id, server_id, metric_key, \
+                  labels_json, metric_value, recorded_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (incident_id, metric_key, \
+                  COALESCE(labels_json, ''), recorded_at) DO NOTHING",
+                &[
+                    &incident_id,
+                    &server_id,
+                    &metric_key,
+                    &labels,
+                    &value,
+                    &recorded,
+                ],
+            )
+            .await;
+    }
 }
 
 async fn evaluate_groups(
@@ -707,6 +879,141 @@ async fn fire_group_incident(
         ),
     )
     .await;
+}
+
+async fn resolve_stale_incidents(
+    db: &PgClient,
+    metrics_db: &PgClient,
+    nats: &async_nats::Client,
+    telemetry: &TelemetryAccepted,
+    triggers: &HashMap<Uuid, RuleTrigger>,
+) {
+    let cluster_id = match telemetry.cluster_id {
+        Some(id) => id,
+        None => return,
+    };
+
+    let active = db
+        .query(
+            "SELECT i.id, i.metadata_json, i.started_at, \
+                    COALESCE(ar.cooldown_seconds, 300) AS cooldown_seconds, \
+                    ar.id AS rule_id \
+             FROM incidents i \
+             LEFT JOIN alert_rules ar \
+               ON ar.id::TEXT = (i.metadata_json::JSONB ->> 'rule_id') \
+             WHERE i.cluster_id = $1 AND i.server_id = $2 \
+             AND i.ended_at IS NULL \
+             AND i.type = 'MetricAlert' \
+             AND i.started_at < NOW() - make_interval(\
+               secs => COALESCE(ar.cooldown_seconds, 300)\
+               ::DOUBLE PRECISION)",
+            &[&cluster_id, &telemetry.server_id],
+        )
+        .await;
+
+    let active = match active {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(%e, "failed to query active incidents for auto-resolve");
+            return;
+        }
+    };
+
+    for row in &active {
+        let incident_id: Uuid = row.get("id");
+        let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
+
+        let still_triggering = rule_id
+            .map(|rid| triggers.contains_key(&rid))
+            .unwrap_or(false);
+
+        if still_triggering {
+            continue;
+        }
+
+        let _ = db
+            .execute(
+                "UPDATE incidents SET ended_at = NOW() WHERE id = $1",
+                &[&incident_id],
+            )
+            .await;
+
+        let event_id = Uuid::new_v4();
+        let _ = db
+            .execute(
+                "INSERT INTO incident_events \
+                 (id, incident_id, event_type, message) \
+                 VALUES ($1, $2, 'AutoResolved', \
+                 'Metric returned to normal range')",
+                &[&event_id, &incident_id],
+            )
+            .await;
+
+        info!(%incident_id, "incident auto-resolved");
+
+        // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
+        if let Some(rule_id) = rule_id {
+            if let Ok(Some(rr)) = db
+                .query_opt("SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1", &[&rule_id])
+                .await
+            {
+                let mk: String = rr.get("metric_key");
+                let cd: i32 = rr.try_get("cooldown_seconds").unwrap_or(300);
+                copy_metric_snapshots(
+                    db, metrics_db, incident_id, telemetry.server_id, &mk, cd,
+                ).await;
+            }
+        }
+
+        let event = serde_json::json!({
+            "incident_id": incident_id,
+            "cluster_id": cluster_id,
+            "server_id": telemetry.server_id,
+        });
+        let _ = nats
+            .publish(
+                "vezha.incident.resolved",
+                serde_json::to_vec(&event).unwrap_or_default().into(),
+            )
+            .await;
+
+        if let Some(rule_id) = rule_id {
+            if let Ok(Some(rule_row)) = db
+                .query_opt(
+                    "SELECT user_id, metric_key \
+                     FROM alert_rules WHERE id = $1",
+                    &[&rule_id],
+                )
+                .await
+            {
+                let user_id: Uuid = rule_row.get("user_id");
+                let metric_key: String = rule_row.get("metric_key");
+                let server_display = db
+                    .query_opt(
+                        "SELECT COALESCE(NULLIF(alias, ''), name) AS display_name \
+                         FROM servers WHERE id = $1",
+                        &[&telemetry.server_id],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.get::<_, String>("display_name"))
+                    .unwrap_or_else(|| telemetry.server_id.to_string());
+
+                send_notification_requests(
+                    db,
+                    nats,
+                    user_id,
+                    &format!("Resolved: {}", metric_key),
+                    &format!(
+                        "Server {}: {} returned to normal range\nIncident ID: {}",
+                        server_display, metric_key, incident_id
+                    ),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 async fn send_notification_requests(

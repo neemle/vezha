@@ -26,7 +26,42 @@ describe('BreadcrumbComponent', () => {
             component: BreadcrumbTestDummyComponent,
             data: {
               breadcrumb: 'Cluster Details',
-              parent: { label: 'Clusters', path: '/clusters' },
+              parents: [
+                { label: 'Clusters', path: '/clusters' },
+              ],
+            },
+          },
+          {
+            path: 'clusters/:clusterId/servers/:serverId/live-view',
+            component: BreadcrumbTestDummyComponent,
+            data: {
+              breadcrumb: 'Live View',
+              parents: [
+                { label: 'Clusters', path: '/clusters' },
+                { label: 'Servers', path: '/clusters/:clusterId/servers' },
+              ],
+            },
+          },
+          {
+            path: 'clusters/:clusterId/incidents/:id',
+            component: BreadcrumbTestDummyComponent,
+            data: {
+              breadcrumb: 'Incident Details',
+              parents: [
+                { label: 'Clusters', path: '/clusters' },
+                {
+                  label: 'Incidents',
+                  path: '/clusters/:clusterId/incidents',
+                },
+              ],
+            },
+          },
+          {
+            path: 'legacy',
+            component: BreadcrumbTestDummyComponent,
+            data: {
+              breadcrumb: 'Legacy Page',
+              parent: { label: 'Home', path: '/dashboard' },
             },
           },
           {
@@ -68,6 +103,56 @@ describe('BreadcrumbComponent', () => {
     expect(component.items()[1].path).toBeNull();
   });
 
+  it('should resolve dynamic params in nested parents', async () => {
+    component.ngOnInit();
+    await router.navigate(['/clusters', 'c-1', 'servers', 's-2', 'live-view']);
+    expect(component.items().length).toBe(3);
+    expect(component.items()[0]).toEqual({
+      label: 'Clusters',
+      path: '/clusters',
+    });
+    expect(component.items()[1]).toEqual({
+      label: 'Servers',
+      path: '/clusters/c-1/servers',
+    });
+    expect(component.items()[2]).toEqual({
+      label: 'Live View',
+      path: null,
+    });
+  });
+
+  it('should resolve params for incident detail', async () => {
+    component.ngOnInit();
+    await router.navigate(['/clusters', 'c-5', 'incidents', 'inc-3']);
+    expect(component.items().length).toBe(3);
+    expect(component.items()[0]).toEqual({
+      label: 'Clusters',
+      path: '/clusters',
+    });
+    expect(component.items()[1]).toEqual({
+      label: 'Incidents',
+      path: '/clusters/c-5/incidents',
+    });
+    expect(component.items()[2]).toEqual({
+      label: 'Incident Details',
+      path: null,
+    });
+  });
+
+  it('should support legacy single parent format', async () => {
+    component.ngOnInit();
+    await router.navigate(['/legacy']);
+    expect(component.items().length).toBe(2);
+    expect(component.items()[0]).toEqual({
+      label: 'Home',
+      path: '/dashboard',
+    });
+    expect(component.items()[1]).toEqual({
+      label: 'Legacy Page',
+      path: null,
+    });
+  });
+
   it('should show empty breadcrumbs for routes without data', async () => {
     component.ngOnInit();
     await router.navigate(['/plain']);
@@ -86,7 +171,6 @@ describe('BreadcrumbComponent', () => {
   it('should clean up subscription on destroy', () => {
     component.ngOnInit();
     component.ngOnDestroy();
-    // No error thrown means subscription was properly cleaned up
     expect(component).toBeTruthy();
   });
 });

@@ -1,5 +1,5 @@
 <div class="auth-container">
-  <nz-card class="auth-card" nzTitle="Sign in to Vezha">
+  <nz-card class="auth-card" [nzTitle]="'auth.signIn' | translate">
     @if (errorMessage()) {
       <div class="error-message">{{ errorMessage() }}</div>
     }
@@ -9,7 +9,7 @@
           <nz-input-group nzPrefixIcon="mail">
             <input nz-input
                    type="email"
-                   placeholder="Email"
+                   [placeholder]="'auth.email' | translate"
                    [(ngModel)]="email"
                    name="email"
                    [disabled]="loading()" />
@@ -22,7 +22,7 @@
                           [nzSuffix]="passwordSuffix">
             <input nz-input
                    [type]="hidePassword() ? 'password' : 'text'"
-                   placeholder="Password"
+                   [placeholder]="'auth.password' | translate"
                    [(ngModel)]="password"
                    name="password"
                    [disabled]="loading()" />
@@ -39,12 +39,12 @@
       <button nz-button nzType="primary" nzBlock
               class="submit-button"
               [nzLoading]="loading()">
-        Sign In
+        {{ 'auth.signInBtn' | translate }}
       </button>
     </form>
     <p class="auth-link">
-      Don't have an account?
-      <a routerLink="/auth/register">Register</a>
+      {{ 'auth.noAccount' | translate }}
+      <a routerLink="/auth/register">{{ 'auth.register' | translate }}</a>
     </p>
   </nz-card>
 </div>

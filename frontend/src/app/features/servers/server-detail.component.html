@@ -1,6 +1,6 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server..." />
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
@@ -9,38 +9,38 @@
       <div class="header-actions">
         <button nz-button nzType="primary"
                 (click)="navigateToLiveView()">
-          <span nz-icon nzType="line-chart"></span> Live View
+          <span nz-icon nzType="line-chart"></span> {{ 'servers.liveView' | translate }}
         </button>
         <button nz-button (click)="navigateToHistorical()">
-          <span nz-icon nzType="history"></span> Historical
+          <span nz-icon nzType="history"></span> {{ 'servers.historical' | translate }}
         </button>
         <button nz-button (click)="onGatedAction('processes')">
-          <span nz-icon nzType="bar-chart"></span> Processes
+          <span nz-icon nzType="bar-chart"></span> {{ 'servers.processes' | translate }}
           @if (!hasLicense720()) {
             <span nz-icon nzType="warning" class="license-warn"></span>
           }
         </button>
         <button nz-button (click)="onGatedAction('services')">
-          <span nz-icon nzType="tool"></span> Services
+          <span nz-icon nzType="tool"></span> {{ 'servers.services' | translate }}
           @if (!hasLicense720()) {
             <span nz-icon nzType="warning" class="license-warn"></span>
           }
         </button>
         <button nz-button (click)="onGatedAction('containers')">
-          <span nz-icon nzType="container"></span> Containers
+          <span nz-icon nzType="container"></span> {{ 'servers.containers' | translate }}
           @if (!hasLicenseTotal()) {
             <span nz-icon nzType="warning" class="license-warn"></span>
           }
         </button>
         @if (isAdmin()) {
           <button nz-button (click)="onGatedAction('terminal')">
-            <span nz-icon nzType="code"></span> Terminal
+            <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}
             @if (!hasLicense720()) {
               <span nz-icon nzType="warning" class="license-warn"></span>
             }
           </button>
           <button nz-button (click)="onGatedAction('vnc')">
-            <span nz-icon nzType="desktop"></span> Remote Desktop
+            <span nz-icon nzType="desktop"></span> {{ 'servers.remoteDesktop' | translate }}
             @if (!hasLicense720()) {
               <span nz-icon nzType="warning" class="license-warn"></span>
             }
@@ -49,18 +49,18 @@
       </div>
     </div>
 
-    <nz-card nzTitle="Server Information" class="detail-card">
+    <nz-card [nzTitle]="'servers.serverInfo' | translate" class="detail-card">
       <div class="detail-grid">
         <div class="detail-item">
-          <span class="detail-label">Server ID</span>
+          <span class="detail-label">{{ 'servers.serverId' | translate }}</span>
           <span class="detail-value monospace">{{ server()!.id }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Hostname</span>
+          <span class="detail-label">{{ 'servers.hostname' | translate }}</span>
           <span class="detail-value">{{ server()!.hostname }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Alias</span>
+          <span class="detail-label">{{ 'servers.alias' | translate }}</span>
           @if (editingAlias()) {
             <div class="alias-edit">
               <input nz-input
@@ -91,49 +91,49 @@
           }
         </div>
         <div class="detail-item">
-          <span class="detail-label">Operating System</span>
+          <span class="detail-label">{{ 'servers.operatingSystem' | translate }}</span>
           <span class="detail-value">{{ server()!.os }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Pinned IP</span>
-          <span class="detail-value">{{ server()!.pinnedIp ?? 'Not set' }}</span>
+          <span class="detail-label">{{ 'servers.pinnedIp' | translate }}</span>
+          <span class="detail-value">{{ server()!.pinnedIp ?? ('servers.notSet' | translate) }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Cluster ID</span>
+          <span class="detail-label">{{ 'servers.clusterId' | translate }}</span>
           <span class="detail-value monospace">{{ server()!.clusterId }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Created</span>
+          <span class="detail-label">{{ 'servers.createdAt' | translate }}</span>
           <span class="detail-value">{{ server()!.createdAt | relativeTime }}</span>
         </div>
       </div>
 
       <nz-divider />
 
-      <h3>Status</h3>
+      <h3>{{ 'servers.statusLabel' | translate }}</h3>
       <div class="status-tags">
         <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
-          Ingest: {{ server()!.ingestMode }}
+          {{ 'servers.ingest' | translate }} {{ server()!.ingestMode }}
         </nz-tag>
         @if (server()!.platformPaused) {
-          <nz-tag nzColor="red">Platform Paused</nz-tag>
+          <nz-tag nzColor="red">{{ 'servers.platformPaused' | translate }}</nz-tag>
         }
       </div>
 
       @if (assignments().length > 0) {
-        <nz-divider nzText="License Assignments" />
+        <nz-divider [nzText]="'servers.licenseAssignments' | translate" />
         <nz-table #assignTable
                   [nzData]="assignments()"
                   [nzShowPagination]="false"
                   nzSize="small" nzBordered>
           <thead>
             <tr>
-              <th>License ID</th>
-              <th>Level</th>
-              <th>Duration</th>
-              <th>Activates At</th>
-              <th>End Date</th>
-              <th>Status</th>
+              <th>{{ 'servers.licenseId' | translate }}</th>
+              <th>{{ 'servers.level' | translate }}</th>
+              <th>{{ 'servers.duration' | translate }}</th>
+              <th>{{ 'servers.activatesAt' | translate }}</th>
+              <th>{{ 'servers.endDate' | translate }}</th>
+              <th>{{ 'servers.status' | translate }}</th>
             </tr>
           </thead>
           <tbody>
@@ -141,16 +141,16 @@
               <tr>
                 <td class="monospace">{{ a.licenseId.substring(0, 8) }}...</td>
                 <td><nz-tag>{{ a.level }}</nz-tag></td>
-                <td>{{ a.durationMonths }} months</td>
+                <td>{{ a.durationMonths }} {{ 'admin.months' | translate }}</td>
                 <td>{{ a.activatesAt }}</td>
                 <td>{{ a.endDate }}</td>
                 <td>
                   @if (a.isPending) {
-                    <nz-tag nzColor="blue">Pending</nz-tag>
+                    <nz-tag nzColor="blue">{{ 'servers.pending' | translate }}</nz-tag>
                   } @else if (a.deactivatedAt) {
-                    <nz-tag>Deactivated {{ a.deactivatedAt }}</nz-tag>
+                    <nz-tag>{{ 'servers.deactivated' | translate }} {{ a.deactivatedAt }}</nz-tag>
                   } @else {
-                    <nz-tag nzColor="green">Active</nz-tag>
+                    <nz-tag nzColor="green">{{ 'servers.active' | translate }}</nz-tag>
                   }
                 </td>
               </tr>
@@ -160,15 +160,15 @@
       }
 
       @if (licenseLog().length > 0) {
-        <nz-divider nzText="Billing Log" />
+        <nz-divider [nzText]="'servers.billingLog' | translate" />
         <nz-table #logTable
                   [nzData]="licenseLog()"
                   [nzShowPagination]="false"
                   nzSize="small" nzBordered>
           <thead>
             <tr>
-              <th>Date</th>
-              <th>License Level</th>
+              <th>{{ 'servers.date' | translate }}</th>
+              <th>{{ 'servers.licenseLevel' | translate }}</th>
             </tr>
           </thead>
           <tbody>
@@ -186,7 +186,7 @@
 
       <div class="card-footer">
         <button nz-button (click)="navigateToClusterServers()">
-          <span nz-icon nzType="arrow-left"></span> Back to Servers
+          <span nz-icon nzType="arrow-left"></span> {{ 'servers.backToServers' | translate }}
         </button>
       </div>
     </nz-card>

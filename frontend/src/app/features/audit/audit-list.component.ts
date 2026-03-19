@@ -1,9 +1,12 @@
 import { Component, inject, signal, OnInit, input } from '@angular/core';
+import { SlicePipe } from '@angular/common';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzTagModule } from 'ng-zorro-antd/tag';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { PaginatorComponent, PageEvent } from '../../shared/components';
@@ -15,10 +18,13 @@ import { AuditLog } from '../../core/models/audit-log.model';
   selector: 'app-audit-list',
   standalone: true,
   imports: [
+    SlicePipe,
     NzCardModule,
     NzTableModule,
     NzIconModule,
     NzButtonModule,
+    NzTagModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     PaginatorComponent,
@@ -47,6 +53,16 @@ export class AuditListComponent implements OnInit {
     this.pageIndex.set(event.pageIndex);
     this.pageSize.set(event.pageSize);
     this.loadAudit();
+  }
+
+  actionColor(action: string): string {
+    switch (action) {
+      case 'TerminalOpen': return 'blue';
+      case 'TerminalClose': return 'default';
+      case 'TerminalCommand': return 'green';
+      case 'AcknowledgeIncident': return 'orange';
+      default: return 'default';
+    }
   }
 
   private loadAudit(): void {

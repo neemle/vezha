@@ -1,14 +1,14 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Alert Rules</h1>
+    <h1>{{ 'alertRules.title' | translate }}</h1>
     <div class="header-actions">
       <button nz-button (click)="onNewGroup()">
         <span nz-icon nzType="folder-add"></span>
-        New Group
+        {{ 'alertRules.newGroup' | translate }}
       </button>
       <button nz-button nzType="primary" (click)="onNewRule()">
         <span nz-icon nzType="plus"></span>
-        New Rule
+        {{ 'alertRules.newRule' | translate }}
       </button>
     </div>
   </div>
@@ -17,7 +17,7 @@
     <div class="filter-bar">
       <nz-select [(ngModel)]="selectedFilterClusterId"
                  name="filterCluster"
-                 nzPlaceHolder="All clusters"
+                 [nzPlaceHolder]="'alertRules.allClusters' | translate"
                  nzAllowClear nzShowSearch
                  style="min-width: 200px">
         @for (cluster of adminClusters(); track cluster.id) {
@@ -27,7 +27,7 @@
       @if (selectedFilterClusterId) {
         <nz-select [(ngModel)]="selectedFilterUserId"
                    name="filterUser"
-                   nzPlaceHolder="All members"
+                   [nzPlaceHolder]="'alertRules.allMembers' | translate"
                    nzAllowClear nzShowSearch
                    style="min-width: 200px">
           @for (member of filterMembers(); track member.userId) {
@@ -40,15 +40,15 @@
   }
 
   @if (showGroupForm()) {
-    <nz-card [nzTitle]="editingGroupId() ? 'Edit Alert Group' : 'Create Alert Group'"
+    <nz-card [nzTitle]="editingGroupId() ? ('alertRules.editGroup' | translate) : ('alertRules.createGroup' | translate)"
              class="create-form-card">
       <form (ngSubmit)="onGroupFormSubmit()">
         @if (!editingGroupId()) {
           <nz-form-item>
-            <nz-form-label>Cluster</nz-form-label>
+            <nz-form-label>{{ 'alertRules.cluster' | translate }}</nz-form-label>
             <nz-form-control>
               <nz-select [(ngModel)]="groupFormState.clusterId" name="gClusterId"
-                         nzPlaceHolder="Select cluster" nzShowSearch>
+                         [nzPlaceHolder]="'alertRules.selectCluster' | translate" nzShowSearch>
                 @for (cluster of clusters(); track cluster.id) {
                   <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
                 }
@@ -57,23 +57,23 @@
           </nz-form-item>
         }
         <nz-form-item>
-          <nz-form-label>Group Name</nz-form-label>
+          <nz-form-label>{{ 'alertRules.groupName' | translate }}</nz-form-label>
           <nz-form-control>
             <input nz-input [(ngModel)]="groupFormState.name" name="gName"
                    placeholder="e.g. MySQL High Load" />
           </nz-form-control>
         </nz-form-item>
         <nz-form-item>
-          <nz-form-label>Cooldown (seconds)</nz-form-label>
+          <nz-form-label>{{ 'alertRules.cooldown' | translate }}</nz-form-label>
           <nz-form-control>
             <input nz-input type="number" [(ngModel)]="groupFormState.cooldownSeconds"
                    name="gCooldown" />
           </nz-form-control>
         </nz-form-item>
         <div class="form-actions">
-          <button nz-button type="button" (click)="onCancelGroupForm()">Cancel</button>
+          <button nz-button type="button" (click)="onCancelGroupForm()">{{ 'common.cancel' | translate }}</button>
           <button nz-button nzType="primary" type="submit" [disabled]="submitting()">
-            {{ editingGroupId() ? 'Save' : 'Create Group' }}
+            {{ editingGroupId() ? ('common.save' | translate) : ('alertRules.createGroup' | translate) }}
           </button>
         </div>
       </form>
@@ -81,15 +81,15 @@
   }
 
   @if (showForm()) {
-    <nz-card [nzTitle]="editingRuleId() ? 'Edit Alert Rule' : 'Create Alert Rule'"
+    <nz-card [nzTitle]="editingRuleId() ? ('alertRules.editRule' | translate) : ('alertRules.createRule' | translate)"
              class="create-form-card">
       <form (ngSubmit)="onSubmit()">
         @if (!editingRuleId()) {
           <nz-form-item>
-            <nz-form-label>Cluster</nz-form-label>
+            <nz-form-label>{{ 'alertRules.cluster' | translate }}</nz-form-label>
             <nz-form-control>
               <nz-select [(ngModel)]="formState.clusterId" name="clusterId"
-                         nzPlaceHolder="Select cluster" nzShowSearch>
+                         [nzPlaceHolder]="'alertRules.selectCluster' | translate" nzShowSearch>
                 @for (cluster of clusters(); track cluster.id) {
                   <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
                 }
@@ -99,11 +99,11 @@
         }
         @if (!editingRuleId() && isAdminForFormCluster()) {
           <nz-form-item>
-            <nz-form-label>Target User</nz-form-label>
+            <nz-form-label>{{ 'alertRules.targetUser' | translate }}</nz-form-label>
             <nz-form-control>
               <nz-select [(ngModel)]="formState.targetUserId"
                          name="targetUserId"
-                         nzPlaceHolder="Select member" nzShowSearch>
+                         [nzPlaceHolder]="'alertRules.selectMember' | translate" nzShowSearch>
                 @for (member of membersForFormCluster(); track member.userId) {
                   <nz-option [nzValue]="member.userId"
                              [nzLabel]="member.name || member.email" />
@@ -113,10 +113,10 @@
           </nz-form-item>
         }
         <nz-form-item>
-          <nz-form-label>Group (optional — AND logic)</nz-form-label>
+          <nz-form-label>{{ 'alertRules.group' | translate }}</nz-form-label>
           <nz-form-control>
             <nz-select [(ngModel)]="formState.groupId" name="groupId"
-                       nzPlaceHolder="No group (standalone)" nzAllowClear>
+                       [nzPlaceHolder]="'alertRules.noGroup' | translate" nzAllowClear>
               @for (group of groups(); track group.id) {
                 <nz-option [nzValue]="group.id"
                            [nzLabel]="group.name + ' (' + group.rules.length + ' rules)'" />
@@ -125,10 +125,10 @@
           </nz-form-control>
         </nz-form-item>
         <nz-form-item>
-          <nz-form-label>Metric</nz-form-label>
+          <nz-form-label>{{ 'alertRules.metric' | translate }}</nz-form-label>
           <nz-form-control>
             <nz-select [(ngModel)]="formState.metricKey" name="metricKey"
-                       nzPlaceHolder="Select metric" nzShowSearch>
+                       [nzPlaceHolder]="'alertRules.selectMetric' | translate" nzShowSearch>
               @for (group of metricGroups(); track group.label) {
                 <nz-option-group [nzLabel]="group.label">
                   @for (metric of group.metrics; track metric.key) {
@@ -142,7 +142,7 @@
         </nz-form-item>
         @if (isProcessMetric(formState.metricKey) && !formState.metricKey.includes('::')) {
           <nz-form-item>
-            <nz-form-label>Dimension Filter (exe/cmdline pattern)</nz-form-label>
+            <nz-form-label>{{ 'alertRules.dimensionFilter' | translate }}</nz-form-label>
             <nz-form-control>
               <input nz-input [(ngModel)]="formState.dimensionFilterJson"
                      name="dimensionFilter"
@@ -152,7 +152,7 @@
         }
         @if (isSslMetric(formState.metricKey)) {
           <nz-form-item>
-            <nz-form-label>Subject / Domain (optional, blank = all certs)</nz-form-label>
+            <nz-form-label>{{ 'alertRules.subject' | translate }}</nz-form-label>
             <nz-form-control>
               <input nz-input [(ngModel)]="formState.dimensionFilterJson"
                      name="sslSubject"
@@ -161,37 +161,37 @@
           </nz-form-item>
         }
         <nz-form-item>
-          <nz-form-label>Comparator</nz-form-label>
+          <nz-form-label>{{ 'alertRules.comparator' | translate }}</nz-form-label>
           <nz-form-control>
             <nz-select [(ngModel)]="formState.comparator" name="comparator"
-                       nzPlaceHolder="Select comparator">
-              <nz-option nzValue="Above" nzLabel="Above" />
-              <nz-option nzValue="Below" nzLabel="Below" />
+                       [nzPlaceHolder]="'alertRules.selectComparator' | translate">
+              <nz-option nzValue="Above" [nzLabel]="'alertRules.above' | translate" />
+              <nz-option nzValue="Below" [nzLabel]="'alertRules.below' | translate" />
             </nz-select>
           </nz-form-control>
         </nz-form-item>
         <div class="threshold-row">
-          <label nz-checkbox [(ngModel)]="formState.warnEnabled" name="warnEnabled">Warning</label>
+          <label nz-checkbox [(ngModel)]="formState.warnEnabled" name="warnEnabled">{{ 'alertRules.warning' | translate }}</label>
           @if (formState.warnEnabled) {
             <input nz-input type="number"
-                   placeholder="Warn Threshold"
+                   [placeholder]="'alertRules.warnThreshold' | translate"
                    [(ngModel)]="formState.warnThreshold"
                    name="warnThreshold"
                    style="width: 200px" />
           }
         </div>
         <div class="threshold-row">
-          <label nz-checkbox [(ngModel)]="formState.critEnabled" name="critEnabled">Critical</label>
+          <label nz-checkbox [(ngModel)]="formState.critEnabled" name="critEnabled">{{ 'alertRules.critical' | translate }}</label>
           @if (formState.critEnabled) {
             <input nz-input type="number"
-                   placeholder="Crit Threshold"
+                   [placeholder]="'alertRules.critThreshold' | translate"
                    [(ngModel)]="formState.critThreshold"
                    name="critThreshold"
                    style="width: 200px" />
           }
         </div>
         <nz-form-item>
-          <nz-form-label>Cooldown (seconds)</nz-form-label>
+          <nz-form-label>{{ 'alertRules.cooldown' | translate }}</nz-form-label>
           <nz-form-control>
             <input nz-input type="number"
                    [(ngModel)]="formState.cooldownSeconds"
@@ -200,12 +200,12 @@
         </nz-form-item>
         @if (channels().length > 0) {
           <nz-form-item>
-            <nz-form-label>Notification Channels (optional)</nz-form-label>
+            <nz-form-label>{{ 'alertRules.notifChannels' | translate }}</nz-form-label>
             <nz-form-control>
               <nz-select [(ngModel)]="formState.channelIds"
                          name="channelIds"
                          nzMode="multiple"
-                         nzPlaceHolder="Default channels" nzAllowClear>
+                         [nzPlaceHolder]="'alertRules.defaultChannels' | translate" nzAllowClear>
                 @for (ch of channels(); track ch.id) {
                   <nz-option [nzValue]="ch.id"
                              [nzLabel]="(ch.displayName || ch.type) +
@@ -216,9 +216,9 @@
           </nz-form-item>
         }
         <div class="form-actions">
-          <button nz-button type="button" (click)="onCancelForm()">Cancel</button>
+          <button nz-button type="button" (click)="onCancelForm()">{{ 'common.cancel' | translate }}</button>
           <button nz-button nzType="primary" type="submit" [disabled]="submitting()">
-            {{ editingRuleId() ? 'Save' : 'Create' }}
+            {{ editingRuleId() ? ('common.save' | translate) : ('clusters.create' | translate) }}
           </button>
         </div>
       </form>
@@ -226,13 +226,13 @@
   }
 
   @if (loading()) {
-    <app-loading-spinner message="Loading alert rules..." />
+    <app-loading-spinner [message]="'alertRules.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else {
     <!-- Alert Groups Section -->
     @if (filteredGroups().length > 0) {
-      <h2 class="section-title">Alert Groups (AND logic)</h2>
+      <h2 class="section-title">{{ 'alertRules.alertGroups' | translate }}</h2>
       <div class="card-grid">
         @for (group of filteredGroups(); track group.id) {
           <nz-card class="group-card">
@@ -240,7 +240,7 @@
               <span nz-icon nzType="folder" nzTheme="outline" class="group-icon"></span>
               <div>
                 <div class="rule-metric">{{ group.name }}</div>
-                <div class="rule-sub">{{ group.rules.length }} rules | Cooldown: {{ group.cooldownSeconds }}s</div>
+                <div class="rule-sub">{{ group.rules.length }} {{ 'alertRules.rules' | translate }} | Cooldown: {{ group.cooldownSeconds }}s</div>
               </div>
             </div>
             @for (rule of group.rules; track rule.id) {
@@ -255,7 +255,7 @@
                     <nz-tag nzColor="red">C: {{ rule.critThreshold }}</nz-tag>
                   }
                   @if (rule.targetUserId && rule.targetUserId !== rule.userId) {
-                    <nz-tag nzColor="purple">For: {{ getMemberName(rule.targetUserId) }}</nz-tag>
+                    <nz-tag nzColor="purple">{{ 'alertRules.for' | translate }} {{ getMemberName(rule.targetUserId) }}</nz-tag>
                   }
                 </div>
                 <div class="group-rule-actions">
@@ -271,15 +271,15 @@
             <div class="rule-actions">
               <button nz-button nzType="text" (click)="onNewRuleInGroup(group)">
                 <span nz-icon nzType="plus"></span>
-                Add Rule
+                {{ 'alertRules.addRule' | translate }}
               </button>
               <button nz-button nzType="text" (click)="onEditGroup(group)">
                 <span nz-icon nzType="edit"></span>
-                Edit
+                {{ 'common.edit' | translate }}
               </button>
               <button nz-button nzDanger nzType="text" (click)="onDeleteGroup(group)">
                 <span nz-icon nzType="delete"></span>
-                Delete
+                {{ 'common.delete' | translate }}
               </button>
             </div>
           </nz-card>
@@ -292,10 +292,10 @@
     @if (filteredStandaloneRules().length === 0 && filteredGroups().length === 0) {
       <app-empty-state
         icon="bell"
-        title="No alert rules"
-        message="Create alert rules to get notified when metrics cross thresholds." />
+        [title]="'alertRules.noRules' | translate"
+        [message]="'alertRules.noRulesHint' | translate" />
     } @else if (filteredStandaloneRules().length > 0) {
-      <h2 class="section-title">Standalone Rules</h2>
+      <h2 class="section-title">{{ 'alertRules.standaloneRules' | translate }}</h2>
       <div class="card-grid">
         @for (rule of filteredStandaloneRules(); track rule.id) {
           <nz-card class="rule-card">
@@ -303,32 +303,32 @@
               <span nz-icon nzType="bell" nzTheme="outline" class="rule-icon"></span>
               <div>
                 <div class="rule-metric">{{ rule.metricKey }}</div>
-                <div class="rule-sub">{{ rule.comparator }} | Created {{ rule.createdAt | relativeTime }}</div>
+                <div class="rule-sub">{{ rule.comparator }} | {{ 'common.created' | translate }} {{ rule.createdAt | relativeTime }}</div>
               </div>
             </div>
             <div class="rule-tags">
               @if (rule.warnEnabled) {
-                <nz-tag nzColor="orange">Warn: {{ rule.warnThreshold }}</nz-tag>
+                <nz-tag nzColor="orange">{{ 'alertRules.warn' | translate }} {{ rule.warnThreshold }}</nz-tag>
               }
               @if (rule.critEnabled) {
-                <nz-tag nzColor="red">Crit: {{ rule.critThreshold }}</nz-tag>
+                <nz-tag nzColor="red">{{ 'alertRules.crit' | translate }} {{ rule.critThreshold }}</nz-tag>
               }
               @if (rule.dimensionFilterJson) {
-                <nz-tag nzColor="blue">Dim: {{ rule.dimensionFilterJson }}</nz-tag>
+                <nz-tag nzColor="blue">{{ 'alertRules.dim' | translate }} {{ rule.dimensionFilterJson }}</nz-tag>
               }
               @if (rule.targetUserId && rule.targetUserId !== rule.userId) {
-                <nz-tag nzColor="purple">For: {{ getMemberName(rule.targetUserId) }}</nz-tag>
+                <nz-tag nzColor="purple">{{ 'alertRules.for' | translate }} {{ getMemberName(rule.targetUserId) }}</nz-tag>
               }
             </div>
             <p class="cooldown">Cooldown: {{ rule.cooldownSeconds }}s</p>
             <div class="rule-actions">
               <button nz-button nzType="text" (click)="onEdit(rule)">
                 <span nz-icon nzType="edit"></span>
-                Edit
+                {{ 'common.edit' | translate }}
               </button>
               <button nz-button nzDanger nzType="text" (click)="onDelete(rule)">
                 <span nz-icon nzType="delete"></span>
-                Delete
+                {{ 'common.delete' | translate }}
               </button>
             </div>
           </nz-card>

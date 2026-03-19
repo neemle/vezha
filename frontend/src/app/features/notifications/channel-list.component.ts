@@ -8,8 +8,9 @@ import { NzFormModule } from 'ng-zorro-antd/form';
 import { NzSelectModule } from 'ng-zorro-antd/select';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
-import { NzModalService } from 'ng-zorro-antd/modal';
+import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -34,6 +35,8 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     NzSelectModule,
     NzTagModule,
     NzDividerModule,
+    NzModalModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
   ],

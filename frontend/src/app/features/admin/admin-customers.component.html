@@ -1,13 +1,13 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Customers</h1>
+    <h1>{{ 'admin.customers' | translate }}</h1>
   </div>
 
   <div class="filters-bar">
     <nz-input-group nzPrefixIcon="search" class="search-box">
       <input
         nz-input
-        placeholder="Search by email or name..."
+        [placeholder]="'admin.searchCustomers' | translate"
         [ngModel]="searchTerm()"
         (ngModelChange)="onSearchInput($event)" />
     </nz-input-group>
@@ -15,7 +15,7 @@
     <nz-range-picker
       [ngModel]="dateRange()"
       (ngModelChange)="onDateRangeChange($event)"
-      nzPlaceHolder="['Registered from', 'Registered to']">
+      [nzPlaceHolder]="['admin.registeredFrom' | translate, 'admin.registeredTo' | translate]">
     </nz-range-picker>
   </div>
 
@@ -41,36 +41,36 @@
             <th nzColumnKey="email"
                 [nzSortOrder]="sortKey() === 'email' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('email', $event)">
-              Email
+              {{ 'admin.email' | translate }}
             </th>
             <th nzColumnKey="name"
                 [nzSortOrder]="sortKey() === 'name' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('name', $event)">
-              Name
+              {{ 'admin.name' | translate }}
             </th>
-            <th>Role</th>
+            <th>{{ 'admin.role' | translate }}</th>
             <th nzColumnKey="createdAt"
                 [nzSortOrder]="sortKey() === 'createdAt' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('createdAt', $event)">
-              Registered
+              {{ 'admin.registered' | translate }}
             </th>
             <th nzColumnKey="clusterCount"
                 [nzSortOrder]="sortKey() === 'clusterCount' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('clusterCount', $event)">
-              Clusters
+              {{ 'dashboard.clusters' | translate }}
             </th>
             <th nzColumnKey="serverCount"
                 [nzSortOrder]="sortKey() === 'serverCount' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('serverCount', $event)">
-              Servers
+              {{ 'admin.activeServers' | translate }}
             </th>
             <th nzColumnKey="licenseCount"
                 [nzSortOrder]="sortKey() === 'licenseCount' ? sortDirection() : null"
                 (nzSortOrderChange)="onSortChange('licenseCount', $event)">
-              Licenses
+              {{ 'admin.licenses' | translate }}
             </th>
-            <th>SSH</th>
-            <th>VNC</th>
+            <th>{{ 'admin.ssh' | translate }}</th>
+            <th>{{ 'admin.vnc' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -83,7 +83,7 @@
                   [nzColor]="row.isPlatformAdmin ? 'blue' : 'green'"
                   class="role-tag"
                   (click)="toggleRole(row)">
-                  {{ row.isPlatformAdmin ? 'Admin' : 'Customer' }}
+                  {{ row.isPlatformAdmin ? ('admin.admins' | translate) : ('admin.customer' | translate) }}
                 </nz-tag>
               </td>
               <td>{{ row.createdAt | relativeTime }}</td>

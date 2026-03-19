@@ -10,29 +10,28 @@ import {
 @Injectable({ providedIn: 'root' })
 export class AlertRuleService {
   private readonly api: ApiService;
-  private readonly basePath = '/api/alert-rules';
 
   constructor(api: ApiService) {
     this.api = api;
   }
 
   getMyRules(): Observable<AlertRule[]> {
-    return this.api.get<AlertRule[]>(this.basePath);
+    return this.api.get<AlertRule[]>('/api/alert-rules');
   }
 
   getByCluster(clusterId: string): Observable<AlertRule[]> {
-    return this.api.get<AlertRule[]>(`${this.basePath}/cluster/${clusterId}`);
+    return this.api.get<AlertRule[]>(`/api/clusters/${clusterId}/alert-rules`);
   }
 
-  create(dto: CreateAlertRuleDto): Observable<AlertRule> {
-    return this.api.post<AlertRule>(this.basePath, dto);
+  create(clusterId: string, dto: CreateAlertRuleDto): Observable<AlertRule> {
+    return this.api.post<AlertRule>(`/api/clusters/${clusterId}/alert-rules`, dto);
   }
 
-  update(id: string, dto: UpdateAlertRuleDto): Observable<AlertRule> {
-    return this.api.put<AlertRule>(`${this.basePath}/${id}`, dto);
+  update(clusterId: string, id: string, dto: UpdateAlertRuleDto): Observable<AlertRule> {
+    return this.api.put<AlertRule>(`/api/clusters/${clusterId}/alert-rules/${id}`, dto);
   }
 
-  delete(id: string): Observable<void> {
-    return this.api.delete<void>(`${this.basePath}/${id}`);
+  delete(clusterId: string, id: string): Observable<void> {
+    return this.api.delete<void>(`/api/clusters/${clusterId}/alert-rules/${id}`);
   }
 }

@@ -7,14 +7,14 @@
         routerLinkActive="ant-menu-item-selected"
         (click)="navItemClicked.emit()">
       <span nz-icon [nzType]="item.icon" nzTheme="outline"></span>
-      <span>{{ item.label }}</span>
+      <span>{{ item.labelKey | translate }}</span>
     </li>
   }
 
   @if (authService.isPlatformAdmin()) {
     @if (navItems().length > 0) {
       <nz-divider class="sidebar-divider" />
-      <div class="section-label">Admin</div>
+      <div class="section-label">{{ 'nav.admin' | translate }}</div>
     }
     @for (item of adminNavItems; track item.route) {
       <li nz-menu-item
@@ -22,7 +22,7 @@
           routerLinkActive="ant-menu-item-selected"
           (click)="navItemClicked.emit()">
         <span nz-icon [nzType]="item.icon" nzTheme="outline"></span>
-        <span>{{ item.label }}</span>
+        <span>{{ item.labelKey | translate }}</span>
       </li>
     }
   }

@@ -106,6 +106,7 @@ export class AuthService {
     }
     const cached = this.loadCachedProfile();
     if (cached && cached.email === user.email) {
+      user.id = cached.id;
       user.isPlatformAdmin = cached.isPlatformAdmin;
       user.name = cached.name;
     }
@@ -120,6 +121,7 @@ export class AuthService {
           u
             ? {
                 ...u,
+                id: profile.id,
                 name: profile.name,
                 isPlatformAdmin: profile.isPlatformAdmin,
               }

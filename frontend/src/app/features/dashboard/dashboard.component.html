@@ -1,26 +1,26 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Dashboard</h1>
+    <h1>{{ 'dashboard.title' | translate }}</h1>
   </div>
 
   @if (loading()) {
-    <app-loading-spinner message="Loading clusters..." />
+    <app-loading-spinner [message]="'dashboard.loadingClusters' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (clusters().length === 0) {
     <app-empty-state
       icon="cloud-server"
-      title="No clusters yet"
-      message="Create your first cluster to start monitoring." />
+      [title]="'dashboard.noClusters' | translate"
+      [message]="'dashboard.createFirst' | translate" />
   } @else {
     <div class="stats-row">
       <nz-card class="stat-card">
         <div class="stat-value">{{ clusters().length }}</div>
-        <div class="stat-label">Clusters</div>
+        <div class="stat-label">{{ 'dashboard.clusters' | translate }}</div>
       </nz-card>
     </div>
 
-    <h2 class="section-title">Your Clusters</h2>
+    <h2 class="section-title">{{ 'dashboard.yourClusters' | translate }}</h2>
     <div class="card-grid">
       @for (cluster of clusters(); track cluster.id) {
         <nz-card class="cluster-card" [nzHoverable]="true"
@@ -31,27 +31,46 @@
             <div>
               <div class="cluster-name">{{ cluster.name }}</div>
               <div class="cluster-created">
-                Created {{ cluster.createdAt | relativeTime }}
+                {{ 'common.created' | translate }} {{ cluster.createdAt | relativeTime }}
               </div>
             </div>
           </div>
-          <div class="cluster-info">
-            <nz-tag>
-              Offline threshold: {{ cluster.offlineThresholdSeconds }}s
-            </nz-tag>
-          </div>
+
+          @if (getStats(cluster.id); as stats) {
+            <div class="cluster-stats">
+              <div class="stat-item">
+                <span class="stat-num">{{ stats.onlineServers }}/{{ stats.totalServers }}</span>
+                <span class="stat-desc">{{ 'dashboard.serversOnline' | translate }}</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-num"
+                      [class.stat-warn]="stats.unacknowledgedIncidents > 0">
+                  {{ stats.unacknowledgedIncidents }}
+                </span>
+                <span class="stat-desc">{{ 'dashboard.unackIncidents' | translate }}</span>
+              </div>
+              <div class="stat-item">
+                <span class="stat-num"
+                      [class.stat-danger]="stats.activeIncidents > 0">
+                  {{ stats.activeIncidents }}
+                </span>
+                <span class="stat-desc">{{ 'dashboard.activeIncidents' | translate }}</span>
+              </div>
+            </div>
+          }
+
           <div class="cluster-actions">
             <button nz-button nzType="text" nzSize="small"
                     (click)="navigateToServers(cluster.id, $event)">
-              <span nz-icon nzType="database"></span> Servers
+              <span nz-icon nzType="database"></span> {{ 'dashboard.servers' | translate }}
             </button>
             <button nz-button nzType="text" nzSize="small"
                     (click)="navigateToIncidents(cluster.id, $event)">
-              <span nz-icon nzType="warning"></span> Incidents
+              <span nz-icon nzType="warning"></span> {{ 'dashboard.incidents' | translate }}
             </button>
             <button nz-button nzType="text" nzSize="small"
                     (click)="navigateToAudit(cluster.id, $event)">
-              <span nz-icon nzType="clock-circle"></span> Audit
+              <span nz-icon nzType="clock-circle"></span> {{ 'dashboard.audit' | translate }}
             </button>
           </div>
         </nz-card>

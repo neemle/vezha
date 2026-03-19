@@ -16,4 +16,10 @@ export class PrometheusService {
       responseType: 'text',
     });
   }
+
+  getServerMetrics(serverId: string, minutes = 5): Observable<string> {
+    return this.http.get(`${this.basePath}/server/${serverId}?minutes=${minutes}`, {
+      responseType: 'text',
+    });
+  }
 }

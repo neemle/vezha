@@ -25,6 +25,7 @@ import { NzCollapseModule } from 'ng-zorro-antd/collapse';
 import { NzDrawerModule } from 'ng-zorro-antd/drawer';
 import { DecimalPipe } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { AuthService } from '../../core/auth/auth.service';
@@ -50,6 +51,7 @@ interface ContainerGroup {
     NzTooltipModule,
     NzCollapseModule,
     NzDrawerModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     DecimalPipe,
   ],
@@ -65,6 +67,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   private readonly zone = inject(NgZone);
   private readonly destroyRef = inject(DestroyRef);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
 
   readonly server = signal<Server | null>(null);
@@ -191,7 +194,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   onExec(c: ContainerInfo): void {
-    void this.router.navigate(['/docker-exec', this.serverId(), c.containerId]);
+    void this.router.navigate(['/clusters', this.clusterId(), 'servers', this.serverId(), 'docker-exec', c.containerId]);
   }
 
   onPruneImages(): void {
@@ -203,7 +206,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
       nzOnOk: () => {
         this.pruneLoading.set(true);
         this.serverService
-          .pruneDockerImages(this.serverId())
+          .pruneDockerImages(this.clusterId(), this.serverId())
           .pipe(takeUntilDestroyed(this.destroyRef))
           .subscribe({
             next: (result) => {
@@ -228,7 +231,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
     this.actionLoading.set(loadingKey);
 
     this.serverService
-      .controlContainer(this.serverId(), c.containerId, action)
+      .controlContainer(this.clusterId(), this.serverId(), c.containerId, action)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (result) => {
@@ -254,7 +257,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   private fetchLogs(): void {
     this.logsLoading.set(true);
     this.serverService
-      .getContainerLogs(this.serverId(), this.logsContainerId)
+      .getContainerLogs(this.clusterId(), this.serverId(), this.logsContainerId)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (result) => {
@@ -282,7 +285,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
     this.errorMessage.set('');
 
     this.serverService
-      .getById(this.serverId())
+      .getById(this.clusterId(), this.serverId())
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (server) => {
@@ -305,7 +308,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
     const token = this.authService.getAccessToken();
     if (!token) return;
 
-    const base = `/api/servers/${this.serverId()}/live-telemetry`;
+    const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
     const url = `${base}?includeContainers=true&token=${encodeURIComponent(token)}`;
     this.eventSource = new EventSource(url);
 

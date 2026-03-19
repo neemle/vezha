@@ -57,6 +57,39 @@
   margin-bottom: 12px;
 }
 
+.cluster-stats {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 12px;
+  padding: 8px 0;
+}
+
+.stat-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 1;
+}
+
+.stat-num {
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.stat-desc {
+  font-size: 11px;
+  opacity: 0.6;
+  text-align: center;
+}
+
+.stat-warn {
+  color: #faad14;
+}
+
+.stat-danger {
+  color: #ff4d4f;
+}
+
 .cluster-actions {
   display: flex;
   gap: 4px;

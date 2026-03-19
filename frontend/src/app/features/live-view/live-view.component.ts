@@ -16,6 +16,7 @@ import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { Chart, ChartConfiguration, ChartDataset, registerables } from 'chart.js';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -63,6 +64,7 @@ interface SslCertEntry {
     NzButtonModule,
     NzIconModule,
     NzTagModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
   ],
@@ -76,6 +78,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly themeService = inject(ThemeService);
   private readonly zone = inject(NgZone);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
 
   readonly chartCanvases = viewChildren<ElementRef<HTMLCanvasElement>>('chartCanvas');
@@ -128,7 +131,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.serverId()).subscribe({
+    this.serverService.getById(this.clusterId(), this.serverId()).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
@@ -173,7 +176,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     const token = this.authService.getAccessToken();
     if (!token) return;
 
-    const url = `/api/servers/${this.serverId()}/live-telemetry?token=${encodeURIComponent(token)}`;
+    const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry?token=${encodeURIComponent(token)}`;
     this.eventSource = new EventSource(url);
 
     this.eventSource.onopen = () => {

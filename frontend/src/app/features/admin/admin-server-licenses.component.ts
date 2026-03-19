@@ -13,6 +13,7 @@ import { NzModalModule } from 'ng-zorro-antd/modal';
 import { NzFormModule } from 'ng-zorro-antd/form';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzSelectModule } from 'ng-zorro-antd/select';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -40,6 +41,7 @@ const DURATION_OPTIONS = [1, 3, 6, 12, 24];
     NzFormModule,
     NzInputModule,
     NzSelectModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,

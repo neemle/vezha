@@ -1,5 +1,5 @@
 <div class="auth-container">
-  <nz-card class="auth-card" nzTitle="Create Account">
+  <nz-card class="auth-card" [nzTitle]="'auth.createAccount' | translate">
     @if (errorMessage()) {
       <div class="error-message">{{ errorMessage() }}</div>
     }
@@ -9,7 +9,7 @@
           <nz-input-group nzPrefixIcon="user">
             <input nz-input
                    type="text"
-                   placeholder="First Name"
+                   [placeholder]="'auth.firstName' | translate"
                    [(ngModel)]="firstName"
                    name="firstName"
                    [disabled]="loading()" />
@@ -21,7 +21,7 @@
           <nz-input-group nzPrefixIcon="user">
             <input nz-input
                    type="text"
-                   placeholder="Last Name"
+                   [placeholder]="'auth.lastName' | translate"
                    [(ngModel)]="lastName"
                    name="lastName"
                    [disabled]="loading()" />
@@ -33,7 +33,7 @@
           <nz-input-group nzPrefixIcon="mail">
             <input nz-input
                    type="email"
-                   placeholder="Email"
+                   [placeholder]="'auth.email' | translate"
                    [(ngModel)]="email"
                    name="email"
                    [disabled]="loading()" />
@@ -46,7 +46,7 @@
                           [nzSuffix]="passwordSuffix">
             <input nz-input
                    [type]="hidePassword() ? 'password' : 'text'"
-                   placeholder="Password"
+                   [placeholder]="'auth.password' | translate"
                    [(ngModel)]="password"
                    name="password"
                    [disabled]="loading()" />
@@ -63,12 +63,12 @@
       <button nz-button nzType="primary" nzBlock
               class="submit-button"
               [nzLoading]="loading()">
-        Create Account
+        {{ 'auth.createAccount' | translate }}
       </button>
     </form>
     <p class="auth-link">
-      Already have an account?
-      <a routerLink="/auth/login">Sign in</a>
+      {{ 'auth.haveAccount' | translate }}
+      <a routerLink="/auth/login">{{ 'auth.signInBtn' | translate }}</a>
     </p>
   </nz-card>
 </div>

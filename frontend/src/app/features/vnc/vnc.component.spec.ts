@@ -48,6 +48,7 @@ describe('VncComponent', () => {
 
     fixture = TestBed.createComponent(VncComponent);
     component = fixture.componentInstance;
+    fixture.componentRef.setInput('clusterId', 'cluster-1');
     fixture.componentRef.setInput('serverId', 'test-id');
   });
 

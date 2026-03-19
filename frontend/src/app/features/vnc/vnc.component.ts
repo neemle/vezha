@@ -13,6 +13,7 @@ import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
@@ -21,7 +22,7 @@ import { Server } from '../../core/models/server.model';
 @Component({
   selector: 'app-vnc',
   standalone: true,
-  imports: [NzCardModule, NzTagModule, NzIconModule, LoadingSpinnerComponent],
+  imports: [NzCardModule, NzTagModule, NzIconModule, TranslateModule, LoadingSpinnerComponent],
   templateUrl: './vnc.component.html',
   styleUrl: './vnc.component.scss',
 })
@@ -29,6 +30,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly wsService = inject(WebSocketService);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
   readonly vncCanvas = viewChild<ElementRef<HTMLCanvasElement>>('vncCanvas');
 
@@ -79,7 +81,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.serverId()).subscribe({
+    this.serverService.getById(this.clusterId(), this.serverId()).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
@@ -100,7 +102,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     const canvas = this.vncCanvas()?.nativeElement;
     if (!canvas) return;
 
-    this.wsConn = this.wsService.connect(`/api/servers/${this.serverId()}/vnc`);
+    this.wsConn = this.wsService.connect(`/api/clusters/${this.clusterId()}/servers/${this.serverId()}/vnc`);
     const ws = this.wsConn.ws;
     const ctx = canvas.getContext('2d');
 

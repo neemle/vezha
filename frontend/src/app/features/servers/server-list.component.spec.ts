@@ -113,7 +113,7 @@ describe('ServerListComponent', () => {
 
     component.navigateToLiveView('server-1');
 
-    expect(router.navigate).toHaveBeenCalledWith(['/live-view', 'server-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers', 'server-1', 'live-view']);
   });
 
   it('should generate join OTP', () => {
@@ -143,7 +143,7 @@ describe('ServerListComponent', () => {
 
     component.generateReconnectOtp('server-1');
 
-    expect(serverServiceSpy.generateReconnectOtp).toHaveBeenCalledWith('server-1');
+    expect(serverServiceSpy.generateReconnectOtp).toHaveBeenCalledWith('cluster-1', 'server-1');
     expect(component.otpResult()).toEqual(mockOtp);
   });
 
@@ -172,7 +172,7 @@ describe('ServerListComponent', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     const server = { ...mockServers[0], effectiveLicenseLevel: 'Level720' };
     component.onGatedAction(server, 'processes');
-    expect(router.navigate).toHaveBeenCalledWith(['/processes', 'server-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers', 'server-1', 'processes']);
   });
 
   it('should return true for hasLicense720 with Total license', () => {

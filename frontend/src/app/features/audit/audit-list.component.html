@@ -1,17 +1,17 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Audit Log</h1>
+    <h1>{{ 'audit.title' | translate }}</h1>
   </div>
 
   @if (loading()) {
-    <app-loading-spinner message="Loading audit log..." />
+    <app-loading-spinner [message]="'audit.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (items().length === 0) {
     <app-empty-state
       icon="clock-circle"
-      title="No audit entries"
-      message="No audit log entries found for this cluster." />
+      [title]="'audit.noEntries' | translate"
+      [message]="'audit.noEntriesHint' | translate" />
   } @else {
     <nz-card>
       <nz-table
@@ -22,23 +22,34 @@
         class="audit-table">
         <thead>
           <tr>
-            <th>Time</th>
-            <th>Action</th>
-            <th>Actor Type</th>
-            <th>Actor ID</th>
-            <th>Resource</th>
-            <th>IP</th>
+            <th>{{ 'audit.time' | translate }}</th>
+            <th>{{ 'audit.action' | translate }}</th>
+            <th>{{ 'audit.actorId' | translate }}</th>
+            <th>{{ 'audit.details' | translate }}</th>
+            <th>{{ 'audit.ip' | translate }}</th>
           </tr>
         </thead>
         <tbody>
           @for (row of auditTable.data; track row.id) {
             <tr>
               <td>{{ row.createdAt | relativeTime }}</td>
-              <td>{{ row.action }}</td>
-              <td>{{ row.actorType }}</td>
-              <td class="monospace">{{ row.actorId }}</td>
-              <td>{{ row.resourceType }}</td>
-              <td>{{ row.ip ?? '-' }}</td>
+              <td>
+                <nz-tag [nzColor]="actionColor(row.action)">{{ row.action }}</nz-tag>
+              </td>
+              <td>{{ row.actorId }}</td>
+              <td>
+                @if (row.metadata?.['command']) {
+                  <code class="cmd">{{ row.metadata!['command'] }}</code>
+                } @else if (row.metadata?.['user_email']) {
+                  {{ row.metadata!['user_email'] }}
+                } @else {
+                  {{ row.resourceType }}
+                  @if (row.resourceId) {
+                    : {{ row.resourceId | slice:0:8 }}
+                  }
+                }
+              </td>
+              <td>{{ row.ip ?? '—' }}</td>
             </tr>
           }
         </tbody>

@@ -8,6 +8,7 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
 import { NzInputModule } from 'ng-zorro-antd/input';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
@@ -33,6 +34,7 @@ import {
     NzTableModule,
     NzDividerModule,
     NzInputModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     RelativeTimePipe,
   ],
@@ -45,6 +47,7 @@ export class ServerDetailComponent implements OnInit {
   private readonly router = inject(Router);
   private readonly modal = inject(NzModalService);
   private readonly message = inject(NzMessageService);
+  readonly clusterId = input.required<string>();
   readonly id = input.required<string>();
 
   readonly server = signal<Server | null>(null);
@@ -63,12 +66,12 @@ export class ServerDetailComponent implements OnInit {
 
   navigateToLiveView(): void {
     const s = this.server();
-    if (s) void this.router.navigate(['/live-view', s.id]);
+    if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, 'live-view']);
   }
 
   navigateToHistorical(): void {
     const s = this.server();
-    if (s) void this.router.navigate(['/historical', s.id]);
+    if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, 'historical']);
   }
 
   hasLicense720(): boolean {
@@ -96,14 +99,7 @@ export class ServerDetailComponent implements OnInit {
       this.showLicenseRequiredModal(action);
       return;
     }
-    const routes: Record<string, string> = {
-      processes: '/processes',
-      terminal: '/terminal',
-      vnc: '/vnc',
-      services: '/services',
-      containers: '/containers',
-    };
-    void this.router.navigate([routes[action], s.id]);
+    void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, action]);
   }
 
   navigateToClusterServers(): void {
@@ -129,7 +125,7 @@ export class ServerDetailComponent implements OnInit {
     const aliasToSend = trimmed === s.hostname ? '' : trimmed;
 
     this.savingAlias.set(true);
-    this.serverService.update(s.id, { alias: aliasToSend }).subscribe({
+    this.serverService.update(s.clusterId, s.id, { alias: aliasToSend }).subscribe({
       next: (updated) => {
         this.server.set(updated);
         this.editingAlias.set(false);
@@ -164,7 +160,7 @@ export class ServerDetailComponent implements OnInit {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.id()).subscribe({
+    this.serverService.getById(this.clusterId(), this.id()).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
@@ -193,10 +189,11 @@ export class ServerDetailComponent implements OnInit {
   }
 
   private loadLicenseData(serverId: string): void {
-    this.serverService.getLicenseAssignments(serverId).subscribe({
+    const clusterId = this.clusterId();
+    this.serverService.getLicenseAssignments(clusterId, serverId).subscribe({
       next: (a) => this.assignments.set(a),
     });
-    this.serverService.getLicenseLog(serverId).subscribe({
+    this.serverService.getLicenseLog(clusterId, serverId).subscribe({
       next: (l) => this.licenseLog.set(l),
     });
   }

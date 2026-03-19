@@ -51,12 +51,12 @@ describe('ServerService', () => {
   });
 
   describe('getByCluster', () => {
-    it('should GET /api/servers/cluster/:clusterId', () => {
+    it('should GET /api/clusters/:clusterId/servers', () => {
       service.getByCluster('cluster-1').subscribe((servers) => {
         expect(servers).toEqual([mockServer]);
       });
 
-      const req = httpTesting.expectOne('/api/servers/cluster/cluster-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/servers');
       expect(req.request.method).toBe('GET');
       req.flush([mockServer]);
     });
@@ -66,30 +66,30 @@ describe('ServerService', () => {
         expect(servers).toEqual([]);
       });
 
-      const req = httpTesting.expectOne('/api/servers/cluster/cluster-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/servers');
       req.flush([]);
     });
   });
 
   describe('getById', () => {
-    it('should GET /api/servers/:id', () => {
-      service.getById('server-1').subscribe((server) => {
+    it('should GET /api/clusters/:clusterId/servers/:id', () => {
+      service.getById('cluster-1', 'server-1').subscribe((server) => {
         expect(server).toEqual(mockServer);
       });
 
-      const req = httpTesting.expectOne('/api/servers/server-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/servers/server-1');
       expect(req.request.method).toBe('GET');
       req.flush(mockServer);
     });
   });
 
   describe('generateJoinOtp', () => {
-    it('should POST to /api/servers/:clusterId/generate-otp', () => {
+    it('should POST to /api/clusters/:clusterId/servers/generate-otp', () => {
       service.generateJoinOtp('cluster-1').subscribe((otp) => {
         expect(otp).toEqual(mockOtp);
       });
 
-      const req = httpTesting.expectOne('/api/servers/cluster-1/generate-otp');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/servers/generate-otp');
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual({});
       req.flush(mockOtp);
@@ -97,12 +97,12 @@ describe('ServerService', () => {
   });
 
   describe('generateReconnectOtp', () => {
-    it('should POST to /api/servers/:serverId/reconnect-otp', () => {
-      service.generateReconnectOtp('server-1').subscribe((otp) => {
+    it('should POST to /api/clusters/:clusterId/servers/:serverId/reconnect-otp', () => {
+      service.generateReconnectOtp('cluster-1', 'server-1').subscribe((otp) => {
         expect(otp).toEqual(mockOtp);
       });
 
-      const req = httpTesting.expectOne('/api/servers/server-1/reconnect-otp');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/servers/server-1/reconnect-otp');
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual({});
       req.flush(mockOtp);

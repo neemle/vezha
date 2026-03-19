@@ -1,15 +1,15 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Install Vezha Agent</h1>
+    <h1>{{ 'agent.title' | translate }}</h1>
     <p class="subtitle">
-      Download and install the monitoring agent on your servers to start collecting metrics.
+      {{ 'agent.description' | translate }}
     </p>
   </div>
 
   @if (recommended()) {
     <nz-alert
       nzType="info"
-      [nzMessage]="'Detected platform: ' + recommended()!.label"
+      [nzMessage]="('agent.detectedPlatform' | translate) + ' ' + recommended()!.label"
       nzShowIcon
       class="platform-alert">
     </nz-alert>
@@ -31,7 +31,7 @@
              nz-button nzType="primary" nzSize="large"
              class="download-btn">
             <span nz-icon nzType="download"></span>
-            Download
+            {{ 'agent.download' | translate }}
           </a>
         </div>
       </nz-card>
@@ -39,11 +39,11 @@
   </div>
 
   <!-- Installation instructions -->
-  <nz-card nzTitle="Installation Instructions" class="instructions-card">
+  <nz-card [nzTitle]="'agent.installInstructions' | translate" class="instructions-card">
     <nz-tabs>
-      <nz-tab nzTitle="Linux">
+      <nz-tab [nzTitle]="'agent.linux' | translate">
         <div class="step">
-          <h4>1. Download &amp; install</h4>
+          <h4>{{ 'agent.downloadInstall' | translate }}</h4>
           <div class="code-block">
             <pre>{{ linuxInstallCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -55,8 +55,8 @@
         </div>
 
         <div class="step">
-          <h4>2. Enroll the agent</h4>
-          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
+          <p>{{ 'agent.enrollHint' | translate }}</p>
           <div class="code-block">
             <pre>{{ enrollCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -68,7 +68,7 @@
         </div>
 
         <div class="step">
-          <h4>3. Install as service &amp; run</h4>
+          <h4>{{ 'agent.installService' | translate }}</h4>
           <div class="code-block">
             <pre>{{ serviceCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -80,9 +80,9 @@
         </div>
       </nz-tab>
 
-      <nz-tab nzTitle="macOS">
+      <nz-tab [nzTitle]="'agent.macos' | translate">
         <div class="step">
-          <h4>1. Download &amp; install</h4>
+          <h4>{{ 'agent.downloadInstall' | translate }}</h4>
           <div class="code-block">
             <pre>{{ macosInstallCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -94,8 +94,8 @@
         </div>
 
         <div class="step">
-          <h4>2. Enroll the agent</h4>
-          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
+          <p>{{ 'agent.enrollHint' | translate }}</p>
           <div class="code-block">
             <pre>{{ enrollCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -107,7 +107,7 @@
         </div>
 
         <div class="step">
-          <h4>3. Install as service &amp; run</h4>
+          <h4>{{ 'agent.installService' | translate }}</h4>
           <div class="code-block">
             <pre>{{ serviceCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -119,9 +119,9 @@
         </div>
       </nz-tab>
 
-      <nz-tab nzTitle="Windows">
+      <nz-tab [nzTitle]="'agent.windows' | translate">
         <div class="step">
-          <h4>1. Download (PowerShell)</h4>
+          <h4>{{ 'agent.downloadPowershell' | translate }}</h4>
           <div class="code-block">
             <pre>{{ windowsInstallCmd() }}</pre>
             <button nz-button nzType="text" nzSize="small"
@@ -133,8 +133,8 @@
         </div>
 
         <div class="step">
-          <h4>2. Enroll the agent</h4>
-          <p>Generate a Join OTP from the Servers page, then run:</p>
+          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
+          <p>{{ 'agent.enrollHint' | translate }}</p>
           <div class="code-block">
             <pre>.\vezha-agent.exe join `
   --cluster-id &lt;CLUSTER_ID&gt; `
@@ -150,7 +150,7 @@
         </div>
 
         <div class="step">
-          <h4>3. Install as service &amp; run</h4>
+          <h4>{{ 'agent.installService' | translate }}</h4>
           <div class="code-block">
             <pre>.\vezha-agent.exe install
 .\vezha-agent.exe run</pre>

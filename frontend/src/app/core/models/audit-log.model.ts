@@ -1,12 +1,11 @@
 export interface AuditLog {
   id: string;
-  clusterId: string;
   actorType: string;
   actorId: string;
   action: string;
   resourceType: string;
-  resourceId: string;
-  metadataJson: string | null;
+  resourceId: string | null;
+  metadata: Record<string, string> | null;
   ip: string | null;
   createdAt: string;
 }

@@ -68,6 +68,7 @@ describe('LiveViewComponent', () => {
     component = fixture.componentInstance;
     componentRef = fixture.componentRef;
 
+    componentRef.setInput('clusterId', 'cluster-1');
     componentRef.setInput('serverId', 'server-1');
   });
 
@@ -77,7 +78,7 @@ describe('LiveViewComponent', () => {
 
   it('should load server on init', () => {
     component.ngOnInit();
-    expect(serverServiceSpy.getById).toHaveBeenCalledWith('server-1');
+    expect(serverServiceSpy.getById).toHaveBeenCalledWith('cluster-1', 'server-1');
     expect(component.server()).toEqual(mockServer);
     expect(component.loading()).toBe(false);
   });

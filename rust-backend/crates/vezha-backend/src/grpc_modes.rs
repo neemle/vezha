@@ -25,6 +25,11 @@ pub struct AgentHub {
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
     command_waiters: RwLock<HashMap<String, oneshot::Sender<grpc::CommandResult>>>,
     tunnel_senders: RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>,
+    /// Tracks which servers have an active NATS relay.
+    /// The CancellationToken can be used to stop it if the server is fully removed.
+    nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
+    /// Cached license days-until-expiry per server (updated by policy loop).
+    license_days: RwLock<HashMap<Uuid, f64>>,
 }
 
 impl AgentHub {
@@ -34,7 +39,46 @@ impl AgentHub {
             latest_telemetry: RwLock::new(HashMap::new()),
             command_waiters: RwLock::new(HashMap::new()),
             tunnel_senders: RwLock::new(HashMap::new()),
+            nats_relays: RwLock::new(HashMap::new()),
+            license_days: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub async fn set_license_days(&self, server_id: Uuid, days: f64) {
+        self.license_days.write().await.insert(server_id, days);
+    }
+
+    pub async fn get_license_days(&self, server_id: Uuid) -> Option<f64> {
+        self.license_days.read().await.get(&server_id).copied()
+    }
+
+    /// Start a NATS relay for this server if one isn't already running.
+    pub async fn ensure_nats_relay(
+        self: &Arc<Self>,
+        server_id: Uuid,
+        nats: Option<async_nats::Client>,
+    ) {
+        let mut relays = self.nats_relays.write().await;
+        if relays.contains_key(&server_id) {
+            return; // already running
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        relays.insert(server_id, cancel.clone());
+        drop(relays);
+
+        let hub = self.clone();
+        tokio::spawn(async move {
+            run_nats_command_listener(nats, hub.clone(), server_id, cancel).await;
+            hub.nats_relays.write().await.remove(&server_id);
+            info!(%server_id, "NATS relay fully removed");
+        });
+    }
+
+    /// Stop the NATS relay for a server (only when truly removing).
+    pub async fn stop_nats_relay(&self, server_id: Uuid) {
+        if let Some(cancel) = self.nats_relays.write().await.remove(&server_id) {
+            cancel.cancel();
+        }
     }
 
     pub async fn register(&self, server_id: Uuid, tx: AgentTx) {
@@ -268,6 +312,8 @@ where
     info!(%bind_addr, "ingress mode started");
 
     tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
         .add_service(grpc::agent_control_server::AgentControlServer::new(service))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
@@ -420,29 +466,31 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             let geo = self.state.geoip_reader.clone();
             let redis = self.state.redis_conn.clone();
             let nats = self.state.nats_client.clone();
+            // Ensure a long-lived NATS relay exists for this server
+            // (survives agent reconnects)
+            hub.ensure_nats_relay(sid, nats.clone()).await;
+
             tokio::spawn(async move {
                 let policy_tx = tx.clone();
                 let policy_db = db.clone();
+                let policy_hub = hub.clone();
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
-                        &policy_db, sid, geo_ip,
+                        &policy_db, &policy_hub, sid, geo_ip,
                         geo.as_deref(), &policy_tx,
                         cancel_clone,
                     )
                     .await;
                 });
                 let nats_for_loop = nats.clone();
-                let nats_cancel = cancel.clone();
-                let nats_hub = hub.clone();
-                let nats_task = tokio::spawn(
-                    run_nats_command_listener(nats, nats_hub, sid, nats_cancel),
-                );
                 run_agent_loop(&hub, sid, inbound, tx, redis, nats_for_loop).await;
                 cancel.cancel();
                 let _ = policy_task.await;
-                let _ = nats_task.await;
+                // Don't deregister the NATS relay — it survives reconnects.
+                // Don't fully deregister from hub either — just remove the tx.
+                // The agent will re-register on reconnect.
                 hub.deregister(sid).await;
             });
         } else {
@@ -590,7 +638,15 @@ async fn handle_agent_message(
 ) {
     let Some(payload) = msg.payload else { return };
     match payload {
-        grpc::agent_to_server::Payload::Telemetry(sample) => {
+        grpc::agent_to_server::Payload::Telemetry(mut sample) => {
+            // Inject cached license metric into the telemetry
+            if let Some(days) = hub.get_license_days(server_id).await {
+                sample.metrics.push(grpc::MetricPoint {
+                    metric_key: "license.days_until_expiry".to_string(),
+                    labels: HashMap::new(),
+                    value: days,
+                });
+            }
             hub.store_telemetry(server_id, sample.clone()).await;
             publish_telemetry_to_redis(redis, server_id, &sample).await;
             publish_telemetry_to_nats(nats, server_id, &sample).await;
@@ -1097,6 +1153,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
 
 async fn run_policy_loop(
     db: &Client,
+    hub: &AgentHub,
     server_id: Uuid,
     peer_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
@@ -1122,6 +1179,11 @@ async fn run_policy_loop(
                 continue;
             }
         };
+
+        // Cache license days for live-view injection
+        let days = compute_license_days(db, server_id).await;
+        hub.set_license_days(server_id, days).await;
+
         let update = grpc::PolicyUpdate {
             ingest_mode: policy.ingest_mode,
             ignore_reasons: policy.ignore_reasons,
@@ -1137,6 +1199,34 @@ async fn run_policy_loop(
         if tx.send(Ok(msg)).await.is_err() {
             break;
         }
+    }
+}
+
+async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
+    match db
+        .query_opt(
+            "SELECT MIN(l.end_date) AS min_end \
+             FROM server_license_assignments sla \
+             JOIN licenses l ON l.id = sla.license_id \
+             WHERE sla.server_id = $1 \
+             AND sla.deactivated_at IS NULL \
+             AND l.is_active = TRUE \
+             AND l.end_date >= CURRENT_DATE",
+            &[&server_id],
+        )
+        .await
+    {
+        Ok(Some(row)) => {
+            let end_date: Option<chrono::NaiveDate> = row.get("min_end");
+            match end_date {
+                Some(end) => {
+                    let today = Utc::now().date_naive();
+                    (end - today).num_days() as f64
+                }
+                None => -1.0,
+            }
+        }
+        _ => -1.0,
     }
 }
 

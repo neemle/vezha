@@ -1,6 +1,6 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Global Geo Blocks</h1>
+    <h1>{{ 'admin.geoBlocks' | translate }}</h1>
   </div>
 
   <nz-card class="controls-card">
@@ -9,13 +9,13 @@
         <input nz-input
                [(ngModel)]="searchText"
                (ngModelChange)="onSearch()"
-               placeholder="Search by name or code..." />
+               [placeholder]="'admin.searchGeo' | translate" />
       </nz-input-group>
     </div>
   </nz-card>
 
   @if (loading()) {
-    <app-loading-spinner message="Loading geo blocks..." />
+    <app-loading-spinner [message]="'admin.loadingGeo' | translate" />
   } @else {
     <nz-card>
       <nz-table
@@ -27,10 +27,10 @@
         class="geo-table">
         <thead>
           <tr>
-            <th nzWidth="100px">Ingress</th>
-            <th nzWidth="100px">Total</th>
-            <th>Region</th>
-            <th nzWidth="100px">Code</th>
+            <th nzWidth="100px">{{ 'admin.ingress' | translate }}</th>
+            <th nzWidth="100px">{{ 'admin.total' | translate }}</th>
+            <th>{{ 'admin.region' | translate }}</th>
+            <th nzWidth="100px">{{ 'admin.code' | translate }}</th>
           </tr>
         </thead>
         <tbody>

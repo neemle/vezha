@@ -11,6 +11,7 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
 import { NzCheckboxModule } from 'ng-zorro-antd/checkbox';
 import { NzTableModule } from 'ng-zorro-antd/table';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
@@ -42,6 +43,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     NzDividerModule,
     NzCheckboxModule,
     NzTableModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     RelativeTimePipe,
   ],
@@ -89,14 +91,14 @@ export class ClusterDetailComponent implements OnInit {
   navigateToIncidents(): void {
     const c = this.cluster();
     if (c) {
-      void this.router.navigate(['/incidents/cluster', c.id]);
+      void this.router.navigate(['/clusters', c.id, 'incidents']);
     }
   }
 
   navigateToAudit(): void {
     const c = this.cluster();
     if (c) {
-      void this.router.navigate(['/audit/cluster', c.id]);
+      void this.router.navigate(['/clusters', c.id, 'audit']);
     }
   }
 

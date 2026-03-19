@@ -21,6 +21,7 @@ import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { AuthService } from '../../core/auth/auth.service';
@@ -39,6 +40,7 @@ import { ServiceInfo } from '../../core/models/service.model';
     NzTableModule,
     NzInputModule,
     NzTooltipModule,
+    TranslateModule,
     LoadingSpinnerComponent,
   ],
   templateUrl: './service-list.component.html',
@@ -52,6 +54,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
   private readonly zone = inject(NgZone);
   private readonly destroyRef = inject(DestroyRef);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
 
   readonly server = signal<Server | null>(null);
@@ -139,7 +142,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
     this.actionLoading.set(loadingKey);
 
     this.serverService
-      .controlService(this.serverId(), svc.name, action)
+      .controlService(this.clusterId(), this.serverId(), svc.name, action)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (result) => {
@@ -176,7 +179,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
     this.errorMessage.set('');
 
     this.serverService
-      .getById(this.serverId())
+      .getById(this.clusterId(), this.serverId())
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (server) => {
@@ -199,7 +202,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
     const token = this.authService.getAccessToken();
     if (!token) return;
 
-    const base = `/api/servers/${this.serverId()}/live-telemetry`;
+    const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
     const url = `${base}?includeServices=true&token=${encodeURIComponent(token)}`;
     this.eventSource = new EventSource(url);
 

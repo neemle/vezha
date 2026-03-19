@@ -44,6 +44,9 @@ export class BreadcrumbComponent implements OnInit, OnDestroy {
 
     const data = route.snapshot.data;
     const breadcrumb = data['breadcrumb'] as string | undefined;
+    const parents = data['parents'] as
+      | { label: string; path: string }[]
+      | undefined;
     const parent = data['parent'] as
       | { label: string; path: string }
       | undefined;
@@ -53,11 +56,33 @@ export class BreadcrumbComponent implements OnInit, OnDestroy {
       return;
     }
 
+    const params = route.snapshot.params;
     const crumbs: BreadcrumbItem[] = [];
-    if (parent) {
-      crumbs.push({ label: parent.label, path: parent.path });
+
+    if (parents) {
+      for (const p of parents) {
+        crumbs.push({
+          label: p.label,
+          path: this.resolvePath(p.path, params),
+        });
+      }
+    } else if (parent) {
+      crumbs.push({
+        label: parent.label,
+        path: this.resolvePath(parent.path, params),
+      });
     }
+
     crumbs.push({ label: breadcrumb, path: null });
     this.items.set(crumbs);
+  }
+
+  private resolvePath(
+    template: string,
+    params: Record<string, string>,
+  ): string {
+    return template.replace(/:([a-zA-Z_]+)/g, (_, key) => {
+      return params[key] ?? `:${key}`;
+    });
   }
 }

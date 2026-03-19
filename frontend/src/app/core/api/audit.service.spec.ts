@@ -51,13 +51,13 @@ describe('AuditService', () => {
   });
 
   describe('getByCluster', () => {
-    it('should GET /api/audit/cluster/:clusterId with default params', () => {
+    it('should GET /api/clusters/:clusterId/audit with default params', () => {
       service.getByCluster('cluster-1').subscribe((result) => {
         expect(result).toEqual(mockPage);
       });
 
       const req = httpTesting.expectOne(
-        (r) => r.url === '/api/audit/cluster/cluster-1',
+        (r) => r.url === '/api/clusters/cluster-1/audit',
       );
       expect(req.request.method).toBe('GET');
       expect(req.request.params.get('page')).toBe('1');
@@ -71,7 +71,7 @@ describe('AuditService', () => {
       service.getByCluster('cluster-1', 2, 25).subscribe();
 
       const req = httpTesting.expectOne(
-        (r) => r.url === '/api/audit/cluster/cluster-1',
+        (r) => r.url === '/api/clusters/cluster-1/audit',
       );
       expect(req.request.params.get('page')).toBe('2');
       expect(req.request.params.get('pageSize')).toBe('25');
@@ -82,7 +82,7 @@ describe('AuditService', () => {
       service.getByCluster('cluster-1', 1, 50, '2024-01-01T00:00:00Z').subscribe();
 
       const req = httpTesting.expectOne(
-        (r) => r.url === '/api/audit/cluster/cluster-1',
+        (r) => r.url === '/api/clusters/cluster-1/audit',
       );
       expect(req.request.params.get('from')).toBe('2024-01-01T00:00:00Z');
       expect(req.request.params.has('to')).toBe(false);
@@ -93,7 +93,7 @@ describe('AuditService', () => {
       service.getByCluster('cluster-1', 1, 50, undefined, '2024-12-31T23:59:59Z').subscribe();
 
       const req = httpTesting.expectOne(
-        (r) => r.url === '/api/audit/cluster/cluster-1',
+        (r) => r.url === '/api/clusters/cluster-1/audit',
       );
       expect(req.request.params.has('from')).toBe(false);
       expect(req.request.params.get('to')).toBe('2024-12-31T23:59:59Z');
@@ -104,7 +104,7 @@ describe('AuditService', () => {
       service.getByCluster('cluster-1', 1, 50, '2024-01-01T00:00:00Z', '2024-12-31T23:59:59Z').subscribe();
 
       const req = httpTesting.expectOne(
-        (r) => r.url === '/api/audit/cluster/cluster-1',
+        (r) => r.url === '/api/clusters/cluster-1/audit',
       );
       expect(req.request.params.get('from')).toBe('2024-01-01T00:00:00Z');
       expect(req.request.params.get('to')).toBe('2024-12-31T23:59:59Z');

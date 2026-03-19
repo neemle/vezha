@@ -68,19 +68,19 @@ describe('AlertRuleService', () => {
   });
 
   describe('getByCluster', () => {
-    it('should GET /api/alert-rules/cluster/:clusterId', () => {
+    it('should GET /api/clusters/:clusterId/alert-rules', () => {
       service.getByCluster('cluster-1').subscribe((rules) => {
         expect(rules).toEqual([mockRule]);
       });
 
-      const req = httpTesting.expectOne('/api/alert-rules/cluster/cluster-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/alert-rules');
       expect(req.request.method).toBe('GET');
       req.flush([mockRule]);
     });
   });
 
   describe('create', () => {
-    it('should POST to /api/alert-rules', () => {
+    it('should POST to /api/clusters/:clusterId/alert-rules', () => {
       const dto: CreateAlertRuleDto = {
         clusterId: 'cluster-1',
         metricKey: 'cpu.total_pct',
@@ -91,11 +91,11 @@ describe('AlertRuleService', () => {
         critThreshold: 95,
       };
 
-      service.create(dto).subscribe((rule) => {
+      service.create('cluster-1', dto).subscribe((rule) => {
         expect(rule).toEqual(mockRule);
       });
 
-      const req = httpTesting.expectOne('/api/alert-rules');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/alert-rules');
       expect(req.request.method).toBe('POST');
       expect(req.request.body).toEqual(dto);
       req.flush(mockRule);
@@ -103,14 +103,14 @@ describe('AlertRuleService', () => {
   });
 
   describe('update', () => {
-    it('should PUT to /api/alert-rules/:id', () => {
+    it('should PUT to /api/clusters/:clusterId/alert-rules/:id', () => {
       const dto: UpdateAlertRuleDto = { warnThreshold: 85 };
 
-      service.update('rule-1', dto).subscribe((rule) => {
+      service.update('cluster-1', 'rule-1', dto).subscribe((rule) => {
         expect(rule).toEqual(mockRule);
       });
 
-      const req = httpTesting.expectOne('/api/alert-rules/rule-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/alert-rules/rule-1');
       expect(req.request.method).toBe('PUT');
       expect(req.request.body).toEqual(dto);
       req.flush(mockRule);
@@ -118,10 +118,10 @@ describe('AlertRuleService', () => {
   });
 
   describe('delete', () => {
-    it('should DELETE /api/alert-rules/:id', () => {
-      service.delete('rule-1').subscribe();
+    it('should DELETE /api/clusters/:clusterId/alert-rules/:id', () => {
+      service.delete('cluster-1', 'rule-1').subscribe();
 
-      const req = httpTesting.expectOne('/api/alert-rules/rule-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/alert-rules/rule-1');
       expect(req.request.method).toBe('DELETE');
       req.flush(null);
     });

@@ -10,6 +10,7 @@ import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
@@ -29,6 +30,7 @@ import { AdminClusterDetail } from '../../core/models/platform-admin.model';
     NzTagModule,
     NzTableModule,
     NzTooltipModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     PaginatorComponent,

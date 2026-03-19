@@ -28,10 +28,14 @@ import {
 @Injectable({ providedIn: 'root' })
 export class ServerService {
   private readonly api: ApiService;
-  private readonly basePath = '/api/servers';
 
   constructor(api: ApiService) {
     this.api = api;
+  }
+
+  private basePath(clusterId: string, serverId?: string): string {
+    const base = `/api/clusters/${clusterId}/servers`;
+    return serverId ? `${base}/${serverId}` : base;
   }
 
   getByCluster(clusterId: string, search?: string): Observable<Server[]> {
@@ -39,61 +43,61 @@ export class ServerService {
     if (search) {
       params = params.set('search', search);
     }
-    return this.api.get<Server[]>(
-      `${this.basePath}/cluster/${clusterId}`,
-      params,
-    );
+    return this.api.get<Server[]>(this.basePath(clusterId), params);
   }
 
-  getById(id: string): Observable<Server> {
-    return this.api.get<Server>(`${this.basePath}/${id}`);
+  getById(clusterId: string, id: string): Observable<Server> {
+    return this.api.get<Server>(this.basePath(clusterId, id));
   }
 
-  update(id: string, dto: UpdateServerDto): Observable<Server> {
-    return this.api.put<Server>(`${this.basePath}/${id}`, dto);
+  update(clusterId: string, id: string, dto: UpdateServerDto): Observable<Server> {
+    return this.api.put<Server>(this.basePath(clusterId, id), dto);
   }
 
-  togglePause(id: string, dto: PauseServerDto): Observable<Server> {
-    return this.api.put<Server>(`${this.basePath}/${id}/pause`, dto);
+  togglePause(clusterId: string, id: string, dto: PauseServerDto): Observable<Server> {
+    return this.api.put<Server>(`${this.basePath(clusterId, id)}/pause`, dto);
   }
 
-  delete(id: string): Observable<void> {
-    return this.api.delete<void>(`${this.basePath}/${id}`);
+  delete(clusterId: string, id: string): Observable<void> {
+    return this.api.delete<void>(this.basePath(clusterId, id));
   }
 
   generateJoinOtp(clusterId: string): Observable<OtpResponse> {
     return this.api.post<OtpResponse>(
-      `${this.basePath}/${clusterId}/generate-otp`,
+      `${this.basePath(clusterId)}/generate-otp`,
       {},
     );
   }
 
-  generateReconnectOtp(serverId: string): Observable<OtpResponse> {
+  generateReconnectOtp(clusterId: string, serverId: string): Observable<OtpResponse> {
     return this.api.post<OtpResponse>(
-      `${this.basePath}/${serverId}/reconnect-otp`,
+      `${this.basePath(clusterId, serverId)}/reconnect-otp`,
       {},
     );
   }
 
   getLicenseAssignments(
+    clusterId: string,
     serverId: string,
   ): Observable<ServerLicenseAssignment[]> {
     return this.api.get<ServerLicenseAssignment[]>(
-      `${this.basePath}/${serverId}/license-assignments`,
+      `${this.basePath(clusterId, serverId)}/license-assignments`,
     );
   }
 
   assignLicense(
+    clusterId: string,
     serverId: string,
     licenseId: string,
   ): Observable<ServerLicenseAssignment> {
     return this.api.post<ServerLicenseAssignment>(
-      `${this.basePath}/${serverId}/license-assignments`,
+      `${this.basePath(clusterId, serverId)}/license-assignments`,
       { licenseId },
     );
   }
 
   getLicenseLog(
+    clusterId: string,
     serverId: string,
     from?: string,
     to?: string,
@@ -106,84 +110,93 @@ export class ServerService {
       params = params.set('to', to);
     }
     return this.api.get<DailyLicenseLog[]>(
-      `${this.basePath}/${serverId}/license-log`,
+      `${this.basePath(clusterId, serverId)}/license-log`,
       params,
     );
   }
 
-  getServices(serverId: string): Observable<ServiceInfo[]> {
+  getServices(clusterId: string, serverId: string): Observable<ServiceInfo[]> {
     return this.api.get<ServiceInfo[]>(
-      `${this.basePath}/${serverId}/services`,
+      `${this.basePath(clusterId, serverId)}/services`,
     );
   }
 
   controlService(
+    clusterId: string,
     serverId: string,
     serviceName: string,
     action: 'start' | 'stop' | 'restart',
   ): Observable<ServiceActionResult> {
     return this.api.post<ServiceActionResult>(
-      `${this.basePath}/${serverId}/services/${encodeURIComponent(serviceName)}/${action}`,
+      `${this.basePath(clusterId, serverId)}/services/${encodeURIComponent(serviceName)}/${action}`,
       {},
     );
   }
 
-  getContainers(serverId: string): Observable<ContainerInfo[]> {
+  getContainers(clusterId: string, serverId: string): Observable<ContainerInfo[]> {
     return this.api.get<ContainerInfo[]>(
-      `${this.basePath}/${serverId}/docker/containers`,
+      `${this.basePath(clusterId, serverId)}/docker/containers`,
     );
   }
 
   controlContainer(
+    clusterId: string,
     serverId: string,
     containerId: string,
     action: 'start' | 'stop' | 'restart',
   ): Observable<ContainerActionResult> {
     return this.api.post<ContainerActionResult>(
-      `${this.basePath}/${serverId}/docker/containers/${encodeURIComponent(containerId)}/${action}`,
+      `${this.basePath(clusterId, serverId)}/docker/containers/${encodeURIComponent(containerId)}/${action}`,
       {},
     );
   }
 
   getContainerLogs(
+    clusterId: string,
     serverId: string,
     containerId: string,
     tail = 1000,
   ): Observable<ContainerActionResult> {
     let params = new HttpParams().set('tail', tail.toString());
     return this.api.get<ContainerActionResult>(
-      `${this.basePath}/${serverId}/docker/containers/${encodeURIComponent(containerId)}/logs`,
+      `${this.basePath(clusterId, serverId)}/docker/containers/${encodeURIComponent(containerId)}/logs`,
       params,
     );
   }
 
-  pruneDockerImages(serverId: string): Observable<ContainerActionResult> {
+  pruneDockerImages(clusterId: string, serverId: string): Observable<ContainerActionResult> {
     return this.api.post<ContainerActionResult>(
-      `${this.basePath}/${serverId}/docker/images/prune`,
+      `${this.basePath(clusterId, serverId)}/docker/images/prune`,
       {},
     );
   }
 
   getMetricsRange(
+    clusterId: string,
     serverId: string,
   ): Observable<MetricsRangeResponse> {
     return this.api.get<MetricsRangeResponse>(
-      `${this.basePath}/${serverId}/metrics-range`,
+      `${this.basePath(clusterId, serverId)}/metrics-range`,
     );
   }
 
   getHistoricalMetrics(
+    clusterId: string,
     serverId: string,
-    from: string,
-    to: string,
     intervalMinutes = 5,
+    from?: string,
+    to?: string,
   ): Observable<HistoricalMetricsResponse> {
-    const params = new HttpParams()
-      .set('from', from)
-      .set('to', to)
+    let params = new HttpParams()
       .set('intervalMinutes', intervalMinutes.toString());
+    if (from) {
+      params = params.set('from', from);
+    }
+    if (to) {
+      params = params.set('to', to);
+    }
     return this.api.get<HistoricalMetricsResponse>(
-      `${this.basePath}/${serverId}/historical-metrics`,
+      `${this.basePath(clusterId, serverId)}/historical-metrics`,
       params,
     );
   }

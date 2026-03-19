@@ -12,6 +12,7 @@ import { NzDatePickerModule } from 'ng-zorro-antd/date-picker';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
 import { NzTableSortOrder } from 'ng-zorro-antd/table';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { RouterLink } from '@angular/router';
 import { LoadingSpinnerComponent } from '../../shared/components';
@@ -34,6 +35,7 @@ import { CustomerRow } from '../../core/models/platform-admin.model';
     NzDatePickerModule,
     NzTagModule,
     NzModalModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
     PaginatorComponent,

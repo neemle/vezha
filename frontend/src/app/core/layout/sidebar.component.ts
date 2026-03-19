@@ -3,41 +3,44 @@ import { RouterLink, RouterLinkActive } from '@angular/router';
 import { NzMenuModule } from 'ng-zorro-antd/menu';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
+import { TranslateModule } from '@ngx-translate/core';
 import { AuthService } from '../auth/auth.service';
 import { ThemeService } from '../services/theme.service';
 
 interface NavItem {
-  label: string;
+  labelKey: string;
   route: string;
   icon: string;
   adminOnly: boolean;
 }
 
 const ALL_NAV_ITEMS: NavItem[] = [
-  { label: 'Dashboard', route: '/dashboard',
+  { labelKey: 'nav.dashboard', route: '/dashboard',
     icon: 'dashboard', adminOnly: false },
-  { label: 'Clusters', route: '/clusters',
+  { labelKey: 'nav.clusters', route: '/clusters',
     icon: 'cloud-server', adminOnly: false },
-  { label: 'Alert Rules', route: '/alert-rules',
+  { labelKey: 'nav.alertRules', route: '/alert-rules',
     icon: 'bell', adminOnly: false },
-  { label: 'Notifications', route: '/notifications',
+  { labelKey: 'nav.notifications', route: '/notifications',
     icon: 'mail', adminOnly: false },
-  { label: 'Prometheus', route: '/prometheus',
+  { labelKey: 'nav.prometheus', route: '/prometheus',
     icon: 'bar-chart', adminOnly: false },
-  { label: 'Install Agent', route: '/agent',
+  { labelKey: 'nav.installAgent', route: '/agent',
     icon: 'download', adminOnly: false },
+  { labelKey: 'nav.settings', route: '/settings',
+    icon: 'setting', adminOnly: false },
 ];
 
 const ADMIN_NAV_ITEMS: NavItem[] = [
-  { label: 'Dashboard', route: '/admin/dashboard',
+  { labelKey: 'admin.dashboard', route: '/admin/dashboard',
     icon: 'dashboard', adminOnly: true },
-  { label: 'Clusters', route: '/admin/clusters',
+  { labelKey: 'admin.clusters', route: '/admin/clusters',
     icon: 'cluster', adminOnly: true },
-  { label: 'Servers', route: '/admin/servers',
+  { labelKey: 'admin.servers', route: '/admin/servers',
     icon: 'hdd', adminOnly: true },
-  { label: 'Customers', route: '/admin/customers',
+  { labelKey: 'admin.customers', route: '/admin/customers',
     icon: 'team', adminOnly: true },
-  { label: 'Geo Blocks', route: '/admin/geo-blocks',
+  { labelKey: 'admin.geoBlocks', route: '/admin/geo-blocks',
     icon: 'stop', adminOnly: true },
 ];
 
@@ -50,6 +53,7 @@ const ADMIN_NAV_ITEMS: NavItem[] = [
     NzMenuModule,
     NzIconModule,
     NzDividerModule,
+    TranslateModule,
   ],
   templateUrl: './sidebar.component.html',
   styleUrl: './sidebar.component.scss',

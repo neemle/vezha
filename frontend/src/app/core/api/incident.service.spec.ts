@@ -50,12 +50,12 @@ describe('IncidentService', () => {
   });
 
   describe('getByCluster', () => {
-    it('should GET /api/incidents/cluster/:clusterId', () => {
+    it('should GET /api/clusters/:clusterId/incidents', () => {
       service.getByCluster('cluster-1').subscribe((incidents) => {
         expect(incidents).toEqual([mockIncident]);
       });
 
-      const req = httpTesting.expectOne('/api/incidents/cluster/cluster-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents');
       expect(req.request.method).toBe('GET');
       req.flush([mockIncident]);
     });
@@ -65,40 +65,40 @@ describe('IncidentService', () => {
         expect(incidents).toEqual([]);
       });
 
-      const req = httpTesting.expectOne('/api/incidents/cluster/cluster-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents');
       req.flush([]);
     });
   });
 
   describe('getById', () => {
-    it('should GET /api/incidents/:id', () => {
-      service.getById('inc-1').subscribe((incident) => {
+    it('should GET /api/clusters/:clusterId/incidents/:id', () => {
+      service.getById('cluster-1', 'inc-1').subscribe((incident) => {
         expect(incident).toEqual(mockIncident);
       });
 
-      const req = httpTesting.expectOne('/api/incidents/inc-1');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents/inc-1');
       expect(req.request.method).toBe('GET');
       req.flush(mockIncident);
     });
   });
 
   describe('getEvents', () => {
-    it('should GET /api/incidents/:id/events', () => {
-      service.getEvents('inc-1').subscribe((events) => {
+    it('should GET /api/clusters/:clusterId/incidents/:id/events', () => {
+      service.getEvents('cluster-1', 'inc-1').subscribe((events) => {
         expect(events).toEqual([mockEvent]);
       });
 
-      const req = httpTesting.expectOne('/api/incidents/inc-1/events');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents/inc-1/events');
       expect(req.request.method).toBe('GET');
       req.flush([mockEvent]);
     });
 
     it('should return empty array when no events', () => {
-      service.getEvents('inc-1').subscribe((events) => {
+      service.getEvents('cluster-1', 'inc-1').subscribe((events) => {
         expect(events).toEqual([]);
       });
 
-      const req = httpTesting.expectOne('/api/incidents/inc-1/events');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents/inc-1/events');
       req.flush([]);
     });
   });

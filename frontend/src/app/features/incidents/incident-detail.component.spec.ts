@@ -62,6 +62,7 @@ describe('IncidentDetailComponent', () => {
     component = fixture.componentInstance;
     componentRef = fixture.componentRef;
 
+    componentRef.setInput('clusterId', 'cluster-1');
     componentRef.setInput('id', 'inc-1');
   });
 
@@ -71,8 +72,8 @@ describe('IncidentDetailComponent', () => {
 
   it('should load incident and events on init', () => {
     component.ngOnInit();
-    expect(incidentServiceSpy.getById).toHaveBeenCalledWith('inc-1');
-    expect(incidentServiceSpy.getEvents).toHaveBeenCalledWith('inc-1');
+    expect(incidentServiceSpy.getById).toHaveBeenCalledWith('cluster-1', 'inc-1');
+    expect(incidentServiceSpy.getEvents).toHaveBeenCalledWith('cluster-1', 'inc-1');
     expect(component.incident()).toEqual(mockIncident);
     expect(component.events()).toEqual(mockEvents);
     expect(component.loading()).toBe(false);

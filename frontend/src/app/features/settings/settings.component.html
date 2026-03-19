@@ -1,0 +1,53 @@
+<div class="page-container">
+  <div class="page-header">
+    <h1>{{ 'settings.title' | translate }}</h1>
+  </div>
+
+  <div class="settings-grid">
+    <nz-card [nzTitle]="'settings.appearance' | translate">
+      <div class="setting-row">
+        <div class="setting-label">
+          <span nz-icon nzType="bg-colors" nzTheme="outline"></span>
+          {{ 'settings.theme' | translate }}
+        </div>
+        <nz-select
+          [ngModel]="themeService.choice()"
+          (ngModelChange)="onThemeChange($event)"
+          style="width: 200px">
+          @for (opt of themeOptions; track opt.value) {
+            <nz-option [nzValue]="opt.value" [nzLabel]="opt.labelKey | translate"
+                       [nzCustomContent]="true">
+              <span nz-icon [nzType]="opt.icon" nzTheme="outline"></span>
+              {{ opt.labelKey | translate }}
+            </nz-option>
+          }
+        </nz-select>
+      </div>
+    </nz-card>
+
+    <nz-card [nzTitle]="'settings.language' | translate">
+      <div class="setting-row">
+        <div class="setting-label">
+          <span nz-icon nzType="global" nzTheme="outline"></span>
+          {{ 'settings.displayLanguage' | translate }}
+        </div>
+        <nz-select
+          [ngModel]="languageService.current().code"
+          (ngModelChange)="onLanguageChange($event)"
+          nzShowSearch
+          style="width: 320px">
+          @for (lang of languages; track lang.code) {
+            <nz-option
+              [nzValue]="lang.code"
+              [nzLabel]="lang.nativeName + ' — ' + lang.name"
+              [nzCustomContent]="true">
+              <span class="fi" [class]="'fi fi-' + lang.flag"
+                    style="margin-right: 8px; font-size: 16px;"></span>
+              {{ lang.nativeName }} — {{ lang.name }}
+            </nz-option>
+          }
+        </nz-select>
+      </div>
+    </nz-card>
+  </div>
+</div>

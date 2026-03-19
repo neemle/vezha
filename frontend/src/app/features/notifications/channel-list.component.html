@@ -1,45 +1,45 @@
 <div class="page-container">
   <div class="page-header">
-    <h1>Notification Channels</h1>
+    <h1>{{ 'notifications.title' | translate }}</h1>
     <div class="header-actions">
       <button nz-button nzType="primary" (click)="showCreateForm.set(!showCreateForm())">
         <span nz-icon nzType="plus"></span>
-        Add Channel
+        {{ 'notifications.addChannel' | translate }}
       </button>
       <button nz-button (click)="generateTelegramLink()">
         <span nz-icon nzType="send"></span>
-        Link Telegram
+        {{ 'notifications.linkTelegram' | translate }}
       </button>
     </div>
   </div>
 
   @if (telegramLink()) {
-    <nz-card nzTitle="Telegram Link Token" class="telegram-card">
-      <p>Send this command to the Vezha bot:</p>
+    <nz-card [nzTitle]="'notifications.telegramToken' | translate" class="telegram-card">
+      <p>{{ 'notifications.telegramHint' | translate }}</p>
       <div class="telegram-command">/link {{ telegramLink()!.token }}</div>
-      <p class="token-expiry">Expires: {{ telegramLink()!.expiresAt }}</p>
+      <p class="token-expiry">{{ 'notifications.expires' | translate }} {{ telegramLink()!.expiresAt }}</p>
       <div class="card-actions">
-        <button nz-button (click)="telegramLink.set(null)">Dismiss</button>
+        <button nz-button (click)="telegramLink.set(null)">{{ 'notifications.dismiss' | translate }}</button>
       </div>
     </nz-card>
   }
 
   @if (showCreateForm()) {
-    <nz-card nzTitle="Add Notification Channel" class="create-form-card">
+    <nz-card [nzTitle]="'notifications.addNotifChannel' | translate" class="create-form-card">
       <form (ngSubmit)="onCreate()">
         <nz-form-item>
-          <nz-form-label>Channel Type</nz-form-label>
+          <nz-form-label>{{ 'notifications.channelType' | translate }}</nz-form-label>
           <nz-form-control>
             <nz-select [(ngModel)]="newChannelType" name="type"
-                       nzPlaceHolder="Select type">
-              <nz-option nzValue="Email" nzLabel="Email" />
-              <nz-option nzValue="Telegram" nzLabel="Telegram" />
+                       [nzPlaceHolder]="'notifications.selectType' | translate">
+              <nz-option nzValue="Email" [nzLabel]="'notifications.email' | translate" />
+              <nz-option nzValue="Telegram" [nzLabel]="'notifications.telegram' | translate" />
             </nz-select>
           </nz-form-control>
         </nz-form-item>
         @if (newChannelType === 'Email') {
           <nz-form-item>
-            <nz-form-label>Email Address</nz-form-label>
+            <nz-form-label>{{ 'notifications.emailAddress' | translate }}</nz-form-label>
             <nz-form-control>
               <input nz-input
                      [(ngModel)]="newChannelEmail"
@@ -49,7 +49,7 @@
             </nz-form-control>
           </nz-form-item>
           <nz-form-item>
-            <nz-form-label>Alias (optional)</nz-form-label>
+            <nz-form-label>{{ 'notifications.aliasOptional' | translate }}</nz-form-label>
             <nz-form-control>
               <input nz-input
                      [(ngModel)]="newChannelAlias"
@@ -58,10 +58,10 @@
             </nz-form-control>
           </nz-form-item>
         } @else if (newChannelType === 'Telegram') {
-          <p class="form-hint">Use the "Link Telegram" button instead.</p>
+          <p class="form-hint">{{ 'notifications.useTelegramBtn' | translate }}</p>
         } @else if (newChannelType) {
           <nz-form-item>
-            <nz-form-label>Configuration (JSON)</nz-form-label>
+            <nz-form-label>{{ 'notifications.configJson' | translate }}</nz-form-label>
             <nz-form-control>
               <textarea nz-input
                         [(ngModel)]="newChannelConfig"
@@ -73,23 +73,23 @@
         }
         <div class="form-actions">
           <button nz-button type="button"
-                  (click)="showCreateForm.set(false)">Cancel</button>
+                  (click)="showCreateForm.set(false)">{{ 'notifications.cancel' | translate }}</button>
           <button nz-button nzType="primary" type="submit"
-                  [disabled]="creating() || newChannelType === 'Telegram'">Create</button>
+                  [disabled]="creating() || newChannelType === 'Telegram'">{{ 'notifications.create' | translate }}</button>
         </div>
       </form>
     </nz-card>
   }
 
   @if (loading()) {
-    <app-loading-spinner message="Loading channels..." />
+    <app-loading-spinner [message]="'notifications.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (channels().length === 0) {
     <app-empty-state
       icon="bell"
-      title="No notification channels"
-      message="Add email or Telegram channels to receive alert notifications." />
+      [title]="'notifications.noChannels' | translate"
+      [message]="'notifications.noChannelsHint' | translate" />
   } @else {
     <div class="card-grid">
       @for (channel of channels(); track channel.id) {
@@ -109,9 +109,9 @@
           }
           <div class="channel-tags">
             @if (channel.verified) {
-              <nz-tag nzColor="green">Verified</nz-tag>
+              <nz-tag nzColor="green">{{ 'notifications.verified' | translate }}</nz-tag>
             } @else {
-              <nz-tag nzColor="orange">Unverified</nz-tag>
+              <nz-tag nzColor="orange">{{ 'notifications.unverified' | translate }}</nz-tag>
             }
           </div>
           @if (!channel.verified && channel.type === 'Email') {
@@ -120,18 +120,18 @@
                 <div class="otp-row">
                   <input nz-input
                          [(ngModel)]="otpCode"
-                         placeholder="Enter code"
+                         [placeholder]="'notifications.enterCode' | translate"
                          class="otp-input" />
                   <button nz-button nzType="primary" nzSize="small"
                           [disabled]="verifyingOtp()"
-                          (click)="verifyOtp(channel.id)">Verify</button>
+                          (click)="verifyOtp(channel.id)">{{ 'notifications.verify' | translate }}</button>
                 </div>
               } @else {
                 <button nz-button nzType="dashed" nzSize="small"
                         [disabled]="sendingOtp()"
                         (click)="sendOtp(channel)">
                   <span nz-icon nzType="safety-certificate"></span>
-                  Send Verification Code
+                  {{ 'notifications.sendVerification' | translate }}
                 </button>
               }
             </div>
@@ -140,20 +140,20 @@
             @if (channel.type === 'Telegram') {
               <button nz-button nzType="text" (click)="editAlias(channel)">
                 <span nz-icon nzType="edit"></span>
-                Alias
+                {{ 'notifications.alias' | translate }}
               </button>
               <button nz-button nzDanger nzType="text" (click)="onDelete(channel)">
                 <span nz-icon nzType="disconnect"></span>
-                Unlink
+                {{ 'notifications.unlink' | translate }}
               </button>
             } @else {
               <button nz-button nzType="text" (click)="editAlias(channel)">
                 <span nz-icon nzType="edit"></span>
-                Alias
+                {{ 'notifications.alias' | translate }}
               </button>
               <button nz-button nzDanger nzType="text" (click)="onDelete(channel)">
                 <span nz-icon nzType="delete"></span>
-                Delete
+                {{ 'notifications.delete' | translate }}
               </button>
             }
           </div>

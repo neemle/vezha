@@ -87,6 +87,7 @@ describe('ServerDetailComponent', () => {
     componentRef = fixture.componentRef;
     router = TestBed.inject(Router);
 
+    componentRef.setInput('clusterId', 'cluster-1');
     componentRef.setInput('id', 'server-1');
   });
 
@@ -96,7 +97,7 @@ describe('ServerDetailComponent', () => {
 
   it('should load server on init', () => {
     component.ngOnInit();
-    expect(serverServiceSpy['getById']).toHaveBeenCalledWith('server-1');
+    expect(serverServiceSpy['getById']).toHaveBeenCalledWith('cluster-1', 'server-1');
     expect(component.server()).toEqual(mockServer);
     expect(component.loading()).toBe(false);
   });
@@ -127,7 +128,7 @@ describe('ServerDetailComponent', () => {
 
     component.navigateToLiveView();
 
-    expect(router.navigate).toHaveBeenCalledWith(['/live-view', 'server-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers', 'server-1', 'live-view']);
   });
 
   it('should not navigate to live view when server is null', () => {
@@ -159,7 +160,7 @@ describe('ServerDetailComponent', () => {
 
   it('should load license assignments on init', () => {
     component.ngOnInit();
-    expect(serverServiceSpy['getLicenseAssignments']).toHaveBeenCalledWith('server-1');
+    expect(serverServiceSpy['getLicenseAssignments']).toHaveBeenCalledWith('cluster-1', 'server-1');
     expect(component.assignments().length).toBe(1);
     expect(component.assignments()[0].level).toBe('Level720');
     expect(component.assignments()[0].durationMonths).toBe(12);
@@ -202,6 +203,7 @@ describe('ServerDetailComponent', () => {
       component.saveAlias();
 
       expect(serverServiceSpy['update']).toHaveBeenCalledWith(
+        'cluster-1',
         'server-1',
         { alias: 'new-alias' },
       );
@@ -218,6 +220,7 @@ describe('ServerDetailComponent', () => {
       component.saveAlias();
 
       expect(serverServiceSpy['update']).toHaveBeenCalledWith(
+        'cluster-1',
         'server-1',
         { alias: '' },
       );

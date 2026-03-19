@@ -13,6 +13,7 @@ import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { HttpErrorResponse } from '@angular/common/http';
+import { TranslateModule } from '@ngx-translate/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { LoadingSpinnerComponent } from '../../shared/components';
@@ -23,7 +24,7 @@ import { Server } from '../../core/models/server.model';
 @Component({
   selector: 'app-container-exec',
   standalone: true,
-  imports: [NzCardModule, NzTagModule, NzIconModule, LoadingSpinnerComponent],
+  imports: [NzCardModule, NzTagModule, NzIconModule, TranslateModule, LoadingSpinnerComponent],
   templateUrl: './container-exec.component.html',
   styleUrl: './container-exec.component.scss',
 })
@@ -31,6 +32,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
   private readonly serverService = inject(ServerService);
   private readonly wsService = inject(WebSocketService);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
   readonly containerId = input.required<string>();
   readonly terminalContainer = viewChild<ElementRef<HTMLElement>>('terminalContainer');
@@ -63,7 +65,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.serverId()).subscribe({
+    this.serverService.getById(this.clusterId(), this.serverId()).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
@@ -101,7 +103,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
     this.terminal.open(container);
     this.fitAddon.fit();
 
-    const wsPath = `/api/servers/${this.serverId()}/docker/containers/${this.containerId()}/exec`;
+    const wsPath = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/docker/containers/${this.containerId()}/exec`;
     this.wsConn = this.wsService.connect(wsPath);
     const ws = this.wsConn.ws;
 

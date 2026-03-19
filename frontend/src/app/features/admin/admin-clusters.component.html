@@ -5,7 +5,7 @@
 
   <nz-input-group nzPrefixIcon="search" class="search-box">
     <input nz-input
-           placeholder="Filter by cluster name..."
+           [placeholder]="'admin.filterClusters' | translate"
            [ngModel]="searchTerm()"
            (ngModelChange)="onSearchInput($event)" />
   </nz-input-group>
@@ -28,13 +28,13 @@
         nzSize="middle">
         <thead>
           <tr>
-            <th>Cluster Name</th>
-            <th>Owner</th>
-            <th>Monitored Metrics</th>
-            <th>Servers</th>
-            <th>Active Licenses</th>
-            <th>Alerts</th>
-            <th>Last Incident</th>
+            <th>{{ 'admin.clusterName' | translate }}</th>
+            <th>{{ 'admin.owner' | translate }}</th>
+            <th>{{ 'admin.monitoredMetrics' | translate }}</th>
+            <th>{{ 'admin.activeServers' | translate }}</th>
+            <th>{{ 'admin.activeLicenses' | translate }}</th>
+            <th>{{ 'admin.alerts' | translate }}</th>
+            <th>{{ 'admin.lastIncident' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -48,7 +48,7 @@
                   <nz-tag>{{ chart }}</nz-tag>
                 }
                 @if (cluster.selectedCharts.length === 0) {
-                  <span class="text-muted">None</span>
+                  <span class="text-muted">{{ 'admin.none' | translate }}</span>
                 }
               </td>
               <td>{{ cluster.serverCount }}</td>

@@ -1,11 +1,11 @@
 .git
 **/node_modules
-**/dist
+!frontend/dist
 **/bin
 **/obj
 **/TestResults
 **/.angular
-**/target
+!rust-backend/target/x86_64-unknown-linux-musl/release/vezha-backend
 data
 .env
 .idea

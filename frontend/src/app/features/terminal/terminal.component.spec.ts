@@ -48,6 +48,7 @@ describe('TerminalComponent', () => {
 
     fixture = TestBed.createComponent(TerminalComponent);
     component = fixture.componentInstance;
+    fixture.componentRef.setInput('clusterId', 'cluster-1');
     fixture.componentRef.setInput('serverId', 'test-id');
   });
 

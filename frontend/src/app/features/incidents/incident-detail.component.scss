@@ -34,3 +34,19 @@
   font-size: 12px;
   opacity: 0.5;
 }
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(500px, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.chart-card {
+  padding: 8px;
+}
+
+.chart-container {
+  position: relative;
+  height: 250px;
+}

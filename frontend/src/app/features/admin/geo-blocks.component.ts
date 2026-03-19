@@ -11,6 +11,7 @@ import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzCheckboxModule } from 'ng-zorro-antd/checkbox';
 import { NzIconModule } from 'ng-zorro-antd/icon';
+import { TranslateModule } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent, PaginatorComponent, PageEvent } from '../../shared/components';
@@ -37,6 +38,7 @@ interface GeoRow {
     NzTableModule,
     NzCheckboxModule,
     NzIconModule,
+    TranslateModule,
     LoadingSpinnerComponent,
     PaginatorComponent,
   ],

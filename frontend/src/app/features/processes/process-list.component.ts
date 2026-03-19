@@ -23,6 +23,7 @@ import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
 import { NzDescriptionsModule } from 'ng-zorro-antd/descriptions';
 import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
@@ -76,6 +77,7 @@ interface SparklineHistory {
     NzTooltipModule,
     NzDescriptionsModule,
     NzModalModule,
+    TranslateModule,
     LoadingSpinnerComponent,
   ],
   templateUrl: './process-list.component.html',
@@ -90,6 +92,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   private readonly zone = inject(NgZone);
   private readonly destroyRef = inject(DestroyRef);
 
+  readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
 
   readonly server = signal<Server | null>(null);
@@ -253,7 +256,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
         displayNameInput = input?.value?.trim() || proc.name;
         const clusterId = this.server()?.clusterId;
         if (!clusterId) return;
-        this.favService.create({
+        this.favService.create(clusterId, {
           clusterId,
           cmdlinePattern: pattern,
           displayName: displayNameInput,
@@ -277,7 +280,9 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   }
 
   onRemoveFavorite(favoriteId: string): void {
-    this.favService.delete(favoriteId).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    const clusterId = this.server()?.clusterId;
+    if (!clusterId) return;
+    this.favService.delete(clusterId, favoriteId).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.message.success('Favorite removed');
         this.loadFavorites();
@@ -326,7 +331,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getById(this.serverId()).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+    this.serverService.getById(this.clusterId(), this.serverId()).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: (server) => {
         this.server.set(server);
         this.loading.set(false);
@@ -348,7 +353,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
     const token = this.authService.getAccessToken();
     if (!token) return;
 
-    const base = `/api/servers/${this.serverId()}/live-telemetry`;
+    const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
     const url = `${base}?includeProcesses=true&token=${encodeURIComponent(token)}`;
     this.eventSource = new EventSource(url);
 

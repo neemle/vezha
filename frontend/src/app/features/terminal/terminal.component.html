@@ -1,13 +1,13 @@
 <div class="page-container">
   @if (loading()) {
-    <app-loading-spinner message="Loading server..." />
+    <app-loading-spinner [message]="'common.loading' | translate" />
   } @else if (errorMessage()) {
     <div class="error-message">{{ errorMessage() }}</div>
   } @else if (server()) {
     <div class="page-header">
-      <h1>Terminal: {{ server()!.name || server()!.hostname }}</h1>
+      <h1>{{ 'terminal.title' | translate }} {{ server()!.name || server()!.hostname }}</h1>
       <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
-        {{ connected() ? 'Connected' : 'Disconnected' }}
+        {{ connected() ? ('terminal.connected' | translate) : ('terminal.disconnected' | translate) }}
       </nz-tag>
     </div>
     <nz-card class="terminal-card">

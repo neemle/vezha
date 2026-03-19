@@ -112,14 +112,14 @@ describe('ClusterDetailComponent', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
     component.navigateToIncidents();
-    expect(router.navigate).toHaveBeenCalledWith(['/incidents/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'incidents']);
   });
 
   it('should navigate to audit', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
     component.cluster.set(mockCluster);
     component.navigateToAudit();
-    expect(router.navigate).toHaveBeenCalledWith(['/audit/cluster', 'cluster-1']);
+    expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'audit']);
   });
 
   it('should update cluster with name only', () => {

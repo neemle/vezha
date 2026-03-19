@@ -17,8 +17,6 @@ export interface HistoricalProcessMetricDto {
 }
 
 export interface HistoricalMetricsResponse {
-  from: string;
-  to: string;
   intervalMinutes: number;
   hostMetrics: HistoricalHostMetricDto[];
   processMetrics: HistoricalProcessMetricDto[] | null;
