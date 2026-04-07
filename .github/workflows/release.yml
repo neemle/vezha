@@ -322,35 +322,6 @@ jobs:
           cache-from: type=gha,scope=production
           cache-to: type=gha,mode=max,scope=production
 
-  # ── Deploy to production ────────────────────────────────────────────
-  deploy:
-    name: Deploy to production
-    needs: [docker]
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Extract version from tag
-        id: version
-        run: echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: root
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
-            set -e
-            IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}"
-            echo "Deploying $IMAGE"
-            docker pull "$IMAGE"
-            SERVICES="vezha_business-api vezha_ingress vezha_live-view vezha_alert-evaluator vezha_notifications vezha_enrollment"
-            for svc in $SERVICES; do
-              echo "Updating $svc..."
-              docker service update --image "$IMAGE" "$svc"
-            done
-            echo "All services updated to ${{ steps.version.outputs.tag }}"
-
   # ── GitHub Release ──────────────────────────────────────────────────
   release:
     name: Create GitHub Release
@@ -363,7 +334,7 @@ jobs:
       - build-agent-linux
       - build-agent-macos
       - build-agent-windows
-      - deploy
+      - docker
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
