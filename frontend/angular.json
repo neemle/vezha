@@ -32,7 +32,6 @@
             ],
             "styles": [
               "node_modules/@xterm/xterm/css/xterm.css",
-              "node_modules/flag-icons/css/flag-icons.min.css",
               "src/styles.scss"
             ],
             "scripts": []

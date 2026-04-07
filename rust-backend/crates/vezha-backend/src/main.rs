@@ -11742,7 +11742,6 @@ async fn run_terminal_nats_with_audit(
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
                 }
             }
             _ = ping_interval.tick() => {
@@ -12448,6 +12447,7 @@ mod tests {
             offline_threshold_seconds: 120,
             metric_window_config_json: None,
             selected_charts_json: Some("[\"cpu\",\"net\"]".to_string()),
+            enabled_collectors_json: None,
             created_at: Utc::now(),
         };
 
