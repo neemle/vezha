@@ -2863,24 +2863,30 @@ async fn serve_agent_download(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let path = PathBuf::from("/app/downloads").join(&filename);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let mut response = bytes.into_response();
-            let headers = response.headers_mut();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-            );
-            response
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    let base = PathBuf::from("/app/downloads");
+
+    // Serve .sfx (self-extracting) if available, otherwise raw binary
+    let sfx_path = base.join(format!("{filename}.sfx"));
+    let (bytes, serve_name) = if let Ok(b) = tokio::fs::read(&sfx_path).await {
+        (b, format!("{filename}.sh"))
+    } else if let Ok(b) = tokio::fs::read(base.join(&filename)).await {
+        (b, filename.clone())
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{serve_name}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    response
 }
 
 async fn serve_metrics(

@@ -211,11 +211,17 @@ impl AgentHub {
             active.push(grpc::CollectionFeature::Services as i32);
         }
 
+        let proc_limit = if counts.processes.load(Ordering::Relaxed) > 0 {
+            200 // collect up to 200 process entries when someone is watching
+        } else {
+            0
+        };
         let config_update = grpc::ServerToAgent {
             payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
                 grpc::ConfigUpdate {
                     metric_config: Some(grpc::MetricConfig {
                         active_collectors: active.clone(),
+                        process_entry_limit: proc_limit,
                         ..Default::default()
                     }),
                 },
@@ -232,6 +238,7 @@ impl AgentHub {
             if let Some(ref nats) = *nats_guard {
                 let payload = serde_json::json!({
                     "active_collectors": active,
+                    "process_entry_limit": proc_limit,
                 });
                 let subject = format!("vezha.config.{server_id}");
                 let _ = nats.publish(
@@ -1043,11 +1050,16 @@ async fn run_nats_config_sub(
                         .and_then(|v| v.as_array())
                         .map(|arr| arr.iter().filter_map(|v| v.as_i64().map(|n| n as i32)).collect())
                         .unwrap_or_default();
+                    let proc_limit = payload
+                        .get("process_entry_limit")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
                     let config_update = grpc::ServerToAgent {
                         payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
                             grpc::ConfigUpdate {
                                 metric_config: Some(grpc::MetricConfig {
                                     active_collectors: active,
+                                    process_entry_limit: proc_limit,
                                     ..Default::default()
                                 }),
                             },
