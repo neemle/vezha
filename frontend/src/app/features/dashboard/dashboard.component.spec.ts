@@ -5,14 +5,17 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { DashboardComponent } from './dashboard.component';
 import { ClusterService } from '../../core/api/cluster.service';
+import { IncidentService } from '../../core/api/incident.service';
 import { Cluster } from '../../core/models/cluster.model';
 
 describe('DashboardComponent', () => {
   let component: DashboardComponent;
   let fixture: ComponentFixture<DashboardComponent>;
   let clusterServiceSpy: any;
+  let incidentServiceSpy: any;
   let router: Router;
 
   const mockClusters: Cluster[] = [
@@ -39,15 +42,24 @@ describe('DashboardComponent', () => {
   beforeEach(async () => {
     clusterServiceSpy = { getAll: vi.fn() };
     clusterServiceSpy.getAll.mockReturnValue(of(mockClusters));
+    incidentServiceSpy = {
+      getClusterStats: vi.fn().mockReturnValue(of({
+        totalServers: 0,
+        onlineServers: 0,
+        unacknowledgedIncidents: 0,
+        activeIncidents: 0,
+      })),
+    };
 
     await TestBed.configureTestingModule({
-      imports: [DashboardComponent],
+      imports: [DashboardComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
         provideHttpClient(),
         provideRouter([]),
         { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: IncidentService, useValue: incidentServiceSpy },
       ],
     }).compileComponents();
 

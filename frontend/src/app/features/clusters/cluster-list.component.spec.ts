@@ -7,6 +7,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
+import { TranslateModule } from '@ngx-translate/core';
 import { ClusterListComponent } from './cluster-list.component';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster } from '../../core/models/cluster.model';
@@ -39,7 +40,7 @@ describe('ClusterListComponent', () => {
     clusterServiceSpy.getAll.mockReturnValue(of(mockClusters));
 
     await TestBed.configureTestingModule({
-      imports: [ClusterListComponent],
+      imports: [ClusterListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

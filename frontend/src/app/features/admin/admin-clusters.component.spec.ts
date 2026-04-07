@@ -5,6 +5,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { AdminClustersComponent } from './admin-clusters.component';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { AdminClusterDetail } from '../../core/models/platform-admin.model';
@@ -67,7 +68,7 @@ describe('AdminClustersComponent', () => {
     };
 
     await TestBed.configureTestingModule({
-      imports: [AdminClustersComponent],
+      imports: [AdminClustersComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

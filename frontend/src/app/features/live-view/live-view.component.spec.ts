@@ -5,6 +5,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { LiveViewComponent } from './live-view.component';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
@@ -54,7 +55,7 @@ describe('LiveViewComponent', () => {
     clusterServiceSpy.getById.mockReturnValue(of(mockCluster));
 
     await TestBed.configureTestingModule({
-      imports: [LiveViewComponent],
+      imports: [LiveViewComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

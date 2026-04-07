@@ -3,6 +3,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
 import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
+import { TranslateModule } from '@ngx-translate/core';
 import { SidebarComponent } from './sidebar.component';
 import { AuthService } from '../auth/auth.service';
 
@@ -25,7 +26,7 @@ describe('SidebarComponent', () => {
     document.head.appendChild(darkLink);
 
     await TestBed.configureTestingModule({
-      imports: [SidebarComponent],
+      imports: [SidebarComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -48,8 +49,8 @@ describe('SidebarComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should have 6 navigation items', () => {
-    expect(component.navItems().length).toBe(6);
+  it('should have 7 navigation items', () => {
+    expect(component.navItems().length).toBe(7);
   });
 
   it('should have 5 admin navigation items', () => {
@@ -121,9 +122,9 @@ describe('SidebarComponent', () => {
     fixture.detectChanges();
 
     const compiled = fixture.nativeElement as HTMLElement;
-    // Platform admin: regular navItems is empty, only admin items render
+    // Platform admin: both regular navItems (7) and admin items (5) render
     const menuItems = compiled.querySelectorAll('li[nz-menu-item]');
-    expect(menuItems.length).toBe(5);
+    expect(menuItems.length).toBe(12);
   });
 
   it('should not show admin section when user is not platform admin', () => {

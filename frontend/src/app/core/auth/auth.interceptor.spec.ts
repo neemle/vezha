@@ -2,9 +2,14 @@ import { TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { Component } from '@angular/core';
 import { provideRouter } from '@angular/router';
+import { TranslateModule } from '@ngx-translate/core';
 import { authInterceptor } from './auth.interceptor';
 import { AuthService } from './auth.service';
+
+@Component({ standalone: true, template: '' })
+class DummyComponent {}
 
 describe('authInterceptor', () => {
   let httpClient: HttpClient;
@@ -15,11 +20,12 @@ describe('authInterceptor', () => {
     localStorage.clear();
 
     TestBed.configureTestingModule({
+      imports: [TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideHttpClient(withInterceptors([authInterceptor])),
         provideHttpClientTesting(),
-        provideRouter([]),
+        provideRouter([{ path: 'auth/login', component: DummyComponent }]),
       ],
     });
 

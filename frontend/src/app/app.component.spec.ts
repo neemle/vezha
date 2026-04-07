@@ -3,6 +3,7 @@ import { provideZonelessChangeDetection, signal, computed } from '@angular/core'
 import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
 import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
+import { TranslateModule } from '@ngx-translate/core';
 import { AppComponent } from './app.component';
 import { AuthService } from './core/auth/auth.service';
 
@@ -34,7 +35,7 @@ describe('AppComponent', () => {
     const mockAuthService = createMockAuthService(authenticated);
 
     await TestBed.configureTestingModule({
-      imports: [AppComponent],
+      imports: [AppComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

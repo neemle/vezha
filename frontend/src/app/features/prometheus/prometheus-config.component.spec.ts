@@ -6,14 +6,19 @@ import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { PrometheusConfigComponent } from './prometheus-config.component';
 import { PrometheusService } from '../../core/api/prometheus.service';
+import { ClusterService } from '../../core/api/cluster.service';
+import { ServerService } from '../../core/api/server.service';
 import { AuthService } from '../../core/auth/auth.service';
 
 describe('PrometheusConfigComponent', () => {
   let component: PrometheusConfigComponent;
   let fixture: ComponentFixture<PrometheusConfigComponent>;
   let prometheusServiceSpy: any;
+  let clusterServiceSpy: any;
+  let serverServiceSpy: any;
   let messageSpy: any;
   let authServiceStub: any;
 
@@ -35,7 +40,20 @@ describe('PrometheusConfigComponent', () => {
   ].join('\n');
 
   beforeEach(async () => {
-    prometheusServiceSpy = { getMetrics: vi.fn() };
+    prometheusServiceSpy = {
+      getMetrics: vi.fn().mockReturnValue(of(mockMetrics)),
+      getServerMetrics: vi.fn().mockReturnValue(of(mockMetrics)),
+    };
+    clusterServiceSpy = {
+      getAll: vi.fn().mockReturnValue(of([
+        { id: 'c1', ownerId: 'u1', name: 'Cluster1', offlineThresholdSeconds: 60, createdAt: '', selectedCharts: null, enabledCollectors: null },
+      ])),
+    };
+    serverServiceSpy = {
+      getByCluster: vi.fn().mockReturnValue(of([
+        { id: 's1', clusterId: 'c1', name: 'web-01', hostname: 'web-01.test', os: 'Linux', pinnedIp: null, platformPaused: false, ingestMode: 'Active', createdAt: '', effectiveLicenseLevel: 'Level360', alias: null },
+      ])),
+    };
     messageSpy = { success: vi.fn(), error: vi.fn() };
     authServiceStub = {
       currentUser: signal(mockUser),
@@ -43,16 +61,16 @@ describe('PrometheusConfigComponent', () => {
       isPlatformAdmin: signal(false),
     };
 
-    prometheusServiceSpy.getMetrics.mockReturnValue(of(mockMetrics));
-
     await TestBed.configureTestingModule({
-      imports: [PrometheusConfigComponent],
+      imports: [PrometheusConfigComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
         provideHttpClient(),
         provideRouter([]),
         { provide: PrometheusService, useValue: prometheusServiceSpy },
+        { provide: ClusterService, useValue: clusterServiceSpy },
+        { provide: ServerService, useValue: serverServiceSpy },
         { provide: AuthService, useValue: authServiceStub },
         { provide: NzMessageService, useValue: messageSpy },
       ],
@@ -67,12 +85,14 @@ describe('PrometheusConfigComponent', () => {
   });
 
   it('should compute scrape URL from current user', () => {
-    expect(component.scrapeUrl()).toBe('/api/prometheus/user/user-1?minutes=5');
+    expect(component.scrapeUrl()).toContain('/api/prometheus/user/user-1?minutes=5');
   });
 
   it('should auto-fetch metrics on init', () => {
     component.ngOnInit();
-    expect(prometheusServiceSpy.getMetrics).toHaveBeenCalledWith('user-1');
+    expect(clusterServiceSpy.getAll).toHaveBeenCalled();
+    // After clusters load, server is selected and metrics fetched via getServerMetrics
+    expect(prometheusServiceSpy.getServerMetrics).toHaveBeenCalledWith('s1', 5);
   });
 
   it('should parse metrics into table rows', () => {
@@ -93,10 +113,12 @@ describe('PrometheusConfigComponent', () => {
       status: 403,
       statusText: 'Forbidden',
     });
-    prometheusServiceSpy.getMetrics.mockReturnValue(
+    prometheusServiceSpy.getServerMetrics.mockReturnValue(
       throwError(() => httpError),
     );
 
+    // Select a server so testScrape calls getServerMetrics
+    component.selectedServerId.set('s1');
     component.testScrape();
 
     expect(component.metricsError()).toBe(
@@ -106,21 +128,22 @@ describe('PrometheusConfigComponent', () => {
   });
 
   it('should handle fetch error with generic error', () => {
-    prometheusServiceSpy.getMetrics.mockReturnValue(
+    prometheusServiceSpy.getServerMetrics.mockReturnValue(
       throwError(() => new Error('fail')),
     );
 
+    component.selectedServerId.set('s1');
     component.testScrape();
 
     expect(component.metricsError()).toBe('Failed to fetch metrics.');
   });
 
-  it('should show not authenticated error when no user', () => {
+  it('should show Select a server error when no user and no server', () => {
     authServiceStub.currentUser.set(null);
 
     component.testScrape();
 
-    expect(component.metricsError()).toBe('Not authenticated');
+    expect(component.metricsError()).toBe('Select a server');
     expect(prometheusServiceSpy.getMetrics).not.toHaveBeenCalled();
   });
 
@@ -128,7 +151,7 @@ describe('PrometheusConfigComponent', () => {
     component.metricsText.set('old');
     component.metricsError.set('old error');
 
-    component.testScrape();
+    component.ngOnInit();
 
     expect(component.metricsError()).toBe('');
   });
@@ -156,10 +179,11 @@ describe('PrometheusConfigComponent', () => {
   });
 
   it('should parse metrics with no labels', () => {
-    prometheusServiceSpy.getMetrics.mockReturnValue(
+    prometheusServiceSpy.getServerMetrics.mockReturnValue(
       of('vezha_user_servers_total 5\n'),
     );
 
+    component.selectedServerId.set('s1');
     component.testScrape();
 
     const rows = component.metrics();

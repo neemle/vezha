@@ -7,6 +7,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { ServerDetailComponent } from './server-detail.component';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
@@ -69,7 +70,7 @@ describe('ServerDetailComponent', () => {
     modalSpy = { info: vi.fn() };
 
     await TestBed.configureTestingModule({
-      imports: [ServerDetailComponent],
+      imports: [ServerDetailComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

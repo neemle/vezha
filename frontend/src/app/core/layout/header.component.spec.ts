@@ -3,6 +3,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
 import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
+import { TranslateModule } from '@ngx-translate/core';
 import { HeaderComponent } from './header.component';
 import { AuthService } from '../auth/auth.service';
 import { ThemeService } from '../services/theme.service';
@@ -27,7 +28,7 @@ describe('HeaderComponent', () => {
     document.head.appendChild(darkLink);
 
     await TestBed.configureTestingModule({
-      imports: [HeaderComponent],
+      imports: [HeaderComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -89,11 +90,11 @@ describe('HeaderComponent', () => {
     expect(header).toBeTruthy();
   });
 
-  it('should have a theme toggle button', () => {
+  it('should have a user button in the header', () => {
     fixture.detectChanges();
     const compiled = fixture.nativeElement as HTMLElement;
-    const themeBtn = compiled.querySelector('.theme-btn');
-    expect(themeBtn).toBeTruthy();
+    const userBtn = compiled.querySelector('.user-btn');
+    expect(userBtn).toBeTruthy();
   });
 
   it('should call setTheme on theme select', () => {

@@ -7,6 +7,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
+import { TranslateModule } from '@ngx-translate/core';
 import { AlertRuleListComponent } from './alert-rule-list.component';
 import { AlertRuleService } from '../../core/api/alert-rule.service';
 import { AlertRuleGroupService } from '../../core/api/alert-rule-group.service';
@@ -91,7 +92,7 @@ describe('AlertRuleListComponent', () => {
     clusterServiceSpy['getAll'].mockReturnValue(of(mockClusters));
 
     await TestBed.configureTestingModule({
-      imports: [AlertRuleListComponent],
+      imports: [AlertRuleListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

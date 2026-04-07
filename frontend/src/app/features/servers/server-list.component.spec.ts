@@ -7,6 +7,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
+import { TranslateModule } from '@ngx-translate/core';
 import { ServerListComponent } from './server-list.component';
 import { ServerService } from '../../core/api/server.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
@@ -53,7 +54,7 @@ describe('ServerListComponent', () => {
     serverServiceSpy.getByCluster.mockReturnValue(of(mockServers));
 
     await TestBed.configureTestingModule({
-      imports: [ServerListComponent],
+      imports: [ServerListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

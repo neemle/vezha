@@ -5,6 +5,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { AuditListComponent } from './audit-list.component';
 import { AuditService } from '../../core/api/audit.service';
 import { AuditLogPage } from '../../core/models/audit-log.model';
@@ -40,7 +41,7 @@ describe('AuditListComponent', () => {
     auditServiceSpy.getByCluster.mockReturnValue(of(mockPage));
 
     await TestBed.configureTestingModule({
-      imports: [AuditListComponent],
+      imports: [AuditListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

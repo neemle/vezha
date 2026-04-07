@@ -3,7 +3,7 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { IncidentService } from './incident.service';
-import { Incident, IncidentEvent } from '../models/incident.model';
+import { Incident, IncidentEvent, IncidentListResponse } from '../models/incident.model';
 
 describe('IncidentService', () => {
   let service: IncidentService;
@@ -55,22 +55,37 @@ describe('IncidentService', () => {
 
   describe('getByCluster', () => {
     it('should GET /api/clusters/:clusterId/incidents', () => {
-      service.getByCluster('cluster-1').subscribe((incidents) => {
-        expect(incidents).toEqual([mockIncident]);
+      const mockResponse: IncidentListResponse = {
+        total: 1,
+        page: 1,
+        pageSize: 20,
+        items: [mockIncident],
+      };
+
+      service.getByCluster('cluster-1').subscribe((response) => {
+        expect(response.items).toEqual([mockIncident]);
+        expect(response.total).toBe(1);
       });
 
-      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents');
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents?page=1&pageSize=20');
       expect(req.request.method).toBe('GET');
-      req.flush([mockIncident]);
+      req.flush(mockResponse);
     });
 
     it('should return empty array when no incidents', () => {
-      service.getByCluster('cluster-1').subscribe((incidents) => {
-        expect(incidents).toEqual([]);
+      const emptyResponse: IncidentListResponse = {
+        total: 0,
+        page: 1,
+        pageSize: 20,
+        items: [],
+      };
+
+      service.getByCluster('cluster-1').subscribe((response) => {
+        expect(response.items).toEqual([]);
       });
 
-      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents');
-      req.flush([]);
+      const req = httpTesting.expectOne('/api/clusters/cluster-1/incidents?page=1&pageSize=20');
+      req.flush(emptyResponse);
     });
   });
 

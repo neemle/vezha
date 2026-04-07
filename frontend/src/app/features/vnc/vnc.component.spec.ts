@@ -1,6 +1,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { TranslateModule } from '@ngx-translate/core';
 import { VncComponent } from './vnc.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService } from '../../core/services/websocket.service';
@@ -37,7 +38,7 @@ describe('VncComponent', () => {
     }));
 
     await TestBed.configureTestingModule({
-      imports: [VncComponent],
+      imports: [VncComponent, TranslateModule.forRoot()],
       providers: [
         provideHttpClient(),
         provideHttpClientTesting(),

@@ -4,6 +4,7 @@ import { AdminDashboardComponent } from './admin-dashboard.component';
 import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
 import { AdminDashboardSnapshot } from '../../core/models/admin-dashboard.model';
 import { provideNzIconsTesting } from 'ng-zorro-antd/icon/testing';
+import { TranslateModule } from '@ngx-translate/core';
 
 class MockWebSocket {
   onopen: (() => void) | null = null;
@@ -45,7 +46,7 @@ describe('AdminDashboardComponent', () => {
     connectFn = vi.fn().mockImplementation(() => createMockConnection());
 
     TestBed.configureTestingModule({
-      imports: [AdminDashboardComponent],
+      imports: [AdminDashboardComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideNzIconsTesting(),

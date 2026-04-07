@@ -5,9 +5,10 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter, Router } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { IncidentListComponent } from './incident-list.component';
 import { IncidentService } from '../../core/api/incident.service';
-import { Incident } from '../../core/models/incident.model';
+import { Incident, IncidentListResponse } from '../../core/models/incident.model';
 
 describe('IncidentListComponent', () => {
   let component: IncidentListComponent;
@@ -49,12 +50,19 @@ describe('IncidentListComponent', () => {
     },
   ];
 
+  const mockListResponse: IncidentListResponse = {
+    total: 2,
+    page: 1,
+    pageSize: 20,
+    items: mockIncidents,
+  };
+
   beforeEach(async () => {
-    incidentServiceSpy = { getByCluster: vi.fn() } as any;
-    incidentServiceSpy.getByCluster.mockReturnValue(of(mockIncidents));
+    incidentServiceSpy = { getByCluster: vi.fn(), acknowledge: vi.fn() } as any;
+    incidentServiceSpy.getByCluster.mockReturnValue(of(mockListResponse));
 
     await TestBed.configureTestingModule({
-      imports: [IncidentListComponent],
+      imports: [IncidentListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -78,7 +86,7 @@ describe('IncidentListComponent', () => {
 
   it('should load incidents on init', () => {
     component.ngOnInit();
-    expect(incidentServiceSpy.getByCluster).toHaveBeenCalledWith('cluster-1');
+    expect(incidentServiceSpy.getByCluster).toHaveBeenCalledWith('cluster-1', 1, 20);
     expect(component.incidents()).toEqual(mockIncidents);
     expect(component.loading()).toBe(false);
   });
@@ -102,7 +110,12 @@ describe('IncidentListComponent', () => {
   });
 
   it('should handle empty incident list', () => {
-    incidentServiceSpy.getByCluster.mockReturnValue(of([]));
+    incidentServiceSpy.getByCluster.mockReturnValue(of({
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      items: [],
+    }));
     component.ngOnInit();
     expect(component.incidents()).toEqual([]);
   });

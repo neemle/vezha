@@ -5,6 +5,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule } from '@ngx-translate/core';
 import { GeoBlocksComponent } from './geo-blocks.component';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { GlobalGeoBlock } from '../../core/models/geo-block.model';
@@ -41,7 +42,7 @@ describe('GeoBlocksComponent', () => {
     messageSpy = { success: vi.fn(), error: vi.fn() };
 
     await TestBed.configureTestingModule({
-      imports: [GeoBlocksComponent],
+      imports: [GeoBlocksComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),

@@ -5,8 +5,10 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideRouter } from '@angular/router';
 import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
 import { IncidentDetailComponent } from './incident-detail.component';
 import { IncidentService } from '../../core/api/incident.service';
+import { ClusterService } from '../../core/api/cluster.service';
 import { Incident, IncidentEvent } from '../../core/models/incident.model';
 
 describe('IncidentDetailComponent', () => {
@@ -14,6 +16,7 @@ describe('IncidentDetailComponent', () => {
   let fixture: ComponentFixture<IncidentDetailComponent>;
   let componentRef: ComponentRef<IncidentDetailComponent>;
   let incidentServiceSpy: any;
+  let clusterServiceSpy: any;
 
   const mockIncident: Incident = {
     id: 'inc-1',
@@ -47,18 +50,23 @@ describe('IncidentDetailComponent', () => {
   ];
 
   beforeEach(async () => {
-    incidentServiceSpy = { getById: vi.fn(), getEvents: vi.fn() } as any;
+    incidentServiceSpy = { getById: vi.fn(), getEvents: vi.fn(), getMetricSnapshots: vi.fn(), acknowledge: vi.fn() } as any;
+    incidentServiceSpy.getMetricSnapshots.mockReturnValue(of([]));
     incidentServiceSpy.getById.mockReturnValue(of(mockIncident));
     incidentServiceSpy.getEvents.mockReturnValue(of(mockEvents));
+    clusterServiceSpy = {
+      getById: vi.fn().mockReturnValue(of({ id: 'cluster-1', name: 'Test Cluster', ownerId: 'u1', offlineThresholdSeconds: 60, createdAt: '', selectedCharts: null, enabledCollectors: null })),
+    };
 
     await TestBed.configureTestingModule({
-      imports: [IncidentDetailComponent],
+      imports: [IncidentDetailComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
         provideHttpClient(),
         provideRouter([]),
         { provide: IncidentService, useValue: incidentServiceSpy },
+        { provide: ClusterService, useValue: clusterServiceSpy },
       ],
     }).compileComponents();
 

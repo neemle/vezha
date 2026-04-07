@@ -7,6 +7,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
+import { TranslateModule } from '@ngx-translate/core';
 import { ChannelListComponent } from './channel-list.component';
 import { NotificationService } from '../../core/api/notification.service';
 import { NotificationChannel, TelegramLinkResponse } from '../../core/models/notification.model';
@@ -16,7 +17,7 @@ describe('ChannelListComponent', () => {
   let fixture: ComponentFixture<ChannelListComponent>;
   let notificationServiceSpy: any;
   let messageSpy: any;
-  let modalSpy: any;
+  let modalConfirmSpy: ReturnType<typeof vi.fn>;
 
   const mockChannels: NotificationChannel[] = [
     {
@@ -49,14 +50,15 @@ describe('ChannelListComponent', () => {
       updateDisplayName: vi.fn(),
       deleteChannel: vi.fn(),
       generateTelegramLink: vi.fn(),
+      sendVerifyOtp: vi.fn(),
+      verifyChannelOtp: vi.fn(),
     };
     messageSpy = { success: vi.fn(), error: vi.fn() };
-    modalSpy = { confirm: vi.fn() };
 
     notificationServiceSpy.getChannels.mockReturnValue(of(mockChannels));
 
     await TestBed.configureTestingModule({
-      imports: [ChannelListComponent],
+      imports: [ChannelListComponent, TranslateModule.forRoot()],
       providers: [
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
@@ -64,12 +66,16 @@ describe('ChannelListComponent', () => {
         provideRouter([]),
         { provide: NotificationService, useValue: notificationServiceSpy },
         { provide: NzMessageService, useValue: messageSpy },
-        { provide: NzModalService, useValue: modalSpy },
       ],
     }).compileComponents();
 
     fixture = TestBed.createComponent(ChannelListComponent);
     component = fixture.componentInstance;
+
+    // Access the modal service from the component's injector and spy on confirm
+    const modalService = (component as any).modal as NzModalService;
+    modalConfirmSpy = vi.fn();
+    (modalService as any).confirm = modalConfirmSpy;
   });
 
   it('should create', () => {
@@ -111,17 +117,18 @@ describe('ChannelListComponent', () => {
     notificationServiceSpy.createChannel.mockReturnValue(of(mockChannels[0]));
 
     component.newChannelType = 'Email';
-    component.newChannelConfig = '{"email":"new@example.com"}';
+    component.newChannelEmail = 'new@example.com';
     component.onCreate();
 
     expect(notificationServiceSpy.createChannel).toHaveBeenCalledWith({
       type: 'Email',
-      configJson: '{"email":"new@example.com"}',
+      email: 'new@example.com',
+      displayName: undefined,
     });
     expect(component.creating()).toBe(false);
     expect(component.showCreateForm()).toBe(false);
     expect(component.newChannelType).toBe('');
-    expect(component.newChannelConfig).toBe('');
+    expect(component.newChannelEmail).toBe('');
     expect(messageSpy.success).toHaveBeenCalledWith('Channel created');
   });
 
@@ -147,7 +154,7 @@ describe('ChannelListComponent', () => {
     notificationServiceSpy.createChannel.mockReturnValue(throwError(() => httpError));
 
     component.newChannelType = 'Email';
-    component.newChannelConfig = 'bad';
+    component.newChannelEmail = 'bad@test.com';
     component.onCreate();
 
     expect(component.creating()).toBe(false);
@@ -157,7 +164,7 @@ describe('ChannelListComponent', () => {
   it('should open confirm modal on delete', () => {
     component.onDelete(mockChannels[0]);
 
-    expect(modalSpy.confirm).toHaveBeenCalledWith(
+    expect(modalConfirmSpy).toHaveBeenCalledWith(
       expect.objectContaining({ nzTitle: 'Delete Channel', nzOkDanger: true }),
     );
   });
@@ -165,7 +172,7 @@ describe('ChannelListComponent', () => {
   it('should delete channel when confirm callback is invoked', () => {
     notificationServiceSpy.deleteChannel.mockReturnValue(of(undefined));
 
-    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+    modalConfirmSpy.mockImplementation((opts: Record<string, unknown>) => {
       if (typeof opts['nzOnOk'] === 'function') {
         (opts['nzOnOk'] as () => void)();
       }
@@ -180,7 +187,7 @@ describe('ChannelListComponent', () => {
   it('should handle delete error', () => {
     notificationServiceSpy.deleteChannel.mockReturnValue(throwError(() => new Error('fail')));
 
-    modalSpy.confirm.mockImplementation((opts: Record<string, unknown>) => {
+    modalConfirmSpy.mockImplementation((opts: Record<string, unknown>) => {
       if (typeof opts['nzOnOk'] === 'function') {
         (opts['nzOnOk'] as () => void)();
       }
@@ -265,8 +272,10 @@ describe('ChannelListComponent', () => {
   });
 
   it('should show alias edit modal for telegram channels', () => {
+    // Reset the mock to ensure clean state for assertion
+    modalConfirmSpy.mockImplementation(vi.fn() as any);
     component.editAlias(mockChannels[1]);
-    expect(modalSpy.confirm).toHaveBeenCalledWith(
+    expect(modalConfirmSpy).toHaveBeenCalledWith(
       expect.objectContaining({ nzTitle: 'Set Display Alias' }),
     );
   });
