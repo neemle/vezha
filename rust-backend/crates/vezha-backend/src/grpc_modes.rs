@@ -55,6 +55,16 @@ pub struct AgentHub {
     nats_for_config: RwLock<Option<async_nats::Client>>,
     /// Per-server cluster-level enabled collectors (updated by policy loop).
     cluster_collectors: RwLock<HashMap<Uuid, Vec<String>>>,
+    /// Per-server on-demand config received from business-api via NATS.
+    /// Merged into push_collection_config output on the ingress side.
+    remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,
+}
+
+/// On-demand collection settings received from business-api via NATS.
+#[derive(Clone, Default)]
+struct RemoteOnDemand {
+    process_entry_limit: i32,
+    active_features: Vec<i32>,
 }
 
 impl AgentHub {
@@ -70,6 +80,7 @@ impl AgentHub {
             stop_debounce: RwLock::new(HashMap::new()),
             nats_for_config: RwLock::new(None),
             cluster_collectors: RwLock::new(HashMap::new()),
+            remote_on_demand: RwLock::new(HashMap::new()),
         })
     }
 
@@ -200,21 +211,32 @@ impl AgentHub {
             active.push(grpc::CollectionFeature::Ssl as i32);
         }
 
-        // On-demand features based on viewer presence
-        if counts.processes.load(Ordering::Relaxed) > 0 {
+        // On-demand features: merge local viewer presence + remote (NATS) on-demand
+        let remote = self.remote_on_demand.read().await;
+        let remote_cfg = remote.get(&server_id).cloned().unwrap_or_default();
+        drop(remote);
+
+        if counts.processes.load(Ordering::Relaxed) > 0
+            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Processes as i32))
+        {
             active.push(grpc::CollectionFeature::Processes as i32);
         }
-        if counts.containers.load(Ordering::Relaxed) > 0 {
+        if counts.containers.load(Ordering::Relaxed) > 0
+            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Containers as i32))
+        {
             active.push(grpc::CollectionFeature::Containers as i32);
         }
-        if counts.services.load(Ordering::Relaxed) > 0 {
+        if counts.services.load(Ordering::Relaxed) > 0
+            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Services as i32))
+        {
             active.push(grpc::CollectionFeature::Services as i32);
         }
 
-        let proc_limit = if counts.processes.load(Ordering::Relaxed) > 0 {
-            200 // collect up to 200 process entries when someone is watching
+        let local_proc = counts.processes.load(Ordering::Relaxed) > 0;
+        let proc_limit = if local_proc {
+            200
         } else {
-            0
+            remote_cfg.process_entry_limit
         };
         let config_update = grpc::ServerToAgent {
             payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
@@ -1054,21 +1076,26 @@ async fn run_nats_config_sub(
                         .get("process_entry_limit")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0) as i32;
-                    let config_update = grpc::ServerToAgent {
-                        payload: Some(grpc::server_to_agent::Payload::ConfigUpdate(
-                            grpc::ConfigUpdate {
-                                metric_config: Some(grpc::MetricConfig {
-                                    active_collectors: active,
-                                    process_entry_limit: proc_limit,
-                                    ..Default::default()
-                                }),
-                            },
-                        )),
-                    };
-                    let conns = hub.connections.read().await;
-                    if let Some(tx) = conns.get(&server_id) {
-                        let _ = tx.send(Ok(config_update)).await;
+
+                    // Cache the remote on-demand config so the policy loop
+                    // merges it instead of overwriting with zeros.
+                    {
+                        // Extract on-demand features (Processes=1, Containers=2, Services=3)
+                        let on_demand_features: Vec<i32> = active.iter()
+                            .filter(|&&f| f == grpc::CollectionFeature::Processes as i32
+                                || f == grpc::CollectionFeature::Containers as i32
+                                || f == grpc::CollectionFeature::Services as i32)
+                            .copied()
+                            .collect();
+                        let mut remote = hub.remote_on_demand.write().await;
+                        remote.insert(server_id, RemoteOnDemand {
+                            process_entry_limit: proc_limit,
+                            active_features: on_demand_features,
+                        });
                     }
+
+                    // Push merged config (policy loop system metrics + remote on-demand)
+                    hub.push_collection_config(server_id).await;
                 }
             }
         }
