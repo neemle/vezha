@@ -23,6 +23,7 @@ describe('DashboardComponent', () => {
       offlineThresholdSeconds: 120,
       createdAt: '2024-01-01T00:00:00Z',
       selectedCharts: null,
+      enabledCollectors: null,
     },
     {
       id: 'cluster-2',
@@ -31,6 +32,7 @@ describe('DashboardComponent', () => {
       offlineThresholdSeconds: 300,
       createdAt: '2024-02-01T00:00:00Z',
       selectedCharts: null,
+      enabledCollectors: null,
     },
   ];
 

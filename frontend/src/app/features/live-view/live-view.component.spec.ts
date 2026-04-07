@@ -39,6 +39,7 @@ describe('LiveViewComponent', () => {
     offlineThresholdSeconds: 60,
     createdAt: '2024-01-01T00:00:00Z',
     selectedCharts: null,
+    enabledCollectors: null,
   };
 
   const inactiveServer: Server = {

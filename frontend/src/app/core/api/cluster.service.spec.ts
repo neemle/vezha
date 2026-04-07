@@ -16,6 +16,7 @@ describe('ClusterService', () => {
     offlineThresholdSeconds: 120,
     createdAt: '2024-01-01T00:00:00Z',
     selectedCharts: null,
+    enabledCollectors: null,
   };
 
   beforeEach(() => {
