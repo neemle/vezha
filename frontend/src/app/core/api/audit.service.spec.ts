@@ -16,13 +16,12 @@ describe('AuditService', () => {
     items: [
       {
         id: 'log-1',
-        clusterId: 'cluster-1',
         actorType: 'User',
         actorId: 'user-1',
         action: 'ServerAdmit',
         resourceType: 'Server',
         resourceId: 'server-1',
-        metadataJson: null,
+        metadata: null,
         ip: '10.0.0.1',
         createdAt: '2024-01-01T00:00:00Z',
       },

@@ -19,12 +19,16 @@ describe('IncidentDetailComponent', () => {
     id: 'inc-1',
     clusterId: 'cluster-1',
     serverId: 'server-1',
+    serverName: null,
     type: 'CPUHigh',
     severity: 'Critical',
     isGlobal: false,
     startedAt: '2024-01-01T00:00:00Z',
     endedAt: null,
     metadataJson: null,
+    acknowledgedAt: null,
+    acknowledgedBy: null,
+    createdAt: '2024-01-01T00:00:00Z',
   };
 
   const mockEvents: IncidentEvent[] = [

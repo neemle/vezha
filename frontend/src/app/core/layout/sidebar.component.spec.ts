@@ -57,45 +57,45 @@ describe('SidebarComponent', () => {
   });
 
   it('should include Dashboard in nav items', () => {
-    const dashboard = component.navItems().find((item) => item.label === 'Dashboard');
+    const dashboard = component.navItems().find((item) => item.labelKey === 'nav.dashboard');
     expect(dashboard).toBeTruthy();
     expect(dashboard?.route).toBe('/dashboard');
     expect(dashboard?.icon).toBe('dashboard');
   });
 
   it('should include Clusters in nav items', () => {
-    const clusters = component.navItems().find((item) => item.label === 'Clusters');
+    const clusters = component.navItems().find((item) => item.labelKey === 'nav.clusters');
     expect(clusters).toBeTruthy();
     expect(clusters?.route).toBe('/clusters');
   });
 
   it('should include Alert Rules in nav items', () => {
-    const rules = component.navItems().find((item) => item.label === 'Alert Rules');
+    const rules = component.navItems().find((item) => item.labelKey === 'nav.alertRules');
     expect(rules).toBeTruthy();
     expect(rules?.route).toBe('/alert-rules');
   });
 
   it('should include Notifications in nav items', () => {
-    const notifications = component.navItems().find((item) => item.label === 'Notifications');
+    const notifications = component.navItems().find((item) => item.labelKey === 'nav.notifications');
     expect(notifications).toBeTruthy();
     expect(notifications?.route).toBe('/notifications');
   });
 
   it('should include Prometheus in nav items', () => {
-    const prometheus = component.navItems().find((item) => item.label === 'Prometheus');
+    const prometheus = component.navItems().find((item) => item.labelKey === 'nav.prometheus');
     expect(prometheus).toBeTruthy();
     expect(prometheus?.route).toBe('/prometheus');
   });
 
   it('should include Clusters in admin items', () => {
-    const clusters = component.adminNavItems.find((item) => item.label === 'Clusters');
+    const clusters = component.adminNavItems.find((item) => item.labelKey === 'admin.clusters');
     expect(clusters).toBeTruthy();
     expect(clusters?.route).toBe('/admin/clusters');
     expect(clusters?.adminOnly).toBe(true);
   });
 
   it('should include Geo Blocks in admin items', () => {
-    const geoBlocks = component.adminNavItems.find((item) => item.label === 'Geo Blocks');
+    const geoBlocks = component.adminNavItems.find((item) => item.labelKey === 'admin.geoBlocks');
     expect(geoBlocks).toBeTruthy();
     expect(geoBlocks?.route).toBe('/admin/geo-blocks');
     expect(geoBlocks?.adminOnly).toBe(true);
