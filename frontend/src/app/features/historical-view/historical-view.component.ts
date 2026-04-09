@@ -28,6 +28,7 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import { AuthService } from '../../core/auth/auth.service';
 import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
 import {
@@ -77,6 +78,7 @@ interface TimeRangeOption {
 export class HistoricalViewComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
+  private readonly authService = inject(AuthService);
   private readonly themeService = inject(ThemeService);
 
   readonly clusterId = input.required<string>();
@@ -113,6 +115,8 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   ];
 
   private charts = new Map<string, Chart>();
+  private eventSource: EventSource | null = null;
+  private accumulatedMetrics: HistoricalHostMetricDto[] = [];
 
   constructor() {
     effect(() => {
@@ -133,117 +137,92 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.closeEventSource();
     this.destroyCharts();
   }
 
   loadData(): void {
-    const rangeHours = this.selectedTimeRange;
-    const chunkHours = this.computeChunkHours(rangeHours);
-    const now = new Date();
-    const rangeStart = new Date(
-      now.getTime() - rangeHours * 60 * 60 * 1000,
-    );
-
-    const chunks: { from: Date; to: Date }[] = [];
-    let cursor = new Date(now.getTime());
-    while (cursor > rangeStart) {
-      const chunkStart = new Date(
-        Math.max(
-          cursor.getTime() - chunkHours * 60 * 60 * 1000,
-          rangeStart.getTime(),
-        ),
-      );
-      chunks.push({ from: chunkStart, to: new Date(cursor.getTime()) });
-      cursor = chunkStart;
-    }
-
+    this.closeEventSource();
     this.fetching.set(true);
     this.noData.set(false);
     this.chartsReady.set(false);
     this.loadProgress.set(0);
     this.destroyCharts();
+    this.accumulatedMetrics = [];
 
-    const allMetrics: HistoricalHostMetricDto[] = [];
-    this.loadChunks(chunks, 0, allMetrics);
-  }
-
-  private computeChunkHours(rangeHours: number): number {
-    if (rangeHours <= 6) return rangeHours;
-    if (rangeHours <= 24) return 6;
-    if (rangeHours <= 168) return 24;
-    return 72;
-  }
-
-  private loadChunks(
-    chunks: { from: Date; to: Date }[],
-    index: number,
-    accumulated: HistoricalHostMetricDto[],
-  ): void {
-    if (index >= chunks.length) {
+    const token = this.authService.getAccessToken();
+    if (!token) {
+      this.errorMessage.set('Not authenticated');
       this.fetching.set(false);
-      this.loadProgress.set(100);
-      if (accumulated.length === 0) {
-        this.noData.set(true);
-        return;
-      }
-      this.chartsReady.set(true);
-      const resp: HistoricalMetricsResponse = {
-        intervalMinutes: this.selectedInterval,
-        hostMetrics: accumulated,
-        processMetrics: null,
-      };
-      setTimeout(() => this.populateCharts(resp), 0);
       return;
     }
 
-    const chunk = chunks[index];
-    const fromStr = chunk.from.toISOString();
-    const toStr = chunk.to.toISOString();
+    const params = new URLSearchParams({
+      intervalMinutes: this.selectedInterval.toString(),
+      token,
+    });
+    const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/historical-metrics-stream?${params.toString()}`;
 
-    this.serverService
-      .getHistoricalMetrics(
-        this.clusterId(),
-        this.serverId(),
-        this.selectedInterval,
-        fromStr,
-        toStr,
-      )
-      .subscribe({
-        next: (resp) => {
-          if (resp.hostMetrics) {
-            accumulated.push(...resp.hostMetrics);
-          }
-          const progress = Math.round(
-            ((index + 1) / chunks.length) * 100,
-          );
-          this.loadProgress.set(progress);
+    this.eventSource = new EventSource(url);
 
-          if (index === 0 && accumulated.length > 0) {
-            this.chartsReady.set(true);
-            const partial: HistoricalMetricsResponse = {
-              intervalMinutes: this.selectedInterval,
-              hostMetrics: [...accumulated],
-              processMetrics: null,
-            };
-            setTimeout(() => this.populateCharts(partial), 0);
-          }
+    this.eventSource.onmessage = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data) as {
+          chunk: number;
+          totalChunks: number;
+          metrics: HistoricalHostMetricDto[];
+          done: boolean;
+        };
 
-          this.loadChunks(chunks, index + 1, accumulated);
-        },
-        error: (err: unknown) => {
+        if (data.done) {
+          this.closeEventSource();
           this.fetching.set(false);
-          this.loadProgress.set(0);
-          if (err instanceof HttpErrorResponse) {
-            this.errorMessage.set(
-              `Failed to load metrics: ${err.error?.error ?? err.statusText}`,
-            );
-          } else {
-            this.errorMessage.set(
-              'Failed to load historical metrics.',
-            );
+          this.loadProgress.set(100);
+          if (this.accumulatedMetrics.length === 0) {
+            this.noData.set(true);
           }
-        },
-      });
+          return;
+        }
+
+        if (data.metrics && data.metrics.length > 0) {
+          this.accumulatedMetrics.push(...data.metrics);
+        }
+
+        const progress =
+          data.totalChunks > 0
+            ? Math.round(((data.chunk + 1) / data.totalChunks) * 100)
+            : 0;
+        this.loadProgress.set(progress);
+
+        // Start rendering charts as soon as first data arrives
+        if (this.accumulatedMetrics.length > 0) {
+          this.chartsReady.set(true);
+          const resp: HistoricalMetricsResponse = {
+            intervalMinutes: this.selectedInterval,
+            hostMetrics: [...this.accumulatedMetrics],
+            processMetrics: null,
+          };
+          setTimeout(() => this.populateCharts(resp), 0);
+        }
+      } catch {
+        // Ignore parse errors for SSE keep-alive or malformed events
+      }
+    };
+
+    this.eventSource.onerror = () => {
+      this.closeEventSource();
+      this.fetching.set(false);
+      if (this.accumulatedMetrics.length === 0) {
+        this.errorMessage.set('Failed to load historical metrics.');
+      }
+    };
+  }
+
+  private closeEventSource(): void {
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
   }
 
   private loadServer(): void {

@@ -305,6 +305,31 @@ export class IncidentDetailComponent
       }
     }
 
+    if (incident?.endedAt) {
+      const endTime = new Date(incident.endedAt);
+      const endLabel = endTime.toLocaleTimeString('en-US', {
+        hour12: false,
+      });
+      if (labels.includes(endLabel)) {
+        annotations['incidentEnd'] = {
+          type: 'line',
+          xMin: endLabel,
+          xMax: endLabel,
+          borderColor: '#4caf50',
+          borderWidth: 2,
+          borderDash: [6, 3],
+          label: {
+            display: true,
+            content: 'Incident End',
+            position: 'start',
+            backgroundColor: '#4caf50',
+            color: '#fff',
+            font: { size: 10 },
+          },
+        };
+      }
+    }
+
     const threshold = this.extractThreshold(incident);
     if (threshold !== null) {
       annotations['threshold'] = {

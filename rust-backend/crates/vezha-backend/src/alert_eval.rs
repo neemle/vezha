@@ -686,14 +686,18 @@ async fn fire_incident(
         .unwrap_or_else(|| server_id.to_string());
 
     // Request notifications for all user's verified channels
+    let incident_url = format!(
+        "https://app.vezha.io/clusters/{}/incidents/{}",
+        cluster_id, incident_id
+    );
     send_notification_requests(
         db,
         nats,
         rule.user_id,
         &format!("Alert: {} {} threshold", rule.metric_key, severity_str),
         &format!(
-            "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}",
-            server_display, rule.metric_key, avg_value, threshold, incident_id
+            "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}\n\nView incident: {}",
+            server_display, rule.metric_key, avg_value, threshold, incident_id, incident_url
         ),
     )
     .await;
@@ -882,14 +886,18 @@ async fn fire_group_incident(
 
     info!(%incident_id, group = %group.name, "group incident created");
 
+    let incident_url = format!(
+        "https://app.vezha.io/clusters/{}/incidents/{}",
+        cluster_id, incident_id
+    );
     send_notification_requests(
         db,
         nats,
         group.user_id,
         &format!("Alert Group: {}", group.name),
         &format!(
-            "Server {}: all conditions in '{}' met ({})",
-            server_id, group.name, severity_str
+            "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
+            server_id, group.name, severity_str, incident_id, incident_url
         ),
     )
     .await;
@@ -1014,14 +1022,18 @@ async fn resolve_stale_incidents(
                     .map(|r| r.get::<_, String>("display_name"))
                     .unwrap_or_else(|| telemetry.server_id.to_string());
 
+                let incident_url = format!(
+                    "https://app.vezha.io/clusters/{}/incidents/{}",
+                    cluster_id, incident_id
+                );
                 send_notification_requests(
                     db,
                     nats,
                     user_id,
                     &format!("Resolved: {}", metric_key),
                     &format!(
-                        "Server {}: {} returned to normal range\nIncident ID: {}",
-                        server_display, metric_key, incident_id
+                        "Server {}: {} returned to normal range\nIncident ID: {}\n\nView incident: {}",
+                        server_display, metric_key, incident_id, incident_url
                     ),
                 )
                 .await;

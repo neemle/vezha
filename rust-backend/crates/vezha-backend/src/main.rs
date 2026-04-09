@@ -1032,6 +1032,23 @@ fn default_interval_minutes() -> i32 {
     5
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalMetricsStreamQuery {
+    token: Option<String>,
+    #[serde(default = "default_interval_minutes")]
+    interval_minutes: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalMetricsStreamChunk {
+    chunk: usize,
+    total_chunks: usize,
+    metrics: Vec<MetricBucket>,
+    done: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoricalMetricsResponse {
@@ -2210,6 +2227,10 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics",
             get(get_historical_metrics),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream",
+            get(stream_historical_metrics),
         )
         // -- Alert rules (nested under clusters, except user-scoped list) --
         .route("/api/alert-rules", get(list_my_alert_rules))
@@ -5320,25 +5341,100 @@ async fn get_incident_metric_snapshots(
         return Err(ApiError::forbidden("incident access denied"));
     }
 
-    let rows = client
-        .query(
-            "SELECT metric_key, labels_json, metric_value, \
-             recorded_at FROM incident_metric_snapshots \
-             WHERE incident_id = $1 ORDER BY recorded_at ASC",
-            &[&incident_id],
-        )
-        .await
-        .map_err(|e| db_error("list metric snapshots", e))?;
+    // Determine cooldown from the alert rule that triggered this incident
+    let cooldown_seconds: i64 = {
+        let mut cd = 300i64; // default 5 minutes
+        if let Some(ref meta_str) = incident.metadata_json {
+            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
+                if let Some(rule_id_str) = meta.get("rule_id").and_then(|v| v.as_str()) {
+                    if let Ok(rule_uuid) = rule_id_str.parse::<Uuid>() {
+                        if let Ok(Some(rule_row)) = client
+                            .query_opt(
+                                "SELECT cooldown_seconds FROM alert_rules WHERE id = $1",
+                                &[&rule_uuid],
+                            )
+                            .await
+                        {
+                            cd = rule_row.get::<_, i32>("cooldown_seconds") as i64;
+                        }
+                    }
+                }
+            }
+        }
+        cd.max(60)
+    };
 
-    let snapshots: Vec<IncidentMetricSnapshotResponse> = rows
-        .iter()
-        .map(|row| IncidentMetricSnapshotResponse {
-            metric_key: row.get("metric_key"),
-            labels_json: row.get("labels_json"),
-            metric_value: row.get("metric_value"),
-            recorded_at: to_rfc3339(row.get("recorded_at")),
-        })
-        .collect();
+    let half_cooldown = Duration::seconds(cooldown_seconds / 2);
+    let range_from = incident
+        .started_at
+        .map(|t| t - half_cooldown)
+        .unwrap_or_else(|| incident.created_at - half_cooldown);
+    let range_to = incident
+        .ended_at
+        .map(|t| t + half_cooldown)
+        .unwrap_or_else(Utc::now);
+
+    // Try querying metrics_db for the expanded time range
+    let server_id_str = incident.server_id.map(|id| id.to_string());
+    let mut snapshots: Vec<IncidentMetricSnapshotResponse> = Vec::new();
+
+    // Extract the metric_key from metadata for filtering
+    let metric_key: Option<String> = incident
+        .metadata_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|meta| meta.get("metric_key").and_then(|v| v.as_str()).map(|s| s.to_string()));
+
+    if let (Some(met_pool), Some(sid), Some(mk)) =
+        (&state.metrics_db, &server_id_str, &metric_key)
+    {
+        if let Ok(met_client) = met_pool.get().await {
+            let rows = met_client
+                .query(
+                    "SELECT metric_key, labels_json, metric_value, recorded_at \
+                     FROM metric_samples \
+                     WHERE server_id = $1 AND metric_key = $2 \
+                       AND recorded_at >= $3 AND recorded_at <= $4 \
+                     ORDER BY recorded_at ASC",
+                    &[sid, mk, &range_from, &range_to],
+                )
+                .await;
+            if let Ok(rows) = rows {
+                snapshots = rows
+                    .iter()
+                    .map(|row| IncidentMetricSnapshotResponse {
+                        metric_key: row.get("metric_key"),
+                        labels_json: row.get("labels_json"),
+                        metric_value: row.get("metric_value"),
+                        recorded_at: to_rfc3339(row.get("recorded_at")),
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    // Fallback to incident_metric_snapshots if metrics_db query returned nothing
+    if snapshots.is_empty() {
+        let rows = client
+            .query(
+                "SELECT metric_key, labels_json, metric_value, \
+                 recorded_at FROM incident_metric_snapshots \
+                 WHERE incident_id = $1 ORDER BY recorded_at ASC",
+                &[&incident_id],
+            )
+            .await
+            .map_err(|e| db_error("list metric snapshots", e))?;
+
+        snapshots = rows
+            .iter()
+            .map(|row| IncidentMetricSnapshotResponse {
+                metric_key: row.get("metric_key"),
+                labels_json: row.get("labels_json"),
+                metric_value: row.get("metric_value"),
+                recorded_at: to_rfc3339(row.get("recorded_at")),
+            })
+            .collect();
+    }
 
     Ok(Json(snapshots))
 }
@@ -9999,6 +10095,148 @@ async fn get_historical_metrics(
         host_metrics,
         process_metrics: vec![],
     }))
+}
+
+// ── Historical metrics SSE streaming (Splunk-style chunked) ───────
+
+async fn stream_historical_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, String)>,
+    Query(params): Query<HistoricalMetricsStreamQuery>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    let token = extract_streaming_token(&headers, &params.token)
+        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+    let auth = require_user_from_token(&state, token).await?;
+    let server_id_str = server_id.clone();
+    let server_uuid = parse_uuid(&server_id)?;
+
+    let interval = params.interval_minutes.clamp(1, 60);
+
+    let biz_pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(|| ApiError::internal("no database"))?;
+    let _biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*_biz_guard;
+    require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+
+    let met_pool = state
+        .metrics_db
+        .as_ref()
+        .ok_or_else(|| ApiError::internal("no metrics database"))?;
+    let met_client = met_pool.get().await?;
+
+    // Query the time range
+    let range_row = met_client
+        .query_one(
+            "SELECT MIN(recorded_at) AS min_ts, MAX(recorded_at) AS max_ts \
+             FROM metric_samples WHERE server_id = $1",
+            &[&server_id_str],
+        )
+        .await
+        .map_err(|e| db_error("failed to query time range", e))?;
+
+    let min_ts: Option<DateTime<Utc>> = range_row.get("min_ts");
+    let max_ts: Option<DateTime<Utc>> = range_row.get("max_ts");
+
+    // Split into 1-hour chunks from oldest to newest (empty if no data)
+    let mut chunks: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    if let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) {
+        let mut cursor = min_ts;
+        while cursor < max_ts {
+            let chunk_end = (cursor + Duration::hours(1)).min(max_ts);
+            chunks.push((cursor, chunk_end));
+            cursor = chunk_end;
+        }
+        if chunks.is_empty() {
+            chunks.push((min_ts, max_ts));
+        }
+    }
+    let total_chunks = chunks.len();
+
+    // Clone the pool for the async stream
+    let met_pool_clone = met_pool.clone();
+    let server_id_owned = server_id_str.clone();
+
+    let s = stream::unfold(
+        (0usize, chunks, met_pool_clone, server_id_owned, interval, total_chunks),
+        move |(idx, chunks, pool, sid, interval, total)| async move {
+            if idx > chunks.len() {
+                return None;
+            }
+            // After processing all chunks, send the final done event
+            if idx == chunks.len() {
+                let chunk = HistoricalMetricsStreamChunk {
+                    chunk: idx,
+                    total_chunks: total,
+                    metrics: vec![],
+                    done: true,
+                };
+                let event = SseEvent::default()
+                    .json_data(&chunk)
+                    .unwrap_or_else(|_| SseEvent::default().data("{\"done\":true}"));
+                return Some((Ok::<_, Infallible>(event), (idx + 1, chunks, pool, sid, interval, total)));
+            }
+
+            let (chunk_start, chunk_end) = chunks[idx];
+
+            // Query the chunk data. We use a helper block + explicit drop
+            // to ensure the RwLockReadGuard is released before we move pool.
+            let metrics: Vec<MetricBucket> = {
+                let query_result = async {
+                    let met_client = pool.get().await.map_err(|_| ())?;
+                    met_client
+                        .query(
+                            "SELECT \
+                                 date_trunc('hour', recorded_at) \
+                                   + (EXTRACT(MINUTE FROM recorded_at)::int / $4) \
+                                     * ($4 || ' minutes')::interval AS bucket, \
+                                 metric_key, \
+                                 AVG(metric_value) AS avg_val, \
+                                 MIN(metric_value) AS min_val, \
+                                 MAX(metric_value) AS max_val \
+                             FROM metric_samples \
+                             WHERE server_id = $1 \
+                               AND recorded_at >= $2 AND recorded_at < $3 \
+                             GROUP BY bucket, metric_key \
+                             ORDER BY bucket ASC, metric_key ASC",
+                            &[&sid, &chunk_start, &chunk_end, &interval],
+                        )
+                        .await
+                        .map_err(|e| {
+                            error!(%e, "historical stream chunk query failed");
+                        })
+                }.await;
+                match query_result {
+                    Ok(rows) => rows
+                        .iter()
+                        .map(|row| MetricBucket {
+                            bucket: to_rfc3339(row.get("bucket")),
+                            metric_key: row.get("metric_key"),
+                            avg: row.get("avg_val"),
+                            min: row.get("min_val"),
+                            max: row.get("max_val"),
+                        })
+                        .collect(),
+                    Err(()) => vec![],
+                }
+            };
+
+            let chunk = HistoricalMetricsStreamChunk {
+                chunk: idx,
+                total_chunks: total,
+                metrics,
+                done: false,
+            };
+            let event = SseEvent::default()
+                .json_data(&chunk)
+                .unwrap_or_else(|_| SseEvent::default().data("{}"));
+            Some((Ok(event), (idx + 1, chunks, pool, sid, interval, total)))
+        },
+    );
+
+    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
 
 // ─────────────────────────────────────────────────────────────────
