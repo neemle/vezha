@@ -11145,14 +11145,13 @@ fn build_telemetry_dto(
     include_services: bool,
     include_containers: bool,
 ) -> TelemetryEventDto {
-    let ts = sample.timestamp.as_ref().map(|t| {
-        chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32)
-            .unwrap_or_default()
-            .to_rfc3339()
-    });
+    let ts = sample.timestamp.as_ref()
+        .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
     TelemetryEventDto {
         seq: sample.seq,
-        timestamp: ts.unwrap_or_default(),
+        timestamp: ts,
         metrics: sample.metrics.iter().map(convert_metric_point).collect(),
         process_groups: Some(sample.process_groups.iter().map(convert_process_group).collect()),
         process_entries: Some(sample.process_entries.iter().map(convert_process_entry).collect()),

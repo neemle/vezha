@@ -200,6 +200,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!this.chartsReady) return;
 
     const time = new Date(event.timestamp);
+    if (isNaN(time.getTime())) return; // skip events with invalid timestamps
     const label = time.toLocaleTimeString('en-US', { hour12: false });
     const max = this.maxPoints();
 
