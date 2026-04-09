@@ -58,6 +58,7 @@ struct CertInfo {
     subject: String,
     issuer: String,
     serial: String,
+    not_before: i64,
     not_after: i64,
 }
 
@@ -67,6 +68,9 @@ fn build_labels(path: &Path, info: &CertInfo) -> HashMap<String, String> {
     labels.insert("subject".into(), info.subject.clone());
     labels.insert("issuer".into(), info.issuer.clone());
     labels.insert("serial".into(), info.serial.clone());
+    // Include human-readable dates for UI display
+    labels.insert("not_before".into(), format_epoch(info.not_before));
+    labels.insert("not_after".into(), format_epoch(info.not_after));
     labels
 }
 
@@ -109,11 +113,13 @@ fn parse_der_cert(data: &[u8], results: &mut Vec<CertInfo>) {
     let issuer = extract_cn(cert.issuer())
         .unwrap_or_else(|| "unknown".into());
     let serial = format_serial(cert.raw_serial());
+    let not_before = cert.validity().not_before.timestamp();
     let not_after = cert.validity().not_after.timestamp();
     results.push(CertInfo {
         subject,
         issuer,
         serial,
+        not_before,
         not_after,
     });
 }
@@ -227,4 +233,10 @@ fn is_cert_extension(path: &Path) -> bool {
         path.extension().and_then(|e| e.to_str()),
         Some("pem" | "crt" | "cer" | "cert")
     )
+}
+
+fn format_epoch(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| epoch.to_string())
 }

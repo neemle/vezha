@@ -49,8 +49,13 @@ pub fn collect_filesystem_metrics() -> Vec<MetricPoint> {
             }
 
             let total_mib = disk.total_space() as f64 / (1024.0 * 1024.0);
-            let free_mib = disk.available_space() as f64 / (1024.0 * 1024.0);
-            let free_pct = if total_mib > 0.0 { (free_mib / total_mib) * 100.0 } else { 0.0 };
+            // available_space() can exceed total_space() on Linux (reserved blocks)
+            let free_mib = (disk.available_space() as f64 / (1024.0 * 1024.0)).min(total_mib);
+            let free_pct = if total_mib > 0.0 {
+                ((free_mib / total_mib) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
 
             metrics.push(MetricPoint {
                 metric_key: "fs.total_mib".to_string(),
