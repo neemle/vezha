@@ -30,12 +30,15 @@ import { ChartGroupDef, resolveChartGroups } from '../../core/models/chart-group
 Chart.register(...registerables);
 
 // Palette for dynamically discovered cores
-const CORE_COLORS = [
-  '#4dd0e1', '#ff7043', '#66bb6a', '#ab47bc',
-  '#ffa726', '#42a5f5', '#ec407a', '#26a69a',
-  '#8d6e63', '#78909c', '#d4e157', '#29b6f6',
-  '#ef5350', '#5c6bc0', '#9ccc65', '#ffca28',
-];
+function generateCoreColors(count: number): string[] {
+  const colors: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const hue = (i * 137.508) % 360; // golden angle for max separation
+    colors.push(`hsl(${hue}, 70%, 55%)`);
+  }
+  return colors;
+}
+const CORE_COLORS = generateCoreColors(128);
 
 interface MetricPoint {
   key: string;
