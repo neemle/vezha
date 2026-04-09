@@ -194,7 +194,7 @@ impl AgentHub {
             }
         };
 
-        if let Some(collectors) = cluster_collectors {
+        if let Some(collectors) = cluster_collectors.filter(|c| !c.is_empty()) {
             // Use cluster-configured metrics only
             for name in collectors {
                 if let Some(f) = name_to_feature(name) {
