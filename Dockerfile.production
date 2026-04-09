@@ -56,6 +56,10 @@ RUN set -eux; \
     strip /out/vezha-backend || true
 
 
+# Target for CI to extract just the server binary
+FROM scratch AS server-output
+COPY --from=backend-build /out/vezha-backend /vezha-backend
+
 FROM alpine:3.22 AS certs
 # Inject custom CA cert for corporate proxy (if present in .docker-certs/)
 COPY .docker-certs/ /tmp/certs/

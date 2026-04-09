@@ -1,0 +1,34 @@
+# Assembly-only Dockerfile — no compilation, just copies pre-built artifacts.
+# Used by CI after parallel build jobs produce server binary, frontend dist, and agent binaries.
+
+FROM alpine:3.22 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+
+WORKDIR /app
+
+# Pre-built server binary
+COPY .docker-assembly/server/vezha-backend /app/vezha-backend
+
+# Pre-built frontend
+COPY .docker-assembly/wwwroot/ /app/wwwroot/
+
+# CA certificates
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+# GeoIP databases
+COPY docker/geoip/*.mmdb /app/geoip/
+
+# Pre-built agent downloads (all platforms, xsfx-compressed)
+COPY .docker-assembly/downloads/ /app/downloads/
+
+ENV PORT=8080
+ENV WWWROOT_PATH=/app/wwwroot
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=5 \
+  CMD ["/app/vezha-backend", "healthcheck"]
+
+USER 65532:65532
+ENTRYPOINT ["/app/vezha-backend"]
