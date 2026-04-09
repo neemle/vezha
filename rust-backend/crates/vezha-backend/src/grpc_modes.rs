@@ -462,7 +462,7 @@ impl AgentHub {
 
 #[derive(Clone)]
 pub struct GrpcRuntimeState {
-    business_db: Arc<Client>,
+    business_db: crate::PgPool,
     bootstrap_tokens: Arc<RwLock<HashMap<String, BootstrapSession>>>,
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
@@ -478,7 +478,7 @@ struct BootstrapSession {
 
 impl GrpcRuntimeState {
     pub fn new(
-        business_db: Arc<Client>,
+        business_db: crate::PgPool,
         agent_hub: Arc<AgentHub>,
         geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
         redis_conn: Option<redis::aio::MultiplexedConnection>,
@@ -492,6 +492,14 @@ impl GrpcRuntimeState {
             redis_conn,
             nats_client,
         }
+    }
+
+    /// Get a working DB client, reconnecting transparently if needed.
+    async fn db(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Client>, Status> {
+        self.business_db
+            .get()
+            .await
+            .map_err(|e| Status::internal(format!("database unavailable: {e:?}")))
     }
 
     async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
@@ -570,28 +578,29 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
         let payload = request.into_inner();
         let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
+        let db = self.state.db().await?;
         let valid =
-            validate_join_otp(&self.state.business_db, cluster_id, payload.otp.as_str()).await?;
+            validate_join_otp(&db, cluster_id, payload.otp.as_str()).await?;
         if !valid {
             return Err(Status::not_found("Invalid or expired OTP"));
         }
 
         let (cluster_name, owner_id) =
-            fetch_cluster_info(&self.state.business_db, cluster_id).await?;
+            fetch_cluster_info(&db, cluster_id).await?;
         let hostname = non_empty_or(payload.hostname, "unknown");
         let server_id = Uuid::new_v4();
         create_server_record(
-            &self.state.business_db,
+            &db,
             server_id,
             cluster_id,
             &hostname,
             payload.os.as_str(),
         )
         .await?;
-        consume_join_otp(&self.state.business_db, cluster_id).await?;
+        consume_join_otp(&db, cluster_id).await?;
 
         if let Err(err) = issue_trial_license(
-            &self.state.business_db,
+            &db,
             server_id,
             owner_id,
         )
@@ -600,6 +609,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             warn!(%server_id, ?err, "failed to issue trial license");
         }
 
+        drop(db);
         let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
         let response = grpc::JoinWithOtpResponse {
             server_id: server_id.to_string(),
@@ -616,8 +626,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
         let payload = request.into_inner();
         let server_id = parse_uuid(&payload.server_id, "server_id")?;
+        let db = self.state.db().await?;
         let valid = validate_reconnect_otp(
-            &self.state.business_db,
+            &db,
             server_id,
             payload.reconnect_otp.as_str(),
         )
@@ -626,9 +637,10 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             return Err(Status::not_found("Invalid or expired OTP"));
         }
 
-        ensure_server_exists(&self.state.business_db, server_id).await?;
-        consume_reconnect_otp(&self.state.business_db, server_id).await?;
+        ensure_server_exists(&db, server_id).await?;
+        consume_reconnect_otp(&db, server_id).await?;
 
+        drop(db);
         let bootstrap_token = self.state.issue_bootstrap_token(server_id).await;
         Ok(Response::new(grpc::ReconnectWithOtpResponse {
             bootstrap_token,
@@ -648,7 +660,8 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             return Err(Status::unauthenticated("Invalid bootstrap token"));
         };
 
-        ensure_server_exists(&self.state.business_db, server_id).await?;
+        let db = self.state.db().await?;
+        ensure_server_exists(&db, server_id).await?;
         let now = Utc::now();
         let not_after = now + Duration::days(3650);
         let response = grpc::MintCertResponse {
@@ -688,18 +701,21 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         };
         let hello = extract_hello(first_message)?;
         let geo_ip = effective_ip_for_geo(&hello, peer_ip);
-        let (server_id, admitted) = resolve_admission(
-            &self.state.business_db,
-            &hello,
-            peer_ip,
-            self.state.geoip_reader.as_deref(),
-        )
-        .await?;
+        let (server_id, admitted) = {
+            let db = self.state.db().await?;
+            resolve_admission(
+                &db,
+                &hello,
+                peer_ip,
+                self.state.geoip_reader.as_deref(),
+            )
+            .await?
+        };
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
             self.state.agent_hub.register(sid, tx.clone()).await;
             let hub = self.state.agent_hub.clone();
-            let db = self.state.business_db.clone();
+            let db_pool = self.state.business_db.clone();
             let geo = self.state.geoip_reader.clone();
             let redis = self.state.redis_conn.clone();
             let nats = self.state.nats_client.clone();
@@ -709,7 +725,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
 
             tokio::spawn(async move {
                 let policy_tx = tx.clone();
-                let policy_db = db.clone();
+                let policy_db = db_pool.clone();
                 let policy_hub = hub.clone();
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
@@ -1461,7 +1477,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
 }
 
 async fn run_policy_loop(
-    db: &Client,
+    pool: &crate::PgPool,
     hub: &AgentHub,
     server_id: Uuid,
     peer_ip: Option<IpAddr>,
@@ -1477,8 +1493,15 @@ async fn run_policy_loop(
             _ = interval.tick() => {}
             _ = cancel.cancelled() => break,
         }
+        let db = match pool.get().await {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(%server_id, ?e, "policy loop: db unavailable");
+                continue;
+            }
+        };
         let policy = match resolve_server_policy(
-            db, server_id, peer_ip, geoip,
+            &db, server_id, peer_ip, geoip,
         )
         .await
         {
@@ -1490,7 +1513,7 @@ async fn run_policy_loop(
         };
 
         // Cache license days for live-view injection
-        let days = compute_license_days(db, server_id).await;
+        let days = compute_license_days(&db, server_id).await;
         hub.set_license_days(server_id, days).await;
 
         // Update cluster-level enabled collectors and push config if changed

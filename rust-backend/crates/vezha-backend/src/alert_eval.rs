@@ -12,6 +12,8 @@ use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::PgPool;
+
 /// Telemetry payload published by Ingress after accepting agent data.
 #[derive(Deserialize, Clone)]
 pub struct TelemetryAccepted {
@@ -88,8 +90,8 @@ struct IncidentMetadata {
 
 /// Main entry point — runs forever, processing telemetry from NATS.
 pub async fn run(
-    business_db: PgClient,
-    metrics_db: PgClient,
+    business_pool: PgPool,
+    metrics_pool: PgPool,
     mut redis: redis::aio::MultiplexedConnection,
     nats: async_nats::Client,
 ) {
@@ -112,37 +114,33 @@ pub async fn run(
 
     // Run retention cleanup every hour
     {
-        let metrics_db_conn = std::env::var("METRICS_DB_CONNECTION")
-            .ok()
-            .or_else(|| std::env::var("ConnectionStrings__MetricsDb").ok());
-        if let Some(conn_str) = metrics_db_conn {
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-                loop {
-                    interval.tick().await;
-                    match crate::connect_postgres(&conn_str, "retention").await {
-                        Ok(client) => {
-                            let cutoff = format!("{} days", retention_days);
-                            match client
-                                .execute(
-                                    "DELETE FROM metric_samples WHERE recorded_at < NOW() - $1::INTERVAL",
-                                    &[&cutoff],
-                                )
-                                .await
-                            {
-                                Ok(deleted) => {
-                                    if deleted > 0 {
-                                        info!(deleted, retention_days, "retention cleanup completed");
-                                    }
+        let retention_pool = metrics_pool.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                match retention_pool.get().await {
+                    Ok(client) => {
+                        let cutoff = format!("{} days", retention_days);
+                        match client
+                            .execute(
+                                "DELETE FROM metric_samples WHERE recorded_at < NOW() - $1::INTERVAL",
+                                &[&cutoff],
+                            )
+                            .await
+                        {
+                            Ok(deleted) => {
+                                if deleted > 0 {
+                                    info!(deleted, retention_days, "retention cleanup completed");
                                 }
-                                Err(e) => warn!(%e, "retention cleanup failed"),
                             }
+                            Err(e) => warn!(%e, "retention cleanup failed"),
                         }
-                        Err(e) => warn!(%e, "retention cleanup: failed to connect to metrics DB"),
                     }
+                    Err(e) => warn!(?e, "retention cleanup: pool get failed"),
                 }
-            });
-        }
+            }
+        });
     }
 
     let mut sub = sub;
@@ -154,6 +152,22 @@ pub async fn run(
             Ok(t) => t,
             Err(e) => {
                 warn!(%e, "failed to deserialize telemetry");
+                continue;
+            }
+        };
+
+        // Acquire DB clients for this iteration (auto-reconnects if needed)
+        let business_db = match business_pool.get().await {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(?e, "alert_eval: business DB unavailable, skipping");
+                continue;
+            }
+        };
+        let metrics_db = match metrics_pool.get().await {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(?e, "alert_eval: metrics DB unavailable, skipping");
                 continue;
             }
         };

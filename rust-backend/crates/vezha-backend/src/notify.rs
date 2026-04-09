@@ -11,7 +11,7 @@ use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::SmtpConfig;
+use crate::{PgPool, SmtpConfig};
 
 #[derive(Deserialize)]
 struct NotificationRequest {
@@ -24,7 +24,7 @@ struct NotificationRequest {
 
 /// Main notification dispatcher — runs forever.
 pub async fn run(
-    business_db: PgClient,
+    _business_pool: PgPool,
     nats: async_nats::Client,
     smtp_config: Option<SmtpConfig>,
     telegram_bot_token: Option<String>,
@@ -55,7 +55,11 @@ pub async fn run(
             "Email" => {
                 if let Some(ref config) = smtp_config {
                     let email = resolve_email(&req.config_json)
-                        .or_else(|| lookup_user_email(&business_db, req.user_id));
+                        .or_else(|| {
+                            // lookup_user_email is a no-op currently;
+                            // if needed, acquire pool client here.
+                            None
+                        });
                     if let Some(email) = email {
                         if let Err(e) =
                             crate::send_email(config, &email, &req.subject, &req.body).await
@@ -105,12 +109,8 @@ fn resolve_telegram_chat_id(config_json: &str) -> Option<i64> {
     v.get("chat_id")?.as_i64()
 }
 
-fn lookup_user_email(db: &PgClient, user_id: Uuid) -> Option<String> {
-    // Synchronous-ish workaround: we skip DB lookup in hot path.
-    // The email should already be in config_json for Email channels.
-    let _ = (db, user_id);
-    None
-}
+// lookup_user_email removed — the email should already be in config_json.
+// If needed in the future, acquire a client from the PgPool passed to run().
 
 fn format_telegram_html(subject: &str, body: &str) -> String {
     // Determine icon based on subject content
@@ -214,7 +214,7 @@ async fn send_telegram(
 
 /// Telegram bot long-poller — handles `/link <token>` commands.
 pub async fn telegram_poll(
-    business_db: PgClient,
+    business_pool: PgPool,
     telegram_bot_token: Option<String>,
 ) {
     let Some(bot_token) = telegram_bot_token else {
@@ -281,8 +281,15 @@ pub async fn telegram_poll(
                 .unwrap_or(0);
             offset = update_id + 1;
 
-            if let Err(e) = handle_telegram_update(&business_db, update).await {
-                warn!(%e, %update_id, "failed to handle telegram update");
+            match business_pool.get().await {
+                Ok(db) => {
+                    if let Err(e) = handle_telegram_update(&db, update).await {
+                        warn!(%e, %update_id, "failed to handle telegram update");
+                    }
+                }
+                Err(e) => {
+                    warn!(?e, %update_id, "telegram poll: DB unavailable");
+                }
             }
         }
     }

@@ -85,14 +85,64 @@ struct SmtpConfig {
     from: String,
 }
 
+/// Auto-reconnecting Postgres client wrapper.
+/// Checks `is_closed()` before each use and reconnects if needed.
+#[derive(Clone)]
+struct PgPool {
+    conn_str: String,
+    client: Arc<tokio::sync::RwLock<tokio_postgres::Client>>,
+}
+
+impl PgPool {
+    async fn new(conn_str: &str, label: &str) -> Result<Self> {
+        let client = connect_postgres(conn_str, label).await?;
+        Ok(Self {
+            conn_str: conn_str.to_string(),
+            client: Arc::new(tokio::sync::RwLock::new(client)),
+        })
+    }
+
+    /// Get a working client, reconnecting if the connection was lost.
+    async fn get(&self) -> Result<tokio::sync::RwLockReadGuard<'_, tokio_postgres::Client>, ApiError> {
+        // Fast path: connection alive
+        {
+            let guard = self.client.read().await;
+            if !guard.is_closed() {
+                return Ok(guard);
+            }
+        }
+        // Slow path: reconnect
+        let mut guard = self.client.write().await;
+        if guard.is_closed() {
+            info!("reconnecting to database");
+            match connect_postgres(&self.conn_str, "reconnect").await {
+                Ok(new_client) => {
+                    *guard = new_client;
+                    info!("database reconnected");
+                }
+                Err(e) => {
+                    error!(%e, "database reconnect failed");
+                    return Err(ApiError::internal("database temporarily unavailable"));
+                }
+            }
+        }
+        drop(guard);
+        Ok(self.client.read().await)
+    }
+
+    /// Get raw client reference (for code that holds its own lock).
+    #[allow(dead_code)]
+    fn raw(&self) -> &Arc<tokio::sync::RwLock<tokio_postgres::Client>> {
+        &self.client
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     web_root: PathBuf,
     oidc: Arc<OidcConfig>,
-    business_db: Option<Arc<tokio_postgres::Client>>,
-    business_db_conn_str: Option<String>,
-    metrics_db: Arc<tokio::sync::RwLock<Option<tokio_postgres::Client>>>,
-    metrics_db_conn_str: Option<String>,
+    business_db: Option<PgPool>,
+    metrics_db: Option<PgPool>,
     store: Arc<RwLock<Store>>,
     agent_hub: Arc<grpc_modes::AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
@@ -1164,13 +1214,13 @@ async fn run_ingress_mode() -> Result<()> {
 async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
     apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
-    let client = connect_postgres(&business_conn, "business").await?;
+    let pool = PgPool::new(&business_conn, "business").await?;
     let agent_hub = grpc_modes::AgentHub::new();
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
     let nats_client = connect_nats().await;
     Ok(Arc::new(grpc_modes::GrpcRuntimeState::new(
-        Arc::new(client),
+        pool,
         agent_hub,
         geoip_reader,
         redis_conn,
@@ -1179,7 +1229,7 @@ async fn build_grpc_runtime_state() -> Result<Arc<grpc_modes::GrpcRuntimeState>>
 }
 
 async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::AgentHub>) {
-    let Some(db) = state.business_db.clone() else {
+    let Some(pool) = state.business_db.clone() else {
         warn!("no business DB; embedded gRPC ingress disabled");
         return;
     };
@@ -1189,7 +1239,7 @@ async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::A
         .unwrap_or(5002);
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], grpc_port));
     let grpc_state = Arc::new(grpc_modes::GrpcRuntimeState::new(
-        db,
+        pool,
         agent_hub,
         state.geoip_reader.clone(),
         state.redis_conn.clone(),
@@ -1882,15 +1932,15 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            let business_db = match connect_postgres(&business_conn, "business").await {
-                Ok(c) => c,
+            let business_db = match PgPool::new(&business_conn, "alert-business").await {
+                Ok(p) => p,
                 Err(e) => {
                     error!(%e, "AlertEvaluator: failed to connect business DB");
                     return;
                 }
             };
-            let metrics_db = match connect_postgres(&metrics_conn, "metrics").await {
-                Ok(c) => c,
+            let metrics_db = match PgPool::new(&metrics_conn, "alert-metrics").await {
+                Ok(p) => p,
                 Err(e) => {
                     error!(%e, "AlertEvaluator: failed to connect metrics DB");
                     return;
@@ -1921,8 +1971,8 @@ async fn spawn_aux_workers(mode: ServiceMode) {
                     return;
                 }
             };
-            let business_db = match connect_postgres(&business_conn, "business").await {
-                Ok(c) => c,
+            let business_db = match PgPool::new(&business_conn, "notify-business").await {
+                Ok(p) => p,
                 Err(e) => {
                     error!(%e, "Notifications: failed to connect business DB");
                     return;
@@ -1955,18 +2005,12 @@ async fn spawn_aux_workers(mode: ServiceMode) {
             let tg_token2 = tg_token.clone();
 
             // Spawn dispatcher
+            let notify_pool = business_db.clone();
             tokio::spawn(notify::run(business_db, nats, smtp_config, tg_token));
 
-            // Spawn Telegram poller (needs its own DB connection)
+            // Spawn Telegram poller (shares the same PgPool)
             if tg_token2.is_some() {
-                let tg_db = match connect_postgres(&business_conn, "business-tg").await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        error!(%e, "Notifications: failed to connect DB for Telegram poller");
-                        return;
-                    }
-                };
-                tokio::spawn(notify::telegram_poll(tg_db, tg_token2));
+                tokio::spawn(notify::telegram_poll(notify_pool, tg_token2));
             }
             info!("Notifications workers spawned");
         }
@@ -2402,33 +2446,34 @@ async fn build_app_state(
     let mut store = Store::default();
     let business_conn_str = optional_business_connection_string();
     let business_db = if let Some(ref connection) = business_conn_str {
-        let mut client = connect_postgres(connection, "business").await?;
-        client
-            .batch_execute(BUSINESS_SCHEMA_SQL)
-            .await
-            .context("failed to ensure business database schema for business-api mode")?;
+        let pool = PgPool::new(connection, "business").await?;
+        {
+            let mut client_guard = pool.client.write().await;
+            client_guard
+                .batch_execute(BUSINESS_SCHEMA_SQL)
+                .await
+                .context("failed to ensure business database schema for business-api mode")?;
 
-        sync_legacy_users_into_app_users(&mut client).await?;
-        hydrate_store_from_business_db(&client, &mut store).await?;
-        Some(Arc::new(client))
+            sync_legacy_users_into_app_users(&mut *client_guard).await?;
+            hydrate_store_from_business_db(&*client_guard, &mut store).await?;
+        }
+        Some(pool)
     } else {
         warn!("business DB connection string is missing; using in-memory persistence");
         None
     };
 
-    let metrics_db_conn_str = optional_metrics_connection_string();
-    let metrics_db_client =
-        if let Some(ref conn) = metrics_db_conn_str {
-            match connect_postgres(conn, "metrics").await {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    warn!(%e, "metrics DB connection failed; prometheus endpoint will be unavailable");
-                    None
-                }
+    let metrics_db = if let Some(ref conn) = optional_metrics_connection_string() {
+        match PgPool::new(conn, "metrics").await {
+            Ok(pool) => Some(pool),
+            Err(e) => {
+                warn!(%e, "metrics DB connection failed; prometheus endpoint will be unavailable");
+                None
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     let geoip_reader = load_geoip_reader();
     let redis_conn = connect_redis().await;
@@ -2464,9 +2509,7 @@ async fn build_app_state(
         web_root,
         oidc,
         business_db,
-        business_db_conn_str: business_conn_str,
-        metrics_db: Arc::new(tokio::sync::RwLock::new(metrics_db_client)),
-        metrics_db_conn_str,
+        metrics_db,
         store: Arc::new(RwLock::new(store)),
         agent_hub,
         geoip_reader,
@@ -2839,7 +2882,11 @@ async fn healthz() -> &'static str {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db {
+        let client = match pool.get().await {
+            Ok(g) => g,
+            Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
+        };
         match client.execute("SELECT 1", &[]).await {
             Ok(_) => (StatusCode::OK, "ok"),
             Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
@@ -2897,23 +2944,25 @@ async fn serve_metrics(
     state.metrics.connected_agents.set(agent_count as i64);
 
     // Update DB-derived gauges
-    if let Some(db) = &state.business_db {
-        if let Ok(row) = db
-            .query_one(
-                "SELECT \
-                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
-                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
-                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
-                &[],
-            )
-            .await
-        {
-            let servers: i64 = row.get("servers");
-            let clusters: i64 = row.get("clusters");
-            let users: i64 = row.get("users");
-            state.metrics.total_servers.set(servers);
-            state.metrics.total_clusters.set(clusters);
-            state.metrics.total_users.set(users);
+    if let Some(ref pool) = state.business_db {
+        if let Ok(client) = pool.get().await {
+            if let Ok(row) = client
+                .query_one(
+                    "SELECT \
+                     (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
+                     (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
+                     (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
+                    &[],
+                )
+                .await
+            {
+                let servers: i64 = row.get("servers");
+                let clusters: i64 = row.get("clusters");
+                let users: i64 = row.get("users");
+                state.metrics.total_servers.set(servers);
+                state.metrics.total_clusters.set(clusters);
+                state.metrics.total_users.set(users);
+            }
         }
     }
 
@@ -3157,7 +3206,8 @@ async fn ensure_oidc_user_for_access_token(
     let oidc = &state.oidc;
     let profile = fetch_oidc_profile(oidc, token).await?;
 
-    let user = if let Some(client) = state.business_db.as_deref() {
+    let user = if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         ensure_oidc_user_db(client, &profile, token).await?
     } else {
         ensure_oidc_user_in_memory(state, &profile, token).await?
@@ -3379,7 +3429,8 @@ async fn create_cluster(
 ) -> Result<(StatusCode, Json<ClusterResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster = Cluster {
             id: Uuid::new_v4(),
             owner_id: auth.user_id,
@@ -3445,7 +3496,8 @@ async fn list_clusters(
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = match client
             .query(
                 "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
@@ -3510,7 +3562,8 @@ async fn get_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = match client
             .query_opt(
                 "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
@@ -3593,7 +3646,8 @@ async fn update_cluster(
         .transpose()
         .map_err(|err| ApiError::internal(format!("failed to serialize enabled collectors: {err}")))?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT owner_id FROM clusters WHERE id = $1",
@@ -3678,7 +3732,8 @@ async fn delete_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT owner_id FROM clusters WHERE id = $1",
@@ -3772,7 +3827,8 @@ async fn add_cluster_member(
 
     let requested_rank = cluster_role_rank(&payload.role);
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -3897,7 +3953,8 @@ async fn remove_cluster_member(
     let cluster_id = parse_uuid(&cluster_id)?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -4008,7 +4065,8 @@ async fn update_member_role(
     }
     let new_rank = cluster_role_rank(&payload.role);
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -4120,7 +4178,8 @@ async fn list_servers_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -4186,7 +4245,8 @@ async fn get_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let server_row = client
             .query_opt(
                 "SELECT * FROM servers WHERE id = $1",
@@ -4248,7 +4308,8 @@ async fn generate_join_otp(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -4338,7 +4399,8 @@ async fn generate_reconnect_otp(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let server_row = client
             .query_opt(
                 "SELECT * FROM servers WHERE id = $1",
@@ -4447,7 +4509,8 @@ async fn create_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -4576,7 +4639,8 @@ async fn list_my_alert_rules(
 ) -> Result<Json<Vec<AlertRuleResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT * FROM alert_rules WHERE user_id = $1 ORDER BY created_at ASC",
@@ -4614,7 +4678,8 @@ async fn update_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let existing = client
             .query_opt(
                 "SELECT * FROM alert_rules WHERE id = $1",
@@ -4769,7 +4834,8 @@ async fn delete_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
             .await
@@ -4815,7 +4881,8 @@ async fn list_alert_rules_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -4883,7 +4950,8 @@ async fn list_incidents_by_cluster(
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * page_size;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -5061,7 +5129,8 @@ async fn get_incident(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
             .query_opt(
                 "SELECT * FROM incidents WHERE id = $1",
@@ -5131,7 +5200,8 @@ async fn get_incident_events(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
             .query_opt(
                 "SELECT * FROM incidents WHERE id = $1",
@@ -5210,10 +5280,12 @@ async fn get_incident_metric_snapshots(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let client = state
+    let pool = state
         .business_db
-        .as_deref()
+        .as_ref()
         .ok_or_else(|| ApiError::internal("no database"))?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     let incident_row = client
         .query_opt(
@@ -5280,10 +5352,12 @@ async fn acknowledge_incident(
     let cluster_id = parse_uuid(&cluster_id)?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let client = state
+    let pool = state
         .business_db
-        .as_deref()
+        .as_ref()
         .ok_or_else(|| ApiError::internal("no database"))?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     let cluster_row = client
         .query_opt(
@@ -5361,10 +5435,12 @@ async fn get_cluster_stats(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let client = state
+    let pool = state
         .business_db
-        .as_deref()
+        .as_ref()
         .ok_or_else(|| ApiError::internal("no database"))?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     let cluster_row = client
         .query_opt(
@@ -5416,10 +5492,9 @@ async fn get_cluster_stats(
     let online_count: i64 = if sids.is_empty() {
         0
     } else {
-        // Try up to 2 times (first attempt + one reconnect)
         let mut count = 0i64;
-        if let Some(guard) = get_metrics_client(&state).await {
-            if let Some(ref mdb) = *guard {
+        if let Some(ref met_pool) = state.metrics_db {
+            if let Ok(mdb) = met_pool.get().await {
                 match mdb.query_one(
                     "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
                      FROM metric_samples \
@@ -5474,7 +5549,8 @@ async fn create_notification_channel(
         payload.config_json.clone()
     };
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         ensure_legacy_user_row(client, auth.user_id).await?;
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
@@ -5659,7 +5735,8 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannelResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
@@ -5696,7 +5773,8 @@ async fn delete_notification_channel(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT user_id FROM notification_channels WHERE id = $1",
@@ -5749,7 +5827,8 @@ async fn create_telegram_link(
     let token = Uuid::new_v4().simple().to_string();
     let id = Uuid::new_v4();
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         client
             .execute(
                 "INSERT INTO telegram_link_tokens \
@@ -5791,9 +5870,11 @@ async fn send_channel_otp(
         ApiError::internal("SMTP not configured".to_string())
     })?;
 
-    let client = state.business_db.as_deref().ok_or_else(|| {
+    let pool = state.business_db.as_ref().ok_or_else(|| {
         ApiError::internal("database not available".to_string())
     })?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     let row = client
         .query_opt(
@@ -5894,9 +5975,11 @@ async fn verify_channel_otp(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    let client = state.business_db.as_deref().ok_or_else(|| {
+    let pool = state.business_db.as_ref().ok_or_else(|| {
         ApiError::internal("database not available".to_string())
     })?;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     // Load channel
     let row = client
@@ -5989,7 +6072,8 @@ async fn get_audit_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -6115,7 +6199,8 @@ async fn list_admin_users(
 ) -> Result<Json<Vec<UserLicenseResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, email, password, name, is_admin, created_at, license_level, \
@@ -6149,7 +6234,8 @@ async fn list_admin_clusters(
 
     let owner_id = query.owner_id.as_deref();
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         return list_admin_clusters_db(client, owner_id).await;
     }
 
@@ -6436,7 +6522,8 @@ async fn list_admin_servers(
     let owner_id = query.owner_id.as_deref();
     let cluster_id = query.cluster_id.as_deref();
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         return list_admin_servers_db(
             client, owner_id, cluster_id,
         )
@@ -6706,7 +6793,8 @@ async fn set_server_platform_paused(
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE servers SET platform_paused = $2 \
@@ -6746,7 +6834,8 @@ async fn admin_set_ip_stick_mode(
     let _ = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE servers SET ip_stick_mode = $2 \
@@ -6785,10 +6874,12 @@ async fn admin_list_server_license_assignments(
     let _ = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
             "SELECT sla.id, sla.server_id, sla.license_id, \
@@ -6837,12 +6928,14 @@ async fn cancel_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::bad_request(
             "cancel requires database mode",
         ));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let existing = client
         .query_opt(
             "SELECT cancelled_at FROM licenses WHERE id = $1 \
@@ -6926,7 +7019,8 @@ async fn list_admin_customers(
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         return list_admin_customers_db(client, &query).await;
     }
 
@@ -7156,7 +7250,8 @@ async fn list_customer_licenses(
     let _ = require_admin(&headers, &state).await?;
     let customer_id = parse_uuid(&customer_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         if !table_exists(client, "licenses").await? {
             return Ok(Json(Vec::new()));
         }
@@ -7257,7 +7352,8 @@ async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppStat
 async fn build_admin_dashboard_snapshot(
     state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         return build_admin_dashboard_snapshot_db(client, state).await;
     }
 
@@ -7345,19 +7441,20 @@ async fn build_admin_dashboard_snapshot_db(
     }
 
     // Count online servers from metrics DB (recent activity within 120s)
-    let online_servers = if let Some(guard) = get_metrics_client(state).await {
-        if let Some(ref mdb) = *guard {
-            mdb.query_one(
-                "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
-                 FROM metric_samples \
-                 WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
-                &[],
-            )
-            .await
-            .map(|r| r.get::<_, i64>("cnt"))
-            .unwrap_or(0)
-        } else {
-            0
+    let online_servers = if let Some(ref met_pool) = state.metrics_db {
+        match met_pool.get().await {
+            Ok(mdb) => {
+                mdb.query_one(
+                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                     FROM metric_samples \
+                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, i64>("cnt"))
+                .unwrap_or(0)
+            }
+            Err(_) => 0,
         }
     } else {
         0
@@ -7417,7 +7514,8 @@ async fn get_geo_blocks_by_user(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, customer_id, level, code, created_at \
@@ -7461,7 +7559,8 @@ async fn create_geo_block_by_user(
         return Err(ApiError::bad_request("invalid geo block level"));
     }
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let user_exists = client
             .query_opt("SELECT 1 FROM app_users WHERE id = $1", &[&user_id])
             .await
@@ -7529,7 +7628,8 @@ async fn delete_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let geo_block_id = parse_uuid(&geo_block_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let removed = client
             .execute("DELETE FROM geo_blocks WHERE id = $1", &[&geo_block_id])
             .await
@@ -7557,7 +7657,8 @@ async fn list_global_geo_blocks(
 ) -> Result<Json<Vec<GlobalGeoBlockResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, level, code, block_type, created_at \
@@ -7606,7 +7707,8 @@ async fn create_global_geo_block(
         created_at: Utc::now(),
     };
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         client
             .execute(
                 "INSERT INTO global_geo_blocks \
@@ -7646,7 +7748,8 @@ async fn delete_global_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let id = parse_uuid(&id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let removed = client
             .execute(
                 "DELETE FROM global_geo_blocks WHERE id = $1",
@@ -7685,7 +7788,8 @@ async fn update_user_license(
     }
 
     let license_expires_at = parse_optional_datetime(payload.license_expires_at.as_deref())?;
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -7731,7 +7835,8 @@ async fn update_user_pause(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -7779,7 +7884,8 @@ async fn update_user_ip_policy(
         return Err(ApiError::bad_request("invalid ip mismatch policy"));
     }
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -7827,7 +7933,8 @@ async fn update_user_role(
         return Err(ApiError::bad_request("cannot demote yourself"));
     }
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
@@ -7901,50 +8008,6 @@ async fn require_prometheus_auth(
     require_user_from_token(state, token).await
 }
 
-/// Get a working metrics DB client, reconnecting if the previous connection was lost.
-async fn get_metrics_client(
-    state: &AppState,
-) -> Option<tokio::sync::RwLockReadGuard<'_, Option<tokio_postgres::Client>>> {
-    // Fast path: check if connection is alive
-    {
-        let guard = state.metrics_db.read().await;
-        if let Some(ref client) = *guard {
-            if !client.is_closed() {
-                return Some(guard);
-            }
-        } else if state.metrics_db_conn_str.is_none() {
-            return None; // No connection string configured
-        }
-        // else: client is None but conn_str exists → fall through to reconnect
-    }
-
-    // Slow path: reconnect
-    if let Some(ref conn_str) = state.metrics_db_conn_str {
-        let mut guard = state.metrics_db.write().await;
-        // Double-check after acquiring write lock
-        if guard.as_ref().map_or(true, |c| c.is_closed()) {
-            match connect_postgres(conn_str, "metrics-reconnect").await {
-                Ok(c) => {
-                    info!("metrics DB reconnected");
-                    *guard = Some(c);
-                }
-                Err(e) => {
-                    warn!(%e, "metrics DB reconnect failed");
-                    *guard = None;
-                }
-            }
-        }
-        drop(guard);
-        let guard = state.metrics_db.read().await;
-        if guard.is_some() {
-            Some(guard)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
 
 async fn get_prometheus_user_metrics(
     State(state): State<Arc<AppState>>,
@@ -7961,11 +8024,11 @@ async fn get_prometheus_user_metrics(
 
     let minutes = params.minutes.clamp(1, 60);
 
-    let biz = state.business_db.as_deref();
-    let met_guard = get_metrics_client(&state).await;
-
-    let body = if let (Some(biz_client), Some(met_lock)) = (biz, &met_guard) {
-        let met_client = met_lock.as_ref().unwrap();
+    let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
+        let _biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*_biz_guard;
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
         // 1) Collect all server IDs the user can access (business DB)
         let server_rows = biz_client
             .query(
@@ -8102,14 +8165,14 @@ async fn get_prometheus_server_metrics(
     let server_uuid = parse_uuid(&server_id)?;
     let minutes = params.minutes.clamp(1, 60);
 
-    let biz = state.business_db.as_deref();
-    let met_guard = get_metrics_client(&state).await;
-
-    let body = if let (Some(biz_client), Some(met_lock)) = (biz, &met_guard) {
-        let met_client = met_lock.as_ref().unwrap();
+    let body = if let (Some(biz_pool), Some(met_pool)) = (&state.business_db, &state.metrics_db) {
+        let _biz_guard = biz_pool.get().await?;
+        let biz_client: &tokio_postgres::Client = &*_biz_guard;
+        let _met_guard = met_pool.get().await?;
+        let met_client: &tokio_postgres::Client = &*_met_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
-            require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
+            require_server_cluster_admin_db(&biz_client, server_uuid, &auth).await?;
         }
 
         let srow = biz_client
@@ -8225,7 +8288,8 @@ async fn get_cluster_my_role(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
             .await
@@ -8291,7 +8355,8 @@ async fn list_cluster_members(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
             .await
@@ -8381,10 +8446,12 @@ async fn list_cluster_invitations(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -8430,10 +8497,12 @@ async fn update_cluster_invitation(
         return Err(ApiError::bad_request("invalid cluster role"));
     }
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("invitations not supported"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -8477,10 +8546,12 @@ async fn cancel_cluster_invitation(
     let cluster_id = parse_uuid(&cluster_id)?;
     let invitation_id = parse_uuid(&invitation_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("invitations not supported"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found("cluster not found"))?;
@@ -8523,7 +8594,8 @@ async fn update_server(
         if a.is_empty() { None } else { Some(a) }
     });
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
 
         // Build nullable alias for SQL
@@ -8606,7 +8678,8 @@ async fn pause_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
         let row = client
             .query_one(
@@ -8648,7 +8721,8 @@ async fn delete_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
 
         // Cascade: delete dependent rows before server
@@ -8743,7 +8817,8 @@ async fn update_channel_display_name(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE notification_channels SET display_name = $3 \
@@ -8785,10 +8860,12 @@ async fn list_alert_rule_groups(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster_row = client
         .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
         .await
@@ -8856,10 +8933,12 @@ async fn get_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("group not found"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
             "SELECT g.id, g.user_id, g.cluster_id, g.name, g.cooldown_seconds, \
@@ -8921,10 +9000,12 @@ async fn create_alert_rule_group(
     let cluster_id = parse_uuid(&cluster_id)?;
     let cooldown = payload.cooldown_seconds.unwrap_or(300);
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required for groups"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let owner_row = client
         .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
         .await
@@ -8990,10 +9071,12 @@ async fn update_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("group not found"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
             "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
@@ -9052,10 +9135,12 @@ async fn delete_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("group not found"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
             "SELECT g.user_id, c.owner_id FROM alert_rule_groups g \
@@ -9099,10 +9184,12 @@ async fn list_process_favorites(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster_row = client
         .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
         .await
@@ -9150,10 +9237,12 @@ async fn create_process_favorite(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required for favorites"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let owner_row = client
         .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
         .await
@@ -9227,10 +9316,12 @@ async fn delete_process_favorite(
     let auth = require_user(&headers, &state).await?;
     let favorite_id = parse_uuid(&favorite_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::not_found("favorite not found"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let meta = client
         .query_opt(
             "SELECT pf.user_id, c.owner_id \
@@ -9276,10 +9367,12 @@ async fn create_license(
         return Err(ApiError::bad_request("invalid license level"));
     }
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let start_date = if let Some(ref sd) = payload.start_date {
         NaiveDate::parse_from_str(sd, "%Y-%m-%d")
             .map_err(|_| ApiError::bad_request("invalid start_date"))?
@@ -9333,10 +9426,12 @@ async fn pause_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
             "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
@@ -9363,10 +9458,12 @@ async fn unpause_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
             "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
@@ -9393,10 +9490,12 @@ async fn delete_license(
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let updated = client
         .execute(
             "UPDATE licenses SET deleted_at = NOW() \
@@ -9420,10 +9519,12 @@ async fn issue_license_to_server(
     let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal("DB required"));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let server_meta = client
         .query_opt(
             "SELECT s.cluster_id, c.owner_id FROM servers s \
@@ -9510,10 +9611,12 @@ async fn list_server_license_assignments(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, server_id, &auth).await?;
 
     let rows = client
@@ -9563,12 +9666,14 @@ async fn assign_license_to_server(
     let server_id = parse_uuid(&server_id)?;
     let license_id = parse_uuid(&payload.license_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Err(ApiError::bad_request(
             "license assignments require database",
         ));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, server_id, &auth).await?;
 
     // Deactivate existing pending assignments
@@ -9640,10 +9745,12 @@ async fn get_server_license_log(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let Some(client) = state.business_db.as_deref() else {
+    let Some(ref pool) = state.business_db else {
         return Ok(Json(vec![]));
     };
 
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, server_id, &auth).await?;
 
     // Check if daily_license_logs table exists
@@ -9738,23 +9845,24 @@ async fn get_metrics_range(
     let auth = require_user(&headers, &state).await?;
     let server_uuid = parse_uuid(&server_id)?;
 
-    let Some(biz_client) = state.business_db.as_deref() else {
+    let Some(ref biz_pool) = state.business_db else {
         return Ok(Json(MetricsRangeResponse {
             earliest: None,
             latest: None,
         }));
     };
 
+    let _biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
 
-    let met_guard = get_metrics_client(&state).await;
-    let Some(ref met_lock) = met_guard else {
+    let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
             earliest: None,
             latest: None,
         }));
     };
-    let met_client = met_lock.as_ref().unwrap();
+    let met_client = met_pool.get().await?;
 
     let row = met_client
         .query_one(
@@ -9791,7 +9899,7 @@ async fn get_historical_metrics(
 
     let interval = params.interval_minutes.clamp(1, 60);
 
-    let Some(biz_client) = state.business_db.as_deref() else {
+    let Some(ref biz_pool) = state.business_db else {
         return Ok(Json(HistoricalMetricsResponse {
             interval_minutes: interval,
             host_metrics: vec![],
@@ -9799,17 +9907,18 @@ async fn get_historical_metrics(
         }));
     };
 
+    let _biz_guard = biz_pool.get().await?;
+    let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
 
-    let met_guard = get_metrics_client(&state).await;
-    let Some(ref met_lock) = met_guard else {
+    let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {
             interval_minutes: interval,
             host_metrics: vec![],
             process_metrics: vec![],
         }));
     };
-    let met_client = met_lock.as_ref().unwrap();
+    let met_client = met_pool.get().await?;
 
     // Parse optional from/to; if absent, query all data for this server
     let parse_dt = |s: &str| -> Result<chrono::DateTime<Utc>, ApiError> {
@@ -9951,47 +10060,6 @@ async fn write_audit_log(
     }
 }
 
-/// Write audit log with reconnect fallback — used by WebSocket handlers
-/// that run for a long time and may outlive the original DB connection.
-async fn write_audit_log_with_reconnect(
-    db: &tokio_postgres::Client,
-    conn_str: Option<&str>,
-    cluster_id: Uuid,
-    actor_id: Uuid,
-    action: &str,
-    resource_type: &str,
-    resource_id: Option<Uuid>,
-    metadata_json: Option<&str>,
-    ip: Option<&str>,
-) {
-    // Try the existing connection first
-    let result = exec_audit_insert(
-        db, cluster_id, actor_id, action, resource_type,
-        resource_id, metadata_json, ip,
-    ).await;
-    if result.is_ok() {
-        return;
-    }
-
-    // Connection dead — try a fresh one
-    warn!(%action, "audit_log primary connection dead, attempting reconnect");
-    if let Some(conn_str) = conn_str {
-        match connect_postgres(conn_str, "audit-reconnect").await {
-            Ok(fresh) => {
-                match exec_audit_insert(
-                    &fresh, cluster_id, actor_id, action, resource_type,
-                    resource_id, metadata_json, ip,
-                ).await {
-                    Ok(_) => info!(%action, "audit_log written via reconnect"),
-                    Err(e) => error!(%e, %action, "audit_log write failed on reconnected connection"),
-                }
-            }
-            Err(e) => {
-                error!(%e, %action, "audit_log reconnect failed");
-            }
-        }
-    }
-}
 
 async fn exec_audit_insert(
     db: &tokio_postgres::Client,
@@ -11403,27 +11471,27 @@ async fn ws_terminal(
     let cluster_uuid = parse_uuid(&cluster_id)?;
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
-    let biz_db: Option<Arc<tokio_postgres::Client>> =
-        state.business_db.clone();
-    let biz_conn_str = state.business_db_conn_str.clone();
+    let biz_pool: Option<PgPool> = state.business_db.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         // Resolve user email for audit metadata
-        let user_email = if let Some(ref db) = biz_db {
-            db.query_opt(
-                "SELECT email FROM app_users WHERE id = $1",
-                &[&user_id],
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.get::<_, String>("email"))
-            .unwrap_or_else(|| user_id.to_string())
+        let user_email = if let Some(ref pool) = biz_pool {
+            match pool.get().await {
+                Ok(db) => db.query_opt(
+                    "SELECT email FROM app_users WHERE id = $1",
+                    &[&user_id],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get::<_, String>("email"))
+                .unwrap_or_else(|| user_id.to_string()),
+                Err(_) => user_id.to_string(),
+            }
         } else {
             user_id.to_string()
         };
         let audit_ctx = TerminalAuditCtx {
-            db: biz_db.clone(),
-            conn_str: biz_conn_str.clone(),
+            pool: biz_pool.clone(),
             cluster_id: cluster_uuid,
             user_id,
             server_id,
@@ -11433,25 +11501,27 @@ async fn ws_terminal(
             in_escape: false,
         };
         let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
-        if let Some(ref db) = biz_db {
-            write_audit_log_with_reconnect(
-                db, biz_conn_str.as_deref(),
-                cluster_uuid, user_id,
-                "TerminalOpen", "Server",
-                Some(server_id), Some(&open_meta), ip.as_deref(),
-            ).await;
+        if let Some(ref pool) = biz_pool {
+            if let Ok(db) = pool.get().await {
+                write_audit_log(
+                    &db, cluster_uuid, user_id,
+                    "TerminalOpen", "Server",
+                    Some(server_id), Some(&open_meta), ip.as_deref(),
+                ).await;
+            }
         }
         run_terminal_session_with_audit(
             hub, nats, server_id, socket, audit_ctx,
         ).await;
         let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
-        if let Some(ref db) = biz_db {
-            write_audit_log_with_reconnect(
-                db, biz_conn_str.as_deref(),
-                cluster_uuid, user_id,
-                "TerminalClose", "Server",
-                Some(server_id), Some(&close_meta), ip.as_deref(),
-            ).await;
+        if let Some(ref pool) = biz_pool {
+            if let Ok(db) = pool.get().await {
+                write_audit_log(
+                    &db, cluster_uuid, user_id,
+                    "TerminalClose", "Server",
+                    Some(server_id), Some(&close_meta), ip.as_deref(),
+                ).await;
+            }
         }
     }))
 }
@@ -11499,8 +11569,7 @@ async fn ws_docker_exec(
 // ───── Terminal command audit ─────
 
 struct TerminalAuditCtx {
-    db: Option<Arc<tokio_postgres::Client>>,
-    conn_str: Option<String>,
+    pool: Option<PgPool>,
     cluster_id: Uuid,
     user_id: Uuid,
     server_id: Uuid,
@@ -11516,10 +11585,9 @@ impl TerminalAuditCtx {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
         if cmd.is_empty() { return; }
-        let Some(ref db) = self.db else { return };
+        let Some(ref pool) = self.pool else { return };
 
-        let db = db.clone();
-        let conn_str = self.conn_str.clone();
+        let pool = pool.clone();
         let cluster_id = self.cluster_id;
         let user_id = self.user_id;
         let server_id = self.server_id;
@@ -11533,14 +11601,15 @@ impl TerminalAuditCtx {
                 "user_email": email,
             }).to_string();
 
-            write_audit_log_with_reconnect(
-                &db, conn_str.as_deref(),
-                cluster_id, user_id,
-                "TerminalCommand", "Server",
-                Some(server_id),
-                Some(&metadata),
-                ip.as_deref(),
-            ).await;
+            if let Ok(db) = pool.get().await {
+                write_audit_log(
+                    &db, cluster_id, user_id,
+                    "TerminalCommand", "Server",
+                    Some(server_id),
+                    Some(&metadata),
+                    ip.as_deref(),
+                ).await;
+            }
         });
     }
 
@@ -12060,7 +12129,8 @@ async fn verify_server_access(
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt("SELECT cluster_id FROM servers WHERE id = $1", &[&server_id])
             .await
@@ -12082,7 +12152,11 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
 }
 
 async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthContext) -> bool {
-    if let Some(client) = state.business_db.as_deref() {
+    if let Some(ref pool) = state.business_db {
+        let client = match pool.get().await {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
         let is_owner = client
             .query_opt(
                 "SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2",
