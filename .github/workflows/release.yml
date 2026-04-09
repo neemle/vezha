@@ -136,7 +136,7 @@ jobs:
         run: |
           gh release download v0.2.0 --repo ratushnyi-labs/xsfx \
             --pattern "xsfx-x86_64-unknown-linux-musl.tar.gz" --output xsfx.tar.gz
-          tar xzf xsfx.tar.gz && chmod +x xsfx
+          tar xzf xsfx.tar.gz && mv xsfx-* xsfx && chmod +x xsfx
           ./xsfx vezha-agent-linux-musl-x86_64 vezha-agent-linux-musl-x86_64.sfx --target x86_64-unknown-linux-musl
           mv vezha-agent-linux-musl-x86_64.sfx vezha-agent-linux-musl-x86_64
           chmod +x vezha-agent-linux-musl-x86_64
@@ -183,7 +183,7 @@ jobs:
         run: |
           gh release download v0.2.0 --repo ratushnyi-labs/xsfx \
             --pattern "xsfx-${{ matrix.xsfx_target }}.tar.gz" --output xsfx.tar.gz
-          tar xzf xsfx.tar.gz && chmod +x xsfx
+          tar xzf xsfx.tar.gz && mv xsfx-* xsfx && chmod +x xsfx
           ./xsfx vezha-agent-macos-${{ matrix.suffix }} vezha-agent-macos-${{ matrix.suffix }}.sfx --target ${{ matrix.xsfx_target }}
           mv vezha-agent-macos-${{ matrix.suffix }}.sfx vezha-agent-macos-${{ matrix.suffix }}
           chmod +x vezha-agent-macos-${{ matrix.suffix }}
@@ -221,7 +221,7 @@ jobs:
         run: |
           gh release download v0.2.0 --repo ratushnyi-labs/xsfx \
             --pattern "xsfx-x86_64-pc-windows-msvc.zip" --output xsfx.zip
-          unzip -o xsfx.zip
+          unzip -o xsfx.zip && mv xsfx-*.exe xsfx.exe
           ./xsfx.exe vezha-agent-windows-x86_64.exe vezha-agent-windows-x86_64.exe.sfx --target x86_64-pc-windows-msvc
           mv vezha-agent-windows-x86_64.exe.sfx vezha-agent-windows-x86_64.exe
         env:
