@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,16 +38,15 @@ fn scan_all_certificates() -> Vec<MetricPoint> {
         .unwrap_or_default()
         .as_secs() as i64;
 
-    // Primary: parse nginx/apache configs for active certs
-    let config_certs = discover_certs_from_configs();
-    for (vhost, cert_path) in &config_certs {
+    // Primary: extract certs from running web server configs
+    for (vhost, cert_path) in discover_certs_from_servers() {
         if !seen.insert(cert_path.clone()) {
             continue;
         }
-        if let Ok(data) = std::fs::read(cert_path) {
+        if let Ok(data) = std::fs::read(&cert_path) {
             for info in parse_certificates(&data) {
                 let days = (info.not_after - now) as f64 / 86400.0;
-                let mut labels = build_labels(cert_path, &info);
+                let mut labels = build_labels(&cert_path, &info);
                 labels.insert("vhost".into(), vhost.clone());
                 labels.insert("source".into(), "config".into());
                 metrics.push(MetricPoint {
@@ -58,7 +58,7 @@ fn scan_all_certificates() -> Vec<MetricPoint> {
         }
     }
 
-    // Fallback: scan well-known directories for certs not found via config
+    // Fallback: scan well-known cert directories
     for path in discover_cert_dirs() {
         if !seen.insert(path.clone()) {
             continue;
@@ -80,252 +80,197 @@ fn scan_all_certificates() -> Vec<MetricPoint> {
     metrics
 }
 
-// ── Config parsers ──────────────────────────────────────────────────
+// ── Server config discovery ─────────────────────────────────────────
 
-/// Parse nginx and apache configs to extract (vhost, cert_path) pairs.
-fn discover_certs_from_configs() -> Vec<(String, PathBuf)> {
+fn discover_certs_from_servers() -> Vec<(String, PathBuf)> {
     let mut results = Vec::new();
-    discover_nginx_certs(&mut results);
-    discover_apache_certs(&mut results);
+    extract_nginx_certs(&mut results);
+    extract_apache_certs(&mut results);
     results
 }
 
-/// Parse nginx configs for `ssl_certificate` directives.
-/// Handles `include` directives recursively.
-fn discover_nginx_certs(results: &mut Vec<(String, PathBuf)>) {
-    let config_roots = [
-        "/etc/nginx/nginx.conf",
-        "/usr/local/etc/nginx/nginx.conf",
-        "/opt/homebrew/etc/nginx/nginx.conf",
-    ];
-    let mut visited = HashSet::new();
-    for root in &config_roots {
-        let path = Path::new(root);
-        if path.exists() {
-            parse_nginx_file(path, results, &mut visited);
-        }
+/// Run `nginx -T` to dump the full merged config, then parse it.
+fn extract_nginx_certs(results: &mut Vec<(String, PathBuf)>) {
+    // Find nginx binary — check running process first
+    let nginx_bin = find_nginx_binary().unwrap_or_else(|| "nginx".into());
+    let output = Command::new(&nginx_bin)
+        .arg("-T")
+        .output();
+    let Ok(output) = output else { return };
+    if !output.status.success() {
+        return;
     }
-    // Also scan conf.d, sites-enabled, and vendor dirs directly
-    for dir in &[
-        "/etc/nginx/conf.d",
-        "/etc/nginx/sites-enabled",
-        "/etc/nginx/sites-available",
-        "/etc/nginx/bx/site_avaliable",
-        "/etc/nginx/bx/site_enabled",
-        "/etc/nginx/bx/conf",
-    ] {
-        scan_nginx_dir(Path::new(dir), results, &mut visited);
-    }
+    let config = String::from_utf8_lossy(&output.stdout);
+    parse_nginx_dump(&config, results);
 }
 
-fn scan_nginx_dir(
-    dir: &Path,
-    results: &mut Vec<(String, PathBuf)>,
-    visited: &mut HashSet<PathBuf>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            parse_nginx_file(&path, results, visited);
-        }
-    }
-}
-
-fn parse_nginx_file(
-    path: &Path,
-    results: &mut Vec<(String, PathBuf)>,
-    visited: &mut HashSet<PathBuf>,
-) {
-    let Ok(canonical) = path.canonicalize() else {
-        return;
-    };
-    if !visited.insert(canonical.clone()) {
-        return;
-    }
-    let Ok(content) = std::fs::read_to_string(&canonical) else {
-        return;
-    };
-
-    let mut current_server_name = String::new();
-    let mut current_cert_path: Option<PathBuf> = None;
-
-    for line in content.lines() {
-        let trimmed = line.trim().trim_end_matches(';');
-
-        // Handle include directives
-        if let Some(pattern) = trimmed.strip_prefix("include ") {
-            let pattern = pattern.trim().trim_matches('"').trim_matches('\'');
-            for included in glob_paths(pattern) {
-                if included.is_file() {
-                    parse_nginx_file(&included, results, visited);
+/// Find nginx binary path from /proc or `which`.
+fn find_nginx_binary() -> Option<String> {
+    // Try /proc on Linux
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let cmdline_path = entry.path().join("cmdline");
+            if let Ok(data) = std::fs::read(&cmdline_path) {
+                let args: Vec<&[u8]> = data.split(|&b| b == 0).collect();
+                if let Some(first) = args.first() {
+                    let cmd = String::from_utf8_lossy(first);
+                    if cmd.ends_with("nginx") && cmd.contains('/') {
+                        // nginx master process — check if it's "nginx: master"
+                        let full = String::from_utf8_lossy(&data);
+                        if full.contains("master") {
+                            return Some(cmd.into_owned());
+                        }
+                        return Some(cmd.into_owned());
+                    }
                 }
             }
+        }
+    }
+    // Fallback: which
+    Command::new("which")
+        .arg("nginx")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Parse `nginx -T` output for ssl_certificate + server_name pairs.
+fn parse_nginx_dump(config: &str, results: &mut Vec<(String, PathBuf)>) {
+    let mut server_name = String::new();
+    let mut cert_path: Option<PathBuf> = None;
+    let mut in_server = false;
+    let mut brace_depth = 0u32;
+    let mut server_brace_depth = 0u32;
+
+    for line in config.lines() {
+        let trimmed = line.trim().trim_end_matches(';');
+
+        // Track braces for server block scope
+        for ch in line.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    }
+                    if in_server && brace_depth < server_brace_depth {
+                        // Exiting server block — emit cert
+                        if let Some(ref cp) = cert_path {
+                            if cp.exists() {
+                                let vhost = if server_name.is_empty() {
+                                    "_".into()
+                                } else {
+                                    server_name.clone()
+                                };
+                                results.push((vhost, cp.clone()));
+                            }
+                        }
+                        in_server = false;
+                        server_name.clear();
+                        cert_path = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if trimmed.starts_with("server ") || trimmed == "server{" {
+            in_server = true;
+            server_brace_depth = brace_depth;
+            server_name.clear();
+            cert_path = None;
+        }
+
+        if !in_server {
             continue;
         }
 
-        // Track server_name
         if let Some(names) = trimmed.strip_prefix("server_name ") {
-            current_server_name = names
+            server_name = names
                 .split_whitespace()
-                .next()
+                .find(|n| *n != "_")
                 .unwrap_or("_")
                 .to_string();
         }
 
-        // Track ssl_certificate (not ssl_certificate_key)
-        if let Some(cert) = trimmed.strip_prefix("ssl_certificate ") {
-            if !cert.starts_with("ssl_certificate_key") {
-                let cert_path = cert.trim().trim_matches('"').trim_matches('\'');
-                current_cert_path = Some(PathBuf::from(cert_path));
-            }
-        }
-
-        // On closing brace, emit any pending cert
-        if trimmed == "}" {
-            if let Some(ref cp) = current_cert_path {
-                if cp.exists() {
-                    let vhost = if current_server_name.is_empty() {
-                        "_".to_string()
-                    } else {
-                        current_server_name.clone()
-                    };
-                    results.push((vhost, cp.clone()));
-                }
-                current_cert_path = None;
-            }
-        }
-    }
-
-    // Catch cert at EOF (no closing brace)
-    if let Some(ref cp) = current_cert_path {
-        if cp.exists() {
-            let vhost = if current_server_name.is_empty() {
-                "_".to_string()
-            } else {
-                current_server_name.clone()
-            };
-            results.push((vhost, cp.clone()));
-        }
-    }
-}
-
-/// Parse Apache configs for `SSLCertificateFile` directives.
-fn discover_apache_certs(results: &mut Vec<(String, PathBuf)>) {
-    let config_roots = [
-        "/etc/apache2/apache2.conf",
-        "/etc/httpd/conf/httpd.conf",
-        "/etc/apache2/httpd.conf",
-    ];
-    let mut visited = HashSet::new();
-    for root in &config_roots {
-        let path = Path::new(root);
-        if path.exists() {
-            parse_apache_file(path, results, &mut visited);
-        }
-    }
-    for dir in &[
-        "/etc/apache2/sites-enabled",
-        "/etc/apache2/sites-available",
-        "/etc/httpd/conf.d",
-        "/etc/apache2/conf-enabled",
-    ] {
-        scan_apache_dir(Path::new(dir), results, &mut visited);
-    }
-}
-
-fn scan_apache_dir(
-    dir: &Path,
-    results: &mut Vec<(String, PathBuf)>,
-    visited: &mut HashSet<PathBuf>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            parse_apache_file(&path, results, visited);
-        }
-    }
-}
-
-fn parse_apache_file(
-    path: &Path,
-    results: &mut Vec<(String, PathBuf)>,
-    visited: &mut HashSet<PathBuf>,
-) {
-    let Ok(canonical) = path.canonicalize() else {
-        return;
-    };
-    if !visited.insert(canonical.clone()) {
-        return;
-    }
-    let Ok(content) = std::fs::read_to_string(&canonical) else {
-        return;
-    };
-
-    let mut current_server_name = String::new();
-    let mut current_cert_path: Option<PathBuf> = None;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Handle Include/IncludeOptional
-        if let Some(pattern) = trimmed
-            .strip_prefix("Include ")
-            .or_else(|| trimmed.strip_prefix("IncludeOptional "))
+        // ssl_certificate but not ssl_certificate_key
+        if trimmed.starts_with("ssl_certificate ")
+            && !trimmed.starts_with("ssl_certificate_key")
         {
-            let pattern = pattern.trim().trim_matches('"');
-            for included in glob_paths(pattern) {
-                if included.is_file() {
-                    parse_apache_file(&included, results, visited);
-                }
+            if let Some(path) = trimmed
+                .strip_prefix("ssl_certificate ")
+                .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            {
+                cert_path = Some(PathBuf::from(path));
             }
-            continue;
-        }
-
-        // Track ServerName
-        if let Some(name) = trimmed.strip_prefix("ServerName ") {
-            current_server_name = name.trim().to_string();
-        }
-
-        // Track SSLCertificateFile
-        if let Some(cert) = trimmed.strip_prefix("SSLCertificateFile ") {
-            let cert_path = cert.trim().trim_matches('"');
-            current_cert_path = Some(PathBuf::from(cert_path));
-        }
-
-        // On VirtualHost close, emit
-        if trimmed.starts_with("</VirtualHost") {
-            if let Some(ref cp) = current_cert_path {
-                if cp.exists() {
-                    let vhost = if current_server_name.is_empty() {
-                        "_".to_string()
-                    } else {
-                        current_server_name.clone()
-                    };
-                    results.push((vhost, cp.clone()));
-                }
-            }
-            current_server_name.clear();
-            current_cert_path = None;
         }
     }
 }
 
-/// Expand glob patterns (e.g., `/etc/nginx/conf.d/*.conf`).
-fn glob_paths(pattern: &str) -> Vec<PathBuf> {
-    glob::glob(pattern)
-        .ok()
-        .map(|paths| paths.filter_map(|p| p.ok()).collect())
-        .unwrap_or_default()
+/// Run `apachectl -S` or `httpd -S` and parse, then grep configs.
+fn extract_apache_certs(results: &mut Vec<(String, PathBuf)>) {
+    // Try apache2ctl / apachectl / httpd
+    let bins = ["apache2ctl", "apachectl", "httpd"];
+    let mut dump = None;
+    for bin in &bins {
+        if let Ok(output) = Command::new(bin).arg("-t").arg("-D").arg("DUMP_VHOSTS").output() {
+            if output.status.success() {
+                dump = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+                break;
+            }
+        }
+    }
+
+    // Parse DUMP_VHOSTS for config file paths, then grep those for SSLCertificateFile
+    let Some(vhost_dump) = dump else { return };
+    let mut config_files = HashSet::new();
+    for line in vhost_dump.lines() {
+        // Lines like: port 443 namevhost example.com (/etc/apache2/sites-enabled/example.conf:1)
+        if let Some(start) = line.find('(') {
+            if let Some(end) = line.find(':') {
+                if end > start {
+                    let path = &line[start + 1..end];
+                    config_files.insert(PathBuf::from(path));
+                }
+            }
+        }
+    }
+
+    for config_file in config_files {
+        let Ok(content) = std::fs::read_to_string(&config_file) else {
+            continue;
+        };
+        let mut server_name = String::new();
+        let mut cert_path: Option<PathBuf> = None;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = trimmed.strip_prefix("ServerName ") {
+                server_name = name.trim().to_string();
+            }
+            if let Some(cert) = trimmed.strip_prefix("SSLCertificateFile ") {
+                cert_path = Some(PathBuf::from(cert.trim().trim_matches('"')));
+            }
+            if trimmed.starts_with("</VirtualHost") {
+                if let Some(ref cp) = cert_path {
+                    if cp.exists() {
+                        let vhost = if server_name.is_empty() {
+                            "_".into()
+                        } else {
+                            server_name.clone()
+                        };
+                        results.push((vhost, cp.clone()));
+                    }
+                }
+                server_name.clear();
+                cert_path = None;
+            }
+        }
+    }
 }
 
 // ── Cert file parsing ───────────────────────────────────────────────
@@ -451,19 +396,11 @@ fn discover_cert_dirs() -> Vec<PathBuf> {
         vec![
             "/etc/letsencrypt/live".into(),
             "/etc/pki/tls/certs".into(),
-            "/opt/ssl".into(),
-            "/srv/ssl".into(),
         ]
     } else if cfg!(target_os = "macos") {
-        vec![
-            "/etc/letsencrypt/live".into(),
-            "/opt/ssl".into(),
-        ]
+        vec!["/etc/letsencrypt/live".into()]
     } else if cfg!(target_os = "windows") {
-        vec![
-            "C:\\Certbot\\live".into(),
-            "C:\\ssl".into(),
-        ]
+        vec!["C:\\Certbot\\live".into()]
     } else {
         vec![]
     };
