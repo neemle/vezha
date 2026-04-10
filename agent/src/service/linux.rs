@@ -42,6 +42,7 @@ Restart=always
 RestartSec=5
 User=root
 Environment=RUST_LOG=info
+Environment=VEZHA_AGENT_INSTALL_PATH={exe_str}
 
 [Install]
 WantedBy=multi-user.target

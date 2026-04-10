@@ -10,6 +10,9 @@ export interface Server {
   createdAt: string;
   effectiveLicenseLevel: string;
   alias: string | null;
+  agentVersion: string | null;
+  latestAgentVersion: string;
+  arch: string | null;
 }
 
 export interface OtpResponse {
@@ -26,4 +29,12 @@ export interface UpdateServerDto {
 
 export interface PauseServerDto {
   platformPaused: boolean;
+}
+
+export interface UpgradeAgentResponse {
+  accepted: boolean;
+  targetVersion: string;
+  downloadUrl: string;
+  expectedSha256: string;
+  fileSize: number;
 }

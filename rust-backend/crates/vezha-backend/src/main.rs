@@ -34,6 +34,20 @@ mod metrics;
 mod notify;
 mod proto;
 
+/// The latest agent version the server is aware of. When an agent's reported
+/// version differs from this, the UI will surface an "upgrade" affordance.
+/// Kept in sync with `agent/Cargo.toml` manually.
+const LATEST_AGENT_VERSION: &str = "0.2.0";
+
+/// Filename list of agent binaries that may exist in the downloads directory.
+/// Used both by the download route and by the startup checksum pre-compute.
+const AGENT_BINARY_FILENAMES: &[&str] = &[
+    "vezha-agent-linux-musl-x86_64",
+    "vezha-agent-macos-x86_64",
+    "vezha-agent-macos-aarch64",
+    "vezha-agent-windows-x86_64.exe",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServiceMode {
     BusinessApi,
@@ -150,6 +164,9 @@ struct AppState {
     nats_client: Option<async_nats::Client>,
     metrics: Arc<metrics::VezhaMetrics>,
     smtp_config: Option<SmtpConfig>,
+    /// SHA256 (hex lowercase) and byte size of each agent binary in
+    /// the downloads directory, keyed by file name.
+    agent_binary_checksums: HashMap<String, (String, u64)>,
 }
 
 #[derive(Clone)]
@@ -226,6 +243,8 @@ struct Server {
     alias: Option<String>,
     ip_stick_mode: bool,
     created_at: DateTime<Utc>,
+    agent_version: Option<String>,
+    arch: Option<String>,
 }
 
 #[derive(Clone)]
@@ -440,6 +459,9 @@ struct ServerResponse {
     ip_stick_mode: bool,
     created_at: String,
     effective_license_level: Option<String>,
+    agent_version: Option<String>,
+    latest_agent_version: String,
+    arch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1763,6 +1785,8 @@ ALTER TABLE servers ADD COLUMN IF NOT EXISTS platform_paused BOOLEAN NOT NULL DE
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS ingest_mode TEXT NOT NULL DEFAULT 'Active';
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS alias TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS ip_stick_mode BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS agent_version TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS arch TEXT NULL;
 
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS dimension_filter_json TEXT NULL;
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS cooldown_seconds INTEGER NOT NULL DEFAULT 300;
@@ -2204,6 +2228,10 @@ async fn run_business_api() -> Result<()> {
         )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/pause", put(pause_server))
         .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/upgrade",
+            post(upgrade_agent),
+        )
+        .route(
             "/api/clusters/{cluster_id}/servers/generate-otp",
             post(generate_join_otp),
         )
@@ -2526,6 +2554,11 @@ async fn build_app_state(
         }
     };
 
+    let agent_binary_checksums = compute_agent_binary_checksums();
+    for (name, (sha, size)) in &agent_binary_checksums {
+        info!(%name, %sha, %size, "agent binary checksum computed");
+    }
+
     Ok(Arc::new(AppState {
         web_root,
         oidc,
@@ -2538,7 +2571,34 @@ async fn build_app_state(
         nats_client,
         metrics: vezha_metrics,
         smtp_config,
+        agent_binary_checksums,
     }))
+}
+
+/// Compute SHA256 of each agent binary in `/app/downloads/`. Called once at
+/// startup; the result is cached in AppState so the upgrade endpoint can
+/// hand the digest to the agent without re-hashing the file each request.
+fn compute_agent_binary_checksums() -> HashMap<String, (String, u64)> {
+    use sha2::Digest;
+
+    let base = PathBuf::from("/app/downloads");
+    let mut out: HashMap<String, (String, u64)> = HashMap::new();
+    for name in AGENT_BINARY_FILENAMES {
+        let path = base.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let size = bytes.len() as u64;
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let digest = format!("{:x}", hasher.finalize());
+                out.insert((*name).to_string(), (digest, size));
+            }
+            Err(e) => {
+                warn!(%name, error = %e, "agent binary not found; upgrade unavailable for that target");
+            }
+        }
+    }
+    out
 }
 
 async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -> Result<()> {
@@ -2921,13 +2981,7 @@ async fn serve_agent_download(
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
     // Validate filename: only allow known agent binary names
-    let allowed: &[&str] = &[
-        "vezha-agent-linux-musl-x86_64",
-        "vezha-agent-macos-x86_64",
-        "vezha-agent-macos-aarch64",
-        "vezha-agent-windows-x86_64.exe",
-    ];
-    if !allowed.contains(&filename.as_str()) {
+    if !AGENT_BINARY_FILENAMES.contains(&filename.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
@@ -8709,7 +8763,8 @@ async fn update_server(
                  alias = NULL \
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at"
+                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                       agent_version, arch"
         } else {
             "UPDATE servers SET \
                  name = COALESCE($2, name), \
@@ -8717,7 +8772,8 @@ async fn update_server(
                  alias = COALESCE($4, alias) \
              WHERE id = $1 \
              RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at"
+                       platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                       agent_version, arch"
         };
 
         let updated = client
@@ -8781,7 +8837,8 @@ async fn pause_server(
             .query_one(
                 "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
                  RETURNING id, cluster_id, name, hostname, os, pinned_ip, \
-                           platform_paused, ingest_mode, alias, ip_stick_mode, created_at",
+                           platform_paused, ingest_mode, alias, ip_stick_mode, created_at, \
+                           agent_version, arch",
                 &[&server_id, &payload.platform_paused],
             )
             .await
@@ -10450,6 +10507,8 @@ fn server_from_row(row: &tokio_postgres::Row) -> Server {
         alias: row.try_get("alias").ok().flatten(),
         ip_stick_mode: row.try_get("ip_stick_mode").unwrap_or(true),
         created_at: row.get("created_at"),
+        agent_version: row.try_get("agent_version").ok().flatten(),
+        arch: row.try_get("arch").ok().flatten(),
     }
 }
 
@@ -10988,6 +11047,9 @@ fn server_to_response(server: &Server) -> ServerResponse {
         ip_stick_mode: server.ip_stick_mode,
         created_at: to_rfc3339(server.created_at),
         effective_license_level: None,
+        agent_version: server.agent_version.clone(),
+        latest_agent_version: LATEST_AGENT_VERSION.to_string(),
+        arch: server.arch.clone(),
     }
 }
 
@@ -11606,6 +11668,158 @@ async fn prune_docker_images(
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     execute_agent_command(&state, server_id, 18, HashMap::new()).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeAgentResponse {
+    accepted: bool,
+    target_version: String,
+    download_url: String,
+    expected_sha256: String,
+    file_size: u64,
+}
+
+/// POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+///
+/// Fires a COMMAND_TYPE_UPGRADE_AGENT (= 19) at the agent. The agent will
+/// download the new binary from `download_url`, verify its SHA256 against
+/// `expected_sha256`, swap it in place of the running binary, and exit so
+/// the service manager (systemd / launchd / Windows SCM) restarts it.
+///
+/// The endpoint returns 202 Accepted as soon as the command has been
+/// dispatched; it does not wait for the agent to complete the upgrade.
+async fn upgrade_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<(StatusCode, Json<UpgradeAgentResponse>), ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let server_id = server_id;
+
+    // Load server (need os + arch to pick the right binary).
+    let server = {
+        if let Some(ref pool) = state.business_db {
+            let client_guard = pool.get().await?;
+            let client: &tokio_postgres::Client = &*client_guard;
+            require_server_cluster_admin_db(client, server_id, &auth).await?;
+            let row_opt = client
+                .query_opt(
+                    "SELECT * FROM servers WHERE id = $1",
+                    &[&server_id],
+                )
+                .await
+                .map_err(|e| db_error("failed to load server", e))?;
+            match row_opt {
+                Some(row) => server_from_row(&row),
+                None => return Err(ApiError::not_found("server not found")),
+            }
+        } else {
+            let store = state.store.read().await;
+            let server = store
+                .servers
+                .get(&server_id)
+                .ok_or_else(|| ApiError::not_found("server not found"))?
+                .clone();
+            // Cluster-admin check via in-memory store
+            let cluster_id = server.cluster_id;
+            let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+                .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+            if caller_rank > cluster_role_rank("Admin") {
+                return Err(ApiError::forbidden("server access denied"));
+            }
+            server
+        }
+    };
+
+    let filename = agent_binary_filename_for(
+        server.os.as_deref().unwrap_or(""),
+        server.arch.as_deref().unwrap_or(""),
+    )
+    .ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "no agent binary available for os={:?} arch={:?}",
+            server.os, server.arch
+        ))
+    })?;
+
+    let (sha, size) = state
+        .agent_binary_checksums
+        .get(filename)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::internal(format!(
+                "agent binary {filename} is not installed on the server"
+            ))
+        })?;
+
+    // Build external download URL from request headers (behind Traefik).
+    let base = external_base_url_from_headers(&headers);
+    let download_url = format!("{base}/api/downloads/{filename}");
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    params.insert("download_url".to_string(), download_url.clone());
+    params.insert("expected_sha256".to_string(), sha.clone());
+    params.insert("target_version".to_string(), LATEST_AGENT_VERSION.to_string());
+
+    // Fire the command — don't wait for a result. After the upgrade, the
+    // agent will exit and reconnect with the new version.
+    state
+        .agent_hub
+        .fire_command(server_id, 19, params)
+        .await
+        .map_err(|e| ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: e,
+        })?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(UpgradeAgentResponse {
+            accepted: true,
+            target_version: LATEST_AGENT_VERSION.to_string(),
+            download_url,
+            expected_sha256: sha,
+            file_size: size,
+        }),
+    ))
+}
+
+/// Pick the correct agent binary filename for the given reported os/arch.
+fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
+    let os_l = os.to_ascii_lowercase();
+    let arch_l = arch.to_ascii_lowercase();
+    match os_l.as_str() {
+        "linux" => Some("vezha-agent-linux-musl-x86_64"),
+        "macos" | "darwin" => {
+            if arch_l.contains("aarch64") || arch_l.contains("arm64") {
+                Some("vezha-agent-macos-aarch64")
+            } else {
+                Some("vezha-agent-macos-x86_64")
+            }
+        }
+        "windows" => Some("vezha-agent-windows-x86_64.exe"),
+        _ => None,
+    }
+}
+
+/// Derive the public base URL (e.g. `https://app.vezha.io`) from the
+/// incoming request headers so the agent can download from the same place
+/// the UI is hosted. Honors X-Forwarded-Host/Proto when behind a reverse
+/// proxy; falls back to Host and http.
+fn external_base_url_from_headers(headers: &HeaderMap) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| "https".to_string());
+    let host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| "localhost".to_string());
+    format!("{proto}://{host}")
 }
 
 async fn execute_agent_command(

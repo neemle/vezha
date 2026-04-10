@@ -22,6 +22,11 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         <string>--config</string>
         <string>/Library/Application Support/Vezha/agent.toml</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>VEZHA_AGENT_INSTALL_PATH</key>
+        <string>{exe_str}</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

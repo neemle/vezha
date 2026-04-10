@@ -185,6 +185,7 @@ enum CommandType {
   COMMAND_TYPE_DOCKER_EXEC_START = 16;
   COMMAND_TYPE_DOCKER_EXEC_STOP = 17;
   COMMAND_TYPE_DOCKER_IMAGE_PRUNE = 18;
+  COMMAND_TYPE_UPGRADE_AGENT = 19;
 }
 
 // Management command from server to agent

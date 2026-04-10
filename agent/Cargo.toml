@@ -1,6 +1,6 @@
 [package]
 name = "vezha-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Vezha server monitoring agent"
 
@@ -38,6 +38,7 @@ http-body-util = "0.1"
 portable-pty = "0.8"
 x509-parser = "0.16"
 walkdir = "2"
+sha2 = "0.10"
 # enigo requires libxdo on Linux (not available on headless/musl).
 # VNC input injection is only used on desktop platforms.
 enigo = { version = "0.2", features = [], optional = true }

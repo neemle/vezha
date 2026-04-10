@@ -7,6 +7,7 @@ import {
   OtpResponse,
   UpdateServerDto,
   PauseServerDto,
+  UpgradeAgentResponse,
 } from '../models/server.model';
 import {
   ServerLicenseAssignment,
@@ -56,6 +57,13 @@ export class ServerService {
 
   togglePause(clusterId: string, id: string, dto: PauseServerDto): Observable<Server> {
     return this.api.put<Server>(`${this.basePath(clusterId, id)}/pause`, dto);
+  }
+
+  upgradeAgent(clusterId: string, id: string): Observable<UpgradeAgentResponse> {
+    return this.api.post<UpgradeAgentResponse>(
+      `${this.basePath(clusterId, id)}/upgrade`,
+      {},
+    );
   }
 
   delete(clusterId: string, id: string): Observable<void> {

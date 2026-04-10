@@ -34,6 +34,9 @@ describe('ServerListComponent', () => {
       createdAt: '2024-01-01T00:00:00Z',
       effectiveLicenseLevel: 'Level360',
       alias: null,
+      agentVersion: '0.2.0',
+      latestAgentVersion: '0.2.0',
+      arch: 'x86_64',
     },
   ];
 

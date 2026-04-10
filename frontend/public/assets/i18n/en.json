@@ -146,7 +146,11 @@
     "historical": "Historical",
     "services": "Services",
     "containers": "Containers",
-    "statusLabel": "Status"
+    "statusLabel": "Status",
+    "agentVersion": "Agent Version",
+    "upgradeAgent": "Upgrade Agent",
+    "upgradeStarted": "Upgrade started",
+    "upgradeAvailable": "Upgrade available"
   },
   "alertRules": {
     "title": "Alert Rules",

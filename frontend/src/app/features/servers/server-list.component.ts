@@ -109,6 +109,37 @@ export class ServerListComponent implements OnInit {
     });
   }
 
+  isAgentOutdated(server: Server): boolean {
+    return (
+      server.agentVersion !== null
+      && server.agentVersion !== ''
+      && server.latestAgentVersion !== ''
+      && server.agentVersion !== server.latestAgentVersion
+    );
+  }
+
+  upgradeAgent(server: Server): void {
+    this.modal.confirm({
+      nzTitle: 'Upgrade Agent',
+      nzContent: `Upgrade agent on "${server.name || server.hostname}" from `
+        + `${server.agentVersion ?? 'unknown'} to ${server.latestAgentVersion}? `
+        + 'The agent will download the new binary, verify its checksum, and restart.',
+      nzOkText: 'Upgrade',
+      nzOnOk: () => {
+        this.serverService.upgradeAgent(this.id(), server.id).subscribe({
+          next: () => {
+            this.message.success('Upgrade started');
+          },
+          error: (err: unknown) => {
+            if (err instanceof HttpErrorResponse) {
+              this.message.error(getApiErrorMessage(err.error, 'Failed to start upgrade'));
+            }
+          },
+        });
+      },
+    });
+  }
+
   confirmDelete(server: Server): void {
     this.modal.confirm({
       nzTitle: 'Delete Server',

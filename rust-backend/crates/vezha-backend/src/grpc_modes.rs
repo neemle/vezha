@@ -800,6 +800,24 @@ async fn resolve_admission(
     if !server_exists(db, server_id).await? {
         return Ok((None, rejected_welcome("Server not found")));
     }
+    // Record agent version and arch from Hello. Best-effort: ignore errors
+    // (column may not exist yet on very old schemas).
+    let agent_ver: Option<&str> = if hello.agent_version.is_empty() {
+        None
+    } else {
+        Some(&hello.agent_version)
+    };
+    let arch: Option<&str> = if hello.arch.is_empty() {
+        None
+    } else {
+        Some(&hello.arch)
+    };
+    let _ = db
+        .execute(
+            "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch) WHERE id = $3",
+            &[&agent_ver, &arch, &server_id],
+        )
+        .await;
     let geo_ip = effective_ip_for_geo(hello, peer_ip);
     let policy = resolve_server_policy(db, server_id, geo_ip, geoip)
         .await?;

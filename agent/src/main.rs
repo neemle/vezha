@@ -8,6 +8,7 @@ mod proxy;
 mod vnc;
 mod terminal;
 mod tls;
+mod upgrade;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
