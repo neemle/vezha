@@ -41,6 +41,7 @@ export class PlatformAdminService {
     sortOrder?: string;
     from?: string;
     to?: string;
+    includeDeleted?: boolean;
   }): Observable<CustomerListResponse> {
     let httpParams = new HttpParams()
       .set('page', params.page.toString())
@@ -60,9 +61,32 @@ export class PlatformAdminService {
     if (params.to) {
       httpParams = httpParams.set('to', params.to);
     }
+    if (params.includeDeleted) {
+      httpParams = httpParams.set('includeDeleted', 'true');
+    }
     return this.api.get<CustomerListResponse>(
       `${this.basePath}/customers`,
       httpParams,
+    );
+  }
+
+  blockCustomer(customerId: string): Observable<void> {
+    return this.api.post<void>(
+      `${this.basePath}/customers/${customerId}/block`,
+      {},
+    );
+  }
+
+  unblockCustomer(customerId: string): Observable<void> {
+    return this.api.post<void>(
+      `${this.basePath}/customers/${customerId}/unblock`,
+      {},
+    );
+  }
+
+  deleteCustomer(customerId: string): Observable<void> {
+    return this.api.delete<void>(
+      `${this.basePath}/customers/${customerId}`,
     );
   }
 

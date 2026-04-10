@@ -12,7 +12,7 @@ use futures_util::{Stream, StreamExt};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_postgres::Client;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -570,13 +570,11 @@ struct EnrollmentGrpcService {
     state: Arc<GrpcRuntimeState>,
 }
 
-#[tonic::async_trait]
-impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
-    async fn join_with_otp(
+impl EnrollmentGrpcService {
+    async fn do_join_with_otp(
         &self,
-        request: Request<grpc::JoinWithOtpRequest>,
+        payload: &grpc::JoinWithOtpRequest,
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
-        let payload = request.into_inner();
         let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
         let db = self.state.db().await?;
         let valid =
@@ -587,7 +585,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
 
         let (cluster_name, owner_id) =
             fetch_cluster_info(&db, cluster_id).await?;
-        let hostname = non_empty_or(payload.hostname, "unknown");
+        let hostname = non_empty_or(payload.hostname.clone(), "unknown");
         let server_id = Uuid::new_v4();
         create_server_record(
             &db,
@@ -620,11 +618,10 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         Ok(Response::new(response))
     }
 
-    async fn reconnect_with_otp(
+    async fn do_reconnect_with_otp(
         &self,
-        request: Request<grpc::ReconnectWithOtpRequest>,
+        payload: &grpc::ReconnectWithOtpRequest,
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
-        let payload = request.into_inner();
         let server_id = parse_uuid(&payload.server_id, "server_id")?;
         let db = self.state.db().await?;
         let valid = validate_reconnect_otp(
@@ -645,6 +642,41 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         Ok(Response::new(grpc::ReconnectWithOtpResponse {
             bootstrap_token,
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
+    async fn join_with_otp(
+        &self,
+        request: Request<grpc::JoinWithOtpRequest>,
+    ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
+        let payload = request.into_inner();
+        // Retry once on transient "Closed" errors: the connection may have
+        // died between PgPool's is_closed() check and our query.
+        match self.do_join_with_otp(&payload).await {
+            Err(e) if is_transient_closed(&e) => {
+                warn!("join_with_otp hit closed connection, retrying once");
+                self.state.business_db.force_reconnect().await;
+                self.do_join_with_otp(&payload).await
+            }
+            other => other,
+        }
+    }
+
+    async fn reconnect_with_otp(
+        &self,
+        request: Request<grpc::ReconnectWithOtpRequest>,
+    ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
+        let payload = request.into_inner();
+        match self.do_reconnect_with_otp(&payload).await {
+            Err(e) if is_transient_closed(&e) => {
+                warn!("reconnect_with_otp hit closed connection, retrying once");
+                self.state.business_db.force_reconnect().await;
+                self.do_reconnect_with_otp(&payload).await
+            }
+            other => other,
+        }
     }
 
     async fn mint_cert(
@@ -1797,6 +1829,14 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 fn db_status(err: tokio_postgres::Error) -> Status {
     error!(?err, "grpc database operation failed");
     Status::internal("database operation failed")
+}
+
+/// Detect a transient "connection closed" gRPC status — used to trigger one
+/// retry after force-reconnecting the pool. The message must match what
+/// `db_status` emits.
+fn is_transient_closed(status: &Status) -> bool {
+    status.code() == Code::Internal
+        && status.message() == "database operation failed"
 }
 
 fn is_undefined_column(err: &tokio_postgres::Error) -> bool {

@@ -512,7 +512,15 @@
     "code": "Code",
     "searchGeo": "Search by name or code...",
     "loadingGeo": "Loading geo blocks...",
-    "day": "day"
+    "day": "day",
+    "blockUser": "Block",
+    "unblockUser": "Unblock",
+    "deleteUser": "Delete",
+    "blockConfirm": "Block <b>{{email}}</b>? They will be unable to sign in until unblocked.",
+    "unblockConfirm": "Unblock <b>{{email}}</b> and restore access?",
+    "deleteConfirm": "Delete <b>{{email}}</b>? This removes the user from Keycloak and hides them from listings. Existing data (clusters, servers, audit logs) is preserved.",
+    "showDeleted": "Show deleted",
+    "deleted": "Deleted"
   },
   "common": {
     "loading": "Loading...",

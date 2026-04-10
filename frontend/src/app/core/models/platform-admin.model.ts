@@ -133,6 +133,8 @@ export interface CustomerRow {
   licenseCount: number;
   activeSshSessions: number;
   activeVncSessions: number;
+  blockedAt: string | null;
+  deletedAt: string | null;
 }
 
 export interface CustomerListResponse {

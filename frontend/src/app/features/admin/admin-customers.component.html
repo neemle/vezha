@@ -17,6 +17,13 @@
       (ngModelChange)="onDateRangeChange($event)"
       [nzPlaceHolder]="['admin.registeredFrom' | translate, 'admin.registeredTo' | translate]">
     </nz-range-picker>
+
+    <label class="show-deleted-toggle">
+      <nz-switch
+        [ngModel]="showDeleted()"
+        (ngModelChange)="onShowDeletedChange($event)"></nz-switch>
+      <span>{{ 'admin.showDeleted' | translate }}</span>
+    </label>
   </div>
 
   @if (loading()) {
@@ -71,6 +78,8 @@
             </th>
             <th>{{ 'admin.ssh' | translate }}</th>
             <th>{{ 'admin.vnc' | translate }}</th>
+            <th>{{ 'admin.status' | translate }}</th>
+            <th>{{ 'admin.actions' | translate }}</th>
           </tr>
         </thead>
         <tbody>
@@ -102,6 +111,35 @@
               <td>{{ row.licenseCount }}</td>
               <td>{{ row.activeSshSessions }}</td>
               <td>{{ row.activeVncSessions }}</td>
+              <td>
+                @if (row.deletedAt) {
+                  <nz-tag nzColor="red">{{ 'admin.deleted' | translate }}</nz-tag>
+                } @else if (row.blockedAt) {
+                  <nz-tag nzColor="orange">{{ 'admin.blocked' | translate }}</nz-tag>
+                } @else {
+                  <nz-tag nzColor="green">{{ 'admin.active' | translate }}</nz-tag>
+                }
+              </td>
+              <td>
+                @if (!row.deletedAt) {
+                  <button
+                    nz-button
+                    nzType="default"
+                    nzSize="small"
+                    (click)="toggleBlock(row)">
+                    {{ (row.blockedAt ? 'admin.unblockUser' : 'admin.blockUser') | translate }}
+                  </button>
+                  <button
+                    nz-button
+                    nzType="default"
+                    nzDanger
+                    nzSize="small"
+                    (click)="confirmDelete(row)"
+                    class="delete-btn">
+                    {{ 'admin.deleteUser' | translate }}
+                  </button>
+                }
+              </td>
             </tr>
           }
         </tbody>

@@ -10,9 +10,11 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzDatePickerModule } from 'ng-zorro-antd/date-picker';
 import { NzTagModule } from 'ng-zorro-antd/tag';
+import { NzSwitchModule } from 'ng-zorro-antd/switch';
+import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
 import { NzTableSortOrder } from 'ng-zorro-antd/table';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { RouterLink } from '@angular/router';
 import { LoadingSpinnerComponent } from '../../shared/components';
@@ -34,6 +36,8 @@ import { CustomerRow } from '../../core/models/platform-admin.model';
     NzInputModule,
     NzDatePickerModule,
     NzTagModule,
+    NzSwitchModule,
+    NzButtonModule,
     NzModalModule,
     TranslateModule,
     LoadingSpinnerComponent,
@@ -47,6 +51,7 @@ import { CustomerRow } from '../../core/models/platform-admin.model';
 export class AdminCustomersComponent implements OnInit, OnDestroy {
   private readonly adminService = inject(PlatformAdminService);
   private readonly modal = inject(NzModalService);
+  private readonly translate = inject(TranslateService);
   private readonly destroy$ = new Subject<void>();
   private readonly searchSubject$ = new Subject<string>();
 
@@ -60,6 +65,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
   readonly dateRange = signal<Date[] | null>(null);
   readonly sortKey = signal('createdAt');
   readonly sortDirection = signal<string>('descend');
+  readonly showDeleted = signal(false);
 
   ngOnInit(): void {
     this.searchSubject$
@@ -140,6 +146,82 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
       });
   }
 
+  onShowDeletedChange(value: boolean): void {
+    this.showDeleted.set(value);
+    this.pageIndex.set(0);
+    this.loadCustomers();
+  }
+
+  toggleBlock(row: CustomerRow): void {
+    if (row.blockedAt) {
+      this.modal.confirm({
+        nzTitle: this.translate.instant('admin.unblockUser'),
+        nzContent: this.translate.instant('admin.unblockConfirm', {
+          email: row.email,
+        }),
+        nzOkText: this.translate.instant('admin.unblockUser'),
+        nzCancelText: this.translate.instant('common.cancel'),
+        nzOnOk: () => this.executeUnblock(row),
+      });
+    } else {
+      this.modal.confirm({
+        nzTitle: this.translate.instant('admin.blockUser'),
+        nzContent: this.translate.instant('admin.blockConfirm', {
+          email: row.email,
+        }),
+        nzOkText: this.translate.instant('admin.blockUser'),
+        nzOkDanger: true,
+        nzCancelText: this.translate.instant('common.cancel'),
+        nzOnOk: () => this.executeBlock(row),
+      });
+    }
+  }
+
+  confirmDelete(row: CustomerRow): void {
+    this.modal.confirm({
+      nzTitle: this.translate.instant('admin.deleteUser'),
+      nzContent: this.translate.instant('admin.deleteConfirm', {
+        email: row.email,
+      }),
+      nzOkText: this.translate.instant('admin.deleteUser'),
+      nzOkDanger: true,
+      nzCancelText: this.translate.instant('common.cancel'),
+      nzOnOk: () => this.executeDelete(row),
+    });
+  }
+
+  private executeBlock(row: CustomerRow): void {
+    this.adminService.blockCustomer(row.id).subscribe({
+      next: () => this.loadCustomers(),
+      error: (err: unknown) => this.handleActionError(err, 'block'),
+    });
+  }
+
+  private executeUnblock(row: CustomerRow): void {
+    this.adminService.unblockCustomer(row.id).subscribe({
+      next: () => this.loadCustomers(),
+      error: (err: unknown) => this.handleActionError(err, 'unblock'),
+    });
+  }
+
+  private executeDelete(row: CustomerRow): void {
+    this.adminService.deleteCustomer(row.id).subscribe({
+      next: () => this.loadCustomers(),
+      error: (err: unknown) => this.handleActionError(err, 'delete'),
+    });
+  }
+
+  private handleActionError(err: unknown, verb: string): void {
+    if (err instanceof HttpErrorResponse) {
+      this.errorMessage.set(
+        `Failed to ${verb} customer: `
+        + `${err.error?.message || err.statusText}`,
+      );
+    } else {
+      this.errorMessage.set(`Failed to ${verb} customer.`);
+    }
+  }
+
   private loadCustomers(): void {
     this.loading.set(true);
     this.errorMessage.set('');
@@ -157,6 +239,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
         sortOrder: this.toSortOrder(),
         from,
         to,
+        includeDeleted: this.showDeleted(),
       })
       .subscribe({
         next: (result) => {

@@ -149,6 +149,22 @@ impl PgPool {
     fn raw(&self) -> &Arc<tokio::sync::RwLock<tokio_postgres::Client>> {
         &self.client
     }
+
+    /// Force-reconnect the pool regardless of current is_closed() state.
+    /// Used as recovery after a transient query failure (e.g. "Closed"
+    /// error from a connection that died mid-operation).
+    pub async fn force_reconnect(&self) {
+        let mut guard = self.client.write().await;
+        match connect_postgres(&self.conn_str, "force-reconnect").await {
+            Ok(new_client) => {
+                *guard = new_client;
+                info!("database force-reconnected");
+            }
+            Err(e) => {
+                warn!(%e, "database force-reconnect failed");
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -216,6 +232,8 @@ struct User {
     license_expires_at: Option<DateTime<Utc>>,
     platform_paused: bool,
     ip_mismatch_policy: String,
+    blocked_at: Option<DateTime<Utc>>,
+    deleted_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -789,6 +807,8 @@ struct CustomerListQuery {
     sort_order: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    #[serde(default)]
+    include_deleted: bool,
 }
 
 #[derive(Serialize)]
@@ -813,6 +833,8 @@ struct CustomerRowResponse {
     license_count: i64,
     active_ssh_sessions: i64,
     active_vnc_sessions: i64,
+    blocked_at: Option<String>,
+    deleted_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -885,6 +907,8 @@ struct AdminUserResponse {
     created_at: String,
     platform_paused: bool,
     ip_mismatch_policy: String,
+    blocked_at: Option<String>,
+    deleted_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1487,6 +1511,206 @@ async fn create_keycloak_user(
     Ok(())
 }
 
+/// Set the `enabled` flag on a Keycloak user (block/unblock).
+/// Performs `PUT /admin/realms/{realm}/users/{id}` with `{ "enabled": <bool> }`.
+/// A 404 Not Found from Keycloak is treated as a success for block/unblock
+/// (the Vezha-side state is still authoritative for login rejection).
+async fn keycloak_set_user_enabled(
+    oidc: &OidcConfig,
+    admin_token: &str,
+    keycloak_user_id: &str,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    let url = format!(
+        "{}/admin/realms/{}/users/{}",
+        oidc.admin_base_url, oidc.realm, keycloak_user_id,
+    );
+    let payload = serde_json::json!({ "enabled": enabled });
+    let response = oidc
+        .http_client
+        .put(&url)
+        .bearer_auth(admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to update user enabled in Keycloak");
+            ApiError::internal("identity provider unavailable")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        // User already gone from Keycloak; nothing to do.
+        return Ok(());
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            status = %status.as_u16(),
+            body = %body,
+            "Keycloak set user enabled failed",
+        );
+        return Err(ApiError::internal(
+            "failed to update user in identity provider",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete a user in Keycloak (`DELETE /admin/realms/{realm}/users/{id}`).
+/// A 404 is treated as success (already deleted).
+async fn keycloak_delete_user(
+    oidc: &OidcConfig,
+    admin_token: &str,
+    keycloak_user_id: &str,
+) -> Result<(), ApiError> {
+    let url = format!(
+        "{}/admin/realms/{}/users/{}",
+        oidc.admin_base_url, oidc.realm, keycloak_user_id,
+    );
+    let response = oidc
+        .http_client
+        .delete(&url)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to delete user in Keycloak");
+            ApiError::internal("identity provider unavailable")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            status = %status.as_u16(),
+            body = %body,
+            "Keycloak delete user failed",
+        );
+        return Err(ApiError::internal(
+            "failed to delete user in identity provider",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs every 5 minutes: for each non-deleted `app_users` row, query the
+/// Keycloak admin API and mark `deleted_at = NOW()` if the user has been
+/// removed out-of-band. Transient errors are logged and retried on the
+/// next tick — never tombstone on a non-404 failure.
+async fn sync_keycloak_users_loop(state: Arc<AppState>) {
+    let interval = StdDuration::from_secs(5 * 60);
+    // Wait a bit on startup so the HTTP listener and DB have settled.
+    tokio::time::sleep(StdDuration::from_secs(30)).await;
+    loop {
+        if let Err(err) = sync_keycloak_users_once(&state).await {
+            warn!(?err, "Keycloak user sync iteration failed");
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
+    let Some(ref pool) = state.business_db else {
+        return Ok(());
+    };
+    let guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*guard;
+
+    let rows = client
+        .query(
+            "SELECT id FROM app_users WHERE deleted_at IS NULL",
+            &[],
+        )
+        .await
+        .map_err(|err| db_error("failed to list app_users for sync", err))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+
+    let mut tombstoned = 0usize;
+    for row in rows {
+        let id: Uuid = row.get("id");
+        match keycloak_user_exists(&state.oidc, &admin_token, &id.to_string()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = client
+                    .execute(
+                        "UPDATE app_users SET deleted_at = NOW() \
+                         WHERE id = $1 AND deleted_at IS NULL",
+                        &[&id],
+                    )
+                    .await
+                {
+                    warn!(?err, %id, "failed to tombstone user during sync");
+                } else {
+                    tombstoned += 1;
+                    let mut store = state.store.write().await;
+                    if let Some(user) = store.users.remove(&id) {
+                        store.users_by_email.remove(&user.email);
+                    }
+                }
+            }
+            Err(err) => {
+                // Transient lookup failure — leave the row alone and retry later.
+                warn!(?err, %id, "Keycloak user lookup failed during sync");
+            }
+        }
+    }
+
+    if tombstoned > 0 {
+        info!(tombstoned, "Keycloak user sync tombstoned deleted users");
+    }
+    Ok(())
+}
+
+/// Check if a user still exists in Keycloak.
+/// Returns `Ok(true)` on 2xx, `Ok(false)` on 404, and Err on all other
+/// failures (including transport/5xx), so callers can distinguish a true
+/// "gone" from a transient error.
+async fn keycloak_user_exists(
+    oidc: &OidcConfig,
+    admin_token: &str,
+    keycloak_user_id: &str,
+) -> Result<bool, ApiError> {
+    let url = format!(
+        "{}/admin/realms/{}/users/{}",
+        oidc.admin_base_url, oidc.realm, keycloak_user_id,
+    );
+    let response = oidc
+        .http_client
+        .get(&url)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(?err, "failed to query Keycloak user");
+            ApiError::internal("identity provider unavailable")
+        })?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!(
+            status = %status.as_u16(),
+            body = %body,
+            "Keycloak user lookup failed",
+        );
+        return Err(ApiError::internal(
+            "failed to query user in identity provider",
+        ));
+    }
+    Ok(true)
+}
+
 fn build_oidc_config() -> Result<Arc<OidcConfig>> {
     let issuer_url = first_present_env(&["OIDC_ISSUER_URL"])
         .ok_or_else(|| anyhow!("missing OIDC_ISSUER_URL (Keycloak issuer URL)"))?;
@@ -1803,6 +2027,8 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS metadata_json TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by UUID NULL;
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ NULL;
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
 
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS display_name TEXT NULL;
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE;
@@ -2181,6 +2407,14 @@ async fn run_business_api() -> Result<()> {
         agent_hub.set_nats_for_config(nats.clone()).await;
     }
     start_embedded_grpc(&state, agent_hub).await;
+    // Spawn a background task that reconciles app_users with Keycloak,
+    // tombstoning rows whose Keycloak user has been deleted out-of-band.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            sync_keycloak_users_loop(state).await;
+        });
+    }
     let expose_swagger = should_expose_swagger_ui();
 
     let mut app = Router::new()
@@ -2342,6 +2576,18 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/platform-admin/customers/{customer_id}/licenses",
             get(list_customer_licenses),
+        )
+        .route(
+            "/api/platform-admin/customers/{customer_id}/block",
+            post(admin_block_customer),
+        )
+        .route(
+            "/api/platform-admin/customers/{customer_id}/unblock",
+            post(admin_unblock_customer),
+        )
+        .route(
+            "/api/platform-admin/customers/{customer_id}",
+            delete(admin_delete_customer),
         )
         .route(
             "/api/platform-admin/geo-blocks/user/{user_id}",
@@ -2754,7 +3000,8 @@ async fn hydrate_store_from_business_db(
     let users = client
         .query(
             "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy FROM app_users",
+             license_expires_at, platform_paused, ip_mismatch_policy, blocked_at, deleted_at \
+             FROM app_users WHERE deleted_at IS NULL",
             &[],
         )
         .await
@@ -2772,6 +3019,8 @@ async fn hydrate_store_from_business_db(
             license_expires_at: row.get("license_expires_at"),
             platform_paused: row.get("platform_paused"),
             ip_mismatch_policy: row.get("ip_mismatch_policy"),
+            blocked_at: row.get("blocked_at"),
+            deleted_at: row.get("deleted_at"),
         };
 
         store.users_by_email.insert(user.email.clone(), user.id);
@@ -3186,7 +3435,8 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
         ("scope".to_string(), oidc.scope.clone()),
     ];
     let token_response = exchange_oidc_token(oidc, &mut form, "invalid credentials").await?;
-    ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(oidc_token_to_auth_response(token_response))
 }
 
@@ -3207,8 +3457,42 @@ async fn refresh_oidc(
         ),
     ];
     let token_response = exchange_oidc_token(oidc, &mut form, "invalid refresh token").await?;
-    ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    let user = ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
+    reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(oidc_token_to_auth_response(token_response))
+}
+
+/// Refuse authentication flows for users whose `app_users` row is marked
+/// blocked or deleted. Called from login and refresh so both paths honour
+/// the flags.
+async fn reject_if_blocked_or_deleted(
+    state: &AppState,
+    user_id: &Uuid,
+) -> Result<(), ApiError> {
+    if let Some(ref pool) = state.business_db {
+        if let Ok(guard) = pool.get().await {
+            let client: &tokio_postgres::Client = &*guard;
+            let row = client
+                .query_opt(
+                    "SELECT blocked_at, deleted_at FROM app_users WHERE id = $1",
+                    &[user_id],
+                )
+                .await
+                .ok()
+                .flatten();
+            if let Some(row) = row {
+                let blocked: Option<DateTime<Utc>> = row.get("blocked_at");
+                let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
+                if deleted.is_some() {
+                    return Err(ApiError::forbidden("account has been deleted"));
+                }
+                if blocked.is_some() {
+                    return Err(ApiError::forbidden("account has been blocked"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn exchange_oidc_token(
@@ -3366,8 +3650,11 @@ async fn ensure_oidc_user_db(
     let user = if let Some(legacy_user) = load_legacy_user_by_email(client, &profile.email).await? {
         legacy_user
     } else {
+        // Use the Keycloak `sub` as the app_users.id so the row is
+        // identifiable in Keycloak admin calls (block/unblock/delete/sync).
+        let kc_id = Uuid::parse_str(&profile.sub).unwrap_or_else(|_| Uuid::new_v4());
         User {
-            id: Uuid::new_v4(),
+            id: kc_id,
             email: profile.email.clone(),
             password: format!("oidc:{}", profile.sub),
             name: oidc_display_name(profile),
@@ -3377,6 +3664,8 @@ async fn ensure_oidc_user_db(
             license_expires_at: None,
             platform_paused: false,
             ip_mismatch_policy: "Allow".to_string(),
+            blocked_at: None,
+            deleted_at: None,
         }
     };
 
@@ -3450,8 +3739,9 @@ async fn ensure_oidc_user_in_memory(
         }
     }
 
+    let kc_id = Uuid::parse_str(&profile.sub).unwrap_or_else(|_| Uuid::new_v4());
     let user = User {
-        id: Uuid::new_v4(),
+        id: kc_id,
         email: profile.email.clone(),
         password: format!("oidc:{}", profile.sub),
         name: oidc_display_name(profile),
@@ -3461,6 +3751,8 @@ async fn ensure_oidc_user_in_memory(
         license_expires_at: None,
         platform_paused: false,
         ip_mismatch_policy: "Allow".to_string(),
+        blocked_at: None,
+        deleted_at: None,
     };
     store.users_by_email.insert(user.email.clone(), user.id);
     store.users.insert(user.id, user.clone());
@@ -6354,8 +6646,11 @@ async fn list_admin_users(
         let rows = client
             .query(
                 "SELECT id, email, password, name, is_admin, created_at, license_level, \
-                 license_expires_at, platform_paused, ip_mismatch_policy \
-                 FROM app_users ORDER BY created_at ASC",
+                 license_expires_at, platform_paused, ip_mismatch_policy, \
+                 blocked_at, deleted_at \
+                 FROM app_users \
+                 WHERE deleted_at IS NULL \
+                 ORDER BY created_at ASC",
                 &[],
             )
             .await
@@ -6370,7 +6665,12 @@ async fn list_admin_users(
     }
 
     let store = state.store.read().await;
-    let mut users: Vec<_> = store.users.values().map(user_license_to_response).collect();
+    let mut users: Vec<_> = store
+        .users
+        .values()
+        .filter(|u| u.deleted_at.is_none())
+        .map(user_license_to_response)
+        .collect();
     users.sort_by(|left, right| left.email.cmp(&right.email));
     Ok(Json(users))
 }
@@ -7222,13 +7522,20 @@ async fn list_admin_customers_db(
         "0::BIGINT"
     };
 
+    let deleted_clause = if query.include_deleted {
+        ""
+    } else {
+        " AND u.deleted_at IS NULL"
+    };
+
     let count_sql = format!(
         "SELECT COUNT(*)::BIGINT AS total FROM app_users u \
          WHERE ($1::TEXT IS NULL \
                 OR u.email ILIKE '%' || $1 || '%' \
                 OR u.name ILIKE '%' || $1 || '%') \
            AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
-           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)"
+           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)\
+           {deleted_clause}"
     );
     let total_row = client
         .query_one(&count_sql, &[&search, &from, &to])
@@ -7239,6 +7546,7 @@ async fn list_admin_customers_db(
 
     let data_sql = format!(
         "SELECT u.id, u.email, u.name, u.is_admin, u.created_at, \
+                u.blocked_at, u.deleted_at, \
                 COALESCE(cc.cnt, 0) AS cluster_count, \
                 COALESCE(sc.cnt, 0) AS server_count, \
                 {license_col} AS license_count, \
@@ -7260,7 +7568,8 @@ async fn list_admin_customers_db(
                 OR u.email ILIKE '%' || $1 || '%' \
                 OR u.name ILIKE '%' || $1 || '%') \
            AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
-           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3) \
+           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)\
+           {deleted_clause} \
          ORDER BY {col} {dir} \
          LIMIT $4 OFFSET $5"
     );
@@ -7271,17 +7580,23 @@ async fn list_admin_customers_db(
 
     let items = rows
         .iter()
-        .map(|row| CustomerRowResponse {
-            id: row.get::<_, Uuid>("id").to_string(),
-            email: row.get("email"),
-            name: row.get("name"),
-            is_platform_admin: row.get("is_admin"),
-            created_at: to_rfc3339(row.get("created_at")),
-            cluster_count: row.get("cluster_count"),
-            server_count: row.get("server_count"),
-            license_count: row.get("license_count"),
-            active_ssh_sessions: row.get("active_ssh_sessions"),
-            active_vnc_sessions: row.get("active_vnc_sessions"),
+        .map(|row| {
+            let blocked_at: Option<DateTime<Utc>> = row.get("blocked_at");
+            let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
+            CustomerRowResponse {
+                id: row.get::<_, Uuid>("id").to_string(),
+                email: row.get("email"),
+                name: row.get("name"),
+                is_platform_admin: row.get("is_admin"),
+                created_at: to_rfc3339(row.get("created_at")),
+                cluster_count: row.get("cluster_count"),
+                server_count: row.get("server_count"),
+                license_count: row.get("license_count"),
+                active_ssh_sessions: row.get("active_ssh_sessions"),
+                active_vnc_sessions: row.get("active_vnc_sessions"),
+                blocked_at: blocked_at.map(to_rfc3339),
+                deleted_at: deleted_at.map(to_rfc3339),
+            }
         })
         .collect();
 
@@ -7313,10 +7628,12 @@ async fn list_admin_customers_mem(
         .as_deref()
         .and_then(|s| s.parse::<DateTime<Utc>>().ok());
 
+    let include_deleted = query.include_deleted;
     let store = state.store.read().await;
     let mut users: Vec<&User> = store
         .users
         .values()
+        .filter(|u| include_deleted || u.deleted_at.is_none())
         .filter(|u| {
             if let Some(ref term) = search_lower {
                 u.email.to_lowercase().contains(term)
@@ -7380,6 +7697,8 @@ async fn list_admin_customers_mem(
                 license_count: 0,
                 active_ssh_sessions: 0,
                 active_vnc_sessions: 0,
+                blocked_at: u.blocked_at.map(to_rfc3339),
+                deleted_at: u.deleted_at.map(to_rfc3339),
             }
         })
         .collect();
@@ -8117,6 +8436,141 @@ async fn update_user_role(
 
     user.is_admin = payload.is_platform_admin;
     Ok(Json(admin_user_to_response(user)))
+}
+
+/// Block a customer: sets `app_users.blocked_at = NOW()` and disables the
+/// user in Keycloak so token exchange is rejected. Safe to call multiple
+/// times; already-blocked users are refreshed to the current NOW().
+async fn admin_block_customer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(customer_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_admin(&headers, &state).await?;
+    let customer_id = parse_uuid(&customer_id)?;
+
+    if auth.user_id == customer_id {
+        return Err(ApiError::bad_request("cannot block yourself"));
+    }
+
+    let Some(ref pool) = state.business_db else {
+        return Err(ApiError::internal("DB required"));
+    };
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+
+    let row = client
+        .query_opt(
+            "UPDATE app_users SET blocked_at = NOW() \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id",
+            &[&customer_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to block customer", e))?;
+    if row.is_none() {
+        return Err(ApiError::not_found("customer not found"));
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_set_user_enabled(
+        &state.oidc,
+        &admin_token,
+        &customer_id.to_string(),
+        false,
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Unblock a customer: clears `app_users.blocked_at` and re-enables the user
+/// in Keycloak.
+async fn admin_unblock_customer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(customer_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+    let customer_id = parse_uuid(&customer_id)?;
+
+    let Some(ref pool) = state.business_db else {
+        return Err(ApiError::internal("DB required"));
+    };
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+
+    let row = client
+        .query_opt(
+            "UPDATE app_users SET blocked_at = NULL \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id",
+            &[&customer_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to unblock customer", e))?;
+    if row.is_none() {
+        return Err(ApiError::not_found("customer not found"));
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_set_user_enabled(
+        &state.oidc,
+        &admin_token,
+        &customer_id.to_string(),
+        true,
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Soft-delete a customer. Sets `app_users.deleted_at = NOW()` and deletes
+/// the user in Keycloak. The row is preserved to keep foreign-key-linked
+/// data (clusters, servers, audit logs) intact. `deleted_at IS NOT NULL`
+/// is used everywhere to exclude the user from listings.
+async fn admin_delete_customer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(customer_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = require_admin(&headers, &state).await?;
+    let customer_id = parse_uuid(&customer_id)?;
+
+    if auth.user_id == customer_id {
+        return Err(ApiError::bad_request("cannot delete yourself"));
+    }
+
+    let Some(ref pool) = state.business_db else {
+        return Err(ApiError::internal("DB required"));
+    };
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
+
+    let row = client
+        .query_opt(
+            "UPDATE app_users SET deleted_at = NOW() \
+             WHERE id = $1 AND deleted_at IS NULL \
+             RETURNING id",
+            &[&customer_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to delete customer", e))?;
+    if row.is_none() {
+        return Err(ApiError::not_found("customer not found"));
+    }
+
+    let admin_token = get_keycloak_admin_token(&state.oidc).await?;
+    keycloak_delete_user(&state.oidc, &admin_token, &customer_id.to_string()).await?;
+
+    // Evict from the in-memory store so subsequent reads reflect the tombstone.
+    let mut store = state.store.write().await;
+    if let Some(user) = store.users.remove(&customer_id) {
+        store.users_by_email.remove(&user.email);
+    }
+    drop(store);
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Query parameters for the Prometheus scrape endpoint.
@@ -10306,6 +10760,7 @@ async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthConte
 
 async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthContext, ApiError> {
     let user = ensure_oidc_user_for_access_token(state, token).await?;
+    reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(AuthContext {
         user_id: user.id,
         is_admin: user.is_admin,
@@ -10439,7 +10894,8 @@ async fn load_user_by_email(
     let row = client
         .query_opt(
             "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy \
+             license_expires_at, platform_paused, ip_mismatch_policy, \
+             blocked_at, deleted_at \
              FROM app_users WHERE email = $1",
             &[&email],
         )
@@ -10455,7 +10911,8 @@ async fn load_user_by_id(
     let row = client
         .query_opt(
             "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy \
+             license_expires_at, platform_paused, ip_mismatch_policy, \
+             blocked_at, deleted_at \
              FROM app_users WHERE id = $1",
             &[&user_id],
         )
@@ -10476,6 +10933,8 @@ fn user_from_row(row: &tokio_postgres::Row) -> User {
         license_expires_at: row.get("license_expires_at"),
         platform_paused: row.get("platform_paused"),
         ip_mismatch_policy: row.get("ip_mismatch_policy"),
+        blocked_at: row.try_get("blocked_at").ok().flatten(),
+        deleted_at: row.try_get("deleted_at").ok().flatten(),
     }
 }
 
@@ -11163,6 +11622,8 @@ fn admin_user_to_response(user: &User) -> AdminUserResponse {
         created_at: to_rfc3339(user.created_at),
         platform_paused: user.platform_paused,
         ip_mismatch_policy: user.ip_mismatch_policy.clone(),
+        blocked_at: user.blocked_at.map(to_rfc3339),
+        deleted_at: user.deleted_at.map(to_rfc3339),
     }
 }
 
