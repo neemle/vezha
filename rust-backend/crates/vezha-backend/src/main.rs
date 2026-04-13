@@ -1608,12 +1608,11 @@ async fn keycloak_delete_user(
 }
 
 /// Runs every 5 minutes: for each non-deleted `app_users` row, query the
-/// Keycloak admin API and mark `deleted_at = NOW()` if the user has been
-/// removed out-of-band. Transient errors are logged and retried on the
-/// next tick — never tombstone on a non-404 failure.
+/// Keycloak admin API and LOG a warning if the user is missing.
+/// Does NOT auto-tombstone — admins must delete users manually via the UI
+/// to prevent accidental mass deletion during Keycloak restarts/outages.
 async fn sync_keycloak_users_loop(state: Arc<AppState>) {
     let interval = StdDuration::from_secs(5 * 60);
-    // Wait a bit on startup so the HTTP listener and DB have settled.
     tokio::time::sleep(StdDuration::from_secs(30)).await;
     loop {
         if let Err(err) = sync_keycloak_users_once(&state).await {
@@ -1632,7 +1631,7 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
 
     let rows = client
         .query(
-            "SELECT id FROM app_users WHERE deleted_at IS NULL",
+            "SELECT id, email FROM app_users WHERE deleted_at IS NULL",
             &[],
         )
         .await
@@ -1643,60 +1642,30 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
 
-    // Safety: if too many consecutive users appear "not found", Keycloak is
-    // probably shutting down or returning errors — abort the sync entirely.
-    const MAX_CONSECUTIVE_NOT_FOUND: usize = 3;
-    let mut tombstoned = 0usize;
-    let mut consecutive_not_found = 0usize;
+    let mut missing = 0usize;
     let mut errors = 0usize;
 
-    for row in rows {
+    for row in &rows {
         let id: Uuid = row.get("id");
+        let email: String = row.get("email");
         match keycloak_user_exists(&state.oidc, &admin_token, &id.to_string()).await {
-            Ok(true) => {
-                consecutive_not_found = 0; // reset on any confirmed user
-            }
+            Ok(true) => {}
             Ok(false) => {
-                consecutive_not_found += 1;
-                if consecutive_not_found >= MAX_CONSECUTIVE_NOT_FOUND {
-                    warn!(
-                        consecutive_not_found,
-                        "aborting Keycloak sync: too many consecutive 404s \
-                         (Keycloak may be shutting down)"
-                    );
-                    break;
-                }
-                if let Err(err) = client
-                    .execute(
-                        "UPDATE app_users SET deleted_at = NOW() \
-                         WHERE id = $1 AND deleted_at IS NULL",
-                        &[&id],
-                    )
-                    .await
-                {
-                    warn!(?err, %id, "failed to tombstone user during sync");
-                } else {
-                    tombstoned += 1;
-                    let mut store = state.store.write().await;
-                    if let Some(user) = store.users.remove(&id) {
-                        store.users_by_email.remove(&user.email);
-                    }
-                }
+                missing += 1;
+                warn!(%id, %email, "user exists in Vezha but not in Keycloak (use admin UI to delete)");
             }
-            Err(err) => {
+            Err(_) => {
                 errors += 1;
-                warn!(?err, %id, "Keycloak user lookup failed during sync");
-                // If we hit 3 transient errors, Keycloak is likely down — abort.
                 if errors >= 3 {
-                    warn!("aborting Keycloak sync: too many transient errors");
+                    // Keycloak is likely down — stop checking
                     break;
                 }
             }
         }
     }
 
-    if tombstoned > 0 {
-        info!(tombstoned, "Keycloak user sync tombstoned deleted users");
+    if missing > 0 {
+        info!(missing, "Keycloak sync found users missing from identity provider");
     }
     Ok(())
 }
