@@ -520,7 +520,15 @@
     "unblockConfirm": "Unblock <b>{{email}}</b> and restore access?",
     "deleteConfirm": "Delete <b>{{email}}</b>? This removes the user from Keycloak and hides them from listings. Existing data (clusters, servers, audit logs) is preserved.",
     "showDeleted": "Show deleted",
-    "deleted": "Deleted"
+    "deleted": "Deleted",
+    "diskUsed": "Disk Used",
+    "estFull": "Est. Full",
+    "clearData": "Clear Data",
+    "clearDataConfirm": "Delete all historical metrics for this server? This cannot be undone.",
+    "vacuumMetrics": "Vacuum DB",
+    "vacuumConfirm": "Run VACUUM FULL on metrics database? This may take several minutes.",
+    "dataCleared": "Server metrics cleared",
+    "vacuumStarted": "Vacuum started"
   },
   "common": {
     "loading": "Loading...",

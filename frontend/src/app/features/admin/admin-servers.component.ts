@@ -12,13 +12,15 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzSwitchModule } from 'ng-zorro-antd/switch';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzTooltipModule } from 'ng-zorro-antd/tooltip';
-import { TranslateModule } from '@ngx-translate/core';
+import { NzModalModule, NzModalService } from 'ng-zorro-antd/modal';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { PaginatorComponent, PageEvent } from '../../shared/components';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
-import { AdminServerRow } from '../../core/models/platform-admin.model';
+import { AdminServerRow, ServerDiskUsage } from '../../core/models/platform-admin.model';
 
 @Component({
   selector: 'app-admin-servers',
@@ -34,6 +36,7 @@ import { AdminServerRow } from '../../core/models/platform-admin.model';
     NzSwitchModule,
     NzButtonModule,
     NzTooltipModule,
+    NzModalModule,
     TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
@@ -45,9 +48,13 @@ import { AdminServerRow } from '../../core/models/platform-admin.model';
 export class AdminServersComponent implements OnInit, OnDestroy {
   private readonly adminService = inject(PlatformAdminService);
   private readonly route = inject(ActivatedRoute);
+  private readonly modal = inject(NzModalService);
+  private readonly message = inject(NzMessageService);
+  private readonly translate = inject(TranslateService);
   private readonly destroy$ = new Subject<void>();
 
   readonly servers = signal<AdminServerRow[]>([]);
+  readonly diskUsageMap = signal<Map<string, ServerDiskUsage>>(new Map());
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly searchTerm = signal('');
@@ -94,6 +101,7 @@ export class AdminServersComponent implements OnInit, OnDestroy {
         this.pageIndex.set(0);
         this.loadServers();
       });
+    this.loadDiskUsage();
   }
 
   ngOnDestroy(): void {
@@ -152,6 +160,89 @@ export class AdminServersComponent implements OnInit, OnDestroy {
             `Failed to toggle IP stick mode: ${err.statusText}`,
           );
         }
+      },
+    });
+  }
+
+  getDiskUsage(serverId: string): ServerDiskUsage | undefined {
+    return this.diskUsageMap().get(serverId);
+  }
+
+  formatBytes(bytes: number): string {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + ' MB';
+    return (bytes / 1073741824).toFixed(2) + ' GB';
+  }
+
+  confirmClearData(server: AdminServerRow): void {
+    this.modal.confirm({
+      nzTitle: this.translate.instant('admin.clearData'),
+      nzContent: this.translate.instant('admin.clearDataConfirm'),
+      nzOkText: this.translate.instant('admin.clearData'),
+      nzOkDanger: true,
+      nzCancelText: this.translate.instant('common.cancel'),
+      nzOnOk: () => this.executeClearData(server),
+    });
+  }
+
+  confirmVacuum(): void {
+    this.modal.confirm({
+      nzTitle: this.translate.instant('admin.vacuumMetrics'),
+      nzContent: this.translate.instant('admin.vacuumConfirm'),
+      nzOkText: this.translate.instant('admin.vacuumMetrics'),
+      nzOkDanger: true,
+      nzCancelText: this.translate.instant('common.cancel'),
+      nzOnOk: () => this.executeVacuum(),
+    });
+  }
+
+  private executeClearData(server: AdminServerRow): void {
+    this.adminService.clearServerMetrics(server.id).subscribe({
+      next: () => {
+        this.message.success(
+          this.translate.instant('admin.dataCleared'),
+        );
+        this.loadDiskUsage();
+      },
+      error: (err: unknown) => {
+        if (err instanceof HttpErrorResponse) {
+          this.errorMessage.set(
+            `Failed to clear metrics: ${err.statusText}`,
+          );
+        }
+      },
+    });
+  }
+
+  private executeVacuum(): void {
+    this.adminService.vacuumMetrics().subscribe({
+      next: () => {
+        this.message.success(
+          this.translate.instant('admin.vacuumStarted'),
+        );
+      },
+      error: (err: unknown) => {
+        if (err instanceof HttpErrorResponse) {
+          this.errorMessage.set(
+            `Failed to start vacuum: ${err.statusText}`,
+          );
+        }
+      },
+    });
+  }
+
+  private loadDiskUsage(): void {
+    this.adminService.getServerDiskUsage().subscribe({
+      next: (usages) => {
+        const map = new Map<string, ServerDiskUsage>();
+        for (const u of usages) {
+          map.set(u.serverId, u);
+        }
+        this.diskUsageMap.set(map);
+      },
+      error: () => {
+        // Non-critical — leave map empty
       },
     });
   }

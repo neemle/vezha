@@ -1,6 +1,10 @@
 <div class="page-container">
   <div class="page-header">
     <h1>{{ title() }}</h1>
+    <button nz-button nzType="default" nzDanger nzSize="small"
+            (click)="confirmVacuum()">
+      {{ 'admin.vacuumMetrics' | translate }}
+    </button>
   </div>
 
   <nz-input-group nzPrefixIcon="search" class="search-box">
@@ -26,7 +30,7 @@
         [nzData]="pagedServers()"
         [nzShowPagination]="false"
         nzSize="middle"
-        [nzScroll]="{ x: '1200px' }">
+        [nzScroll]="{ x: '1500px' }">
         <thead>
           <tr>
             <th>{{ 'admin.alias' | translate }}</th>
@@ -36,6 +40,8 @@
             <th>{{ 'admin.activeLicense' | translate }}</th>
             <th>{{ 'admin.daysLeft' | translate }}</th>
             <th [nz-tooltip]="'admin.ipStick' | translate">{{ 'admin.ipStick' | translate }}</th>
+            <th>{{ 'admin.diskUsed' | translate }}</th>
+            <th>{{ 'admin.estFull' | translate }}</th>
             <th>{{ 'admin.ssh' | translate }}</th>
             <th>{{ 'admin.vnc' | translate }}</th>
             <th>{{ 'admin.actions' | translate }}</th>
@@ -91,6 +97,20 @@
                 </nz-switch>
               </td>
               <td>
+                @if (getDiskUsage(server.id); as du) {
+                  {{ formatBytes(du.actualBytes) }}
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td>
+                @if (getDiskUsage(server.id); as du) {
+                  {{ formatBytes(du.estimatedBytes) }}
+                } @else {
+                  <span class="text-muted">-</span>
+                }
+              </td>
+              <td>
                 @if (server.activeSshSession) {
                   <span nz-icon nzType="check-circle" nzTheme="fill"
                         class="session-active"></span>
@@ -115,6 +135,10 @@
                         [nzDanger]="!server.platformPaused"
                         (click)="toggleBlock(server)">
                   {{ server.platformPaused ? ('admin.unblock' | translate) : ('admin.block' | translate) }}
+                </button>
+                <button nz-button nzType="link" nzSize="small" nzDanger
+                        (click)="confirmClearData(server)">
+                  {{ 'admin.clearData' | translate }}
                 </button>
               </td>
             </tr>

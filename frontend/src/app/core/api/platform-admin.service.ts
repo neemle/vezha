@@ -13,6 +13,7 @@ import {
   AdminServerRow,
   ServerLicenseAssignment,
   CancelLicenseDto,
+  ServerDiskUsage,
 } from '../models/platform-admin.model';
 import {
   GeoBlock,
@@ -255,6 +256,28 @@ export class PlatformAdminService {
     return this.api.put<LicenseResponse>(
       `${this.basePath}/licenses/${licenseId}/cancel`,
       dto,
+    );
+  }
+
+  // ── Disk usage & cleanup ──
+
+  getServerDiskUsage(): Observable<ServerDiskUsage[]> {
+    return this.api.get<ServerDiskUsage[]>(
+      `${this.basePath}/servers/disk-usage`,
+    );
+  }
+
+  clearServerMetrics(serverId: string): Observable<void> {
+    return this.api.post<void>(
+      `${this.basePath}/servers/${serverId}/clear-metrics`,
+      {},
+    );
+  }
+
+  vacuumMetrics(): Observable<void> {
+    return this.api.post<void>(
+      `${this.basePath}/vacuum-metrics`,
+      {},
     );
   }
 }

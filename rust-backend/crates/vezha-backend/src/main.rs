@@ -2680,6 +2680,18 @@ async fn run_business_api() -> Result<()> {
             put(update_user_role),
         )
         .route(
+            "/api/platform-admin/servers/disk-usage",
+            get(admin_server_disk_usage),
+        )
+        .route(
+            "/api/platform-admin/servers/{server_id}/clear-metrics",
+            post(admin_clear_server_metrics),
+        )
+        .route(
+            "/api/platform-admin/vacuum-metrics",
+            post(admin_vacuum_metrics),
+        )
+        .route(
             "/api/prometheus/user/{user_id}",
             get(get_prometheus_user_metrics),
         )
@@ -8585,6 +8597,137 @@ async fn admin_delete_customer(
     drop(store);
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Per-server disk usage tracking & cleanup ─────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerDiskUsage {
+    server_id: String,
+    row_count: i64,
+    actual_bytes: i64,
+    estimated_bytes: i64,
+    oldest_record: Option<String>,
+    newest_record: Option<String>,
+    retention_days: i64,
+}
+
+async fn admin_server_disk_usage(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ServerDiskUsage>>, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    let retention_days: i64 = env::var("VEZHA_TIMESCALE_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
+
+    let Some(ref met_pool) = state.metrics_db else {
+        return Ok(Json(vec![]));
+    };
+    let met_client = met_pool.get().await?;
+
+    let rows = met_client
+        .query(
+            "SELECT server_id, \
+                    COUNT(*) AS row_count, \
+                    MIN(recorded_at) AS oldest, \
+                    MAX(recorded_at) AS newest \
+             FROM metric_samples \
+             GROUP BY server_id",
+            &[],
+        )
+        .await
+        .map_err(|e| db_error("failed to query server disk usage", e))?;
+
+    let bytes_per_row: i64 = 150;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let server_id: String = row.get("server_id");
+        let row_count: i64 = row.get("row_count");
+        let oldest: Option<DateTime<Utc>> = row.get("oldest");
+        let newest: Option<DateTime<Utc>> = row.get("newest");
+
+        let actual_bytes = row_count * bytes_per_row;
+
+        // Estimate full-retention size: if we have N days of data,
+        // project what retention_days would look like.
+        let days_of_data = match (oldest, newest) {
+            (Some(o), Some(n)) => {
+                let d = (n - o).num_seconds() as f64 / 86400.0;
+                if d < 0.01 { 1.0 } else { d }
+            }
+            _ => 1.0,
+        };
+        let estimated_bytes =
+            (actual_bytes as f64 / days_of_data * retention_days as f64) as i64;
+
+        result.push(ServerDiskUsage {
+            server_id,
+            row_count,
+            actual_bytes,
+            estimated_bytes,
+            oldest_record: oldest.map(|d| d.to_rfc3339()),
+            newest_record: newest.map(|d| d.to_rfc3339()),
+            retention_days,
+        });
+    }
+
+    Ok(Json(result))
+}
+
+async fn admin_clear_server_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(server_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    let met_pool = state.metrics_db.as_ref()
+        .ok_or_else(|| ApiError::internal("metrics DB not available"))?;
+    let met_client = met_pool.get().await?;
+
+    let deleted = met_client
+        .execute(
+            "DELETE FROM metric_samples WHERE server_id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to delete server metrics", e))?;
+
+    info!(%server_id, deleted, "cleared server metrics");
+
+    // VACUUM in background (can take time, don't block the response)
+    let pool_clone = met_pool.clone();
+    tokio::spawn(async move {
+        if let Ok(client) = pool_clone.get().await {
+            let _ = client.execute("VACUUM metric_samples", &[]).await;
+            info!("VACUUM metric_samples completed");
+        }
+    });
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_vacuum_metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&headers, &state).await?;
+
+    let met_pool = state.metrics_db.as_ref()
+        .ok_or_else(|| ApiError::internal("metrics DB not available"))?;
+    let pool_clone = met_pool.clone();
+    tokio::spawn(async move {
+        if let Ok(client) = pool_clone.get().await {
+            let _ = client.execute("VACUUM FULL metric_samples", &[]).await;
+            info!("VACUUM FULL metric_samples completed");
+        }
+    });
+
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// Query parameters for the Prometheus scrape endpoint.

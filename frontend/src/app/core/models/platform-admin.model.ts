@@ -117,6 +117,16 @@ export interface AdminServerRow {
   createdAt: string;
 }
 
+export interface ServerDiskUsage {
+  serverId: string;
+  rowCount: number;
+  actualBytes: number;
+  estimatedBytes: number;
+  oldestRecord: string | null;
+  newestRecord: string | null;
+  retentionDays: number;
+}
+
 export interface CancelLicenseDto {
   reason?: string;
   comment?: string;
