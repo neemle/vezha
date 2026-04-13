@@ -1633,12 +1633,29 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
 
+    // Safety: if too many consecutive users appear "not found", Keycloak is
+    // probably shutting down or returning errors — abort the sync entirely.
+    const MAX_CONSECUTIVE_NOT_FOUND: usize = 3;
     let mut tombstoned = 0usize;
+    let mut consecutive_not_found = 0usize;
+    let mut errors = 0usize;
+
     for row in rows {
         let id: Uuid = row.get("id");
         match keycloak_user_exists(&state.oidc, &admin_token, &id.to_string()).await {
-            Ok(true) => {}
+            Ok(true) => {
+                consecutive_not_found = 0; // reset on any confirmed user
+            }
             Ok(false) => {
+                consecutive_not_found += 1;
+                if consecutive_not_found >= MAX_CONSECUTIVE_NOT_FOUND {
+                    warn!(
+                        consecutive_not_found,
+                        "aborting Keycloak sync: too many consecutive 404s \
+                         (Keycloak may be shutting down)"
+                    );
+                    break;
+                }
                 if let Err(err) = client
                     .execute(
                         "UPDATE app_users SET deleted_at = NOW() \
@@ -1657,8 +1674,13 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
                 }
             }
             Err(err) => {
-                // Transient lookup failure — leave the row alone and retry later.
+                errors += 1;
                 warn!(?err, %id, "Keycloak user lookup failed during sync");
+                // If we hit 3 transient errors, Keycloak is likely down — abort.
+                if errors >= 3 {
+                    warn!("aborting Keycloak sync: too many transient errors");
+                    break;
+                }
             }
         }
     }
