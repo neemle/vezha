@@ -107,7 +107,7 @@ pub async fn run(
     let sub = match nats.subscribe("vezha.telemetry.accepted").await {
         Ok(s) => s,
         Err(e) => {
-            error!(%e, "failed to subscribe to telemetry subject");
+            error!(%e, "[0x00050001] failed to subscribe to telemetry subject");
             return;
         }
     };
@@ -630,7 +630,7 @@ async fn fire_incident(
         .await;
 
     if let Err(e) = result {
-        error!(%e, "failed to create incident");
+        error!(%e, "[0x00050002] failed to create incident");
         return;
     }
 

@@ -136,7 +136,7 @@ impl PgPool {
                 }
                 Err(e) => {
                     error!(%e, "database reconnect failed");
-                    return Err(ApiError::internal("database temporarily unavailable"));
+                    return Err(ApiError::internal(0x00090001, "database temporarily unavailable"));
                 }
             }
         }
@@ -348,13 +348,11 @@ struct OtpRecord {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
+    code: u64,
     message: String,
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
-}
+
 
 #[derive(Clone)]
 struct AuthContext {
@@ -1410,22 +1408,22 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         .await
         .map_err(|err| {
             error!(?err, "failed to obtain Keycloak admin token");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x00010001, "identity provider unavailable")
         })?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         error!(%status, %body, "Keycloak admin token request failed");
-        return Err(ApiError::internal("failed to authenticate with identity provider admin"));
+        return Err(ApiError::internal(0x00010002, "failed to authenticate with identity provider admin"));
     }
     let body: serde_json::Value = response.json().await.map_err(|err| {
         error!(?err, "failed to parse Keycloak admin token response");
-        ApiError::internal("identity provider unavailable")
+        ApiError::internal(0x00010003, "identity provider unavailable")
     })?;
     body.get("access_token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| ApiError::internal("identity provider admin token missing"))
+        .ok_or_else(|| ApiError::internal(0x00010004, "identity provider admin token missing"))
 }
 
 async fn create_keycloak_user(
@@ -1465,17 +1463,17 @@ async fn create_keycloak_user(
         .await
         .map_err(|err| {
             error!(?err, "failed to create user in Keycloak");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x00010005, "identity provider unavailable")
         })?;
 
     let status = response.status();
     if status == reqwest::StatusCode::CONFLICT {
-        return Err(ApiError::conflict("user with this email already exists"));
+        return Err(ApiError::conflict(0x00010006, "user with this email already exists"));
     }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         error!(status = %status.as_u16(), body = %body, "Keycloak user creation failed");
-        return Err(ApiError::internal("failed to create user in identity provider"));
+        return Err(ApiError::internal(0x00010007, "failed to create user in identity provider"));
     }
 
     let location = response
@@ -1488,7 +1486,7 @@ async fn create_keycloak_user(
         .next()
         .unwrap_or("");
     if kc_user_id.is_empty() {
-        return Err(ApiError::internal("identity provider did not return user id"));
+        return Err(ApiError::internal(0x00010008, "identity provider did not return user id"));
     }
 
     let pwd_url = format!(
@@ -1509,12 +1507,12 @@ async fn create_keycloak_user(
         .await
         .map_err(|err| {
             error!(?err, "failed to set password in Keycloak");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x00010009, "identity provider unavailable")
         })?;
     if !pwd_response.status().is_success() {
         let body = pwd_response.text().await.unwrap_or_default();
         error!(body = %body, "Keycloak password reset failed");
-        return Err(ApiError::internal("failed to set password in identity provider"));
+        return Err(ApiError::internal(0x0001000A, "failed to set password in identity provider"));
     }
 
     Ok(())
@@ -1544,7 +1542,7 @@ async fn keycloak_set_user_enabled(
         .await
         .map_err(|err| {
             error!(?err, "failed to update user enabled in Keycloak");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x0001000B, "identity provider unavailable")
         })?;
 
     let status = response.status();
@@ -1559,7 +1557,7 @@ async fn keycloak_set_user_enabled(
             body = %body,
             "Keycloak set user enabled failed",
         );
-        return Err(ApiError::internal(
+        return Err(ApiError::internal(0x0001000C, 
             "failed to update user in identity provider",
         ));
     }
@@ -1585,7 +1583,7 @@ async fn keycloak_delete_user(
         .await
         .map_err(|err| {
             error!(?err, "failed to delete user in Keycloak");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x0001000D, "identity provider unavailable")
         })?;
 
     let status = response.status();
@@ -1599,7 +1597,7 @@ async fn keycloak_delete_user(
             body = %body,
             "Keycloak delete user failed",
         );
-        return Err(ApiError::internal(
+        return Err(ApiError::internal(0x0001000E, 
             "failed to delete user in identity provider",
         ));
     }
@@ -1721,7 +1719,7 @@ async fn keycloak_user_exists(
         .await
         .map_err(|err| {
             error!(?err, "failed to query Keycloak user");
-            ApiError::internal("identity provider unavailable")
+            ApiError::internal(0x0001000F, "identity provider unavailable")
         })?;
 
     let status = response.status();
@@ -1735,7 +1733,7 @@ async fn keycloak_user_exists(
             body = %body,
             "Keycloak user lookup failed",
         );
-        return Err(ApiError::internal(
+        return Err(ApiError::internal(0x00010010, 
             "failed to query user in identity provider",
         ));
     }
@@ -3426,12 +3424,12 @@ async fn register(
     let name = payload.name.trim();
 
     if email.is_empty() || password.is_empty() || name.is_empty() {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x00010011, 
             "email, password and name are required",
         ));
     }
     if password.len() < 8 {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x00010012, 
             "password must be at least 8 characters",
         ));
     }
@@ -3473,7 +3471,7 @@ async fn auth_me(
     let user = store
         .users
         .get(&auth.user_id)
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00010013, "user not found"))?;
     Ok(Json(AuthMeResponse {
         id: user.id.to_string(),
         email: user.email.clone(),
@@ -3496,7 +3494,7 @@ async fn oidc_config(
 async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
     let email = payload.email.trim().to_lowercase();
     if email.is_empty() || payload.password.trim().is_empty() {
-        return Err(ApiError::bad_request("email and password are required"));
+        return Err(ApiError::bad_request(0x00010014, "email and password are required"));
     }
 
     let oidc = &state.oidc;
@@ -3517,7 +3515,7 @@ async fn refresh_oidc(
     payload: &RefreshRequest,
 ) -> Result<AuthResponse, ApiError> {
     if payload.refresh_token.trim().is_empty() {
-        return Err(ApiError::unauthorized("invalid refresh token"));
+        return Err(ApiError::unauthorized(0x00010015, "invalid refresh token"));
     }
 
     let oidc = &state.oidc;
@@ -3556,10 +3554,10 @@ async fn reject_if_blocked_or_deleted(
                 let blocked: Option<DateTime<Utc>> = row.get("blocked_at");
                 let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
                 if deleted.is_some() {
-                    return Err(ApiError::forbidden("account has been deleted"));
+                    return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
                 }
                 if blocked.is_some() {
-                    return Err(ApiError::forbidden("account has been blocked"));
+                    return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
                 }
             }
         }
@@ -3585,12 +3583,12 @@ async fn exchange_oidc_token(
         .await
         .map_err(|err| {
             error!(?err, "failed to call OIDC token endpoint");
-            ApiError::internal("identity provider token exchange failed")
+            ApiError::internal(0x00010018, "identity provider token exchange failed")
         })?;
 
     let status = response.status();
     if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ApiError::unauthorized(invalid_message));
+        return Err(ApiError::unauthorized(0x00010019, invalid_message));
     }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -3599,20 +3597,20 @@ async fn exchange_oidc_token(
             body = %body,
             "OIDC token endpoint returned non-success"
         );
-        return Err(ApiError::internal(
+        return Err(ApiError::internal(0x0001001A, 
             "identity provider token exchange failed",
         ));
     }
 
     let token_response = response.json::<OidcTokenResponse>().await.map_err(|err| {
         error!(?err, "failed to parse OIDC token response");
-        ApiError::internal("identity provider token payload is invalid")
+        ApiError::internal(0x0001001B, "identity provider token payload is invalid")
     })?;
 
     if token_response.access_token.trim().is_empty()
         || token_response.refresh_token.trim().is_empty()
     {
-        return Err(ApiError::internal(
+        return Err(ApiError::internal(0x0001001C, 
             "identity provider returned incomplete token payload",
         ));
     }
@@ -3664,12 +3662,12 @@ async fn fetch_oidc_profile(
         .await
         .map_err(|err| {
             error!(?err, "failed to call OIDC userinfo endpoint");
-            ApiError::unauthorized("invalid access token")
+            ApiError::unauthorized(0x0001001D, "invalid access token")
         })?;
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ApiError::unauthorized("invalid access token"));
+        return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
     }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -3678,7 +3676,7 @@ async fn fetch_oidc_profile(
             body = %body,
             "OIDC userinfo endpoint returned non-success"
         );
-        return Err(ApiError::unauthorized("invalid access token"));
+        return Err(ApiError::unauthorized(0x0001001F, "invalid access token"));
     }
 
     let mut profile = response
@@ -3686,12 +3684,12 @@ async fn fetch_oidc_profile(
         .await
         .map_err(|err| {
             error!(?err, "failed to parse OIDC userinfo response");
-            ApiError::unauthorized("invalid access token")
+            ApiError::unauthorized(0x00010020, "invalid access token")
         })?;
     profile.email = profile.email.trim().to_lowercase();
 
     if profile.email.is_empty() {
-        return Err(ApiError::unauthorized(
+        return Err(ApiError::unauthorized(0x00010021, 
             "access token email claim is required",
         ));
     }
@@ -3767,7 +3765,7 @@ async fn ensure_oidc_user_db(
 
     load_user_by_email(client, &profile.email)
         .await?
-        .ok_or_else(|| ApiError::internal("failed to load OIDC user after upsert"))
+        .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))
 }
 
 async fn load_legacy_user_by_email(
@@ -4031,7 +4029,7 @@ async fn get_cluster(
             Err(err) => return Err(db_error("failed to load cluster", err)),
         };
 
-        let cluster = row.ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+        let cluster = row.ok_or_else(|| ApiError::forbidden(0x00020001, "cluster access denied"))?;
         let cluster = cluster_from_row(&cluster);
         return Ok(Json(cluster_to_response(&cluster)));
     }
@@ -4040,10 +4038,10 @@ async fn get_cluster(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+        .ok_or_else(|| ApiError::forbidden(0x00020002, "cluster access denied"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00020003, "cluster access denied"));
     }
 
     Ok(Json(cluster_to_response(cluster)))
@@ -4069,7 +4067,7 @@ async fn update_cluster(
         .map(find_invalid_chart_ids)
         .unwrap_or_default();
     if !invalid_chart_ids.is_empty() {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::bad_request(0x00020004, format!(
             "Invalid chart ids: {}",
             invalid_chart_ids.join(", ")
         )));
@@ -4078,12 +4076,12 @@ async fn update_cluster(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
-        .map_err(|err| ApiError::internal(format!("failed to serialize selected charts: {err}")))?;
+        .map_err(|err| ApiError::internal(0x00020005, format!("failed to serialize selected charts: {err}")))?;
     let enabled_collectors_json = enabled_collectors
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
-        .map_err(|err| ApiError::internal(format!("failed to serialize enabled collectors: {err}")))?;
+        .map_err(|err| ApiError::internal(0x00020006, format!("failed to serialize enabled collectors: {err}")))?;
 
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -4096,10 +4094,10 @@ async fn update_cluster(
             .map_err(|err| db_error("failed to load cluster owner", err))?;
         let owner_id = owner_row
             .map(|row| row.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden("cluster update denied"));
+            return Err(ApiError::forbidden(0x00020008, "cluster update denied"));
         }
 
         let row = client
@@ -4138,10 +4136,10 @@ async fn update_cluster(
     let cluster = store
         .clusters
         .get_mut(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020009, "cluster not found"))?;
 
     if cluster.owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden("cluster update denied"));
+        return Err(ApiError::forbidden(0x0002000A, "cluster update denied"));
     }
 
     if let Some(name) = name {
@@ -4182,9 +4180,9 @@ async fn delete_cluster(
             .map_err(|err| db_error("failed to load cluster owner for delete", err))?;
         let owner_id = owner_row
             .map(|row| row.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
         if owner_id != auth.user_id {
-            return Err(ApiError::forbidden("cluster delete denied"));
+            return Err(ApiError::forbidden(0x0002000C, "cluster delete denied"));
         }
 
         let has_server = client
@@ -4196,7 +4194,7 @@ async fn delete_cluster(
             .map_err(|err| db_error("failed to check cluster servers for delete", err))?
             .is_some();
         if has_server {
-            return Err(ApiError::conflict(
+            return Err(ApiError::conflict(0x0002000D, 
                 "Cannot delete cluster with existing servers. Remove all servers first.",
             ));
         }
@@ -4224,9 +4222,9 @@ async fn delete_cluster(
         .clusters
         .get(&cluster_id)
         .map(|cluster| cluster.owner_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0002000E, "cluster not found"))?;
     if owner_id != auth.user_id {
-        return Err(ApiError::forbidden("cluster delete denied"));
+        return Err(ApiError::forbidden(0x0002000F, "cluster delete denied"));
     }
 
     let has_server = store
@@ -4234,7 +4232,7 @@ async fn delete_cluster(
         .values()
         .any(|server| server.cluster_id == cluster_id);
     if has_server {
-        return Err(ApiError::conflict(
+        return Err(ApiError::conflict(0x00020010, 
             "Cannot delete cluster with existing servers. Remove all servers first.",
         ));
     }
@@ -4261,7 +4259,7 @@ async fn add_cluster_member(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     if !is_valid_cluster_role(&payload.role) {
-        return Err(ApiError::bad_request("invalid cluster role"));
+        return Err(ApiError::bad_request(0x00020011, "invalid cluster role"));
     }
 
     let requested_rank = cluster_role_rank(&payload.role);
@@ -4270,14 +4268,14 @@ async fn add_cluster_member(
     let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x00020013, 
                 "cluster membership change denied",
             ));
         }
         if requested_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x00020014, 
                 "cannot grant role higher than own",
             ));
         }
@@ -4311,7 +4309,7 @@ async fn add_cluster_member(
                     return Ok(StatusCode::OK.into_response());
                 }
                 Err(err) if is_unique_violation(&err) => {
-                    return Err(ApiError::conflict("member already exists"));
+                    return Err(ApiError::conflict(0x00020015, "member already exists"));
                 }
                 Err(err) => {
                     return Err(db_error("failed to add cluster member", err));
@@ -4341,7 +4339,7 @@ async fn add_cluster_member(
                     .into_response());
             }
             Err(err) if is_unique_violation(&err) => {
-                return Err(ApiError::conflict(
+                return Err(ApiError::conflict(0x00020016, 
                     "invitation already pending for this email",
                 ));
             }
@@ -4355,14 +4353,14 @@ async fn add_cluster_member(
     let mut store = state.store.write().await;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020018, 
             "cluster membership change denied",
         ));
     }
     if requested_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020019, 
             "cannot grant role higher than own",
         ));
     }
@@ -4372,11 +4370,11 @@ async fn add_cluster_member(
         .users_by_email
         .get(&email)
         .copied()
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0002001A, "user not found"))?;
 
     let members = store.cluster_members.entry(cluster_id).or_default();
     if members.contains_key(&member_id) {
-        return Err(ApiError::conflict("member already exists"));
+        return Err(ApiError::conflict(0x0002001B, "member already exists"));
     }
 
     members.insert(member_id, payload.role);
@@ -4396,9 +4394,9 @@ async fn remove_cluster_member(
     let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x0002001D, 
                 "cluster membership change denied",
             ));
         }
@@ -4413,7 +4411,7 @@ async fn remove_cluster_member(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x0002001E, 
                 "owner cannot be removed",
             ));
         }
@@ -4428,11 +4426,11 @@ async fn remove_cluster_member(
             .await
             .map_err(|e| db_error("failed to load target member role", e))?;
         let target_row = target_row
-            .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x0002001F, "cluster member not found"))?;
         let target_role: String = target_row.get("role");
         let target_rank = cluster_role_rank(&target_role);
         if target_rank <= caller_rank && user_id != auth.user_id {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x00020020, 
                 "cannot remove member with equal or higher role",
             ));
         }
@@ -4457,9 +4455,9 @@ async fn remove_cluster_member(
     let mut store = state.store.write().await;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020022, 
             "cluster membership change denied",
         ));
     }
@@ -4467,18 +4465,18 @@ async fn remove_cluster_member(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020023, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden("owner cannot be removed"));
+        return Err(ApiError::forbidden(0x00020024, "owner cannot be removed"));
     }
 
     let members = store.cluster_members.entry(cluster_id).or_default();
     let target_role = members
         .get(&user_id)
-        .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020025, "cluster member not found"))?;
     let target_rank = cluster_role_rank(target_role);
     if target_rank <= caller_rank && user_id != auth.user_id {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020026, 
             "cannot remove member with equal or higher role",
         ));
     }
@@ -4500,7 +4498,7 @@ async fn update_member_role(
     let user_id = parse_uuid(&user_id)?;
 
     if !is_valid_cluster_role(&payload.role) {
-        return Err(ApiError::bad_request("invalid cluster role"));
+        return Err(ApiError::bad_request(0x00020027, "invalid cluster role"));
     }
     let new_rank = cluster_role_rank(&payload.role);
 
@@ -4508,9 +4506,9 @@ async fn update_member_role(
     let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x00020029, 
                 "cluster membership change denied",
             ));
         }
@@ -4525,14 +4523,14 @@ async fn update_member_role(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x0002002A, 
                 "cannot change owner role",
             ));
         }
 
         // Cannot assign role higher than own
         if new_rank < caller_rank {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::forbidden(0x0002002B, 
                 "cannot assign role higher than own",
             ));
         }
@@ -4546,12 +4544,12 @@ async fn update_member_role(
             )
             .await
             .map_err(|e| db_error("failed to update member role", e))?
-            .ok_or_else(|| ApiError::not_found("cluster member not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x0002002C, "cluster member not found"))?;
         let member_id: Uuid = row.get("user_id");
 
         let user = load_user_by_id(client, member_id)
             .await?
-            .ok_or_else(|| ApiError::internal("member user missing"))?;
+            .ok_or_else(|| ApiError::internal(0x0002002D, "member user missing"))?;
 
         let mut store = state.store.write().await;
         if let Some(members) = store.cluster_members.get_mut(&cluster_id) {
@@ -4571,35 +4569,35 @@ async fn update_member_role(
     let mut store = state.store.write().await;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x0002002F, 
             "cluster membership change denied",
         ));
     }
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020030, "cluster not found"))?;
     if user_id == cluster.owner_id {
-        return Err(ApiError::forbidden("cannot change owner role"));
+        return Err(ApiError::forbidden(0x00020031, "cannot change owner role"));
     }
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020032, 
             "cannot assign role higher than own",
         ));
     }
 
     let members = store.cluster_members.entry(cluster_id).or_default();
     if !members.contains_key(&user_id) {
-        return Err(ApiError::not_found("cluster member not found"));
+        return Err(ApiError::not_found(0x00020033, "cluster member not found"));
     }
     members.insert(user_id, payload.role.clone());
 
     let user = store
         .users
         .get(&user_id)
-        .ok_or_else(|| ApiError::internal("member user missing"))?;
+        .ok_or_else(|| ApiError::internal(0x00020034, "member user missing"))?;
     Ok(Json(ClusterMemberResponse {
         user_id: user.id.to_string(),
         email: user.email.clone(),
@@ -4628,13 +4626,13 @@ async fn list_servers_by_cluster(
             .await
             .map_err(|err| db_error("failed to load cluster for server list", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x00030001, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
         }
 
         let rows = client
@@ -4660,10 +4658,10 @@ async fn list_servers_by_cluster(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030003, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00030004, "cluster access denied"));
     }
 
     let mut servers = Vec::new();
@@ -4694,7 +4692,7 @@ async fn get_server(
             .await
             .map_err(|err| db_error("failed to load server", err))?;
         let Some(server_row) = server_row else {
-            return Err(ApiError::not_found("server not found"));
+            return Err(ApiError::not_found(0x00030005, "server not found"));
         };
         let server = server_from_row(&server_row);
 
@@ -4707,13 +4705,13 @@ async fn get_server(
             .await
             .map_err(|err| db_error("failed to load server cluster", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("server cluster not found"));
+            return Err(ApiError::not_found(0x00030006, "server cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("server access denied"));
+            return Err(ApiError::forbidden(0x00030007, "server access denied"));
         }
 
         let mut resp = server_to_response(&server);
@@ -4725,15 +4723,15 @@ async fn get_server(
     let server = store
         .servers
         .get(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030008, "server not found"))?;
 
     let cluster = store
         .clusters
         .get(&server.cluster_id)
-        .ok_or_else(|| ApiError::not_found("server cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030009, "server cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x0003000A, "server access denied"));
     }
 
     Ok(Json(server_to_response(server)))
@@ -4758,13 +4756,13 @@ async fn generate_join_otp(
             .await
             .map_err(|err| db_error("failed to load cluster for join OTP", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x0003000B, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
         }
 
         let otp = generate_numeric_otp();
@@ -4808,10 +4806,10 @@ async fn generate_join_otp(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0003000D, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x0003000E, "cluster access denied"));
     }
 
     let otp = generate_numeric_otp();
@@ -4848,7 +4846,7 @@ async fn generate_reconnect_otp(
             .await
             .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
         let Some(server_row) = server_row else {
-            return Err(ApiError::not_found("server not found"));
+            return Err(ApiError::not_found(0x0003000F, "server not found"));
         };
         let server = server_from_row(&server_row);
 
@@ -4861,13 +4859,13 @@ async fn generate_reconnect_otp(
             .await
             .map_err(|err| db_error("failed to load cluster for reconnect OTP", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x00030010, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("server access denied"));
+            return Err(ApiError::forbidden(0x00030011, "server access denied"));
         }
 
         let otp = generate_numeric_otp();
@@ -4911,16 +4909,16 @@ async fn generate_reconnect_otp(
     let server = store
         .servers
         .get(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?
+        .ok_or_else(|| ApiError::not_found(0x00030012, "server not found"))?
         .clone();
 
     let cluster = store
         .clusters
         .get(&server.cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030013, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x00030014, "server access denied"));
     }
 
     let otp = generate_numeric_otp();
@@ -4959,13 +4957,13 @@ async fn create_alert_rule(
             .await
             .map_err(|err| db_error("failed to load cluster for alert rule", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x00050001, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x00050002, "cluster access denied"));
         }
 
         ensure_legacy_user_row(client, auth.user_id).await?;
@@ -5036,10 +5034,10 @@ async fn create_alert_rule(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00050003, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00050004, "cluster access denied"));
     }
 
     let target_user_id = payload
@@ -5127,12 +5125,12 @@ async fn update_alert_rule(
             .await
             .map_err(|err| db_error("failed to load alert rule", err))?;
         let Some(existing) = existing else {
-            return Err(ApiError::not_found("alert rule not found"));
+            return Err(ApiError::not_found(0x00050005, "alert rule not found"));
         };
         let existing_rule = alert_rule_from_row(&existing);
 
         if existing_rule.user_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden("alert rule update denied"));
+            return Err(ApiError::forbidden(0x00050006, "alert rule update denied"));
         }
 
         let mut set_clauses = Vec::new();
@@ -5225,10 +5223,10 @@ async fn update_alert_rule(
     let rule = store
         .alert_rules
         .get_mut(&rule_id)
-        .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00050007, "alert rule not found"))?;
 
     if rule.user_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden("alert rule update denied"));
+        return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
 
     if let Some(v) = payload.metric_key {
@@ -5281,10 +5279,10 @@ async fn delete_alert_rule(
             .map_err(|err| db_error("failed to load alert rule owner", err))?;
         let owner_id = owner_row
             .map(|row| row.get::<_, Uuid>("user_id"))
-            .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden("alert rule delete denied"));
+            return Err(ApiError::forbidden(0x0005000A, "alert rule delete denied"));
         }
 
         client
@@ -5302,10 +5300,10 @@ async fn delete_alert_rule(
         .alert_rules
         .get(&rule_id)
         .map(|rule| rule.user_id)
-        .ok_or_else(|| ApiError::not_found("alert rule not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0005000B, "alert rule not found"))?;
 
     if owner_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden("alert rule delete denied"));
+        return Err(ApiError::forbidden(0x0005000C, "alert rule delete denied"));
     }
 
     store.alert_rules.remove(&rule_id);
@@ -5331,13 +5329,13 @@ async fn list_alert_rules_by_cluster(
             .await
             .map_err(|err| db_error("failed to load cluster for alert rules", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x0005000D, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x0005000E, "cluster access denied"));
         }
 
         let rows = client
@@ -5361,10 +5359,10 @@ async fn list_alert_rules_by_cluster(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0005000F, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00050010, "cluster access denied"));
     }
 
     let mut rules = Vec::new();
@@ -5400,13 +5398,13 @@ async fn list_incidents_by_cluster(
             .await
             .map_err(|err| db_error("failed to load cluster for incidents", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x00040001, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
             .await?
-            .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+            .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
         // Role-based filtering:
         // Viewer: only global incidents
@@ -5533,10 +5531,10 @@ async fn list_incidents_by_cluster(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00040003, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00040004, "cluster access denied"));
     }
 
     let all: Vec<_> = store
@@ -5578,7 +5576,7 @@ async fn get_incident(
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found("incident not found"));
+            return Err(ApiError::not_found(0x00040005, "incident not found"));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -5591,13 +5589,13 @@ async fn get_incident(
             .await
             .map_err(|err| db_error("failed to load incident cluster", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("incident cluster not found"));
+            return Err(ApiError::not_found(0x00040006, "incident cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("incident access denied"));
+            return Err(ApiError::forbidden(0x00040007, "incident access denied"));
         }
 
         let mut resp = incident_to_response(&incident);
@@ -5617,15 +5615,15 @@ async fn get_incident(
     let incident = store
         .incidents
         .get(&incident_id)
-        .ok_or_else(|| ApiError::not_found("incident not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00040008, "incident not found"))?;
 
     let cluster = store
         .clusters
         .get(&incident.cluster_id)
-        .ok_or_else(|| ApiError::not_found("incident cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00040009, "incident cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("incident access denied"));
+        return Err(ApiError::forbidden(0x0004000A, "incident access denied"));
     }
 
     Ok(Json(incident_to_response(incident)))
@@ -5649,7 +5647,7 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident for events", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found("incident not found"));
+            return Err(ApiError::not_found(0x0004000B, "incident not found"));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -5662,13 +5660,13 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident cluster for events", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("incident cluster not found"));
+            return Err(ApiError::not_found(0x0004000C, "incident cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("incident access denied"));
+            return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
         }
 
         let event_rows = client
@@ -5697,15 +5695,15 @@ async fn get_incident_events(
     let incident = store
         .incidents
         .get(&incident_id)
-        .ok_or_else(|| ApiError::not_found("incident not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0004000E, "incident not found"))?;
 
     let cluster = store
         .clusters
         .get(&incident.cluster_id)
-        .ok_or_else(|| ApiError::not_found("incident cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0004000F, "incident cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("incident access denied"));
+        return Err(ApiError::forbidden(0x00040010, "incident access denied"));
     }
 
     Ok(Json(Vec::new()))
@@ -5722,7 +5720,7 @@ async fn get_incident_metric_snapshots(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal("no database"))?;
+        .ok_or_else(|| ApiError::internal(0x00040011, "no database"))?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -5734,7 +5732,7 @@ async fn get_incident_metric_snapshots(
         .await
         .map_err(|e| db_error("load incident for metrics", e))?;
     let Some(incident_row) = incident_row else {
-        return Err(ApiError::not_found("incident not found"));
+        return Err(ApiError::not_found(0x00040012, "incident not found"));
     };
     let incident = incident_from_row(&incident_row);
 
@@ -5747,7 +5745,7 @@ async fn get_incident_metric_snapshots(
         .await
         .map_err(|e| db_error("load cluster for metrics", e))?;
     let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found("cluster not found"));
+        return Err(ApiError::not_found(0x00040013, "cluster not found"));
     };
     let cluster = cluster_from_row(&cluster_row);
 
@@ -5756,7 +5754,7 @@ async fn get_incident_metric_snapshots(
     )
     .await?;
     if !has_access {
-        return Err(ApiError::forbidden("incident access denied"));
+        return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
 
     // Determine cooldown from the alert rule that triggered this incident
@@ -5869,7 +5867,7 @@ async fn acknowledge_incident(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal("no database"))?;
+        .ok_or_else(|| ApiError::internal(0x00040015, "no database"))?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -5882,13 +5880,13 @@ async fn acknowledge_incident(
         .await
         .map_err(|err| db_error("failed to load cluster", err))?;
     let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found("cluster not found"));
+        return Err(ApiError::not_found(0x00040016, "cluster not found"));
     };
     let cluster = cluster_from_row(&cluster_row);
 
     let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
         .await?
-        .ok_or_else(|| ApiError::forbidden("cluster access denied"))?;
+        .ok_or_else(|| ApiError::forbidden(0x00040017, "cluster access denied"))?;
 
     // Load the incident
     let incident_row = client
@@ -5897,7 +5895,7 @@ async fn acknowledge_incident(
         .await
         .map_err(|err| db_error("failed to load incident", err))?;
     let Some(incident_row) = incident_row else {
-        return Err(ApiError::not_found("incident not found"));
+        return Err(ApiError::not_found(0x00040018, "incident not found"));
     };
     let incident = incident_from_row(&incident_row);
 
@@ -5907,9 +5905,9 @@ async fn acknowledge_incident(
     // (i.e. their own server incidents based on target_user_id rules)
     // Viewer cannot acknowledge
     match role.as_str() {
-        "Viewer" => return Err(ApiError::forbidden("viewers cannot acknowledge incidents")),
+        "Viewer" => return Err(ApiError::forbidden(0x00040019, "viewers cannot acknowledge incidents")),
         "Manager" if incident.is_global => {
-            return Err(ApiError::forbidden("managers cannot acknowledge global incidents"));
+            return Err(ApiError::forbidden(0x0004001A, "managers cannot acknowledge global incidents"));
         }
         _ => {}
     }
@@ -5952,7 +5950,7 @@ async fn get_cluster_stats(
     let pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal("no database"))?;
+        .ok_or_else(|| ApiError::internal(0x0004001B, "no database"))?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -5965,13 +5963,13 @@ async fn get_cluster_stats(
         .await
         .map_err(|err| db_error("failed to load cluster for stats", err))?;
     let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found("cluster not found"));
+        return Err(ApiError::not_found(0x0004001C, "cluster not found"));
     };
     let cluster = cluster_from_row(&cluster_row);
 
     let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x0004001D, "cluster access denied"));
     }
 
     let stats_row = client
@@ -6042,20 +6040,20 @@ async fn create_notification_channel(
     let auth = require_user(&headers, &state).await?;
 
     if !is_valid_channel_type(&payload.channel_type) {
-        return Err(ApiError::bad_request("invalid notification channel type"));
+        return Err(ApiError::bad_request(0x00060001, "invalid notification channel type"));
     }
 
     // For Email channels, auto-build config_json from email field
     let config_json = if payload.channel_type == "Email" {
         if let Some(ref email) = payload.email {
             if !email.contains('@') || !email.contains('.') {
-                return Err(ApiError::bad_request("invalid email address"));
+                return Err(ApiError::bad_request(0x00060002, "invalid email address"));
             }
             format!("{{\"email\":\"{}\"}}", email.replace('"', ""))
         } else if !payload.config_json.is_empty() {
             payload.config_json.clone()
         } else {
-            return Err(ApiError::bad_request(
+            return Err(ApiError::bad_request(0x00060003, 
                 "email address is required for Email channels",
             ));
         }
@@ -6211,7 +6209,7 @@ async fn create_notification_channel(
                     .map_err(|err| db_error("failed to create notification channel", err))?;
             }
         } else {
-            return Err(ApiError::internal(
+            return Err(ApiError::internal(0x00060004, 
                 "notification_channels table is missing config/config_json column",
             ));
         }
@@ -6298,10 +6296,10 @@ async fn delete_notification_channel(
             .map_err(|err| db_error("failed to load channel owner", err))?;
         let owner_id = owner_row
             .map(|row| row.get::<_, Uuid>("user_id"))
-            .ok_or_else(|| ApiError::not_found("channel not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00060005, "channel not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden("channel delete denied"));
+            return Err(ApiError::forbidden(0x00060006, "channel delete denied"));
         }
 
         client
@@ -6322,10 +6320,10 @@ async fn delete_notification_channel(
         .notification_channels
         .get(&channel_id)
         .cloned()
-        .ok_or_else(|| ApiError::not_found("channel not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00060007, "channel not found"))?;
 
     if channel.user_id != auth.user_id && !auth.is_admin {
-        return Err(ApiError::forbidden("channel delete denied"));
+        return Err(ApiError::forbidden(0x00060008, "channel delete denied"));
     }
 
     store.notification_channels.remove(&channel_id);
@@ -6381,11 +6379,11 @@ async fn send_channel_otp(
     let channel_id = parse_uuid(&channel_id)?;
 
     let smtp_config = state.smtp_config.as_ref().ok_or_else(|| {
-        ApiError::internal("SMTP not configured".to_string())
+        ApiError::internal(0x00060009, "SMTP not configured".to_string())
     })?;
 
     let pool = state.business_db.as_ref().ok_or_else(|| {
-        ApiError::internal("database not available".to_string())
+        ApiError::internal(0x0006000A, "database not available".to_string())
     })?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -6399,21 +6397,21 @@ async fn send_channel_otp(
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
     let Some(row) = row else {
-        return Err(ApiError::not_found("channel not found"));
+        return Err(ApiError::not_found(0x0006000B, "channel not found"));
     };
     let ch_user_id: Uuid = row.get("user_id");
     if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden("channel access denied"));
+        return Err(ApiError::forbidden(0x0006000C, "channel access denied"));
     }
     let ch_type: String = row.get("type");
     if ch_type != "Email" {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x0006000D, 
             "OTP verification only for Email channels",
         ));
     }
     let verified: bool = row.get("verified");
     if verified {
-        return Err(ApiError::bad_request("channel already verified"));
+        return Err(ApiError::bad_request(0x0006000E, "channel already verified"));
     }
     let config_json: String = row.get("config_json");
 
@@ -6424,7 +6422,7 @@ async fn send_channel_otp(
         if let Some(existing) = store.otps.get(&key) {
             let cooldown = existing.expires_at - Duration::minutes(8);
             if Utc::now() < cooldown {
-                return Err(ApiError::bad_request(
+                return Err(ApiError::bad_request(0x0006000F, 
                     "verification code already sent, please wait",
                 ));
             }
@@ -6438,7 +6436,7 @@ async fn send_channel_otp(
     .ok()
     .and_then(|v| v.get("email")?.as_str().map(String::from))
     .ok_or_else(|| {
-        ApiError::bad_request("no email in channel config")
+        ApiError::bad_request(0x00060010, "no email in channel config")
     })?;
 
     let otp = generate_numeric_otp();
@@ -6490,7 +6488,7 @@ async fn verify_channel_otp(
     let channel_id = parse_uuid(&channel_id)?;
 
     let pool = state.business_db.as_ref().ok_or_else(|| {
-        ApiError::internal("database not available".to_string())
+        ApiError::internal(0x00060011, "database not available".to_string())
     })?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -6506,11 +6504,11 @@ async fn verify_channel_otp(
         .await
         .map_err(|e| db_error("failed to load channel", e))?;
     let Some(row) = row else {
-        return Err(ApiError::not_found("channel not found"));
+        return Err(ApiError::not_found(0x00060012, "channel not found"));
     };
     let ch_user_id: Uuid = row.get("user_id");
     if ch_user_id != auth.user_id {
-        return Err(ApiError::forbidden("channel access denied"));
+        return Err(ApiError::forbidden(0x00060013, "channel access denied"));
     }
 
     // Validate OTP from store
@@ -6525,7 +6523,7 @@ async fn verify_channel_otp(
     };
 
     if !valid {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x00060014, 
             "invalid or expired verification code",
         ));
     }
@@ -6597,13 +6595,13 @@ async fn get_audit_by_cluster(
             .await
             .map_err(|err| db_error("failed to load cluster for audit", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found("cluster not found"));
+            return Err(ApiError::not_found(0x00070001, "cluster not found"));
         };
         let cluster = cluster_from_row(&cluster_row);
 
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
         }
 
         let page = query.page.unwrap_or(1).max(1);
@@ -6690,10 +6688,10 @@ async fn get_audit_by_cluster(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00070003, "cluster not found"))?;
 
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00070004, "cluster access denied"));
     }
 
     let _ = (&query.from, &query.to);
@@ -6771,7 +6769,7 @@ async fn list_admin_clusters_db(
     let owner_uuid = match owner_id {
         Some(id) => Some(
             Uuid::parse_str(id)
-                .map_err(|_| ApiError::bad_request("invalid ownerId"))?,
+                .map_err(|_| ApiError::bad_request(0x00080001, "invalid ownerId"))?,
         ),
         None => None,
     };
@@ -6948,7 +6946,7 @@ async fn list_admin_clusters_in_memory(
     let owner_uuid = match owner_id {
         Some(id) => Some(
             Uuid::parse_str(id)
-                .map_err(|_| ApiError::bad_request("invalid ownerId"))?,
+                .map_err(|_| ApiError::bad_request(0x00080002, "invalid ownerId"))?,
         ),
         None => None,
     };
@@ -7183,7 +7181,7 @@ fn parse_optional_uuid(
     match value {
         Some(v) => Ok(Some(
             Uuid::parse_str(v)
-                .map_err(|_| ApiError::bad_request(
+                .map_err(|_| ApiError::bad_request(0x00FF0001, 
                     "invalid UUID parameter",
                 ))?,
         )),
@@ -7329,7 +7327,7 @@ async fn set_server_platform_paused(
                 db_error("failed to update server", e)
             })?;
         if row.is_none() {
-            return Err(ApiError::not_found("server not found"));
+            return Err(ApiError::not_found(0x00080003, "server not found"));
         }
         let mut store = state.store.write().await;
         if let Some(s) = store.servers.get_mut(&server_id) {
@@ -7342,7 +7340,7 @@ async fn set_server_platform_paused(
     let server = store
         .servers
         .get_mut(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080004, "server not found"))?;
     server.platform_paused = paused;
     Ok(())
 }
@@ -7369,7 +7367,7 @@ async fn admin_set_ip_stick_mode(
                 db_error("failed to set ip stick mode", e)
             })?;
         if row.is_none() {
-            return Err(ApiError::not_found("server not found"));
+            return Err(ApiError::not_found(0x00080005, "server not found"));
         }
         let mut store = state.store.write().await;
         if let Some(s) = store.servers.get_mut(&server_id) {
@@ -7382,7 +7380,7 @@ async fn admin_set_ip_stick_mode(
     let server = store
         .servers
         .get_mut(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080006, "server not found"))?;
     server.ip_stick_mode = payload.enabled;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -7451,7 +7449,7 @@ async fn cancel_license(
     let license_id = parse_uuid(&license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x00080007, 
             "cancel requires database mode",
         ));
     };
@@ -7467,13 +7465,13 @@ async fn cancel_license(
         .await
         .map_err(|e| db_error("failed to look up license", e))?
         .ok_or_else(|| {
-            ApiError::not_found("license not found")
+            ApiError::not_found(0x00080008, "license not found")
         })?;
 
     let already: Option<DateTime<Utc>> =
         existing.try_get("cancelled_at").ok().flatten();
     if already.is_some() {
-        return Err(ApiError::conflict(
+        return Err(ApiError::conflict(0x00080009, 
             "license already cancelled",
         ));
     }
@@ -7829,10 +7827,10 @@ async fn stream_admin_dashboard(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_dashboard_token(&headers, &query)
-        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
-        return Err(ApiError::forbidden("platform admin role is required"));
+        return Err(ApiError::forbidden(0x0008000B, "platform admin role is required"));
     }
 
     let app_state = state.clone();
@@ -8098,7 +8096,7 @@ async fn create_geo_block_by_user(
     let user_id = parse_uuid(&payload.user_id)?;
 
     if !is_valid_geo_level(&payload.level) {
-        return Err(ApiError::bad_request("invalid geo block level"));
+        return Err(ApiError::bad_request(0x0008000C, "invalid geo block level"));
     }
 
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
@@ -8108,7 +8106,7 @@ async fn create_geo_block_by_user(
             .await
             .map_err(|err| db_error("failed to check geo block user", err))?;
         if user_exists.is_none() {
-            return Err(ApiError::bad_request("user for geo block was not found"));
+            return Err(ApiError::bad_request(0x0008000D, "user for geo block was not found"));
         }
 
         ensure_legacy_user_row(client, user_id).await?;
@@ -8145,7 +8143,7 @@ async fn create_geo_block_by_user(
 
     let mut store = state.store.write().await;
     if !store.users.contains_key(&user_id) {
-        return Err(ApiError::bad_request("user for geo block was not found"));
+        return Err(ApiError::bad_request(0x0008000E, "user for geo block was not found"));
     }
 
     let block = GeoBlock {
@@ -8177,7 +8175,7 @@ async fn delete_geo_block(
             .await
             .map_err(|err| db_error("failed to delete geo block", err))?;
         if removed == 0 {
-            return Err(ApiError::not_found("geo block not found"));
+            return Err(ApiError::not_found(0x0008000F, "geo block not found"));
         }
 
         let mut store = state.store.write().await;
@@ -8187,7 +8185,7 @@ async fn delete_geo_block(
 
     let mut store = state.store.write().await;
     if store.geo_blocks.remove(&geo_block_id).is_none() {
-        return Err(ApiError::not_found("geo block not found"));
+        return Err(ApiError::not_found(0x00080010, "geo block not found"));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -8235,10 +8233,10 @@ async fn create_global_geo_block(
     let _ = require_admin(&headers, &state).await?;
 
     if !is_valid_geo_level(&payload.level) {
-        return Err(ApiError::bad_request("invalid geo block level"));
+        return Err(ApiError::bad_request(0x00080011, "invalid geo block level"));
     }
     if !is_valid_global_block_type(&payload.block_type) {
-        return Err(ApiError::bad_request("invalid block type"));
+        return Err(ApiError::bad_request(0x00080012, "invalid block type"));
     }
 
     let block = GlobalGeoBlock {
@@ -8300,7 +8298,7 @@ async fn delete_global_geo_block(
             .await
             .map_err(|e| db_error("failed to delete global geo block", e))?;
         if removed == 0 {
-            return Err(ApiError::not_found("global geo block not found"));
+            return Err(ApiError::not_found(0x00080013, "global geo block not found"));
         }
 
         let mut store = state.store.write().await;
@@ -8310,7 +8308,7 @@ async fn delete_global_geo_block(
 
     let mut store = state.store.write().await;
     if store.global_geo_blocks.remove(&id).is_none() {
-        return Err(ApiError::not_found("global geo block not found"));
+        return Err(ApiError::not_found(0x00080014, "global geo block not found"));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -8326,7 +8324,7 @@ async fn update_user_license(
     let user_id = parse_uuid(&user_id)?;
 
     if !is_valid_license_level(&payload.license_level) {
-        return Err(ApiError::bad_request("invalid license level"));
+        return Err(ApiError::bad_request(0x00080015, "invalid license level"));
     }
 
     let license_expires_at = parse_optional_datetime(payload.license_expires_at.as_deref())?;
@@ -8344,7 +8342,7 @@ async fn update_user_license(
             .await
             .map_err(|err| db_error("failed to update user license", err))?;
         let Some(row) = row else {
-            return Err(ApiError::not_found("user not found"));
+            return Err(ApiError::not_found(0x00080016, "user not found"));
         };
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
@@ -8360,7 +8358,7 @@ async fn update_user_license(
     let user = store
         .users
         .get_mut(&user_id)
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080017, "user not found"))?;
 
     user.license_level = payload.license_level;
     user.license_expires_at = license_expires_at;
@@ -8391,7 +8389,7 @@ async fn update_user_pause(
             .await
             .map_err(|err| db_error("failed to update user pause state", err))?;
         let Some(row) = row else {
-            return Err(ApiError::not_found("user not found"));
+            return Err(ApiError::not_found(0x00080018, "user not found"));
         };
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
@@ -8407,7 +8405,7 @@ async fn update_user_pause(
     let user = store
         .users
         .get_mut(&user_id)
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080019, "user not found"))?;
 
     user.platform_paused = payload.paused;
     Ok(Json(admin_user_to_response(user)))
@@ -8423,7 +8421,7 @@ async fn update_user_ip_policy(
     let user_id = parse_uuid(&user_id)?;
 
     if !is_valid_ip_policy(&payload.ip_mismatch_policy) {
-        return Err(ApiError::bad_request("invalid ip mismatch policy"));
+        return Err(ApiError::bad_request(0x0008001A, "invalid ip mismatch policy"));
     }
 
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
@@ -8440,7 +8438,7 @@ async fn update_user_ip_policy(
             .await
             .map_err(|err| db_error("failed to update user IP policy", err))?;
         let Some(row) = row else {
-            return Err(ApiError::not_found("user not found"));
+            return Err(ApiError::not_found(0x0008001B, "user not found"));
         };
         let user = user_from_row(&row);
         ensure_legacy_user_row(client, user_id).await?;
@@ -8456,7 +8454,7 @@ async fn update_user_ip_policy(
     let user = store
         .users
         .get_mut(&user_id)
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0008001C, "user not found"))?;
 
     user.ip_mismatch_policy = payload.ip_mismatch_policy;
     Ok(Json(admin_user_to_response(user)))
@@ -8472,7 +8470,7 @@ async fn update_user_role(
     let user_id = parse_uuid(&user_id)?;
 
     if auth.user_id == user_id && !payload.is_platform_admin {
-        return Err(ApiError::bad_request("cannot demote yourself"));
+        return Err(ApiError::bad_request(0x0008001D, "cannot demote yourself"));
     }
 
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
@@ -8490,7 +8488,7 @@ async fn update_user_role(
             .await
             .map_err(|e| db_error("failed to update user role", e))?;
         let Some(row) = row else {
-            return Err(ApiError::not_found("user not found"));
+            return Err(ApiError::not_found(0x0008001E, "user not found"));
         };
         let user = user_from_row(&row);
 
@@ -8505,7 +8503,7 @@ async fn update_user_role(
     let user = store
         .users
         .get_mut(&user_id)
-        .ok_or_else(|| ApiError::not_found("user not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0008001F, "user not found"))?;
 
     user.is_admin = payload.is_platform_admin;
     Ok(Json(admin_user_to_response(user)))
@@ -8523,11 +8521,11 @@ async fn admin_block_customer(
     let customer_id = parse_uuid(&customer_id)?;
 
     if auth.user_id == customer_id {
-        return Err(ApiError::bad_request("cannot block yourself"));
+        return Err(ApiError::bad_request(0x00080020, "cannot block yourself"));
     }
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x00080021, "DB required"));
     };
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -8542,7 +8540,7 @@ async fn admin_block_customer(
         .await
         .map_err(|e| db_error("failed to block customer", e))?;
     if row.is_none() {
-        return Err(ApiError::not_found("customer not found"));
+        return Err(ApiError::not_found(0x00080022, "customer not found"));
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
@@ -8568,7 +8566,7 @@ async fn admin_unblock_customer(
     let customer_id = parse_uuid(&customer_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x00080023, "DB required"));
     };
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -8583,7 +8581,7 @@ async fn admin_unblock_customer(
         .await
         .map_err(|e| db_error("failed to unblock customer", e))?;
     if row.is_none() {
-        return Err(ApiError::not_found("customer not found"));
+        return Err(ApiError::not_found(0x00080024, "customer not found"));
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
@@ -8611,11 +8609,11 @@ async fn admin_delete_customer(
     let customer_id = parse_uuid(&customer_id)?;
 
     if auth.user_id == customer_id {
-        return Err(ApiError::bad_request("cannot delete yourself"));
+        return Err(ApiError::bad_request(0x00080025, "cannot delete yourself"));
     }
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x00080026, "DB required"));
     };
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -8630,7 +8628,7 @@ async fn admin_delete_customer(
         .await
         .map_err(|e| db_error("failed to delete customer", e))?;
     if row.is_none() {
-        return Err(ApiError::not_found("customer not found"));
+        return Err(ApiError::not_found(0x00080027, "customer not found"));
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
@@ -8758,7 +8756,7 @@ async fn admin_clear_server_metrics(
     let _ = require_admin(&headers, &state).await?;
 
     let met_pool = state.metrics_db.as_ref()
-        .ok_or_else(|| ApiError::internal("metrics DB not available"))?;
+        .ok_or_else(|| ApiError::internal(0x00080028, "metrics DB not available"))?;
     let met_client = met_pool.get().await?;
 
     let deleted = met_client
@@ -8790,7 +8788,7 @@ async fn admin_vacuum_metrics(
     let _ = require_admin(&headers, &state).await?;
 
     let met_pool = state.metrics_db.as_ref()
-        .ok_or_else(|| ApiError::internal("metrics DB not available"))?;
+        .ok_or_else(|| ApiError::internal(0x00080029, "metrics DB not available"))?;
     let pool_clone = met_pool.clone();
     tokio::spawn(async move {
         if let Ok(client) = pool_clone.get().await {
@@ -8823,7 +8821,7 @@ async fn require_prometheus_auth(
 ) -> Result<AuthContext, ApiError> {
     // Try OIDC first
     let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000A0001, "missing bearer token"))?;
 
     // Check if this is a static Prometheus token
     if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
@@ -8852,7 +8850,7 @@ async fn get_prometheus_user_metrics(
     let target_user_id = parse_uuid(&user_id)?;
 
     if auth.user_id != target_user_id && !auth.is_admin {
-        return Err(ApiError::forbidden("prometheus access denied"));
+        return Err(ApiError::forbidden(0x000A0002, "prometheus access denied"));
     }
 
     let minutes = params.minutes.clamp(1, 60);
@@ -9129,7 +9127,7 @@ async fn get_cluster_my_role(
             .map_err(|e| db_error("failed to load cluster", e))?;
         let owner_id = cluster_row
             .map(|r| r.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
         if owner_id == auth.user_id {
             return Ok(Json(ClusterMyRoleResponse {
@@ -9147,7 +9145,7 @@ async fn get_cluster_my_role(
             .map_err(|e| db_error("failed to load member role", e))?;
         let role = member_row.map(|r| r.get::<_, String>("role"));
         if role.is_none() && !auth.is_admin {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x00020036, "cluster access denied"));
         }
         return Ok(Json(ClusterMyRoleResponse {
             role,
@@ -9159,7 +9157,7 @@ async fn get_cluster_my_role(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020037, "cluster not found"))?;
     if cluster.owner_id == auth.user_id {
         return Ok(Json(ClusterMyRoleResponse {
             role: Some("Owner".to_string()),
@@ -9172,7 +9170,7 @@ async fn get_cluster_my_role(
         .and_then(|m| m.get(&auth.user_id))
         .cloned();
     if role.is_none() && !auth.is_admin {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00020038, "cluster access denied"));
     }
     Ok(Json(ClusterMyRoleResponse {
         role,
@@ -9196,11 +9194,11 @@ async fn list_cluster_members(
             .map_err(|e| db_error("failed to load cluster", e))?;
         let owner_id = cluster_row
             .map(|r| r.get::<_, Uuid>("owner_id"))
-            .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
         let has_access =
             has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
         if !has_access {
-            return Err(ApiError::forbidden("cluster access denied"));
+            return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
         }
 
         let mut members = Vec::new();
@@ -9241,9 +9239,9 @@ async fn list_cluster_members(
     let cluster = store
         .clusters
         .get(&cluster_id)
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0002003B, "cluster not found"))?;
     if !has_cluster_access(&store, cluster, &auth) {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x0002003C, "cluster access denied"));
     }
     let mut members = Vec::new();
     if let Some(owner) = store.users.get(&cluster.owner_id) {
@@ -9287,9 +9285,9 @@ async fn list_cluster_invitations(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0002003D, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("admin access required"));
+        return Err(ApiError::forbidden(0x0002003E, "admin access required"));
     }
 
     let rows = client
@@ -9327,24 +9325,24 @@ async fn update_cluster_invitation(
     let invitation_id = parse_uuid(&invitation_id)?;
 
     if !is_valid_cluster_role(&payload.role) {
-        return Err(ApiError::bad_request("invalid cluster role"));
+        return Err(ApiError::bad_request(0x0002003F, "invalid cluster role"));
     }
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("invitations not supported"));
+        return Err(ApiError::not_found(0x00020040, "invitations not supported"));
     };
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020041, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("admin access required"));
+        return Err(ApiError::forbidden(0x00020042, "admin access required"));
     }
     let new_rank = cluster_role_rank(&payload.role);
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(
+        return Err(ApiError::forbidden(0x00020043, 
             "cannot assign role higher than own",
         ));
     }
@@ -9358,7 +9356,7 @@ async fn update_cluster_invitation(
         )
         .await
         .map_err(|e| db_error("failed to update invitation", e))?
-        .ok_or_else(|| ApiError::not_found("invitation not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020044, "invitation not found"))?;
 
     Ok(Json(ClusterInvitationResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -9380,16 +9378,16 @@ async fn cancel_cluster_invitation(
     let invitation_id = parse_uuid(&invitation_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("invitations not supported"));
+        return Err(ApiError::not_found(0x00020045, "invitations not supported"));
     };
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
         .await?
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00020046, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("admin access required"));
+        return Err(ApiError::forbidden(0x00020047, "admin access required"));
     }
 
     let removed = client
@@ -9400,7 +9398,7 @@ async fn cancel_cluster_invitation(
         .await
         .map_err(|e| db_error("failed to cancel invitation", e))?;
     if removed == 0 {
-        return Err(ApiError::not_found("invitation not found"));
+        return Err(ApiError::not_found(0x00020048, "invitation not found"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -9418,7 +9416,7 @@ async fn update_server(
 
     if let Some(ref mode) = payload.ingest_mode {
         if !is_valid_ingest_mode(mode) {
-            return Err(ApiError::bad_request("invalid ingest mode"));
+            return Err(ApiError::bad_request(0x00030015, "invalid ingest mode"));
         }
     }
 
@@ -9482,13 +9480,13 @@ async fn update_server(
     let server = store
         .servers
         .get(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
     let cluster_id = server.cluster_id;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+            .ok_or_else(|| ApiError::forbidden(0x00030017, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x00030018, "server access denied"));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     if let Some(name) = payload.name {
@@ -9536,13 +9534,13 @@ async fn pause_server(
     let server = store
         .servers
         .get(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
     let cluster_id = server.cluster_id;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+            .ok_or_else(|| ApiError::forbidden(0x0003001A, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x0003001B, "server access denied"));
     }
     let server = store.servers.get_mut(&server_id).unwrap();
     server.platform_paused = payload.platform_paused;
@@ -9626,13 +9624,13 @@ async fn delete_server(
     let server = store
         .servers
         .get(&server_id)
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
     let cluster_id = server.cluster_id;
     let caller_rank =
         get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+            .ok_or_else(|| ApiError::forbidden(0x0003001D, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x0003001E, "server access denied"));
     }
     store.servers.remove(&server_id);
     store.otps.remove(&("server_reconnect".to_string(), server_id));
@@ -9665,7 +9663,7 @@ async fn update_channel_display_name(
             )
             .await
             .map_err(|e| db_error("failed to update channel", e))?
-            .ok_or_else(|| ApiError::not_found("channel not found"))?;
+            .ok_or_else(|| ApiError::not_found(0x00060015, "channel not found"))?;
         let channel = notification_channel_from_row(&row);
         let mut store = state.store.write().await;
         store
@@ -9678,9 +9676,9 @@ async fn update_channel_display_name(
     let channel = store
         .notification_channels
         .get_mut(&channel_id)
-        .ok_or_else(|| ApiError::not_found("channel not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00060016, "channel not found"))?;
     if channel.user_id != auth.user_id {
-        return Err(ApiError::not_found("channel not found"));
+        return Err(ApiError::not_found(0x00060017, "channel not found"));
     }
     channel.display_name = Some(payload.display_name);
     Ok(Json(notification_channel_to_response(channel)))
@@ -9708,11 +9706,11 @@ async fn list_alert_rule_groups(
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = cluster_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00050011, "cluster not found"))?;
     let has_access =
         has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00050012, "cluster access denied"));
     }
 
     let rows = client
@@ -9770,7 +9768,7 @@ async fn get_alert_rule_group(
     let group_id = parse_uuid(&group_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("group not found"));
+        return Err(ApiError::not_found(0x00050013, "group not found"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -9786,14 +9784,14 @@ async fn get_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found("group not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00050014, "group not found"))?;
 
     let owner_id: Uuid = row.get("owner_id");
     let cluster_id: Uuid = row.get("cluster_id");
     let has_access =
         has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
 
     let rule_rows = client
@@ -9837,7 +9835,7 @@ async fn create_alert_rule_group(
     let cooldown = payload.cooldown_seconds.unwrap_or(300);
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required for groups"));
+        return Err(ApiError::internal(0x00050016, "DB required for groups"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -9848,11 +9846,11 @@ async fn create_alert_rule_group(
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = owner_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00050017, "cluster not found"))?;
     let has_access =
         has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x00050018, "cluster access denied"));
     }
 
     let id = Uuid::new_v4();
@@ -9908,7 +9906,7 @@ async fn update_alert_rule_group(
     let group_id = parse_uuid(&group_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("group not found"));
+        return Err(ApiError::not_found(0x00050019, "group not found"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -9921,7 +9919,7 @@ async fn update_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found("group not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0005001A, "group not found"))?;
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
@@ -9929,7 +9927,7 @@ async fn update_alert_rule_group(
         && owner_id != auth.user_id
         && !auth.is_admin
     {
-        return Err(ApiError::forbidden("group update denied"));
+        return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
 
     let row = client
@@ -9972,7 +9970,7 @@ async fn delete_alert_rule_group(
     let group_id = parse_uuid(&group_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("group not found"));
+        return Err(ApiError::not_found(0x0005001C, "group not found"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -9985,7 +9983,7 @@ async fn delete_alert_rule_group(
         )
         .await
         .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found("group not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x0005001D, "group not found"))?;
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
@@ -9993,7 +9991,7 @@ async fn delete_alert_rule_group(
         && owner_id != auth.user_id
         && !auth.is_admin
     {
-        return Err(ApiError::forbidden("group delete denied"));
+        return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
 
     client
@@ -10032,11 +10030,11 @@ async fn list_process_favorites(
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = cluster_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
     let has_access =
         has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
     }
 
     let rows = client
@@ -10074,7 +10072,7 @@ async fn create_process_favorite(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required for favorites"));
+        return Err(ApiError::internal(0x000F0003, "DB required for favorites"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10085,11 +10083,11 @@ async fn create_process_favorite(
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = owner_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
-        .ok_or_else(|| ApiError::not_found("cluster not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x000F0004, "cluster not found"))?;
     let has_access =
         has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
-        return Err(ApiError::forbidden("cluster access denied"));
+        return Err(ApiError::forbidden(0x000F0005, "cluster access denied"));
     }
 
     let existing = client
@@ -10101,7 +10099,7 @@ async fn create_process_favorite(
         .await
         .map_err(|e| db_error("failed to check duplicate", e))?;
     if existing.is_some() {
-        return Err(ApiError::conflict("duplicate cmdline pattern"));
+        return Err(ApiError::conflict(0x000F0006, "duplicate cmdline pattern"));
     }
 
     let id = Uuid::new_v4();
@@ -10153,7 +10151,7 @@ async fn delete_process_favorite(
     let favorite_id = parse_uuid(&favorite_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::not_found("favorite not found"));
+        return Err(ApiError::not_found(0x000F0007, "favorite not found"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10168,7 +10166,7 @@ async fn delete_process_favorite(
         )
         .await
         .map_err(|e| db_error("failed to load favorite", e))?
-        .ok_or_else(|| ApiError::not_found("favorite not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x000F0008, "favorite not found"))?;
 
     let fav_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
@@ -10176,7 +10174,7 @@ async fn delete_process_favorite(
         && owner_id != auth.user_id
         && !auth.is_admin
     {
-        return Err(ApiError::forbidden("favorite delete denied"));
+        return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
     }
 
     client
@@ -10200,18 +10198,18 @@ async fn create_license(
     let customer_id = parse_uuid(&payload.customer_id)?;
 
     if !is_valid_license_level(&payload.level) {
-        return Err(ApiError::bad_request("invalid license level"));
+        return Err(ApiError::bad_request(0x0008002A, "invalid license level"));
     }
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x0008002B, "DB required"));
     };
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let start_date = if let Some(ref sd) = payload.start_date {
         NaiveDate::parse_from_str(sd, "%Y-%m-%d")
-            .map_err(|_| ApiError::bad_request("invalid start_date"))?
+            .map_err(|_| ApiError::bad_request(0x0008002C, "invalid start_date"))?
     } else {
         (Utc::now() + Duration::days(1)).date_naive()
     };
@@ -10263,7 +10261,7 @@ async fn pause_license(
     let license_id = parse_uuid(&license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x0008002D, "DB required"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10280,7 +10278,7 @@ async fn pause_license(
         )
         .await
         .map_err(|e| db_error("failed to pause license", e))?
-        .ok_or_else(|| ApiError::not_found("license not found or already paused"))?;
+        .ok_or_else(|| ApiError::not_found(0x0008002E, "license not found or already paused"))?;
 
     let today = Utc::now().date_naive();
     Ok(Json(license_response_from_row(&row, today)))
@@ -10295,7 +10293,7 @@ async fn unpause_license(
     let license_id = parse_uuid(&license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x0008002F, "DB required"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10312,7 +10310,7 @@ async fn unpause_license(
         )
         .await
         .map_err(|e| db_error("failed to unpause license", e))?
-        .ok_or_else(|| ApiError::not_found("license not found or not paused"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080030, "license not found or not paused"))?;
 
     let today = Utc::now().date_naive();
     Ok(Json(license_response_from_row(&row, today)))
@@ -10327,7 +10325,7 @@ async fn delete_license(
     let license_id = parse_uuid(&license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x00080031, "DB required"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10341,7 +10339,7 @@ async fn delete_license(
         .await
         .map_err(|e| db_error("failed to delete license", e))?;
     if updated == 0 {
-        return Err(ApiError::not_found("license not found"));
+        return Err(ApiError::not_found(0x00080032, "license not found"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -10356,7 +10354,7 @@ async fn issue_license_to_server(
     let server_id = parse_uuid(&server_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::internal("DB required"));
+        return Err(ApiError::internal(0x00080033, "DB required"));
     };
 
     let _pool_guard = pool.get().await?;
@@ -10369,13 +10367,13 @@ async fn issue_license_to_server(
         )
         .await
         .map_err(|e| db_error("failed to load server", e))?
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
     let customer_id: Uuid = server_meta.get("owner_id");
 
     let start_date = NaiveDate::parse_from_str(&payload.start_date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("invalid start_date"))?;
+        .map_err(|_| ApiError::bad_request(0x00080035, "invalid start_date"))?;
     let end_date = NaiveDate::parse_from_str(&payload.end_date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request("invalid end_date"))?;
+        .map_err(|_| ApiError::bad_request(0x00080036, "invalid end_date"))?;
     let duration_months =
         ((end_date.year() - start_date.year()) * 12
             + (end_date.month() as i32 - start_date.month() as i32))
@@ -10503,7 +10501,7 @@ async fn assign_license_to_server(
     let license_id = parse_uuid(&payload.license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request(0x00080037, 
             "license assignments require database",
         ));
     };
@@ -10764,7 +10762,7 @@ async fn get_historical_metrics(
                 chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
                     .map(|d| d.and_utc())
             })
-            .map_err(|_| ApiError::bad_request("invalid datetime"))
+            .map_err(|_| ApiError::bad_request(0x000A0003, "invalid datetime"))
     };
 
     let from_dt = match &params.from {
@@ -10846,7 +10844,7 @@ async fn stream_historical_metrics(
     Query(params): Query<HistoricalMetricsStreamQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &params.token)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000E0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     let server_id_str = server_id.clone();
     let server_uuid = parse_uuid(&server_id)?;
@@ -10856,7 +10854,7 @@ async fn stream_historical_metrics(
     let biz_pool = state
         .business_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal("no database"))?;
+        .ok_or_else(|| ApiError::internal(0x000E0002, "no database"))?;
     let _biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*_biz_guard;
     require_server_cluster_admin_db(biz_client, server_uuid, &auth).await?;
@@ -10864,7 +10862,7 @@ async fn stream_historical_metrics(
     let met_pool = state
         .metrics_db
         .as_ref()
-        .ok_or_else(|| ApiError::internal("no metrics database"))?;
+        .ok_or_else(|| ApiError::internal(0x000E0003, "no metrics database"))?;
     let met_client = met_pool.get().await?;
 
     // Query the time range
@@ -10983,7 +10981,7 @@ async fn stream_historical_metrics(
 
 async fn require_user(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
     let token = extract_bearer_token(headers)
-        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x00010023, "missing bearer token"))?;
     require_user_from_token(state, token).await
 }
 
@@ -10999,7 +10997,7 @@ async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthCo
 async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
     let auth = require_user(headers, state).await?;
     if !auth.is_admin {
-        return Err(ApiError::forbidden("platform admin role is required"));
+        return Err(ApiError::forbidden(0x00080038, "platform admin role is required"));
     }
 
     Ok(auth)
@@ -11372,7 +11370,7 @@ async fn ensure_legacy_user_row(
 
     let user = load_user_by_id(client, user_id)
         .await?
-        .ok_or_else(|| ApiError::internal("authenticated user is missing from app_users"))?;
+        .ok_or_else(|| ApiError::internal(0x00010024, "authenticated user is missing from app_users"))?;
     let legacy_password_hash = ensure_legacy_password_hash(&user.password);
 
     client
@@ -11461,7 +11459,7 @@ async fn column_exists(
 
 fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
     error!(?err, "{message}");
-    ApiError::internal(message)
+    ApiError::internal(0x00FF0002, message)
 }
 
 fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
@@ -11518,13 +11516,13 @@ async fn require_server_cluster_admin_db(
         )
         .await
         .map_err(|e| db_error("failed to load server", e))?
-        .ok_or_else(|| ApiError::not_found("server not found"))?;
+        .ok_or_else(|| ApiError::not_found(0x00FF0003, "server not found"))?;
     let cluster_id: Uuid = row.get("cluster_id");
     let caller_rank = get_caller_cluster_role_db(client, cluster_id, auth)
         .await?
-        .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+        .ok_or_else(|| ApiError::forbidden(0x00FF0004, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden("server access denied"));
+        return Err(ApiError::forbidden(0x00FF0005, "server access denied"));
     }
     Ok(cluster_id)
 }
@@ -11629,13 +11627,13 @@ fn is_valid_ip_policy(policy: &str) -> bool {
 }
 
 fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(value).map_err(|_| ApiError::bad_request("invalid uuid"))
+    Uuid::parse_str(value).map_err(|_| ApiError::bad_request(0x00FF0006, "invalid uuid"))
 }
 
 fn parse_optional_datetime(input: Option<&str>) -> Result<Option<DateTime<Utc>>, ApiError> {
     if let Some(value) = input {
         let parsed = DateTime::parse_from_rfc3339(value)
-            .map_err(|_| ApiError::bad_request("invalid RFC3339 datetime"))?
+            .map_err(|_| ApiError::bad_request(0x00FF0007, "invalid RFC3339 datetime"))?
             .with_timezone(&Utc);
 
         return Ok(Some(parsed));
@@ -11660,16 +11658,16 @@ async fn send_email(
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
     let email = lettre::Message::builder()
         .from(config.from.parse().map_err(|e| {
-            ApiError::internal(format!("invalid from address: {e}"))
+            ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
         })?)
         .to(to.parse().map_err(|e| {
-            ApiError::internal(format!("invalid to address: {e}"))
+            ApiError::internal(0x00FF0009, format!("invalid to address: {e}"))
         })?)
         .subject(subject)
         .header(ContentType::TEXT_PLAIN)
         .body(body.to_string())
         .map_err(|e| {
-            ApiError::internal(format!("failed to build email: {e}"))
+            ApiError::internal(0x00FF000A, format!("failed to build email: {e}"))
         })?;
     let creds = Credentials::new(
         config.user.clone(),
@@ -11678,14 +11676,14 @@ async fn send_email(
     let mailer =
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
             .map_err(|e| {
-                ApiError::internal(format!("SMTP relay error: {e}"))
+                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}"))
             })?
             .port(config.port)
             .credentials(creds)
             .build();
     mailer.send(email).await.map_err(|e| {
         error!(%to, %subject, %e, "failed to send email");
-        ApiError::internal(format!("failed to send email: {e}"))
+        ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))
     })?;
     info!(%to, %subject, "email sent");
     Ok(())
@@ -12061,7 +12059,7 @@ async fn stream_live_telemetry(
     Query(query): Query<LiveTelemetryQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000E0004, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
@@ -12350,13 +12348,13 @@ async fn control_service(
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     if is_agent_service(&state, server_id, &service_name).await {
-        return Err(ApiError::forbidden("Cannot control agent service"));
+        return Err(ApiError::forbidden(0x0003001F, "Cannot control agent service"));
     }
     let cmd_type = match action.as_str() {
         "start" => 10,
         "stop" => 11,
         "restart" => 1,
-        _ => return Err(ApiError::bad_request("Invalid action; use start, stop, or restart")),
+        _ => return Err(ApiError::bad_request(0x00030020, "Invalid action; use start, stop, or restart")),
     };
     let params = HashMap::from([("service_name".to_string(), service_name)]);
     execute_agent_command(&state, server_id, cmd_type, params).await
@@ -12397,7 +12395,7 @@ async fn control_container(
         "start" => 12,
         "stop" => 13,
         "restart" => 14,
-        _ => return Err(ApiError::bad_request("Invalid action; use start, stop, or restart")),
+        _ => return Err(ApiError::bad_request(0x00030021, "Invalid action; use start, stop, or restart")),
     };
     let params = HashMap::from([("container_id".to_string(), container_id)]);
     execute_agent_command(&state, server_id, cmd_type, params).await
@@ -12471,21 +12469,21 @@ async fn upgrade_agent(
                 .map_err(|e| db_error("failed to load server", e))?;
             match row_opt {
                 Some(row) => server_from_row(&row),
-                None => return Err(ApiError::not_found("server not found")),
+                None => return Err(ApiError::not_found(0x000D0001, "server not found")),
             }
         } else {
             let store = state.store.read().await;
             let server = store
                 .servers
                 .get(&server_id)
-                .ok_or_else(|| ApiError::not_found("server not found"))?
+                .ok_or_else(|| ApiError::not_found(0x000D0002, "server not found"))?
                 .clone();
             // Cluster-admin check via in-memory store
             let cluster_id = server.cluster_id;
             let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
-                .ok_or_else(|| ApiError::forbidden("server access denied"))?;
+                .ok_or_else(|| ApiError::forbidden(0x000D0003, "server access denied"))?;
             if caller_rank > cluster_role_rank("Admin") {
-                return Err(ApiError::forbidden("server access denied"));
+                return Err(ApiError::forbidden(0x000D0004, "server access denied"));
             }
             server
         }
@@ -12496,7 +12494,7 @@ async fn upgrade_agent(
         server.arch.as_deref().unwrap_or(""),
     )
     .ok_or_else(|| {
-        ApiError::bad_request(format!(
+        ApiError::bad_request(0x000D0005, format!(
             "no agent binary available for os={:?} arch={:?}",
             server.os, server.arch
         ))
@@ -12507,7 +12505,7 @@ async fn upgrade_agent(
         .get(filename)
         .cloned()
         .ok_or_else(|| {
-            ApiError::internal(format!(
+            ApiError::internal(0x000D0006, format!(
                 "agent binary {filename} is not installed on the server"
             ))
         })?;
@@ -12531,6 +12529,7 @@ async fn upgrade_agent(
             .await
             .map_err(|e| ApiError {
                 status: StatusCode::BAD_GATEWAY,
+                code: 0x000D000F,
                 message: e,
             })?;
     } else if let Some(ref nats) = state.nats_client {
@@ -12542,10 +12541,11 @@ async fn upgrade_agent(
         let subject = format!("vezha.cmd.{server_id}");
         nats.publish(subject, bytes.into())
             .await
-            .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
+            .map_err(|e| ApiError::internal(0x000D0007, format!("NATS publish: {e}")))?;
     } else {
         return Err(ApiError {
             status: StatusCode::BAD_GATEWAY,
+            code: 0x000D0010,
             message: "Agent not connected".into(),
         });
     }
@@ -12611,7 +12611,7 @@ async fn execute_agent_command(
     if let Some(nats) = &state.nats_client {
         return execute_command_via_nats(nats, server_id, cmd_type, params).await;
     }
-    Err(ApiError { status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into() })
+    Err(ApiError { status: StatusCode::BAD_GATEWAY, code: 0x000D0011, message: "Agent not connected".into() })
 }
 
 async fn execute_agent_command_local(
@@ -12628,12 +12628,12 @@ async fn execute_agent_command_local(
             error: if r.error.is_empty() { None } else { Some(r.error) },
         })),
         Err(e) if e.contains("not connected") => {
-            Err(ApiError { status: StatusCode::BAD_GATEWAY, message: e })
+            Err(ApiError { status: StatusCode::BAD_GATEWAY, code: 0x000D0012, message: e })
         }
         Err(e) if e.contains("timed out") => {
-            Err(ApiError { status: StatusCode::GATEWAY_TIMEOUT, message: e })
+            Err(ApiError { status: StatusCode::GATEWAY_TIMEOUT, code: 0x000D0013, message: e })
         }
-        Err(e) => Err(ApiError::internal(e)),
+        Err(e) => Err(ApiError::internal(0x000D0008, e)),
     }
 }
 
@@ -12645,12 +12645,12 @@ async fn execute_command_via_nats(
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let inbox = nats.new_inbox();
     let mut sub = nats.subscribe(inbox.clone()).await
-        .map_err(|e| ApiError::internal(format!("NATS subscribe: {e}")))?;
+        .map_err(|e| ApiError::internal(0x000D0009, format!("NATS subscribe: {e}")))?;
 
     // Use a closure so that early-return errors still unsubscribe.
     let result = async {
         nats.flush().await
-            .map_err(|e| ApiError::internal(format!("NATS flush: {e}")))?;
+            .map_err(|e| ApiError::internal(0x000D000A, format!("NATS flush: {e}")))?;
         let payload = serde_json::json!({
             "command_type": cmd_type,
             "params": params,
@@ -12658,15 +12658,15 @@ async fn execute_command_via_nats(
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let subject = format!("vezha.cmd.{server_id}");
         nats.publish_with_reply(subject, inbox, bytes.into()).await
-            .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
+            .map_err(|e| ApiError::internal(0x000D000B, format!("NATS publish: {e}")))?;
         let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
         match result {
             Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
             Ok(None) => Err(ApiError {
-                status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into(),
+                status: StatusCode::BAD_GATEWAY, code: 0x000D0014, message: "Agent not connected".into(),
             }),
             Err(_) => Err(ApiError {
-                status: StatusCode::GATEWAY_TIMEOUT, message: "Command timed out".into(),
+                status: StatusCode::GATEWAY_TIMEOUT, code: 0x000D0015, message: "Command timed out".into(),
             }),
         }
     }.await;
@@ -12679,7 +12679,7 @@ fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiEr
     #[derive(Deserialize)]
     struct R { success: bool, output: String, error: String }
     let r: R = serde_json::from_slice(data)
-        .map_err(|e| ApiError::internal(format!("bad NATS result: {e}")))?;
+        .map_err(|e| ApiError::internal(0x00FF000D, format!("bad NATS result: {e}")))?;
     Ok(Json(CommandResultDto {
         success: r.success,
         output: if r.output.is_empty() { None } else { Some(r.output) },
@@ -12697,7 +12697,7 @@ async fn ws_terminal(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
@@ -12770,7 +12770,7 @@ async fn ws_vnc(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
@@ -12790,7 +12790,7 @@ async fn ws_docker_exec(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let token = extract_streaming_token(&headers, &query.token)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))?;
+        .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
     let hub = state.agent_hub.clone();
@@ -13357,7 +13357,7 @@ async fn verify_server_access(
     let cluster_id = get_server_cluster_id(state, server_id).await?;
     let has_access = has_cluster_membership(state, cluster_id, auth).await;
     if !has_access {
-        return Err(ApiError::forbidden("No access to this server"));
+        return Err(ApiError::forbidden(0x00030022, "No access to this server"));
     }
     Ok(cluster_id)
 }
@@ -13370,10 +13370,10 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
             .await
             .map_err(|e| {
                 error!(?e, "db error looking up server");
-                ApiError::internal("database error")
+                ApiError::internal(0x00030023, "database error")
             })?;
         let Some(record) = row else {
-            return Err(ApiError::not_found("Server not found"));
+            return Err(ApiError::not_found(0x00030024, "Server not found"));
         };
         return Ok(record.get("cluster_id"));
     }
@@ -13382,7 +13382,7 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
         .servers
         .get(&server_id)
         .map(|s| s.cluster_id)
-        .ok_or_else(|| ApiError::not_found("Server not found"))
+        .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))
 }
 
 async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthContext) -> bool {
@@ -13590,44 +13590,50 @@ impl ServiceMode {
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    fn bad_request(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code,
             message: message.into(),
         }
     }
 
-    fn unauthorized(message: impl Into<String>) -> Self {
+    fn unauthorized(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
+            code,
             message: message.into(),
         }
     }
 
-    fn forbidden(message: impl Into<String>) -> Self {
+    fn forbidden(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
+            code,
             message: message.into(),
         }
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    fn not_found(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code,
             message: message.into(),
         }
     }
 
-    fn conflict(message: impl Into<String>) -> Self {
+    fn conflict(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            code,
             message: message.into(),
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    fn internal(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
             message: message.into(),
         }
     }
@@ -13635,11 +13641,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let payload = Json(ErrorBody {
-            error: self.message,
+        let body = serde_json::json!({
+            "error": self.message,
+            "code": format!("0x{:08X}", self.code),
         });
-
-        (self.status, payload).into_response()
+        (self.status, Json(body)).into_response()
     }
 }
 

@@ -34,7 +34,7 @@ pub async fn run(
     let sub = match nats.subscribe("vezha.notification.request").await {
         Ok(s) => s,
         Err(e) => {
-            error!(%e, "failed to subscribe to notification requests");
+            error!(%e, "[0x00060001] failed to subscribe to notification requests");
             return;
         }
     };
@@ -64,7 +64,7 @@ pub async fn run(
                         if let Err(e) =
                             crate::send_email(config, &email, &req.subject, &req.body).await
                         {
-                            error!(?e, to = %email, "failed to send notification email");
+                            error!(?e, to = %email, "[0x00060002] failed to send notification email");
                         }
                     } else {
                         warn!(user_id = %req.user_id, "no email address for notification");
@@ -81,7 +81,7 @@ pub async fn run(
                         if let Err(e) =
                             send_telegram(&http, token, chat_id, &text).await
                         {
-                            error!(%e, %chat_id, "failed to send telegram notification");
+                            error!(%e, %chat_id, "[0x00060003] failed to send telegram notification");
                         }
                     } else {
                         warn!("invalid Telegram config for notification");

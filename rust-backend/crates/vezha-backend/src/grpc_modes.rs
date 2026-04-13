@@ -501,7 +501,7 @@ impl GrpcRuntimeState {
         self.business_db
             .get()
             .await
-            .map_err(|e| Status::internal(format!("database unavailable: {e:?}")))
+            .map_err(|e| Status::internal(format!("[0x000C0001] database unavailable: {e:?}")))
     }
 
     async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
@@ -582,7 +582,7 @@ impl EnrollmentGrpcService {
         let valid =
             validate_join_otp(&db, cluster_id, payload.otp.as_str()).await?;
         if !valid {
-            return Err(Status::not_found("Invalid or expired OTP"));
+            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
         }
 
         let (cluster_name, owner_id) =
@@ -633,7 +633,7 @@ impl EnrollmentGrpcService {
         )
         .await?;
         if !valid {
-            return Err(Status::not_found("Invalid or expired OTP"));
+            return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
         }
 
         ensure_server_exists(&db, server_id).await?;
@@ -691,7 +691,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             .consume_bootstrap_token(payload.bootstrap_token.as_str())
             .await
         else {
-            return Err(Status::unauthenticated("Invalid bootstrap token"));
+            return Err(Status::unauthenticated("[0x000C0004] Invalid bootstrap token"));
         };
 
         let db = self.state.db().await?;
@@ -789,12 +789,12 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
 
 fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
     let Some(payload) = message.payload else {
-        return Err(Status::invalid_argument("missing payload"));
+        return Err(Status::invalid_argument("[0x000C0005] missing payload"));
     };
     match payload {
         grpc::agent_to_server::Payload::Hello(hello) => Ok(hello),
         _ => Err(Status::invalid_argument(
-            "first message must be hello payload",
+            "[0x000C0006] first message must be hello payload",
         )),
     }
 }
@@ -805,7 +805,7 @@ async fn read_first_message(
     inbound
         .message()
         .await
-        .map_err(|e| Status::internal(format!("failed to read first message: {e}")))
+        .map_err(|e| Status::internal(format!("[0x000C0007] failed to read first message: {e}")))
 }
 
 /// Derive the effective IP for geo-blocking: prefer the agent's
@@ -889,7 +889,7 @@ async fn send_welcome(
     let msg = grpc::ServerToAgent {
         payload: Some(grpc::server_to_agent::Payload::Welcome(welcome)),
     };
-    tx.send(Ok(msg)).await.map_err(|_| Status::internal("send failed"))
+    tx.send(Ok(msg)).await.map_err(|_| Status::internal("[0x000C0008] send failed"))
 }
 
 fn wrap_stream(
@@ -1292,7 +1292,7 @@ async fn resolve_server_policy(
         )
         .await
         .map_err(db_status)?
-        .ok_or_else(|| Status::not_found("Server not found"))?;
+        .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
 
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
@@ -1684,7 +1684,7 @@ async fn fetch_cluster_info(
         .await
         .map_err(db_status)?;
     let Some(record) = row else {
-        return Err(Status::not_found("Cluster not found"));
+        return Err(Status::not_found("[0x000C000A] Cluster not found"));
     };
     Ok((record.get("name"), record.get("owner_id")))
 }
@@ -1788,7 +1788,7 @@ async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), S
 
 async fn ensure_server_exists(client: &Client, server_id: Uuid) -> Result<(), Status> {
     if !server_exists(client, server_id).await? {
-        return Err(Status::not_found("Server not found"));
+        return Err(Status::not_found("[0x000C000B] Server not found"));
     }
     Ok(())
 }
@@ -1802,7 +1802,7 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 }
 
 fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value).map_err(|_| Status::invalid_argument(format!("invalid {field_name}")))
+    Uuid::parse_str(value).map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
 }
 
 fn to_prost_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
@@ -1830,7 +1830,7 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 
 fn db_status(err: tokio_postgres::Error) -> Status {
     error!(?err, "grpc database operation failed");
-    Status::internal("database operation failed")
+    Status::internal("[0x000C000D] database operation failed")
 }
 
 /// Detect a transient "connection closed" gRPC status — used to trigger one
@@ -1838,7 +1838,7 @@ fn db_status(err: tokio_postgres::Error) -> Status {
 /// `db_status` emits.
 fn is_transient_closed(status: &Status) -> bool {
     status.code() == Code::Internal
-        && status.message() == "database operation failed"
+        && status.message() == "[0x000C000D] database operation failed"
 }
 
 fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
