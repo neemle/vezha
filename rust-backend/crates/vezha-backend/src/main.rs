@@ -4071,7 +4071,18 @@ async fn update_cluster(
             .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
         if owner_id != auth.user_id && !auth.is_admin {
-            return Err(ApiError::forbidden(0x00020008, "cluster update denied"));
+            // Check if user is a cluster-level Admin member
+            let is_cluster_admin = client
+                .query_opt(
+                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
+                    &[&cluster_id, &auth.user_id],
+                )
+                .await
+                .map_err(|e| db_error("failed to check cluster membership", e))?
+                .is_some();
+            if !is_cluster_admin {
+                return Err(ApiError::forbidden(0x00020008, "cluster update denied"));
+            }
         }
 
         let row = client
