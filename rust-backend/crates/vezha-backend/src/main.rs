@@ -12470,14 +12470,32 @@ async fn upgrade_agent(
 
     // Fire the command — don't wait for a result. After the upgrade, the
     // agent will exit and reconnect with the new version.
-    state
-        .agent_hub
-        .fire_command(server_id, 19, params)
-        .await
-        .map_err(|e| ApiError {
+    // Try direct hub first, then NATS relay (agent may be on ingress, not business-api).
+    if state.agent_hub.is_online(server_id).await {
+        state
+            .agent_hub
+            .fire_command(server_id, 19, params)
+            .await
+            .map_err(|e| ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: e,
+            })?;
+    } else if let Some(ref nats) = state.nats_client {
+        let payload = serde_json::json!({
+            "command_type": 19,
+            "params": params,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let subject = format!("vezha.cmd.{server_id}");
+        nats.publish(subject, bytes.into())
+            .await
+            .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
+    } else {
+        return Err(ApiError {
             status: StatusCode::BAD_GATEWAY,
-            message: e,
-        })?;
+            message: "Agent not connected".into(),
+        });
+    }
 
     Ok((
         StatusCode::ACCEPTED,
