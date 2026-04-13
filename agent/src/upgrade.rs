@@ -53,11 +53,43 @@ pub async fn perform_upgrade(
     // 5. Platform-specific swap
     swap_binary(&install_path, &tmp_path)?;
 
-    tracing::info!("Upgrade complete. Exiting for service restart.");
-    // Give the CommandResult message a moment to flush, then exit cleanly
-    // so systemd/launchd/Windows service manager restarts us with the new binary.
+    tracing::info!("Binary swapped. Restarting service...");
+    // Give the CommandResult message a moment to flush over gRPC
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    restart_service();
+    // If restart_service fails or returns (shouldn't), exit as fallback
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     std::process::exit(0);
+}
+
+/// Restart the agent service via the platform's service manager.
+/// This replaces the running process with the new binary.
+fn restart_service() {
+    #[cfg(target_os = "linux")]
+    {
+        tracing::info!("Executing: systemctl restart vezha-agent");
+        let _ = std::process::Command::new("systemctl")
+            .args(["restart", "vezha-agent"])
+            .spawn();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // launchctl kickstart restarts a running service
+        tracing::info!("Executing: launchctl kickstart -k system/io.vezha.agent");
+        let _ = std::process::Command::new("launchctl")
+            .args(["kickstart", "-k", "system/io.vezha.agent"])
+            .spawn();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Use cmd /c to restart in background — the current process will be killed
+        tracing::info!("Executing: net stop VezhaAgent && net start VezhaAgent");
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "net stop VezhaAgent & net start VezhaAgent"])
+            .spawn();
+    }
 }
 
 fn resolve_install_path() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
