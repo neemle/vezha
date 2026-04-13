@@ -101,13 +101,13 @@ export class AuthService implements OnDestroy {
   async handleCallback(code: string, state: string | null): Promise<boolean> {
     const savedState = sessionStorage.getItem(OIDC_STATE_KEY);
     if (state && savedState && state !== savedState) {
-      console.error('OIDC state mismatch');
+      console.warn('AUTH_STATE_MISMATCH');
       return false;
     }
 
     const verifier = sessionStorage.getItem(PKCE_VERIFIER_KEY);
     if (!verifier) {
-      console.error('Missing PKCE verifier');
+      console.warn('AUTH_PKCE_MISSING');
       return false;
     }
 
@@ -130,7 +130,7 @@ export class AuthService implements OnDestroy {
       });
 
       if (!response.ok) {
-        console.error('Token exchange failed', response.status);
+        console.warn('AUTH_TOKEN_EXCHANGE_FAILED');
         return false;
       }
 
@@ -146,7 +146,7 @@ export class AuthService implements OnDestroy {
 
       return true;
     } catch (err) {
-      console.error('Token exchange error', err);
+      console.warn('AUTH_TOKEN_ERROR');
       return false;
     } finally {
       sessionStorage.removeItem(PKCE_VERIFIER_KEY);

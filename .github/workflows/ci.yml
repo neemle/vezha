@@ -188,6 +188,29 @@ jobs:
           ls -lh agent/target/x86_64-pc-windows-msvc/release/vezha-agent.exe
           file agent/target/x86_64-pc-windows-msvc/release/vezha-agent.exe
 
+  # ── Security audits (non-blocking) ──────────────────────────────────
+  audit-rust:
+    name: Rust security audit
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit
+      - run: cd rust-backend && cargo audit
+      - run: cd agent && cargo audit
+
+  audit-node:
+    name: Node security audit
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cd frontend && npm audit --audit-level=high
+
   # ── Production image (PR only — build verification) ─────────────────
   build-production:
     name: Build production image

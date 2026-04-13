@@ -56,7 +56,6 @@ services:
       sleep 5;
       mc alias set myminio http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
       mc mb --ignore-existing myminio/${VEZHA_S3_AUDIT_BUCKET};
-      mc mb --ignore-existing myminio/${VEZHA_S3_LOKI_BUCKET};
       exit 0;
       "
     environment:
@@ -87,8 +86,6 @@ services:
       - source: vezha-realm
         target: /opt/keycloak/data/import/vezha-realm.json
     environment:
-      KEYCLOAK_ADMIN: ${VEZHA_KEYCLOAK_ADMIN}
-      KEYCLOAK_ADMIN_PASSWORD: ${VEZHA_KEYCLOAK_ADMIN_PASSWORD}
       KC_HOSTNAME: https://${VEZHA_AUTH_HOST}
       KC_HEALTH_ENABLED: "true"
       KC_HTTP_PORT: "8080"
@@ -140,8 +137,6 @@ services:
       OIDC_CLIENT_ID: ${VEZHA_OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${VEZHA_OIDC_CLIENT_SECRET}
       OIDC_SCOPE: ${VEZHA_OIDC_SCOPE}
-      KEYCLOAK_ADMIN: ${VEZHA_KEYCLOAK_ADMIN}
-      KEYCLOAK_ADMIN_PASSWORD: ${VEZHA_KEYCLOAK_ADMIN_PASSWORD}
       SMTP_HOST: ${VEZHA_SMTP_HOST}
       SMTP_PORT: ${VEZHA_SMTP_PORT}
       SMTP_USER: ${VEZHA_SMTP_USER}
@@ -325,130 +320,8 @@ services:
         condition: any
         delay: 5s
 
-  # ── Observability ─────────────────────────────────────────────────────
-
-  prometheus:
-    image: prom/prometheus:latest
-    configs:
-      - source: prometheus-config
-        target: /etc/prometheus/prometheus.yml
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-      - "--storage.tsdb.retention.time=30d"
-      - "--web.enable-lifecycle"
-    volumes:
-      - prometheus-data:/prometheus
-    networks:
-      - internal
-
-  loki:
-    image: grafana/loki:latest
-    configs:
-      - source: loki-config2
-        target: /etc/loki/local-config.yaml
-    command: ["-config.file=/etc/loki/local-config.yaml", "-config.expand-env=true"]
-    environment:
-      S3_ENDPOINT: minio:9000
-      S3_ACCESS_KEY: ${VEZHA_S3_ACCESS_KEY}
-      S3_SECRET_KEY: ${VEZHA_S3_SECRET_KEY}
-      S3_LOKI_BUCKET: ${VEZHA_S3_LOKI_BUCKET}
-    volumes:
-      - loki-data:/loki
-    networks:
-      - internal
-
-  node-exporter:
-    image: prom/node-exporter:latest
-    command:
-      - "--path.procfs=/host/proc"
-      - "--path.sysfs=/host/sys"
-      - "--path.rootfs=/host/root"
-      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
-    volumes:
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-      - /:/host/root:ro
-    networks:
-      - internal
-    deploy:
-      mode: global
-
-  promtail:
-    image: grafana/promtail:latest
-    configs:
-      - source: promtail-config
-        target: /etc/promtail/config.yml
-    command: ["-config.file=/etc/promtail/config.yml"]
-    volumes:
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - internal
-    deploy:
-      mode: global
-
-  grafana:
-    image: grafana/grafana:latest
-    configs:
-      - source: grafana-datasources
-        target: /etc/grafana/provisioning/datasources/datasources.yml
-      - source: grafana-dashboards
-        target: /etc/grafana/provisioning/dashboards/dashboards.yml
-      - source: grafana-dashboard-vezha
-        target: /etc/grafana/provisioning/dashboards/json/vezha-overview.json
-    environment:
-      GF_SERVER_ROOT_URL: https://${VEZHA_GRAFANA_HOST}
-      GF_SECURITY_ADMIN_PASSWORD: ${VEZHA_GRAFANA_ADMIN_PASSWORD}
-      # Keycloak OIDC (master realm)
-      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
-      GF_AUTH_GENERIC_OAUTH_NAME: Keycloak
-      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: grafana
-      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: ${VEZHA_GRAFANA_OIDC_SECRET}
-      GF_AUTH_GENERIC_OAUTH_SCOPES: openid profile email
-      GF_AUTH_GENERIC_OAUTH_AUTH_URL: https://${VEZHA_AUTH_HOST}/realms/master/protocol/openid-connect/auth
-      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: http://keycloak:8080/realms/master/protocol/openid-connect/token
-      GF_AUTH_GENERIC_OAUTH_API_URL: http://keycloak:8080/realms/master/protocol/openid-connect/userinfo
-      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: contains(realm_access.roles[*], 'admin') && 'GrafanaAdmin' || 'Viewer'
-      GF_AUTH_GENERIC_OAUTH_ALLOW_ASSIGN_GRAFANA_ADMIN: "true"
-      GF_AUTH_GENERIC_OAUTH_USE_PKCE: "true"
-      GF_USERS_AUTO_ASSIGN_ORG: "true"
-      GF_USERS_AUTO_ASSIGN_ORG_ROLE: Viewer
-    volumes:
-      - grafana-data:/var/lib/grafana
-    labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=${TRAEFIK_NETWORK}"
-      # Permanent redirect from 80 to 443
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana_http.rule=Host(`${VEZHA_GRAFANA_HOST}`)"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana_http.entrypoints=web"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana_http.middlewares=${VEZHA_SERVICE}-grafana_https"
-      - "traefik.http.middlewares.${VEZHA_SERVICE}-grafana_https.redirectscheme.scheme=https"
-      - "traefik.http.middlewares.${VEZHA_SERVICE}-grafana_https.redirectscheme.permanent=true"
-      # Secure routing and load balancing
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana.rule=Host(`${VEZHA_GRAFANA_HOST}`)"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana.entrypoints=${TRAEFIK_ENTRYPOINT}"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana.tls=true"
-      - "traefik.http.routers.${VEZHA_SERVICE}-grafana.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
-      - "traefik.http.services.${VEZHA_SERVICE}-grafana.loadbalancer.server.port=3000"
-    networks:
-      - internal
-      - traefik-net
-
 configs:
   vezha-realm:
-    external: true
-  prometheus-config:
-    external: true
-  loki-config2:
-    external: true
-  promtail-config:
-    external: true
-  grafana-datasources:
-    external: true
-  grafana-dashboards:
-    external: true
-  grafana-dashboard-vezha:
     external: true
 
 networks:
@@ -464,6 +337,3 @@ volumes:
   redis-data:
   nats-data:
   minio-data:
-  prometheus-data:
-  loki-data:
-  grafana-data:

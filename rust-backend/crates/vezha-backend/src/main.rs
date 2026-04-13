@@ -3933,7 +3933,7 @@ async fn list_clusters(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
+        .map(escape_like);
 
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -7557,7 +7557,8 @@ async fn list_admin_customers_db(
     let page_size = query.page_size.unwrap_or(50).max(1).min(200);
     let limit = i64::from(page_size);
     let offset = i64::from(page.saturating_sub(1)) * limit;
-    let search = query.search.as_deref().filter(|s| !s.is_empty());
+    let search: Option<String> = query.search.as_deref().filter(|s| !s.is_empty()).map(escape_like);
+    let search = search.as_deref();
     let from: Option<DateTime<Utc>> = query
         .from
         .as_deref()
@@ -11471,6 +11472,11 @@ fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNDEFINED_TABLE)
 }
 
+/// Escape special LIKE/ILIKE pattern characters so user input is treated as literal text.
+fn escape_like(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     value.strip_prefix("Bearer ")
@@ -12640,27 +12646,33 @@ async fn execute_command_via_nats(
     let inbox = nats.new_inbox();
     let mut sub = nats.subscribe(inbox.clone()).await
         .map_err(|e| ApiError::internal(format!("NATS subscribe: {e}")))?;
-    nats.flush().await
-        .map_err(|e| ApiError::internal(format!("NATS flush: {e}")))?;
-    let payload = serde_json::json!({
-        "command_type": cmd_type,
-        "params": params,
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let subject = format!("vezha.cmd.{server_id}");
-    nats.publish_with_reply(subject, inbox, bytes.into()).await
-        .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
-    let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
+
+    // Use a closure so that early-return errors still unsubscribe.
+    let result = async {
+        nats.flush().await
+            .map_err(|e| ApiError::internal(format!("NATS flush: {e}")))?;
+        let payload = serde_json::json!({
+            "command_type": cmd_type,
+            "params": params,
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let subject = format!("vezha.cmd.{server_id}");
+        nats.publish_with_reply(subject, inbox, bytes.into()).await
+            .map_err(|e| ApiError::internal(format!("NATS publish: {e}")))?;
+        let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
+        match result {
+            Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
+            Ok(None) => Err(ApiError {
+                status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into(),
+            }),
+            Err(_) => Err(ApiError {
+                status: StatusCode::GATEWAY_TIMEOUT, message: "Command timed out".into(),
+            }),
+        }
+    }.await;
+
     let _ = sub.unsubscribe().await;
-    match result {
-        Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
-        Ok(None) => Err(ApiError {
-            status: StatusCode::BAD_GATEWAY, message: "Agent not connected".into(),
-        }),
-        Err(_) => Err(ApiError {
-            status: StatusCode::GATEWAY_TIMEOUT, message: "Command timed out".into(),
-        }),
-    }
+    result
 }
 
 fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {
