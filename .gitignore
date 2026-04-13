@@ -33,3 +33,7 @@ nuget.config
 
 # Environment
 .env
+
+# Agent rule pointer files (local, not committed)
+AGENTS.md
+CLAUDE.md
