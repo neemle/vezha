@@ -8632,7 +8632,8 @@ async fn admin_server_disk_usage(
     // Get real table size on disk
     let total_table_bytes: i64 = met_client
         .query_one(
-            "SELECT pg_total_relation_size('metric_samples')::BIGINT AS sz",
+            "SELECT COALESCE(hypertable_size('metric_samples'), \
+                    pg_total_relation_size('metric_samples'))::BIGINT AS sz",
             &[],
         )
         .await
