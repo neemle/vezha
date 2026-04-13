@@ -188,6 +188,8 @@ struct AppState {
 #[derive(Clone)]
 struct OidcConfig {
     issuer_url: String,
+    /// External (browser-facing) issuer URL; falls back to `issuer_url`.
+    external_issuer_url: String,
     token_url: String,
     userinfo_url: String,
     client_id: String,
@@ -386,6 +388,13 @@ struct AuthResponse {
     access_token: String,
     refresh_token: String,
     expires_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OidcConfigResponse {
+    issuer_url: String,
+    client_id: String,
 }
 
 #[derive(Serialize)]
@@ -1743,6 +1752,8 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
         first_present_env(&["OIDC_SCOPE"]).unwrap_or_else(|| "openid profile email".to_string());
 
     let issuer = issuer_url.trim_end_matches('/');
+    let external_issuer_url = first_present_env(&["OIDC_EXTERNAL_ISSUER_URL"])
+        .unwrap_or_else(|| issuer.to_string());
     let token_url = first_present_env(&["OIDC_TOKEN_URL"])
         .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
     let userinfo_url = first_present_env(&["OIDC_USERINFO_URL"])
@@ -1768,6 +1779,7 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
 
     Ok(Arc::new(OidcConfig {
         issuer_url: issuer.to_string(),
+        external_issuer_url,
         token_url,
         userinfo_url,
         client_id,
@@ -2462,6 +2474,7 @@ async fn run_business_api() -> Result<()> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/refresh", post(refresh))
         .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/oidc-config", get(oidc_config))
         .route("/api/clusters", post(create_cluster).get(list_clusters))
         .route(
             "/api/clusters/{cluster_id}",
@@ -3467,6 +3480,17 @@ async fn auth_me(
         name: user.name.clone(),
         is_platform_admin: user.is_admin,
     }))
+}
+
+/// Returns the OIDC configuration the frontend needs for Authorization Code + PKCE.
+/// This endpoint is unauthenticated so the login page can call it.
+async fn oidc_config(
+    State(state): State<Arc<AppState>>,
+) -> Json<OidcConfigResponse> {
+    Json(OidcConfigResponse {
+        issuer_url: state.oidc.external_issuer_url.clone(),
+        client_id: state.oidc.client_id.clone(),
+    })
 }
 
 async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {

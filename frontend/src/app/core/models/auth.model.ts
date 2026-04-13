@@ -34,3 +34,8 @@ export interface JwtPayload {
   iat: number;
   token_type: string;
 }
+
+export interface OidcConfigResponse {
+  issuerUrl: string;
+  clientId: string;
+}

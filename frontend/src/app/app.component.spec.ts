@@ -16,10 +16,12 @@ describe('AppComponent', () => {
     const isPlatformAdmin = computed(() => currentUser()?.isPlatformAdmin === true);
 
     return {
-      login: vi.fn(),
-      register: vi.fn(),
-      logout: vi.fn(),
-      refreshToken: vi.fn(),
+      login: vi.fn().mockResolvedValue(undefined),
+      register: vi.fn().mockResolvedValue(undefined),
+      logout: vi.fn().mockResolvedValue(undefined),
+      silentRefresh: vi.fn().mockResolvedValue(false),
+      handleCallback: vi.fn().mockResolvedValue(false),
+      loadOidcConfig: vi.fn().mockResolvedValue({ issuerUrl: 'https://kk.test/realms/vezha', clientId: 'vezha-app' }),
       getAccessToken: vi.fn(),
       getRefreshToken: vi.fn(),
       currentUser,

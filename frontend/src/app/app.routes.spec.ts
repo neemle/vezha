@@ -16,10 +16,13 @@ describe('App Routes', () => {
   it('should have auth routes without guards', () => {
     const loginRoute = routes.find((r) => r.path === 'auth/login');
     const registerRoute = routes.find((r) => r.path === 'auth/register');
+    const callbackRoute = routes.find((r) => r.path === 'auth/callback');
     expect(loginRoute).toBeTruthy();
     expect(registerRoute).toBeTruthy();
+    expect(callbackRoute).toBeTruthy();
     expect(loginRoute?.canActivate).toBeUndefined();
     expect(registerRoute?.canActivate).toBeUndefined();
+    expect(callbackRoute?.canActivate).toBeUndefined();
   });
 
   it('should have dashboard route with auth guard', () => {
@@ -97,6 +100,6 @@ describe('App Routes', () => {
     const lazyRoutes = routes.filter(
       (r) => r.loadComponent !== undefined,
     );
-    expect(lazyRoutes.length).toBe(30);
+    expect(lazyRoutes.length).toBe(31);
   });
 });

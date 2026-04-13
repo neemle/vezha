@@ -23,6 +23,14 @@ export const routes: Routes = [
     data: { breadcrumb: 'Register' },
   },
   {
+    path: 'auth/callback',
+    loadComponent: () =>
+      import('./features/auth/callback.component').then(
+        (m) => m.AuthCallbackComponent,
+      ),
+    data: { breadcrumb: 'Callback' },
+  },
+  {
     path: 'dashboard',
     canActivate: [authGuard],
     loadComponent: () =>

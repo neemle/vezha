@@ -1,13 +1,9 @@
-import { Injectable, signal, computed } from '@angular/core';
+import { Injectable, signal, computed, OnDestroy } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Observable, tap, catchError, throwError } from 'rxjs';
 import { Router } from '@angular/router';
 import {
   User,
-  LoginRequest,
-  RegisterRequest,
-  TokenResponse,
-  RefreshTokenRequest,
+  OidcConfigResponse,
 } from '../models/auth.model';
 import { parseJwtPayload } from '../utils/type-guards';
 
@@ -21,11 +17,17 @@ interface AuthMeResponse {
 const TOKEN_KEY = 'vezha_access_token';
 const REFRESH_TOKEN_KEY = 'vezha_refresh_token';
 const PROFILE_KEY = 'vezha_user_profile';
+const PKCE_VERIFIER_KEY = 'vezha_pkce_verifier';
+const OIDC_STATE_KEY = 'vezha_oidc_state';
 
 @Injectable({ providedIn: 'root' })
-export class AuthService {
+export class AuthService implements OnDestroy {
   private readonly http: HttpClient;
   private readonly router: Router;
+  private refreshTimerId: ReturnType<typeof setTimeout> | null = null;
+
+  /** Cached OIDC discovery config (fetched once from backend). */
+  private oidcConfig: OidcConfigResponse | null = null;
 
   readonly currentUser = signal<User | null>(null);
   readonly isAuthenticated = computed(() => this.currentUser() !== null);
@@ -39,41 +41,174 @@ export class AuthService {
     this.restoreSession();
   }
 
-  login(request: LoginRequest): Observable<TokenResponse> {
-    return this.http.post<TokenResponse>('/api/auth/login', request).pipe(
-      tap((response) => this.handleAuthResponse(response)),
-      catchError((err: unknown) => throwError(() => err)),
-    );
+  ngOnDestroy(): void {
+    if (this.refreshTimerId !== null) {
+      clearTimeout(this.refreshTimerId);
+    }
   }
 
-  register(request: RegisterRequest): Observable<TokenResponse> {
-    return this.http
-      .post<TokenResponse>('/api/auth/register', request)
-      .pipe(
-        tap((response) => this.handleAuthResponse(response)),
-        catchError((err: unknown) => throwError(() => err)),
-      );
+  // ---------------------------------------------------------------------------
+  // OIDC redirect flow
+  // ---------------------------------------------------------------------------
+
+  /** Redirect the browser to Keycloak login page. */
+  async login(): Promise<void> {
+    const config = await this.loadOidcConfig();
+    const { verifier, challenge } = await this.generatePkce();
+    const state = this.randomString(32);
+
+    sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
+    sessionStorage.setItem(OIDC_STATE_KEY, state);
+
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: config.clientId,
+      redirect_uri: window.location.origin + '/auth/callback',
+      scope: 'openid profile email',
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    });
+
+    window.location.href = `${config.issuerUrl}/protocol/openid-connect/auth?${params.toString()}`;
   }
 
-  refreshToken(): Observable<TokenResponse> {
-    const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
-    if (!refreshToken) {
-      return throwError(() => new Error('No refresh token available'));
+  /** Redirect to Keycloak registration page (uses kc_action hint). */
+  async register(): Promise<void> {
+    const config = await this.loadOidcConfig();
+    const { verifier, challenge } = await this.generatePkce();
+    const state = this.randomString(32);
+
+    sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
+    sessionStorage.setItem(OIDC_STATE_KEY, state);
+
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: config.clientId,
+      redirect_uri: window.location.origin + '/auth/callback',
+      scope: 'openid profile email',
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    });
+
+    // Keycloak honours this param to open the registration form directly
+    const authUrl = `${config.issuerUrl}/protocol/openid-connect/registrations?${params.toString()}`;
+    window.location.href = authUrl;
+  }
+
+  /** Exchange the authorization code for tokens (called from callback component). */
+  async handleCallback(code: string, state: string | null): Promise<boolean> {
+    const savedState = sessionStorage.getItem(OIDC_STATE_KEY);
+    if (state && savedState && state !== savedState) {
+      console.error('OIDC state mismatch');
+      return false;
     }
 
-    const body: RefreshTokenRequest = { refreshToken };
-    return this.http.post<TokenResponse>('/api/auth/refresh', body).pipe(
-      tap((response) => this.handleAuthResponse(response)),
-      catchError((err: unknown) => {
-        this.clearSession();
-        return throwError(() => err);
-      }),
-    );
+    const verifier = sessionStorage.getItem(PKCE_VERIFIER_KEY);
+    if (!verifier) {
+      console.error('Missing PKCE verifier');
+      return false;
+    }
+
+    const config = await this.loadOidcConfig();
+    const tokenUrl = `${config.issuerUrl}/protocol/openid-connect/token`;
+
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: config.clientId,
+      code,
+      redirect_uri: window.location.origin + '/auth/callback',
+      code_verifier: verifier,
+    });
+
+    try {
+      const response = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+
+      if (!response.ok) {
+        console.error('Token exchange failed', response.status);
+        return false;
+      }
+
+      const data = (await response.json()) as {
+        access_token: string;
+        refresh_token: string;
+        expires_in: number;
+      };
+
+      this.storeTokens(data.access_token, data.refresh_token);
+      this.scheduleRefresh(data.expires_in);
+      this.fetchAndCacheProfile();
+
+      return true;
+    } catch (err) {
+      console.error('Token exchange error', err);
+      return false;
+    } finally {
+      sessionStorage.removeItem(PKCE_VERIFIER_KEY);
+      sessionStorage.removeItem(OIDC_STATE_KEY);
+    }
   }
 
-  logout(): void {
+  /** Refresh the access token using the stored refresh_token. */
+  async silentRefresh(): Promise<boolean> {
+    const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+    if (!refreshToken) return false;
+
+    const config = await this.loadOidcConfig();
+    const tokenUrl = `${config.issuerUrl}/protocol/openid-connect/token`;
+
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: config.clientId,
+      refresh_token: refreshToken,
+    });
+
+    try {
+      const response = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+
+      if (!response.ok) {
+        this.clearSession();
+        return false;
+      }
+
+      const data = (await response.json()) as {
+        access_token: string;
+        refresh_token: string;
+        expires_in: number;
+      };
+
+      this.storeTokens(data.access_token, data.refresh_token);
+      this.scheduleRefresh(data.expires_in);
+      return true;
+    } catch {
+      this.clearSession();
+      return false;
+    }
+  }
+
+  /** Log out: clear tokens and redirect to Keycloak end-session endpoint. */
+  async logout(): Promise<void> {
+    const config = await this.loadOidcConfig().catch(() => null);
     this.clearSession();
-    void this.router.navigate(['/auth/login']);
+
+    if (config) {
+      const params = new URLSearchParams({
+        client_id: config.clientId,
+        post_logout_redirect_uri: window.location.origin,
+      });
+      window.location.href = `${config.issuerUrl}/protocol/openid-connect/logout?${params.toString()}`;
+    } else {
+      void this.router.navigate(['/auth/login']);
+    }
   }
 
   getAccessToken(): string | null {
@@ -84,14 +219,28 @@ export class AuthService {
     return localStorage.getItem(REFRESH_TOKEN_KEY);
   }
 
-  private handleAuthResponse(response: TokenResponse): void {
-    localStorage.setItem(TOKEN_KEY, response.accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, response.refreshToken);
-    const user = this.decodeToken(response.accessToken);
+  // ---------------------------------------------------------------------------
+  // Internal helpers
+  // ---------------------------------------------------------------------------
+
+  private storeTokens(accessToken: string, refreshToken: string): void {
+    localStorage.setItem(TOKEN_KEY, accessToken);
+    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    const user = this.decodeToken(accessToken);
     if (user) {
       this.currentUser.set(user);
-      this.fetchAndCacheProfile();
     }
+  }
+
+  private scheduleRefresh(expiresInSeconds: number): void {
+    if (this.refreshTimerId !== null) {
+      clearTimeout(this.refreshTimerId);
+    }
+    // Refresh 30 seconds before expiry (or half-life if very short)
+    const delayMs = Math.max((expiresInSeconds - 30) * 1000, expiresInSeconds * 500);
+    this.refreshTimerId = setTimeout(() => {
+      void this.silentRefresh();
+    }, delayMs);
   }
 
   private restoreSession(): void {
@@ -111,6 +260,18 @@ export class AuthService {
       user.name = cached.name;
     }
     this.currentUser.set(user);
+
+    // Schedule a silent refresh based on remaining token life
+    const parts = token.split('.');
+    if (parts.length === 3) {
+      const payload = parseJwtPayload(parts[1]);
+      if (payload) {
+        const remainingSec = payload.exp - Math.floor(Date.now() / 1000);
+        if (remainingSec > 0) {
+          this.scheduleRefresh(remainingSec);
+        }
+      }
+    }
   }
 
   private fetchAndCacheProfile(): void {
@@ -145,6 +306,10 @@ export class AuthService {
   }
 
   private clearSession(): void {
+    if (this.refreshTimerId !== null) {
+      clearTimeout(this.refreshTimerId);
+      this.refreshTimerId = null;
+    }
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
     localStorage.removeItem(PROFILE_KEY);
@@ -172,5 +337,47 @@ export class AuthService {
       name: payload.email,
       isPlatformAdmin: false,
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // OIDC config discovery
+  // ---------------------------------------------------------------------------
+
+  async loadOidcConfig(): Promise<OidcConfigResponse> {
+    if (this.oidcConfig) return this.oidcConfig;
+
+    const config = await new Promise<OidcConfigResponse>((resolve, reject) => {
+      this.http.get<OidcConfigResponse>('/api/auth/oidc-config').subscribe({
+        next: (c) => resolve(c),
+        error: (err) => reject(err),
+      });
+    });
+    this.oidcConfig = config;
+    return config;
+  }
+
+  // ---------------------------------------------------------------------------
+  // PKCE helpers
+  // ---------------------------------------------------------------------------
+
+  private async generatePkce(): Promise<{ verifier: string; challenge: string }> {
+    const verifier = this.randomString(128);
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(verifier),
+    );
+    const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    return { verifier, challenge };
+  }
+
+  private randomString(length: number): string {
+    const array = new Uint8Array(length);
+    crypto.getRandomValues(array);
+    return Array.from(array, (b) => b.toString(36).padStart(2, '0'))
+      .join('')
+      .slice(0, length);
   }
 }

@@ -6,7 +6,7 @@ import {
   HttpEvent,
 } from '@angular/common/http';
 import { inject } from '@angular/core';
-import { Observable, catchError, switchMap, throwError } from 'rxjs';
+import { Observable, from, switchMap, catchError, throwError } from 'rxjs';
 import { AuthService } from './auth.service';
 
 let isRefreshing = false;
@@ -17,11 +17,8 @@ export const authInterceptor: HttpInterceptorFn = (
 ): Observable<HttpEvent<unknown>> => {
   const authService = inject(AuthService);
 
-  if (
-    req.url.includes('/api/auth/login') ||
-    req.url.includes('/api/auth/register') ||
-    req.url.includes('/api/auth/refresh')
-  ) {
+  // Skip auth header for the OIDC config endpoint
+  if (req.url.includes('/api/auth/oidc-config')) {
     return next(req);
   }
 
@@ -43,20 +40,25 @@ export const authInterceptor: HttpInterceptorFn = (
         !isRefreshing
       ) {
         isRefreshing = true;
-        return authService.refreshToken().pipe(
-          switchMap(() => {
+        return from(authService.silentRefresh()).pipe(
+          switchMap((success) => {
             isRefreshing = false;
-            const newToken = authService.getAccessToken();
-            const retryReq = req.clone({
-              setHeaders: {
-                Authorization: `Bearer ${newToken ?? ''}`,
-              },
-            });
-            return next(retryReq);
+            if (success) {
+              const newToken = authService.getAccessToken();
+              const retryReq = req.clone({
+                setHeaders: {
+                  Authorization: `Bearer ${newToken ?? ''}`,
+                },
+              });
+              return next(retryReq);
+            }
+            // Silent refresh failed — redirect to Keycloak login
+            void authService.login();
+            return throwError(() => error);
           }),
           catchError((refreshError: unknown) => {
             isRefreshing = false;
-            authService.logout();
+            void authService.login();
             return throwError(() => refreshError);
           }),
         );
