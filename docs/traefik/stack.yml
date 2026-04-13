@@ -11,6 +11,10 @@ services:
       - postgres-data:/var/lib/postgresql
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   timescaledb:
     image: timescale/timescaledb:latest-pg18
@@ -22,6 +26,10 @@ services:
       - timescale-data:/var/lib/postgresql
     networks:
       - internal
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 5s
 
   redis:
     image: redis:7-alpine
@@ -96,13 +104,11 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"
-      # Permanent redirect from 80 to 443
       - "traefik.http.routers.${VEZHA_SERVICE}-auth_http.rule=Host(`${VEZHA_AUTH_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-auth_http.entrypoints=web"
       - "traefik.http.routers.${VEZHA_SERVICE}-auth_http.middlewares=${VEZHA_SERVICE}-auth_https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-auth_https.redirectscheme.scheme=https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-auth_https.redirectscheme.permanent=true"
-      # Secure routing and load balancing
       - "traefik.http.routers.${VEZHA_SERVICE}-auth.rule=Host(`${VEZHA_AUTH_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-auth.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-auth.tls=true"
@@ -111,6 +117,10 @@ services:
     networks:
       - internal
       - traefik-net
+    deploy:
+      restart_policy:
+        condition: any
+        delay: 10s
 
   # ── Application services ─────────────────────────────────────────────
 
@@ -134,9 +144,12 @@ services:
       JWT_EXPIRY_MINUTES: ${VEZHA_JWT_EXPIRY_MINUTES}
       JWT_REFRESH_EXPIRY_DAYS: ${VEZHA_JWT_REFRESH_EXPIRY_DAYS}
       OIDC_ISSUER_URL: http://keycloak:8080/realms/vezha
+      OIDC_EXTERNAL_ISSUER_URL: ${VEZHA_OIDC_EXTERNAL_ISSUER_URL}
       OIDC_CLIENT_ID: ${VEZHA_OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${VEZHA_OIDC_CLIENT_SECRET}
       OIDC_SCOPE: ${VEZHA_OIDC_SCOPE}
+      KEYCLOAK_SERVICE_CLIENT_ID: ${VEZHA_KEYCLOAK_SERVICE_CLIENT_ID}
+      KEYCLOAK_SERVICE_CLIENT_SECRET: ${VEZHA_KEYCLOAK_SERVICE_CLIENT_SECRET}
       SMTP_HOST: ${VEZHA_SMTP_HOST}
       SMTP_PORT: ${VEZHA_SMTP_PORT}
       SMTP_USER: ${VEZHA_SMTP_USER}
@@ -155,18 +168,17 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"
-      # Permanent redirect from 80 to 443
       - "traefik.http.routers.${VEZHA_SERVICE}-app_http.rule=Host(`${VEZHA_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-app_http.entrypoints=web"
       - "traefik.http.routers.${VEZHA_SERVICE}-app_http.middlewares=${VEZHA_SERVICE}-app_https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-app_https.redirectscheme.scheme=https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-app_https.redirectscheme.permanent=true"
-      # Secure routing and load balancing
       - "traefik.http.routers.${VEZHA_SERVICE}-app.rule=Host(`${VEZHA_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-app.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-app.tls=true"
       - "traefik.http.routers.${VEZHA_SERVICE}-app.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.services.${VEZHA_SERVICE}-app.loadbalancer.server.port=8080"
+      - "traefik.http.services.${VEZHA_SERVICE}-app.loadbalancer.responseforwarding.flushinterval=100ms"
     networks:
       - internal
       - traefik-net
@@ -179,25 +191,18 @@ services:
     image: ${VEZHA_IMAGE}
     environment:
       MODE: enrollment
-      Kestrel__EndpointDefaults__Protocols: Http2
       ConnectionStrings__BusinessDb: >-
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
-      ConnectionStrings__MetricsDb: >-
-        Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
-      JWT_SECRET: ${VEZHA_JWT_SECRET}
-      JWT_ISSUER: ${VEZHA_JWT_ISSUER}
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"
-      # Permanent redirect from 80 to 443
       - "traefik.http.routers.${VEZHA_SERVICE}-grpc_http.rule=Host(`${VEZHA_GRPC_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-grpc_http.entrypoints=web"
       - "traefik.http.routers.${VEZHA_SERVICE}-grpc_http.middlewares=${VEZHA_SERVICE}-grpc_https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.scheme=https"
       - "traefik.http.middlewares.${VEZHA_SERVICE}-grpc_https.redirectscheme.permanent=true"
-      # Enrollment gRPC — catch-all for grpc host (lower priority than ingress PathPrefix)
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.rule=Host(`${VEZHA_GRPC_HOST}`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-enrollment.tls=true"
@@ -216,7 +221,6 @@ services:
     image: ${VEZHA_IMAGE}
     environment:
       MODE: ingress
-      Kestrel__EndpointDefaults__Protocols: Http2
       ConnectionStrings__BusinessDb: >-
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       ConnectionStrings__MetricsDb: >-
@@ -226,7 +230,6 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"
-      # Ingress gRPC (agent metric streaming)
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.rule=Host(`${VEZHA_GRPC_HOST}`) && PathPrefix(`/vezha.v1.AgentControl`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.tls=true"
@@ -247,8 +250,6 @@ services:
       MODE: live-view
       ConnectionStrings__BusinessDb: >-
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
-      ConnectionStrings__MetricsDb: >-
-        Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
     networks:
@@ -269,6 +270,7 @@ services:
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
       GEOIP_DB_PATH: ${VEZHA_GEOIP_DB_PATH}
+      TIMESCALE_RETENTION_DAYS: ${VEZHA_TIMESCALE_RETENTION_DAYS}
     networks:
       - internal
     deploy:
@@ -282,8 +284,6 @@ services:
       MODE: notifications
       ConnectionStrings__BusinessDb: >-
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
-      ConnectionStrings__MetricsDb: >-
-        Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
       SMTP_HOST: ${VEZHA_SMTP_HOST}
@@ -305,8 +305,6 @@ services:
       MODE: audit-export
       ConnectionStrings__BusinessDb: >-
         Host=postgres;Port=5432;Database=${VEZHA_BUSINESS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
-      ConnectionStrings__MetricsDb: >-
-        Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
       S3_ENDPOINT: ${VEZHA_S3_ENDPOINT}
