@@ -60,7 +60,7 @@
             <td>{{ server.name || server.hostname }}</td>
             <td>{{ server.hostname }}</td>
             <td>{{ server.os }}</td>
-            <td>{{ server.pinnedIp ?? ('common.na' | translate) }}</td>
+            <td>{{ server.lastIp ?? server.pinnedIp ?? ('common.na' | translate) }}</td>
             <td class="agent-version-cell" (click)="$event.stopPropagation()">
               @if (server.agentVersion) {
                 <span>{{ server.agentVersion }}</span>

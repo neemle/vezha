@@ -281,6 +281,7 @@
           "hostname": {"type": "string", "nullable": true},
           "os": {"type": "string", "nullable": true},
           "pinnedIp": {"type": "string", "nullable": true},
+          "lastIp": {"type": "string", "nullable": true},
           "platformPaused": {"type": "boolean"},
           "ingestMode": {"type": "string", "enum": ["Active", "Paused"]},
           "alias": {"type": "string", "nullable": true},

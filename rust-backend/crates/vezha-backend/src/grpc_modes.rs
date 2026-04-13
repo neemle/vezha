@@ -834,8 +834,8 @@ async fn resolve_admission(
     if !server_exists(db, server_id).await? {
         return Ok((None, rejected_welcome("Server not found")));
     }
-    // Record agent version and arch from Hello. Best-effort: ignore errors
-    // (column may not exist yet on very old schemas).
+    // Record agent version, arch, last_ip, and last_seen_at from Hello.
+    // Best-effort: ignore errors (column may not exist yet on very old schemas).
     let agent_ver: Option<&str> = if hello.agent_version.is_empty() {
         None
     } else {
@@ -846,10 +846,12 @@ async fn resolve_admission(
     } else {
         Some(&hello.arch)
     };
+    let peer_ip_str: Option<String> = peer_ip.map(|ip| ip.to_string());
     let _ = db
         .execute(
-            "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch) WHERE id = $3",
-            &[&agent_ver, &arch, &server_id],
+            "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch), \
+             last_ip = COALESCE($3, last_ip), last_seen_at = NOW() WHERE id = $4",
+            &[&agent_ver, &arch, &peer_ip_str, &server_id],
         )
         .await;
     let geo_ip = effective_ip_for_geo(hello, peer_ip);

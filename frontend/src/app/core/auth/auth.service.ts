@@ -19,6 +19,7 @@ const REFRESH_TOKEN_KEY = 'vezha_refresh_token';
 const PROFILE_KEY = 'vezha_user_profile';
 const PKCE_VERIFIER_KEY = 'vezha_pkce_verifier';
 const OIDC_STATE_KEY = 'vezha_oidc_state';
+const OIDC_CONFIG_KEY = 'vezha_oidc_config';
 
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
@@ -159,7 +160,12 @@ export class AuthService implements OnDestroy {
     const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
     if (!refreshToken) return false;
 
-    const config = await this.loadOidcConfig();
+    let config: OidcConfigResponse;
+    try {
+      config = await this.loadOidcConfig();
+    } catch {
+      return false;
+    }
     const tokenUrl = `${config.issuerUrl}/protocol/openid-connect/token`;
 
     const body = new URLSearchParams({
@@ -197,7 +203,10 @@ export class AuthService implements OnDestroy {
 
   /** Log out: clear tokens and redirect to Keycloak end-session endpoint. */
   async logout(): Promise<void> {
-    const config = await this.loadOidcConfig().catch(() => null);
+    // Grab config BEFORE clearing session (token may be needed for HTTP call).
+    // Use in-memory or localStorage cache to avoid interceptor issues with
+    // expired tokens.
+    const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
     this.clearSession();
 
     if (config) {
@@ -346,6 +355,17 @@ export class AuthService implements OnDestroy {
   async loadOidcConfig(): Promise<OidcConfigResponse> {
     if (this.oidcConfig) return this.oidcConfig;
 
+    // Try localStorage cache first (avoids HTTP call with possibly-expired token)
+    const cached = localStorage.getItem(OIDC_CONFIG_KEY);
+    if (cached) {
+      try {
+        this.oidcConfig = JSON.parse(cached) as OidcConfigResponse;
+        return this.oidcConfig;
+      } catch {
+        localStorage.removeItem(OIDC_CONFIG_KEY);
+      }
+    }
+
     const config = await new Promise<OidcConfigResponse>((resolve, reject) => {
       this.http.get<OidcConfigResponse>('/api/auth/oidc-config').subscribe({
         next: (c) => resolve(c),
@@ -353,6 +373,7 @@ export class AuthService implements OnDestroy {
       });
     });
     this.oidcConfig = config;
+    localStorage.setItem(OIDC_CONFIG_KEY, JSON.stringify(config));
     return config;
   }
 

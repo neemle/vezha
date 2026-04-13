@@ -265,6 +265,8 @@ struct Server {
     created_at: DateTime<Utc>,
     agent_version: Option<String>,
     arch: Option<String>,
+    last_ip: Option<String>,
+    last_seen_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -487,6 +489,7 @@ struct ServerResponse {
     agent_version: Option<String>,
     latest_agent_version: String,
     arch: Option<String>,
+    last_ip: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2043,6 +2046,8 @@ ALTER TABLE servers ADD COLUMN IF NOT EXISTS alias TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS ip_stick_mode BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS agent_version TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS arch TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS last_ip TEXT NULL;
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NULL;
 
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS dimension_filter_json TEXT NULL;
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS cooldown_seconds INTEGER NOT NULL DEFAULT 300;
@@ -5987,7 +5992,12 @@ async fn get_cluster_stats(
         .await
         .map_err(|err| db_error("failed to load cluster stats", err))?;
 
-    // Count online servers via recent metrics in the metrics DB
+    // Count online servers via recent metrics in the metrics DB,
+    // falling back to last_seen_at in the business DB.
+    let threshold = cluster.offline_threshold_seconds as f64;
+    let mut online_count: i64 = 0;
+    let mut metrics_query_ok = false;
+
     let server_rows = client
         .query(
             "SELECT id FROM servers WHERE cluster_id = $1",
@@ -6000,11 +6010,8 @@ async fn get_cluster_stats(
         .iter()
         .map(|r| r.get::<_, Uuid>("id").to_string())
         .collect();
-    let threshold = cluster.offline_threshold_seconds as f64;
-    let online_count: i64 = if sids.is_empty() {
-        0
-    } else {
-        let mut count = 0i64;
+
+    if !sids.is_empty() {
         if let Some(ref met_pool) = state.metrics_db {
             if let Ok(mdb) = met_pool.get().await {
                 match mdb.query_one(
@@ -6014,15 +6021,33 @@ async fn get_cluster_stats(
                      AND recorded_at > NOW() - make_interval(secs => $2)",
                     &[&sids, &threshold],
                 ).await {
-                    Ok(r) => { count = r.get("cnt"); }
+                    Ok(r) => {
+                        online_count = r.get("cnt");
+                        metrics_query_ok = true;
+                    }
                     Err(e) => {
-                        warn!(%e, "online servers query failed");
+                        warn!(%e, "online servers query failed, falling back to last_seen_at");
                     }
                 }
             }
         }
-        count
-    };
+
+        // Fallback: use last_seen_at from the business DB when metrics DB
+        // is unavailable or the metrics query failed.
+        if !metrics_query_ok {
+            match client.query_one(
+                "SELECT COUNT(*)::BIGINT AS cnt FROM servers \
+                 WHERE cluster_id = $1 \
+                 AND last_seen_at > NOW() - make_interval(secs => $2)",
+                &[&cluster_id, &threshold],
+            ).await {
+                Ok(r) => { online_count = r.get("cnt"); }
+                Err(e) => {
+                    warn!(%e, "last_seen_at fallback query failed");
+                }
+            }
+        }
+    }
 
     Ok(Json(ClusterStatsResponse {
         total_servers: stats_row.get("total_servers"),
@@ -11195,6 +11220,8 @@ fn server_from_row(row: &tokio_postgres::Row) -> Server {
         created_at: row.get("created_at"),
         agent_version: row.try_get("agent_version").ok().flatten(),
         arch: row.try_get("arch").ok().flatten(),
+        last_ip: row.try_get("last_ip").ok().flatten(),
+        last_seen_at: row.try_get("last_seen_at").ok().flatten(),
     }
 }
 
@@ -11741,6 +11768,7 @@ fn server_to_response(server: &Server) -> ServerResponse {
         agent_version: server.agent_version.clone(),
         latest_agent_version: LATEST_AGENT_VERSION.to_string(),
         arch: server.arch.clone(),
+        last_ip: server.last_ip.clone(),
     }
 }
 

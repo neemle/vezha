@@ -13,6 +13,7 @@ export interface Server {
   agentVersion: string | null;
   latestAgentVersion: string;
   arch: string | null;
+  lastIp: string | null;
 }
 
 export interface OtpResponse {

@@ -101,8 +101,8 @@
           <span class="detail-value">{{ server()!.os }}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">{{ 'servers.pinnedIp' | translate }}</span>
-          <span class="detail-value">{{ server()!.pinnedIp ?? ('servers.notSet' | translate) }}</span>
+          <span class="detail-label">{{ 'servers.ip' | translate }}</span>
+          <span class="detail-value">{{ server()!.lastIp ?? server()!.pinnedIp ?? ('servers.notSet' | translate) }}</span>
         </div>
         <div class="detail-item">
           <span class="detail-label">{{ 'servers.clusterId' | translate }}</span>

@@ -137,7 +137,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.saving.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(`Failed to update: ${err.statusText}`);
+          this.message.error(getApiErrorMessage(err.error, `Failed to update: ${err.statusText}`));
         }
       },
     });
@@ -266,7 +266,7 @@ export class ClusterDetailComponent implements OnInit {
         error: (err: unknown) => {
           this.savingCollectors.set(false);
           if (err instanceof HttpErrorResponse) {
-            this.message.error(`Failed to save: ${err.statusText}`);
+            this.message.error(getApiErrorMessage(err.error, `Failed to save: ${err.statusText}`));
           }
         },
       });
@@ -301,7 +301,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.savingCharts.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.message.error(`Failed to save: ${err.statusText}`);
+          this.message.error(getApiErrorMessage(err.error, `Failed to save: ${err.statusText}`));
         }
       },
     });
@@ -327,7 +327,7 @@ export class ClusterDetailComponent implements OnInit {
       error: (err: unknown) => {
         this.loading.set(false);
         if (err instanceof HttpErrorResponse) {
-          this.errorMessage.set(`Failed to load cluster: ${err.statusText}`);
+          this.errorMessage.set(getApiErrorMessage(err.error, `Failed to load cluster: ${err.statusText}`));
         } else {
           this.errorMessage.set('Failed to load cluster.');
         }

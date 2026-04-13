@@ -34,6 +34,7 @@ describe('LiveViewComponent', () => {
     agentVersion: '0.2.0',
     latestAgentVersion: '0.2.0',
     arch: 'x86_64',
+    lastIp: '10.0.0.1',
   };
 
   const mockCluster: Cluster = {
