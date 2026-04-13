@@ -12967,7 +12967,6 @@ async fn run_terminal_local_with_audit(
                         }
                         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => {}
                     }
                 }
                 _ = ping_interval.tick() => {
@@ -13168,7 +13167,6 @@ async fn handle_ws_to_local(
         }
         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
-        _ => true,
     }
 }
 
@@ -13270,7 +13268,6 @@ async fn handle_ws_to_nats(
         }
         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
-        _ => true,
     }
 }
 

@@ -1403,7 +1403,9 @@ async fn check_geo_blocks(
         info!("geo check skipped: no reader or no peer ip");
         return;
     };
-    let city = match reader.lookup::<maxminddb::geoip2::City>(ip) {
+    let city: maxminddb::geoip2::City = match reader.lookup(ip)
+        .and_then(|r| r.decode().map(|opt| opt.unwrap_or_default()))
+    {
         Ok(c) => c,
         Err(e) => {
             info!(%ip, ?e, "geo lookup failed, skipping");
@@ -1411,16 +1413,8 @@ async fn check_geo_blocks(
         }
     };
 
-    let country = city
-        .country
-        .as_ref()
-        .and_then(|c| c.iso_code)
-        .unwrap_or("??");
-    let continent = city
-        .continent
-        .as_ref()
-        .and_then(|c| c.code)
-        .unwrap_or("??");
+    let country = city.country.iso_code.unwrap_or("??");
+    let continent = city.continent.code.unwrap_or("??");
     info!(%ip, %country, %continent, "geo lookup result");
 
     let owner_blocked =
@@ -1484,26 +1478,22 @@ fn matches_geo(
     match level {
         "Continent" => city
             .continent
-            .as_ref()
-            .and_then(|c| c.code)
+            .code
             .map_or(false, |c| c == code),
         "Country" => city
             .country
-            .as_ref()
-            .and_then(|c| c.iso_code)
+            .iso_code
             .map_or(false, |c| c == code),
         "Subdivision" => city
             .subdivisions
-            .as_ref()
-            .and_then(|s| s.first())
+            .first()
             .and_then(|s| s.iso_code)
             .map_or(false, |c| c == code),
         "City" => city
             .city
-            .as_ref()
-            .and_then(|c| c.names.as_ref())
-            .and_then(|n| n.get("en"))
-            .map_or(false, |c| *c == code),
+            .names
+            .english
+            .map_or(false, |c| c == code),
         _ => false,
     }
 }
