@@ -268,19 +268,30 @@ export class AuthService implements OnDestroy {
       user.isPlatformAdmin = cached.isPlatformAdmin;
       user.name = cached.name;
     }
-    this.currentUser.set(user);
-
-    // Schedule a silent refresh based on remaining token life
+    // Check token expiry before restoring session
     const parts = token.split('.');
     if (parts.length === 3) {
       const payload = parseJwtPayload(parts[1]);
       if (payload) {
         const remainingSec = payload.exp - Math.floor(Date.now() / 1000);
-        if (remainingSec > 0) {
-          this.scheduleRefresh(remainingSec);
+        if (remainingSec <= 0) {
+          // Token expired — try silent refresh, clear if it fails
+          this.currentUser.set(user); // temporarily set for refresh
+          void this.silentRefresh().then((ok) => {
+            if (!ok) {
+              this.clearSession();
+            }
+          });
+          return;
         }
+        this.currentUser.set(user);
+        this.scheduleRefresh(remainingSec);
+        return;
       }
     }
+
+    // No valid JWT payload — clear
+    this.clearSession();
   }
 
   private fetchAndCacheProfile(): void {
