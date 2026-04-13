@@ -38,13 +38,21 @@ fn scan_all_certificates() -> Vec<MetricPoint> {
         .unwrap_or_default()
         .as_secs() as i64;
 
-    // Primary: extract certs from running web server configs
+    // Primary: extract certs from running web server configs.
+    // Deduplicate by (vhost, subject) — same domain may appear in multiple
+    // server blocks, and a PEM may contain leaf + intermediates.
+    // We only report the first leaf cert per PEM (the actual server cert).
     for (vhost, cert_path) in discover_certs_from_servers() {
         if !seen.insert(cert_path.clone()) {
             continue;
         }
         if let Ok(data) = std::fs::read(&cert_path) {
-            for info in parse_certificates(&data) {
+            // Only take the first leaf cert (skip intermediates / duplicates)
+            if let Some(info) = parse_certificates(&data).into_iter().next() {
+                let key = format!("{}:{}", vhost, info.subject);
+                if !seen.insert(PathBuf::from(&key)) {
+                    continue;
+                }
                 let days = (info.not_after - now) as f64 / 86400.0;
                 let mut labels = build_labels(&cert_path, &info);
                 labels.insert("vhost".into(), vhost.clone());
@@ -64,7 +72,11 @@ fn scan_all_certificates() -> Vec<MetricPoint> {
             continue;
         }
         if let Ok(data) = std::fs::read(&path) {
-            for info in parse_certificates(&data) {
+            if let Some(info) = parse_certificates(&data).into_iter().next() {
+                let key = format!("scan:{}", info.subject);
+                if !seen.insert(PathBuf::from(&key)) {
+                    continue;
+                }
                 let days = (info.not_after - now) as f64 / 86400.0;
                 let mut labels = build_labels(&path, &info);
                 labels.insert("source".into(), "scan".into());
@@ -215,8 +227,14 @@ fn extract_apache_certs(results: &mut Vec<(String, PathBuf)>) {
     let mut dump = None;
     for bin in &bins {
         if let Ok(output) = Command::new(bin).arg("-t").arg("-D").arg("DUMP_VHOSTS").output() {
-            if output.status.success() {
-                dump = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+            // Some Apache versions write DUMP_VHOSTS to stderr
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            if combined.contains("VirtualHost") || combined.contains("namevhost") {
+                dump = Some(combined);
                 break;
             }
         }
