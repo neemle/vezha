@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.2.0";
+const LATEST_AGENT_VERSION: &str = "0.3.0";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -11849,6 +11849,7 @@ struct LiveTelemetryQuery {
     include_processes: Option<bool>,
     include_services: Option<bool>,
     include_containers: Option<bool>,
+    include_web_stats: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -11870,6 +11871,8 @@ struct TelemetryEventDto {
     services: Option<Vec<ServiceInfoDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     containers: Option<Vec<ContainerInfoDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_stats: Option<Vec<WebStatsDto>>,
 }
 
 #[derive(Serialize)]
@@ -11951,6 +11954,32 @@ struct ContainerPortDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WebStatsDto {
+    server_type: String,
+    vhost: String,
+    requests_per_min: i64,
+    status_2xx: i64,
+    status_3xx: i64,
+    status_4xx: i64,
+    status_5xx: i64,
+    avg_response_time_ms: f64,
+    bytes_sent: i64,
+    top_by_count: Vec<WebTopUrlDto>,
+    top_by_time: Vec<WebTopUrlDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebTopUrlDto {
+    path: String,
+    count: i64,
+    avg_time_ms: f64,
+    bytes: i64,
+    status: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CommandResultDto {
     success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11987,6 +12016,7 @@ async fn stream_live_telemetry(
     let incl_proc = query.include_processes.unwrap_or(false);
     let incl_svc = query.include_services.unwrap_or(false);
     let incl_ctr = query.include_containers.unwrap_or(false);
+    let incl_ws = query.include_web_stats.unwrap_or(false);
 
     // Register viewer presence for on-demand features
     let mut features: Vec<&'static str> = Vec::new();
@@ -11998,7 +12028,7 @@ async fn stream_live_telemetry(
     }
 
     let s = telemetry_event_stream(
-        hub.clone(), redis, server_id, incl_svc, incl_ctr, features, server_id,
+        hub.clone(), redis, server_id, incl_svc, incl_ctr, incl_ws, features, server_id,
     );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
@@ -12029,6 +12059,7 @@ fn telemetry_event_stream(
     server_id: Uuid,
     include_services: bool,
     include_containers: bool,
+    include_web_stats: bool,
     features: Vec<&'static str>,
     _viewer_server_id: Uuid,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
@@ -12040,7 +12071,7 @@ fn telemetry_event_stream(
     stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
         tokio::time::sleep(StdDuration::from_secs(1)).await;
         let event = build_sse_event(
-            &hub, &redis, server_id, include_services, include_containers,
+            &hub, &redis, server_id, include_services, include_containers, include_web_stats,
         )
         .await;
         Some((Ok(event), (hub, redis, guard)))
@@ -12053,6 +12084,7 @@ async fn build_sse_event(
     server_id: Uuid,
     include_services: bool,
     include_containers: bool,
+    include_web_stats: bool,
 ) -> SseEvent {
     let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
         s
@@ -12061,7 +12093,7 @@ async fn build_sse_event(
     } else {
         return SseEvent::default().comment("no data");
     };
-    let dto = build_telemetry_dto(&sample, include_services, include_containers);
+    let dto = build_telemetry_dto(&sample, include_services, include_containers, include_web_stats);
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
 }
@@ -12086,6 +12118,7 @@ fn build_telemetry_dto(
     sample: &proto::v1::TelemetrySample,
     include_services: bool,
     include_containers: bool,
+    include_web_stats: bool,
 ) -> TelemetryEventDto {
     let ts = sample.timestamp.as_ref()
         .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
@@ -12104,6 +12137,11 @@ fn build_telemetry_dto(
         },
         containers: if include_containers {
             Some(sample.containers.iter().map(convert_container_info).collect())
+        } else {
+            None
+        },
+        web_stats: if include_web_stats && !sample.web_stats.is_empty() {
+            Some(sample.web_stats.iter().map(convert_web_stats_entry).collect())
         } else {
             None
         },
@@ -12195,6 +12233,32 @@ fn convert_container_port(p: &proto::v1::ContainerPort) -> ContainerPortDto {
         public_port: p.public_port,
         protocol: p.protocol.clone(),
         ip: p.ip.clone(),
+    }
+}
+
+fn convert_web_stats_entry(e: &proto::v1::WebStatsEntry) -> WebStatsDto {
+    WebStatsDto {
+        server_type: e.server_type.clone(),
+        vhost: e.vhost.clone(),
+        requests_per_min: e.requests_per_min,
+        status_2xx: e.status_2xx,
+        status_3xx: e.status_3xx,
+        status_4xx: e.status_4xx,
+        status_5xx: e.status_5xx,
+        avg_response_time_ms: e.avg_response_time_ms,
+        bytes_sent: e.bytes_sent,
+        top_by_count: e.top_by_count.iter().map(convert_web_top_url).collect(),
+        top_by_time: e.top_by_time.iter().map(convert_web_top_url).collect(),
+    }
+}
+
+fn convert_web_top_url(u: &proto::v1::WebTopUrl) -> WebTopUrlDto {
+    WebTopUrlDto {
+        path: u.path.clone(),
+        count: u.count,
+        avg_time_ms: u.avg_time_ms,
+        bytes: u.bytes,
+        status: u.status,
     }
 }
 

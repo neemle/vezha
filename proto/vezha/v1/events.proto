@@ -117,6 +117,7 @@ message TelemetrySample {
   repeated ProcessEntry process_entries = 7;
   repeated ServiceInfo services = 8;
   repeated ContainerInfo containers = 9;
+  repeated WebStatsEntry web_stats = 10;
 }
 
 // Individual process entry (license >= 720, for process list view)
@@ -151,4 +152,29 @@ message ProcessGroupSample {
   map<string, string> labels = 3;  // systemd_unit, exe, stack, service, image
   repeated MetricPoint metrics = 4;
   bool is_watched = 5;        // true if this group is being watched (drill-down)
+}
+
+// Web server (nginx/apache) access log stats per minute
+message WebStatsEntry {
+  string server_type = 1;  // "nginx" or "apache"
+  string vhost = 2;        // server name or "_" for default
+  // Per-minute aggregates
+  int64 requests_per_min = 3;
+  int64 status_2xx = 4;
+  int64 status_3xx = 5;
+  int64 status_4xx = 6;
+  int64 status_5xx = 7;
+  double avg_response_time_ms = 8;
+  int64 bytes_sent = 9;
+  repeated WebTopUrl top_by_count = 10;
+  repeated WebTopUrl top_by_time = 11;
+}
+
+// A single URL entry in the top-N tables
+message WebTopUrl {
+  string path = 1;
+  int64 count = 2;
+  double avg_time_ms = 3;
+  int64 bytes = 4;
+  int32 status = 5;  // most common status for this path
 }

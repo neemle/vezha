@@ -1,0 +1,65 @@
+.stats-row {
+  margin-bottom: 16px;
+}
+
+.stat-card {
+  text-align: center;
+}
+
+.stat-value {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.stat-label {
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.45);
+}
+
+.stat-success {
+  color: #52c41a;
+}
+
+.stat-warn {
+  color: #faad14;
+}
+
+.stat-danger {
+  color: #ff4d4f;
+}
+
+.stat-error .stat-value {
+  color: #ff4d4f;
+}
+
+.tables-row {
+  margin-bottom: 16px;
+}
+
+.table-card {
+  height: 100%;
+}
+
+.path-cell {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.error-card {
+  text-align: center;
+  padding: 48px 0;
+}
+
+.error-icon {
+  font-size: 48px;
+  color: #ff7042;
+  margin-bottom: 16px;
+}
+
+.status-tags {
+  display: flex;
+  gap: 4px;
+}

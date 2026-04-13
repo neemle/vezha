@@ -1,6 +1,6 @@
 [package]
 name = "vezha-agent"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Vezha server monitoring agent"
 
@@ -43,6 +43,7 @@ sha2 = "0.10"
 # VNC input injection is only used on desktop platforms.
 enigo = { version = "0.2", features = [], optional = true }
 image = { version = "0.24", default-features = false, features = ["jpeg"] }
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["user", "fs"] }

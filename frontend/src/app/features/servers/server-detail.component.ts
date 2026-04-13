@@ -87,7 +87,7 @@ export class ServerDetailComponent implements OnInit {
     return s.effectiveLicenseLevel === 'Total';
   }
 
-  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers'): void {
+  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers' | 'web-stats'): void {
     const s = this.server();
     if (!s) return;
     if (action === 'containers') {
@@ -146,6 +146,7 @@ export class ServerDetailComponent implements OnInit {
       vnc: 'Remote Desktop',
       services: 'Service Management',
       containers: 'Container Management',
+      'web-stats': 'Web Stats',
     };
     const licenseRequired = feature === 'containers' ? 'Total' : 'Level 720 or higher';
     this.modal.info({

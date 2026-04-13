@@ -32,6 +32,12 @@
             <span nz-icon nzType="warning" class="license-warn"></span>
           }
         </button>
+        <button nz-button (click)="onGatedAction('web-stats')">
+          <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
+          @if (!hasLicense720()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+        </button>
         @if (isAdmin()) {
           <button nz-button (click)="onGatedAction('terminal')">
             <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}

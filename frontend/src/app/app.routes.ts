@@ -187,6 +187,21 @@ export const routes: Routes = [
     },
   },
   {
+    path: 'clusters/:clusterId/servers/:serverId/web-stats',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/web-stats/web-stats.component').then(
+        (m) => m.WebStatsComponent,
+      ),
+    data: {
+      breadcrumb: 'Web Stats',
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
+    },
+  },
+  {
     path: 'clusters/:clusterId/servers/:serverId/docker-exec/:containerId',
     canActivate: [authGuard],
     loadComponent: () =>

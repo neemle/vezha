@@ -190,6 +190,7 @@ impl AgentHub {
                 "network" => Some(grpc::CollectionFeature::Network as i32),
                 "filesystem" => Some(grpc::CollectionFeature::Filesystem as i32),
                 "ssl" => Some(grpc::CollectionFeature::Ssl as i32),
+                "web_stats" => Some(grpc::CollectionFeature::WebStats as i32),
                 _ => None,
             }
         };
@@ -209,6 +210,7 @@ impl AgentHub {
             active.push(grpc::CollectionFeature::Network as i32);
             active.push(grpc::CollectionFeature::Filesystem as i32);
             active.push(grpc::CollectionFeature::Ssl as i32);
+            active.push(grpc::CollectionFeature::WebStats as i32);
         }
 
         // On-demand features: merge local viewer presence + remote (NATS) on-demand

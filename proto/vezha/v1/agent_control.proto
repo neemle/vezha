@@ -98,6 +98,7 @@ enum CollectionFeature {
   COLLECTION_FEATURE_NETWORK = 13;
   COLLECTION_FEATURE_FILESYSTEM = 14;
   COLLECTION_FEATURE_SSL = 15;
+  COLLECTION_FEATURE_WEB_STATS = 16;  // nginx/apache access log parsing
 }
 
 // Metric/telemetry configuration pushed to agent

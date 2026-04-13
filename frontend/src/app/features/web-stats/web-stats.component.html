@@ -1,0 +1,141 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'webStats.licenseRequired' | translate }}</h2>
+        <p>{{ 'webStats.licenseHint' | translate }}</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>{{ 'webStats.title' | translate }} {{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <div class="status-tags">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? ('webStats.live' | translate) : ('webStats.connecting' | translate) }}
+        </nz-tag>
+        @if (currentStats) {
+          <nz-tag nzColor="blue">{{ currentStats.serverType }}</nz-tag>
+        }
+      </div>
+    </div>
+
+    @if (!currentStats) {
+      <app-empty-state
+        icon="line-chart"
+        [title]="'webStats.noData' | translate"
+        [message]="'webStats.noDataHint' | translate" />
+    } @else {
+      <div nz-row [nzGutter]="16" class="stats-row">
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card">
+            <div class="stat-value">{{ currentStats.requestsPerMin }}</div>
+            <div class="stat-label">{{ 'webStats.requestsPerMin' | translate }}</div>
+          </nz-card>
+        </div>
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card" [class.error-stat]="errorRate > 5">
+            <div class="stat-value" [class.stat-error]="errorRate > 5">{{ errorRate | number:'1.1-1' }}%</div>
+            <div class="stat-label">{{ 'webStats.errorRate' | translate }}</div>
+          </nz-card>
+        </div>
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card">
+            <div class="stat-value stat-success">{{ currentStats.status2xx }}</div>
+            <div class="stat-label">{{ 'webStats.status2xx' | translate }}</div>
+          </nz-card>
+        </div>
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card">
+            <div class="stat-value stat-warn">{{ currentStats.status4xx }}</div>
+            <div class="stat-label">{{ 'webStats.status4xx' | translate }}</div>
+          </nz-card>
+        </div>
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card">
+            <div class="stat-value stat-danger">{{ currentStats.status5xx }}</div>
+            <div class="stat-label">{{ 'webStats.status5xx' | translate }}</div>
+          </nz-card>
+        </div>
+        <div nz-col [nzSpan]="4">
+          <nz-card class="stat-card">
+            <div class="stat-value">{{ currentStats.avgResponseTimeMs | number:'1.1-1' }} ms</div>
+            <div class="stat-label">{{ 'webStats.avgTime' | translate }}</div>
+          </nz-card>
+        </div>
+      </div>
+
+      <div nz-row [nzGutter]="16" class="tables-row">
+        <div nz-col [nzSpan]="12">
+          <nz-card [nzTitle]="'webStats.topByCount' | translate" class="table-card">
+            <nz-table
+              #countTable
+              [nzData]="currentStats.topByCount"
+              [nzShowPagination]="false"
+              nzSize="small">
+              <thead>
+                <tr>
+                  <th>{{ 'webStats.path' | translate }}</th>
+                  <th nzWidth="80px">{{ 'webStats.count' | translate }}</th>
+                  <th nzWidth="100px">{{ 'webStats.avgTime' | translate }}</th>
+                  <th nzWidth="80px">{{ 'webStats.status' | translate }}</th>
+                  <th nzWidth="90px">{{ 'webStats.bytes' | translate }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (row of countTable.data; track row.path) {
+                  <tr>
+                    <td class="path-cell" [title]="row.path">{{ row.path }}</td>
+                    <td>{{ row.count }}</td>
+                    <td>{{ row.avgTimeMs | number:'1.1-1' }} ms</td>
+                    <td>
+                      <nz-tag [nzColor]="statusColor(row.status)">{{ row.status }}</nz-tag>
+                    </td>
+                    <td>{{ formatBytes(row.bytes) }}</td>
+                  </tr>
+                }
+              </tbody>
+            </nz-table>
+          </nz-card>
+        </div>
+
+        <div nz-col [nzSpan]="12">
+          <nz-card [nzTitle]="'webStats.topByTime' | translate" class="table-card">
+            <nz-table
+              #timeTable
+              [nzData]="currentStats.topByTime"
+              [nzShowPagination]="false"
+              nzSize="small">
+              <thead>
+                <tr>
+                  <th>{{ 'webStats.path' | translate }}</th>
+                  <th nzWidth="80px">{{ 'webStats.count' | translate }}</th>
+                  <th nzWidth="100px">{{ 'webStats.avgTime' | translate }}</th>
+                  <th nzWidth="80px">{{ 'webStats.status' | translate }}</th>
+                  <th nzWidth="90px">{{ 'webStats.bytes' | translate }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (row of timeTable.data; track row.path) {
+                  <tr>
+                    <td class="path-cell" [title]="row.path">{{ row.path }}</td>
+                    <td>{{ row.count }}</td>
+                    <td>{{ row.avgTimeMs | number:'1.1-1' }} ms</td>
+                    <td>
+                      <nz-tag [nzColor]="statusColor(row.status)">{{ row.status }}</nz-tag>
+                    </td>
+                    <td>{{ formatBytes(row.bytes) }}</td>
+                  </tr>
+                }
+              </tbody>
+            </nz-table>
+          </nz-card>
+        </div>
+      </div>
+    }
+  }
+</div>

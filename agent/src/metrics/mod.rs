@@ -4,14 +4,15 @@ pub mod network;
 pub mod disk;
 pub mod filesystem;
 pub mod ssl;
+pub mod webstats;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use crate::grpc::proto::{
-    CollectionFeature, ContainerInfo, ProcessEntry, ProcessGroupSample,
-    ProcessWatch, ServiceInfo, TelemetrySample,
+    CollectionFeature, ContainerInfo, MetricPoint, ProcessEntry, ProcessGroupSample,
+    ProcessWatch, ServiceInfo, TelemetrySample, WebStatsEntry,
 };
 use crate::process;
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
@@ -38,6 +39,7 @@ pub struct CollectorManager {
     docker_running: Arc<AtomicBool>,
     container_running: Arc<AtomicBool>,
     service_running: Arc<AtomicBool>,
+    web_stats_running: Arc<AtomicBool>,
 }
 
 impl CollectorManager {
@@ -47,6 +49,7 @@ impl CollectorManager {
             docker_running: Arc::new(AtomicBool::new(false)),
             container_running: Arc::new(AtomicBool::new(false)),
             service_running: Arc::new(AtomicBool::new(false)),
+            web_stats_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -98,6 +101,18 @@ impl CollectorManager {
             tracing::info!("Stopping service collector");
             self.service_running.store(false, Ordering::Relaxed);
             if let Ok(mut c) = SERVICE_INFO_CACHE.lock() { c.clear(); }
+        }
+
+        // Web Stats (nginx/apache access log parsing)
+        let want_web_stats = all || set.contains(&(CollectionFeature::WebStats as i32));
+        if want_web_stats && !self.web_stats_running.load(Ordering::Relaxed) {
+            tracing::info!("Starting web stats collector");
+            self.web_stats_running.store(true, Ordering::Relaxed);
+            webstats::spawn_web_stats_collector(self.web_stats_running.clone());
+        } else if !want_web_stats && self.web_stats_running.load(Ordering::Relaxed) {
+            tracing::info!("Stopping web stats collector");
+            self.web_stats_running.store(false, Ordering::Relaxed);
+            if let Ok(mut c) = webstats::WEB_STATS_CACHE.lock() { c.clear(); }
         }
     }
 
@@ -304,6 +319,29 @@ pub fn collect_telemetry_sample(
         Vec::new()
     };
 
+    // Web stats (on-demand, license 720+)
+    let web_stats = if all || feature_set.contains(&(CollectionFeature::WebStats as i32)) {
+        read_web_stats()
+    } else {
+        Vec::new()
+    };
+
+    // Emit web stats as regular MetricPoints for alerting/historical storage
+    for ws in &web_stats {
+        let mut labels = HashMap::new();
+        labels.insert("vhost".to_string(), ws.vhost.clone());
+        labels.insert("server".to_string(), ws.server_type.clone());
+        metrics.push(MetricPoint { metric_key: "web.requests_per_min".into(), labels: labels.clone(), value: ws.requests_per_min as f64 });
+        metrics.push(MetricPoint { metric_key: "web.2xx_per_min".into(), labels: labels.clone(), value: ws.status_2xx as f64 });
+        metrics.push(MetricPoint { metric_key: "web.3xx_per_min".into(), labels: labels.clone(), value: ws.status_3xx as f64 });
+        metrics.push(MetricPoint { metric_key: "web.4xx_per_min".into(), labels: labels.clone(), value: ws.status_4xx as f64 });
+        metrics.push(MetricPoint { metric_key: "web.5xx_per_min".into(), labels: labels.clone(), value: ws.status_5xx as f64 });
+        let total = ws.requests_per_min.max(1) as f64;
+        let error_rate = (ws.status_4xx + ws.status_5xx) as f64 / total * 100.0;
+        metrics.push(MetricPoint { metric_key: "web.error_rate_pct".into(), labels: labels.clone(), value: error_rate });
+        metrics.push(MetricPoint { metric_key: "web.requests_per_sec".into(), labels, value: ws.requests_per_min as f64 / 60.0 });
+    }
+
     TelemetrySample {
         server_id: server_id.to_string(),
         session_id: session_id.to_string(),
@@ -316,6 +354,7 @@ pub fn collect_telemetry_sample(
         process_entries,
         services,
         containers,
+        web_stats,
     }
 }
 
@@ -371,6 +410,13 @@ fn read_container_infos() -> Vec<ContainerInfo> {
 
 fn read_service_infos() -> Vec<ServiceInfo> {
     SERVICE_INFO_CACHE
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default()
+}
+
+fn read_web_stats() -> Vec<WebStatsEntry> {
+    webstats::WEB_STATS_CACHE
         .lock()
         .map(|c| c.clone())
         .unwrap_or_default()

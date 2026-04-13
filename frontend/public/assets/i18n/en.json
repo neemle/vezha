@@ -150,7 +150,8 @@
     "agentVersion": "Agent Version",
     "upgradeAgent": "Upgrade Agent",
     "upgradeStarted": "Upgrade started",
-    "upgradeAvailable": "Upgrade available"
+    "upgradeAvailable": "Upgrade available",
+    "webStats": "Web Stats"
   },
   "alertRules": {
     "title": "Alert Rules",
@@ -529,6 +530,29 @@
     "vacuumConfirm": "Run VACUUM FULL on metrics database? This may take several minutes.",
     "dataCleared": "Server metrics cleared",
     "vacuumStarted": "Vacuum started"
+  },
+  "webStats": {
+    "title": "Web Stats:",
+    "live": "Live",
+    "connecting": "Connecting...",
+    "licenseRequired": "License Required",
+    "licenseHint": "License Level 720+ required for web stats monitoring.",
+    "requestsPerMin": "Requests/min",
+    "requestsPerSec": "Requests/sec",
+    "errorRate": "Error Rate",
+    "avgTime": "Avg Time (ms)",
+    "status2xx": "2xx/min",
+    "status3xx": "3xx/min",
+    "status4xx": "4xx/min",
+    "status5xx": "5xx/min",
+    "topByCount": "Top URLs by Request Count",
+    "topByTime": "Top URLs by Response Time",
+    "path": "Path",
+    "count": "Count",
+    "bytes": "Bytes",
+    "status": "Status",
+    "noData": "No web server traffic detected",
+    "noDataHint": "Nginx or Apache access logs will be parsed when detected."
   },
   "common": {
     "loading": "Loading...",
