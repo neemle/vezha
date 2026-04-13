@@ -8629,6 +8629,17 @@ async fn admin_server_disk_usage(
     };
     let met_client = met_pool.get().await?;
 
+    // Get real table size on disk
+    let total_table_bytes: i64 = met_client
+        .query_one(
+            "SELECT pg_total_relation_size('metric_samples')::BIGINT AS sz",
+            &[],
+        )
+        .await
+        .map(|r| r.get("sz"))
+        .unwrap_or(0);
+
+    // Per-server row count + time range
     let rows = met_client
         .query(
             "SELECT server_id, \
@@ -8642,7 +8653,10 @@ async fn admin_server_disk_usage(
         .await
         .map_err(|e| db_error("failed to query server disk usage", e))?;
 
-    let bytes_per_row: i64 = 150;
+    // Total rows across all servers (for proportional size allocation)
+    let total_rows: i64 = rows.iter().map(|r| r.get::<_, i64>("row_count")).sum();
+    let retention_secs = retention_days * 86400;
+
     let mut result = Vec::with_capacity(rows.len());
     for row in &rows {
         let server_id: String = row.get("server_id");
@@ -8650,19 +8664,29 @@ async fn admin_server_disk_usage(
         let oldest: Option<DateTime<Utc>> = row.get("oldest");
         let newest: Option<DateTime<Utc>> = row.get("newest");
 
-        let actual_bytes = row_count * bytes_per_row;
+        // Actual bytes: proportion of total table size by row count
+        let actual_bytes = if total_rows > 0 {
+            (total_table_bytes as f64 * row_count as f64 / total_rows as f64) as i64
+        } else {
+            0
+        };
 
-        // Estimate full-retention size: if we have N days of data,
-        // project what retention_days would look like.
-        let days_of_data = match (oldest, newest) {
+        // Estimated bytes: rows_per_second * retention_seconds * bytes_per_row
+        let data_span_secs = match (oldest, newest) {
             (Some(o), Some(n)) => {
-                let d = (n - o).num_seconds() as f64 / 86400.0;
-                if d < 0.01 { 1.0 } else { d }
+                let s = (n - o).num_seconds() as f64;
+                if s < 1.0 { 1.0 } else { s }
             }
             _ => 1.0,
         };
+        let rows_per_sec = row_count as f64 / data_span_secs;
+        let bytes_per_row = if row_count > 0 {
+            actual_bytes as f64 / row_count as f64
+        } else {
+            150.0
+        };
         let estimated_bytes =
-            (actual_bytes as f64 / days_of_data * retention_days as f64) as i64;
+            (rows_per_sec * retention_secs as f64 * bytes_per_row) as i64;
 
         result.push(ServerDiskUsage {
             server_id,
