@@ -2145,14 +2145,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_incident_metric_snapshots_unique
 
 const METRICS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS metric_samples (
-    id BIGSERIAL PRIMARY KEY,
     server_id TEXT NOT NULL,
     metric_key TEXT NOT NULL,
     metric_value DOUBLE PRECISION NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     labels_json TEXT NOT NULL DEFAULT ''
 );
-ALTER TABLE metric_samples ADD COLUMN IF NOT EXISTS labels_json TEXT NOT NULL DEFAULT '';
+-- Convert to hypertable if not already (idempotent).
+-- Requires no PRIMARY KEY on id column — partitioning uses recorded_at.
+SELECT create_hypertable('metric_samples', 'recorded_at',
+    chunk_time_interval => INTERVAL '1 day',
+    if_not_exists => TRUE);
+
+-- TimescaleDB native compression (segments by server+metric, ordered by time)
+ALTER TABLE metric_samples SET (
+    timescaledb.compress,
+    timescaledb.compress_segmentby = 'server_id,metric_key',
+    timescaledb.compress_orderby = 'recorded_at'
+);
+SELECT add_compression_policy('metric_samples', INTERVAL '1 day', if_not_exists => TRUE);
+
+-- 7-day retention policy (automatic chunk drop)
+SELECT add_retention_policy('metric_samples', INTERVAL '7 days', if_not_exists => TRUE);
 "#;
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
