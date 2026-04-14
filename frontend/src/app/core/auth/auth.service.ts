@@ -1,6 +1,5 @@
 import { Injectable, signal, computed, OnDestroy } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Router } from '@angular/router';
 import {
   User,
   OidcConfigResponse,
@@ -19,12 +18,12 @@ const REFRESH_TOKEN_KEY = 'vezha_refresh_token';
 const PROFILE_KEY = 'vezha_user_profile';
 const PKCE_VERIFIER_KEY = 'vezha_pkce_verifier';
 const OIDC_STATE_KEY = 'vezha_oidc_state';
+const ID_TOKEN_KEY = 'vezha_id_token';
 const OIDC_CONFIG_KEY = 'vezha_oidc_config';
 
 @Injectable({ providedIn: 'root' })
 export class AuthService implements OnDestroy {
   private readonly http: HttpClient;
-  private readonly router: Router;
   private refreshTimerId: ReturnType<typeof setTimeout> | null = null;
 
   /** Cached OIDC discovery config (fetched once from backend). */
@@ -36,9 +35,8 @@ export class AuthService implements OnDestroy {
     () => this.currentUser()?.isPlatformAdmin === true,
   );
 
-  constructor(http: HttpClient, router: Router) {
+  constructor(http: HttpClient) {
     this.http = http;
-    this.router = router;
     this.restoreSession();
   }
 
@@ -138,10 +136,14 @@ export class AuthService implements OnDestroy {
       const data = (await response.json()) as {
         access_token: string;
         refresh_token: string;
+        id_token?: string;
         expires_in: number;
       };
 
       this.storeTokens(data.access_token, data.refresh_token);
+      if (data.id_token) {
+        localStorage.setItem(ID_TOKEN_KEY, data.id_token);
+      }
       this.scheduleRefresh(data.expires_in);
       this.fetchAndCacheProfile();
 
@@ -189,10 +191,14 @@ export class AuthService implements OnDestroy {
       const data = (await response.json()) as {
         access_token: string;
         refresh_token: string;
+        id_token?: string;
         expires_in: number;
       };
 
       this.storeTokens(data.access_token, data.refresh_token);
+      if (data.id_token) {
+        localStorage.setItem(ID_TOKEN_KEY, data.id_token);
+      }
       this.scheduleRefresh(data.expires_in);
       return true;
     } catch {
@@ -203,20 +209,23 @@ export class AuthService implements OnDestroy {
 
   /** Log out: clear tokens and redirect to Keycloak end-session endpoint. */
   async logout(): Promise<void> {
-    // Grab config BEFORE clearing session (token may be needed for HTTP call).
-    // Use in-memory or localStorage cache to avoid interceptor issues with
-    // expired tokens.
     const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
+    // Grab id_token BEFORE clearing session
+    const idToken = localStorage.getItem(ID_TOKEN_KEY);
     this.clearSession();
 
     if (config) {
       const params = new URLSearchParams({
         client_id: config.clientId,
-        post_logout_redirect_uri: window.location.origin,
+        post_logout_redirect_uri: window.location.origin + '/auth/login',
       });
+      // id_token_hint ensures Keycloak kills the SSO session without confirmation
+      if (idToken) {
+        params.set('id_token_hint', idToken);
+      }
       window.location.href = `${config.issuerUrl}/protocol/openid-connect/logout?${params.toString()}`;
     } else {
-      void this.router.navigate(['/auth/login']);
+      window.location.href = '/auth/login';
     }
   }
 
@@ -334,6 +343,7 @@ export class AuthService implements OnDestroy {
     }
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
+    localStorage.removeItem(ID_TOKEN_KEY);
     localStorage.removeItem(PROFILE_KEY);
     this.currentUser.set(null);
   }
