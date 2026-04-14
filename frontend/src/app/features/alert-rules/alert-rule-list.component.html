@@ -146,7 +146,7 @@
             <nz-form-control>
               <input nz-input [(ngModel)]="formState.dimensionFilterJson"
                      name="dimensionFilter"
-                     placeholder='e.g. {"exe":"/usr/sbin/mysqld"}' />
+                     [placeholder]="getDimensionFilterHint(formState.metricKey)" />
             </nz-form-control>
           </nz-form-item>
         }

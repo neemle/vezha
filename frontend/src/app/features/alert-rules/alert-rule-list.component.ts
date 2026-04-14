@@ -209,15 +209,15 @@ export class AlertRuleListComponent implements OnInit {
     {
       label: 'Network',
       metrics: [
-        { key: 'net.rx_kib_s', label: 'Receive rate (KiB/s)' },
-        { key: 'net.tx_kib_s', label: 'Transmit rate (KiB/s)' },
+        { key: 'net.rx_kib_s', label: 'Receive rate (KiB/s) — filter: {"iface":"eth0"}' },
+        { key: 'net.tx_kib_s', label: 'Transmit rate (KiB/s) — filter: {"iface":"eth0"}' },
       ],
     },
     {
       label: 'Disk',
       metrics: [
-        { key: 'disk.read_iops', label: 'Read IOPS' },
-        { key: 'disk.write_iops', label: 'Write IOPS' },
+        { key: 'disk.read_iops', label: 'Read IOPS — filter: {"device":"sda"}' },
+        { key: 'disk.write_iops', label: 'Write IOPS — filter: {"device":"sda"}' },
         { key: 'disk.read_kib_s', label: 'Read throughput (KiB/s)' },
         { key: 'disk.write_kib_s', label: 'Write throughput (KiB/s)' },
       ],
@@ -225,9 +225,9 @@ export class AlertRuleListComponent implements OnInit {
     {
       label: 'Filesystem',
       metrics: [
-        { key: 'fs.total_mib', label: 'Total space (MiB)' },
-        { key: 'fs.free_mib', label: 'Free space (MiB)' },
-        { key: 'fs.free_pct', label: 'Free space (%)' },
+        { key: 'fs.total_mib', label: 'Total space (MiB) — filter: {"mount":"/"}' },
+        { key: 'fs.free_mib', label: 'Free space (MiB) — filter: {"mount":"/"}' },
+        { key: 'fs.free_pct', label: 'Free space (%) — filter: {"mount":"/"}' },
       ],
     },
     {
@@ -302,6 +302,15 @@ export class AlertRuleListComponent implements OnInit {
 
   isSslMetric(key: string): boolean {
     return key.startsWith('ssl.');
+  }
+
+  getDimensionFilterHint(metricKey: string): string {
+    if (metricKey.startsWith('fs.')) return 'e.g. {"mount":"/"}';
+    if (metricKey.startsWith('net.')) return 'e.g. {"iface":"eth0"}';
+    if (metricKey.startsWith('disk.')) return 'e.g. {"device":"sda"}';
+    if (metricKey.startsWith('cpu.core')) return 'e.g. {"core":"0"}';
+    if (metricKey.startsWith('web.')) return 'e.g. {"vhost":"example.com"}';
+    return 'e.g. {"exe":"/usr/sbin/mysqld"}';
   }
 
   getMemberName(userId: string): string {
