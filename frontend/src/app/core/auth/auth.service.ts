@@ -254,44 +254,46 @@ export class AuthService implements OnDestroy {
 
   private restoreSession(): void {
     const token = localStorage.getItem(TOKEN_KEY);
-    if (!token) {
-      return;
-    }
+    if (!token) return;
+
     const user = this.decodeToken(token);
     if (!user) {
       this.clearSession();
       return;
     }
+
+    // Enrich from cached profile (has id, name, isPlatformAdmin from /api/auth/me)
     const cached = this.loadCachedProfile();
     if (cached && cached.email === user.email) {
       user.id = cached.id;
       user.isPlatformAdmin = cached.isPlatformAdmin;
       user.name = cached.name;
     }
-    // Check token expiry before restoring session
+
+    if (this.isTokenExpired(token)) {
+      // Token expired — try silent refresh using refresh_token
+      // Don't set currentUser yet to avoid showing stale UI
+      void this.silentRefresh().then((ok) => {
+        if (!ok) {
+          this.clearSession();
+        }
+        // silentRefresh calls storeTokens which sets currentUser
+      });
+      return;
+    }
+
+    // Token still valid — restore session
+    this.currentUser.set(user);
     const parts = token.split('.');
     if (parts.length === 3) {
       const payload = parseJwtPayload(parts[1]);
-      if (payload) {
+      if (payload?.exp) {
         const remainingSec = payload.exp - Math.floor(Date.now() / 1000);
-        if (remainingSec <= 0) {
-          // Token expired — try silent refresh, clear if it fails
-          this.currentUser.set(user); // temporarily set for refresh
-          void this.silentRefresh().then((ok) => {
-            if (!ok) {
-              this.clearSession();
-            }
-          });
-          return;
-        }
-        this.currentUser.set(user);
         this.scheduleRefresh(remainingSec);
-        return;
       }
     }
-
-    // No valid JWT payload — clear
-    this.clearSession();
+    // Refresh profile from backend (in background)
+    this.fetchAndCacheProfile();
   }
 
   private fetchAndCacheProfile(): void {
@@ -336,27 +338,27 @@ export class AuthService implements OnDestroy {
     this.currentUser.set(null);
   }
 
+  /** Decode JWT payload into User. Does NOT check expiry — caller decides. */
   private decodeToken(token: string): User | null {
     const parts = token.split('.');
-    if (parts.length !== 3) {
-      return null;
-    }
-
+    if (parts.length !== 3) return null;
     const payload = parseJwtPayload(parts[1]);
-    if (!payload) {
-      return null;
-    }
-
-    if (payload.exp * 1000 < Date.now()) {
-      return null;
-    }
-
+    if (!payload?.sub || !payload?.email) return null;
     return {
       id: payload.sub,
       email: payload.email,
-      name: payload.email,
+      name: payload.name ?? payload.email,
       isPlatformAdmin: false,
     };
+  }
+
+  /** Check if a JWT is expired (with optional grace seconds). */
+  private isTokenExpired(token: string, graceSeconds = 0): boolean {
+    const parts = token.split('.');
+    if (parts.length !== 3) return true;
+    const payload = parseJwtPayload(parts[1]);
+    if (!payload?.exp) return true;
+    return payload.exp - graceSeconds <= Math.floor(Date.now() / 1000);
   }
 
   // ---------------------------------------------------------------------------

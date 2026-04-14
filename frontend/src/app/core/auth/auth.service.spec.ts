@@ -136,6 +136,10 @@ describe('AuthService', () => {
 
       expect(freshService.isAuthenticated()).toBe(true);
       expect(freshService.currentUser()?.email).toBe('test@example.com');
+
+      // restoreSession calls fetchAndCacheProfile for valid tokens
+      const profileReq = httpTesting.match('/api/auth/me');
+      profileReq.forEach((r) => r.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false }));
     });
 
     it('should clear session when stored token has invalid format', () => {
@@ -158,7 +162,7 @@ describe('AuthService', () => {
       expect(localStorage.getItem('vezha_access_token')).toBeNull();
     });
 
-    it('should clear session when stored token is expired', () => {
+    it('should attempt silentRefresh when stored token is expired and clear on failure', async () => {
       const expiredPayload = {
         sub: 'user-123',
         email: 'test@example.com',
@@ -168,6 +172,7 @@ describe('AuthService', () => {
         token_type: 'access',
       };
       localStorage.setItem('vezha_access_token', createValidJwt(expiredPayload));
+      // No refresh token — silentRefresh returns false immediately
 
       TestBed.resetTestingModule();
       TestBed.configureTestingModule({
@@ -182,7 +187,10 @@ describe('AuthService', () => {
       const freshService = TestBed.inject(AuthService);
       httpTesting = TestBed.inject(HttpTestingController);
 
-      expect(freshService.currentUser()).toBeNull();
+      // silentRefresh is async — wait for microtask to settle
+      await vi.waitFor(() => {
+        expect(freshService.currentUser()).toBeNull();
+      });
       expect(localStorage.getItem('vezha_access_token')).toBeNull();
     });
 
@@ -210,6 +218,10 @@ describe('AuthService', () => {
 
       expect(freshService.currentUser()?.name).toBe('Test User');
       expect(freshService.isPlatformAdmin()).toBe(true);
+
+      // restoreSession calls fetchAndCacheProfile for valid tokens
+      const profileReq = httpTesting.match('/api/auth/me');
+      profileReq.forEach((r) => r.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: true }));
     });
   });
 

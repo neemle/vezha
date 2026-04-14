@@ -29,10 +29,14 @@ export interface User {
 export interface JwtPayload {
   sub: string;
   email: string;
-  is_platform_admin: string;
+  name?: string;
+  preferred_username?: string;
+  given_name?: string;
+  family_name?: string;
+  is_platform_admin?: string;
   exp: number;
   iat: number;
-  token_type: string;
+  token_type?: string;
 }
 
 export interface OidcConfigResponse {
