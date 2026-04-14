@@ -98,6 +98,10 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private chartsReady = false;
   /** Tracks discovered cpu core indices for cpu_cores group */
   private knownCores = new Set<string>();
+  /** Tracks discovered mount points for fs_mounts group */
+  private knownMounts = new Set<string>();
+  /** Tracks discovered network interfaces for net_ifaces group */
+  private knownIfaces = new Set<string>();
 
   constructor() {
     effect(() => {
@@ -208,6 +212,11 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     const aggregated = new Map<string, number>();
     // For cpu_cores: collect per-core values keyed by "cpu.core_pct:<core_index>"
     const coreValues = new Map<string, number>();
+    // For fs_mounts: collect per-mount free MiB values
+    const mountValues = new Map<string, number>();
+    // For net_ifaces: collect per-interface RX/TX values
+    const ifaceRxValues = new Map<string, number>();
+    const ifaceTxValues = new Map<string, number>();
 
     // Collect SSL cert entries from labeled metrics
     const sslCerts: SslCertEntry[] = [];
@@ -227,6 +236,17 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
         });
         continue;
       }
+      if (m.key === 'fs.free_mib' && m.labels && m.labels['mount']) {
+        mountValues.set(m.labels['mount'], m.value);
+      }
+      if (m.labels && m.labels['iface']) {
+        if (m.key === 'net.rx_kib_s') {
+          ifaceRxValues.set(m.labels['iface'], m.value);
+        }
+        if (m.key === 'net.tx_kib_s') {
+          ifaceTxValues.set(m.labels['iface'], m.value);
+        }
+      }
       const current = aggregated.get(m.key);
       if (current !== undefined) {
         aggregated.set(m.key, current + m.value);
@@ -241,6 +261,16 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
 
       if (group.id === 'cpu_cores') {
         this.pushCpuCores(chart, label, coreValues, max);
+        continue;
+      }
+
+      if (group.id === 'fs_mounts') {
+        this.pushFsMounts(chart, label, mountValues, max);
+        continue;
+      }
+
+      if (group.id === 'net_ifaces') {
+        this.pushNetIfaces(chart, label, ifaceRxValues, ifaceTxValues, max);
         continue;
       }
 
@@ -324,6 +354,102 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
     chart.update('none');
   }
 
+  private pushFsMounts(chart: Chart, label: string, mountValues: Map<string, number>, max: number): void {
+    for (const mount of mountValues.keys()) {
+      if (!this.knownMounts.has(mount)) {
+        this.knownMounts.add(mount);
+        const colorIdx = chart.data.datasets.length % CORE_COLORS.length;
+        chart.data.datasets.push({
+          label: mount,
+          data: new Array(chart.data.labels!.length).fill(null),
+          borderColor: CORE_COLORS[colorIdx],
+          backgroundColor: `${CORE_COLORS[colorIdx]}33`,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+        } as ChartDataset);
+      }
+    }
+
+    chart.data.labels!.push(label);
+    for (const ds of chart.data.datasets) {
+      const mount = ds.label as string;
+      (ds.data as (number | null)[]).push(mountValues.get(mount) ?? null);
+    }
+
+    while (chart.data.labels!.length > max) {
+      chart.data.labels!.shift();
+      for (const ds of chart.data.datasets) {
+        (ds.data as (number | null)[]).shift();
+      }
+    }
+
+    chart.update('none');
+  }
+
+  private pushNetIfaces(
+    chart: Chart,
+    label: string,
+    rxValues: Map<string, number>,
+    txValues: Map<string, number>,
+    max: number,
+  ): void {
+    // Discover all interfaces from both RX and TX maps
+    const allIfaces = new Set([...rxValues.keys(), ...txValues.keys()]);
+
+    for (const iface of allIfaces) {
+      if (!this.knownIfaces.has(iface)) {
+        this.knownIfaces.add(iface);
+        const baseIdx = chart.data.datasets.length;
+        const rxColorIdx = baseIdx % CORE_COLORS.length;
+        const txColorIdx = (baseIdx + 1) % CORE_COLORS.length;
+        // RX dataset (green-ish via palette)
+        chart.data.datasets.push({
+          label: `${iface} RX`,
+          data: new Array(chart.data.labels!.length).fill(null),
+          borderColor: CORE_COLORS[rxColorIdx],
+          backgroundColor: `${CORE_COLORS[rxColorIdx]}33`,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+        } as ChartDataset);
+        // TX dataset (next color in palette)
+        chart.data.datasets.push({
+          label: `${iface} TX`,
+          data: new Array(chart.data.labels!.length).fill(null),
+          borderColor: CORE_COLORS[txColorIdx],
+          backgroundColor: `${CORE_COLORS[txColorIdx]}33`,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+        } as ChartDataset);
+      }
+    }
+
+    chart.data.labels!.push(label);
+    for (const ds of chart.data.datasets) {
+      const dsLabel = ds.label as string;
+      if (dsLabel.endsWith(' RX')) {
+        const iface = dsLabel.slice(0, -3);
+        (ds.data as (number | null)[]).push(rxValues.get(iface) ?? null);
+      } else if (dsLabel.endsWith(' TX')) {
+        const iface = dsLabel.slice(0, -3);
+        (ds.data as (number | null)[]).push(txValues.get(iface) ?? null);
+      } else {
+        (ds.data as (number | null)[]).push(null);
+      }
+    }
+
+    while (chart.data.labels!.length > max) {
+      chart.data.labels!.shift();
+      for (const ds of chart.data.datasets) {
+        (ds.data as (number | null)[]).shift();
+      }
+    }
+
+    chart.update('none');
+  }
+
   private initCharts(): void {
     const canvases = this.chartCanvases();
     if (!canvases.length) return;
@@ -340,9 +466,10 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
 
       const isBar = group.chartType === 'bar';
 
-      // cpu_cores starts with no datasets; they're added dynamically
+      // Dynamic groups start with no datasets; they're added dynamically
       // bar charts (SSL) start with one dataset, populated per-tick
-      const datasets: ChartDataset[] = group.id === 'cpu_cores'
+      const isDynamic = group.id === 'cpu_cores' || group.id === 'fs_mounts' || group.id === 'net_ifaces';
+      const datasets: ChartDataset[] = isDynamic
         ? []
         : isBar
           ? [{

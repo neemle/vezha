@@ -1138,17 +1138,19 @@ const LEGACY_PASSWORD_SALT_LEN: usize = 16;
 const LEGACY_PASSWORD_HASH_LEN: usize = 32;
 const LEGACY_PASSWORD_TOTAL_LEN: usize = 1 + LEGACY_PASSWORD_SALT_LEN + LEGACY_PASSWORD_HASH_LEN;
 const LEGACY_PASSWORD_ITERATIONS: u32 = 100_000;
-const VALID_CHART_IDS: [&str; 12] = [
+const VALID_CHART_IDS: [&str; 14] = [
     "cpu",
     "cpu_cores",
     "cpu_iowait",
     "mem",
     "mem_pct",
     "net",
+    "net_ifaces",
     "disk_throughput",
     "disk_iops",
     "fs",
     "fs_pct",
+    "fs_mounts",
     "ssl",
     "license",
 ];

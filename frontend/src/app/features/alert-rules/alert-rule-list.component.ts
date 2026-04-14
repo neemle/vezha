@@ -237,6 +237,18 @@ export class AlertRuleListComponent implements OnInit {
       ],
     },
     {
+      label: 'Web (720+)',
+      metrics: [
+        { key: 'web.requests_per_min', label: 'Requests per minute' },
+        { key: 'web.requests_per_sec', label: 'Requests per second' },
+        { key: 'web.error_rate_pct', label: 'Error rate (%)' },
+        { key: 'web.2xx_per_min', label: '2xx responses per minute' },
+        { key: 'web.3xx_per_min', label: '3xx responses per minute' },
+        { key: 'web.4xx_per_min', label: '4xx responses per minute' },
+        { key: 'web.5xx_per_min', label: '5xx responses per minute' },
+      ],
+    },
+    {
       label: 'License',
       metrics: [
         { key: 'license.days_until_expiry', label: 'Days until expiry' },

@@ -105,6 +105,23 @@ export const CHART_GROUPS: ChartGroupDef[] = [
     fill: true,
   },
   {
+    id: 'fs_mounts',
+    title: 'Filesystem per Mount (MiB)',
+    datasets: [{ label: 'mount', color: '#78909c', metricKey: 'fs.free_mib' }],
+    yAxis: { suggestedMin: 0 },
+    fill: false,
+  },
+  {
+    id: 'net_ifaces',
+    title: 'Network per Interface (KiB/s)',
+    datasets: [
+      { label: 'RX', color: '#4caf50', metricKey: 'net.rx_kib_s' },
+      { label: 'TX', color: '#f44336', metricKey: 'net.tx_kib_s' },
+    ],
+    yAxis: { suggestedMin: 0 },
+    fill: false,
+  },
+  {
     id: 'ssl',
     title: 'SSL Certificates (days until expiry)',
     datasets: [{ label: 'Days', color: '#66bb6a', metricKey: 'ssl.days_until_expiry' }],
