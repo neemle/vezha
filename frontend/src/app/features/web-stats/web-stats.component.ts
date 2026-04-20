@@ -24,8 +24,11 @@ import { ServerService } from '../../core/api/server.service';
 import { AuthService } from '../../core/auth/auth.service';
 import { Server } from '../../core/models/server.model';
 import {
+  WebErrorIpEntry,
   WebErrorScanResult,
+  WebIpEndpointRow,
   WebIpEndpointsScanResult,
+  WebIpReport,
 } from '../../core/models/web-forensics.model';
 
 interface WebTopUrl {
@@ -86,6 +89,7 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   readonly webStats = signal<WebStatsEntry[]>([]);
   readonly reportBusy = signal(false);
   readonly reportStage = signal<'' | 'scanning' | 'collecting' | 'building'>('');
+  readonly reportProgress = signal<{ done: number; total: number } | null>(null);
 
   readonly hasTotalLicense = computed(
     () => this.server()?.effectiveLicenseLevel === 'Total',
@@ -138,24 +142,36 @@ export class WebStatsComponent implements OnInit, OnDestroy {
     if (!s || this.reportBusy()) return;
     this.reportBusy.set(true);
     this.reportStage.set('scanning');
+    this.reportProgress.set(null);
     try {
-      const errors = await this.serverService
-        .scanWebErrors(s.clusterId, s.id, 7)
-        .toPromise();
-      if (!errors || errors.ips.length === 0) {
+      // ── Stage 1: walk every rotated log file and merge error-IP aggregates.
+      const errorsMerged = await this.runChunkedScan<WebErrorScanResult>(
+        (fileIndex) =>
+          this.serverService
+            .scanWebErrorsFile(s.clusterId, s.id, fileIndex, 7)
+            .toPromise(),
+      );
+      const mergedErrors = this.mergeErrorChunks(errorsMerged);
+      if (mergedErrors.ips.length === 0) {
         this.message.info(this.translate.instant('webStats.errorReportEmpty'));
         return;
       }
 
+      // ── Stage 2: walk the same files again with the offending IP list.
       this.reportStage.set('collecting');
-      // Forensic report: include every offending IP, not a top-N slice.
-      const ips = errors.ips.map((e) => e.ip);
-      const endpoints = await this.serverService
-        .scanWebIpEndpoints(s.clusterId, s.id, ips, 7)
-        .toPromise();
+      this.reportProgress.set(null);
+      const ips = mergedErrors.ips.map((e) => e.ip);
+      const endpointChunks = await this.runChunkedScan<WebIpEndpointsScanResult>(
+        (fileIndex) =>
+          this.serverService
+            .scanWebIpEndpointsFile(s.clusterId, s.id, ips, fileIndex, 7)
+            .toPromise(),
+      );
+      const mergedEndpoints = this.mergeEndpointChunks(endpointChunks, ips);
 
       this.reportStage.set('building');
-      await this.buildPdf(s, errors, endpoints!);
+      this.reportProgress.set(null);
+      await this.buildPdf(s, mergedErrors, mergedEndpoints);
     } catch (err) {
       const hint = err instanceof HttpErrorResponse && err.error?.message
         ? err.error.message
@@ -164,7 +180,170 @@ export class WebStatsComponent implements OnInit, OnDestroy {
     } finally {
       this.reportBusy.set(false);
       this.reportStage.set('');
+      this.reportProgress.set(null);
     }
+  }
+
+  /**
+   * Drives the agent's chunked-scan contract: one call per rotated log file,
+   * stopping when the agent sets `done: true`. Each invocation fits inside
+   * the default 30s command budget so there is no special timeout to tune.
+   */
+  private async runChunkedScan<T extends { done: boolean; fileIndex: number; totalFiles: number }>(
+    call: (fileIndex: number) => Promise<T | undefined>,
+  ): Promise<T[]> {
+    const out: T[] = [];
+    let idx = 0;
+    // Hard safety bound: a host would have to rotate logs 512 times within
+    // the retention window for this to trip, which is effectively impossible.
+    // It exists only so a buggy agent response can't spin forever.
+    const MAX_ITER = 512;
+    for (let iter = 0; iter < MAX_ITER; iter += 1) {
+      const chunk = await call(idx);
+      if (!chunk) break;
+      out.push(chunk);
+      if (chunk.totalFiles > 0) {
+        this.reportProgress.set({
+          done: Math.min(idx + 1, chunk.totalFiles),
+          total: chunk.totalFiles,
+        });
+      }
+      if (chunk.done) break;
+      idx = chunk.fileIndex + 1;
+    }
+    return out;
+  }
+
+  /** Merge per-file error aggregates into a single result for the PDF cover page. */
+  private mergeErrorChunks(chunks: WebErrorScanResult[]): WebErrorScanResult {
+    const base: WebErrorScanResult = {
+      days: chunks[0]?.days ?? 7,
+      cutoff: chunks[0]?.cutoff ?? '',
+      fileIndex: 0,
+      totalFiles: chunks[0]?.totalFiles ?? 0,
+      done: true,
+      filePath: null,
+      scannedLines: 0,
+      errorLines: 0,
+      ips: [],
+    };
+    const byIp = new Map<string, WebErrorIpEntry>();
+    const scannedFiles: string[] = [];
+    for (const chunk of chunks) {
+      base.scannedLines += chunk.scannedLines;
+      base.errorLines += chunk.errorLines;
+      if (chunk.filePath) scannedFiles.push(chunk.filePath);
+      for (const ip of chunk.ips) {
+        const existing = byIp.get(ip.ip);
+        if (!existing) {
+          byIp.set(ip.ip, {
+            ...ip,
+            topStatuses: [...ip.topStatuses],
+          });
+          continue;
+        }
+        existing.total += ip.total;
+        existing.count4xx += ip.count4xx;
+        existing.count5xx += ip.count5xx;
+        existing.firstSeen = this.minIso(existing.firstSeen, ip.firstSeen);
+        existing.lastSeen = this.maxIso(existing.lastSeen, ip.lastSeen);
+        existing.topStatuses = this.mergeStatusBuckets(existing.topStatuses, ip.topStatuses);
+      }
+    }
+    const merged = Array.from(byIp.values()).sort((a, b) => b.total - a.total);
+    return {
+      ...base,
+      ips: merged,
+      // Abuse scannedFiles to surface provenance on the PDF cover without
+      // changing the model shape.
+      // (The PDF renderer already defends against missing values.)
+      filePath: scannedFiles.slice(0, 4).join(', ') || null,
+    };
+  }
+
+  private mergeEndpointChunks(
+    chunks: WebIpEndpointsScanResult[],
+    orderedIps: string[],
+  ): WebIpEndpointsScanResult {
+    const byIp = new Map<string, Map<string, WebIpEndpointRow>>();
+    let scanned = 0;
+    let matched = 0;
+    let total = 0;
+    let cutoff = '';
+    let days = 7;
+    for (const chunk of chunks) {
+      scanned += chunk.scannedLines;
+      matched += chunk.matchedLines;
+      total = chunk.totalFiles;
+      cutoff = chunk.cutoff;
+      days = chunk.days;
+      for (const report of chunk.reports) {
+        let rowMap = byIp.get(report.ip);
+        if (!rowMap) {
+          rowMap = new Map();
+          byIp.set(report.ip, rowMap);
+        }
+        for (const row of report.endpoints) {
+          const key = `${row.method} ${row.path}`;
+          const existing = rowMap.get(key);
+          if (!existing) {
+            rowMap.set(key, { ...row, statuses: [...row.statuses] });
+            continue;
+          }
+          existing.count += row.count;
+          existing.firstSeen = this.minIso(existing.firstSeen, row.firstSeen);
+          existing.lastSeen = this.maxIso(existing.lastSeen, row.lastSeen);
+          existing.statuses = this.mergeStatusBuckets(existing.statuses, row.statuses);
+          existing.topStatus = existing.statuses[0]?.status ?? existing.topStatus;
+        }
+      }
+    }
+    // Preserve the order the cover page uses (offenders sorted by total hits).
+    const reports: WebIpReport[] = orderedIps.map((ip) => {
+      const rows = Array.from(byIp.get(ip)?.values() ?? []).sort(
+        (a, b) => b.count - a.count,
+      );
+      return {
+        ip,
+        totalRequests: rows.reduce((sum, r) => sum + r.count, 0),
+        endpoints: rows,
+      };
+    });
+    return {
+      days,
+      cutoff,
+      fileIndex: 0,
+      totalFiles: total,
+      done: true,
+      filePath: null,
+      scannedLines: scanned,
+      matchedLines: matched,
+      reports,
+    };
+  }
+
+  private mergeStatusBuckets(
+    a: { status: number; count: number }[],
+    b: { status: number; count: number }[],
+  ): { status: number; count: number }[] {
+    const map = new Map<number, number>();
+    for (const s of a) map.set(s.status, (map.get(s.status) ?? 0) + s.count);
+    for (const s of b) map.set(s.status, (map.get(s.status) ?? 0) + s.count);
+    return Array.from(map, ([status, count]) => ({ status, count })).sort(
+      (x, y) => y.count - x.count,
+    );
+  }
+
+  private minIso(a: string | null, b: string | null): string | null {
+    if (!a) return b;
+    if (!b) return a;
+    return a <= b ? a : b;
+  }
+
+  private maxIso(a: string | null, b: string | null): string | null {
+    if (!a) return b;
+    if (!b) return a;
+    return a >= b ? a : b;
   }
 
   private async buildPdf(
@@ -199,19 +378,18 @@ export class WebStatsComponent implements OnInit, OnDestroy {
       72,
     );
     doc.text(`Generated: ${generatedAt}`, 40, 86);
-    if (errors.scannedFiles.length > 0) {
-      doc.text(
-        `Sources: ${errors.scannedFiles.slice(0, 4).join(', ')}${
-          errors.scannedFiles.length > 4 ? ` (+${errors.scannedFiles.length - 4} more)` : ''
-        }`,
-        40,
-        100,
-      );
+    if (errors.filePath) {
+      doc.text(`Sources: ${errors.filePath}`, 40, 100);
     }
+    doc.text(
+      `Log files scanned: ${errors.totalFiles}`,
+      40,
+      errors.filePath ? 114 : 100,
+    );
 
     // Summary table: IPs with error counts
     autoTable(doc, {
-      startY: 120,
+      startY: errors.filePath ? 130 : 116,
       head: [['IP', 'Total', '4xx', '5xx', 'First seen', 'Last seen', 'Top statuses']],
       body: errors.ips.map((ip) => [
         ip.ip,

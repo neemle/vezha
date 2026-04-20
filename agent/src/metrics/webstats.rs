@@ -599,56 +599,84 @@ struct IpErrorAgg {
     last_seen: Option<DateTime<Utc>>,
 }
 
-/// Scan the last `days` of access logs and aggregate 4xx/5xx hits by client IP.
-/// Result is a serde_json::Value suitable for CommandResult.output.
-pub fn scan_error_ips(days: u32) -> serde_json::Value {
+/// Enumerate every rotated log file across every detected server type.
+/// Returns a flat list [(path, gzipped)] — this is the agent's manifest
+/// that the frontend iterates one-call-per-file.
+fn enumerate_all_rotated_logs() -> Vec<(PathBuf, bool)> {
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    for (_server_type, primary) in collect_log_sources() {
+        files.extend(enumerate_rotated_logs(&primary));
+    }
+    files
+}
+
+/// Scan exactly one rotated log file for 4xx/5xx IPs within the last `days`.
+/// The caller iterates `file_index` from 0 until `done == true`. Each call
+/// easily fits inside the default 30s agent-command budget.
+pub fn scan_error_ips_file(days: u32, file_index: u32) -> serde_json::Value {
     let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
     let re = build_forensic_regex();
-    let sources = collect_log_sources();
+    let files = enumerate_all_rotated_logs();
+    let total = files.len() as u32;
 
+    if total == 0 {
+        return serde_json::json!({
+            "days": days,
+            "cutoff": cutoff.to_rfc3339(),
+            "fileIndex": file_index,
+            "totalFiles": 0,
+            "done": true,
+            "filePath": null,
+            "scannedLines": 0,
+            "errorLines": 0,
+            "ips": [],
+        });
+    }
+    if file_index >= total {
+        return serde_json::json!({
+            "days": days,
+            "cutoff": cutoff.to_rfc3339(),
+            "fileIndex": file_index,
+            "totalFiles": total,
+            "done": true,
+            "filePath": null,
+            "scannedLines": 0,
+            "errorLines": 0,
+            "ips": [],
+        });
+    }
+
+    let (ref path, gz) = files[file_index as usize];
     let mut per_ip: HashMap<String, IpErrorAgg> = HashMap::new();
-    let mut scanned_files: Vec<String> = Vec::new();
     let mut scanned_lines: u64 = 0;
     let mut error_lines: u64 = 0;
 
-    for (_server_type, primary) in &sources {
-        for (path, gz) in enumerate_rotated_logs(primary) {
-            scanned_files.push(path.display().to_string());
-            let keep_going = walk_log_file(&path, gz, &re, &mut |e| {
-                scanned_lines += 1;
-                if e.ts < cutoff {
-                    // Rotated files are generally time-ordered; once we cross the
-                    // cutoff we can stop walking this file. We still return true
-                    // for the current file because its first few lines may be
-                    // older than cutoff after log rotation catches up.
-                    return true;
-                }
-                let class = e.status / 100;
-                if class != 4 && class != 5 {
-                    return true;
-                }
-                error_lines += 1;
-                let agg = per_ip.entry(e.ip.clone()).or_default();
-                agg.total += 1;
-                if class == 4 {
-                    agg.count_4xx += 1;
-                } else {
-                    agg.count_5xx += 1;
-                }
-                *agg.statuses.entry(e.status).or_insert(0) += 1;
-                if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
-                    agg.first_seen = Some(e.ts);
-                }
-                if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
-                    agg.last_seen = Some(e.ts);
-                }
-                true
-            });
-            if !keep_going {
-                break;
-            }
+    walk_log_file(path, gz, &re, &mut |e| {
+        scanned_lines += 1;
+        if e.ts < cutoff {
+            return true;
         }
-    }
+        let class = e.status / 100;
+        if class != 4 && class != 5 {
+            return true;
+        }
+        error_lines += 1;
+        let agg = per_ip.entry(e.ip.clone()).or_default();
+        agg.total += 1;
+        if class == 4 {
+            agg.count_4xx += 1;
+        } else {
+            agg.count_5xx += 1;
+        }
+        *agg.statuses.entry(e.status).or_insert(0) += 1;
+        if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+            agg.first_seen = Some(e.ts);
+        }
+        if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+            agg.last_seen = Some(e.ts);
+        }
+        true
+    });
 
     let mut ips: Vec<serde_json::Value> = per_ip
         .into_iter()
@@ -676,64 +704,82 @@ pub fn scan_error_ips(days: u32) -> serde_json::Value {
     serde_json::json!({
         "days": days,
         "cutoff": cutoff.to_rfc3339(),
-        "scannedFiles": scanned_files,
+        "fileIndex": file_index,
+        "totalFiles": total,
+        "done": file_index + 1 >= total,
+        "filePath": path.display().to_string(),
         "scannedLines": scanned_lines,
         "errorLines": error_lines,
         "ips": ips,
     })
 }
 
-/// For a provided list of IPs, collect every endpoint each IP attempted to reach
-/// in the last `days` of access logs. Result bundles per-IP endpoint tables with
-/// status counts for the report PDF.
-pub fn scan_ip_endpoints(ips: &[String], days: u32) -> serde_json::Value {
+/// Scan exactly one rotated log file for the supplied IP set, emitting the
+/// method/path/status table the PDF report needs. Same chunking contract as
+/// [`scan_error_ips_file`].
+pub fn scan_ip_endpoints_file(
+    ips: &[String],
+    days: u32,
+    file_index: u32,
+) -> serde_json::Value {
     let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
     let re = build_forensic_regex();
-    let sources = collect_log_sources();
+    let files = enumerate_all_rotated_logs();
+    let total = files.len() as u32;
     let wanted: HashSet<String> = ips.iter().cloned().collect();
 
-    // ip -> endpoint_key -> aggregate
+    if total == 0 || file_index >= total {
+        return serde_json::json!({
+            "days": days,
+            "cutoff": cutoff.to_rfc3339(),
+            "fileIndex": file_index,
+            "totalFiles": total,
+            "done": true,
+            "filePath": null,
+            "scannedLines": 0,
+            "matchedLines": 0,
+            "reports": [],
+        });
+    }
+
+    let (ref path, gz) = files[file_index as usize];
     let mut per_ip: HashMap<String, BTreeMap<(String, String), EndpointAgg>> = HashMap::new();
     let mut scanned_lines: u64 = 0;
     let mut matched_lines: u64 = 0;
 
-    for (_server_type, primary) in &sources {
-        for (path, gz) in enumerate_rotated_logs(primary) {
-            walk_log_file(&path, gz, &re, &mut |e| {
-                scanned_lines += 1;
-                if e.ts < cutoff {
-                    return true;
-                }
-                if !wanted.contains(&e.ip) {
-                    return true;
-                }
-                matched_lines += 1;
-                let ip_map = per_ip.entry(e.ip.clone()).or_default();
-                let key = (e.method.clone(), e.path.clone());
-                let agg = ip_map.entry(key).or_default();
-                agg.count += 1;
-                *agg.statuses.entry(e.status).or_insert(0) += 1;
-                if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
-                    agg.first_seen = Some(e.ts);
-                }
-                if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
-                    agg.last_seen = Some(e.ts);
-                }
-                true
-            });
+    walk_log_file(path, gz, &re, &mut |e| {
+        scanned_lines += 1;
+        if e.ts < cutoff {
+            return true;
         }
-    }
+        if !wanted.contains(&e.ip) {
+            return true;
+        }
+        matched_lines += 1;
+        let ip_map = per_ip.entry(e.ip.clone()).or_default();
+        let key = (e.method.clone(), e.path.clone());
+        let agg = ip_map.entry(key).or_default();
+        agg.count += 1;
+        *agg.statuses.entry(e.status).or_insert(0) += 1;
+        if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+            agg.first_seen = Some(e.ts);
+        }
+        if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+            agg.last_seen = Some(e.ts);
+        }
+        true
+    });
 
-    let reports: Vec<serde_json::Value> = ips
-        .iter()
-        .map(|ip| {
-            let empty = BTreeMap::new();
-            let endpoints = per_ip.get(ip).unwrap_or(&empty);
+    // Emit only IPs that had hits in this file. The frontend merges across
+    // chunks, so absent IPs simply contribute nothing to this chunk.
+    let reports: Vec<serde_json::Value> = per_ip
+        .into_iter()
+        .map(|(ip, endpoints)| {
             let mut rows: Vec<serde_json::Value> = endpoints
-                .iter()
+                .into_iter()
                 .map(|((method, path), agg)| {
                     let mut statuses: Vec<(u16, u64)> =
-                        agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
+                        agg.statuses.into_iter().collect();
                     statuses.sort_by(|a, b| b.1.cmp(&a.1));
                     let top_status = statuses.first().map(|s| s.0).unwrap_or(0);
                     serde_json::json!({
@@ -766,6 +812,10 @@ pub fn scan_ip_endpoints(ips: &[String], days: u32) -> serde_json::Value {
     serde_json::json!({
         "days": days,
         "cutoff": cutoff.to_rfc3339(),
+        "fileIndex": file_index,
+        "totalFiles": total,
+        "done": file_index + 1 >= total,
+        "filePath": path.display().to_string(),
         "scannedLines": scanned_lines,
         "matchedLines": matched_lines,
         "reports": reports,

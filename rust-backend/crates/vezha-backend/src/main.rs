@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.4.0";
+const LATEST_AGENT_VERSION: &str = "0.4.1";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -12452,6 +12452,10 @@ async fn prune_docker_images(
 struct WebScanErrorsRequest {
     #[serde(default)]
     days: Option<u32>,
+    /// Zero-based index into the agent's rotated-log manifest. First call
+    /// sends `0` to learn `totalFiles`, subsequent calls iterate from `1`.
+    #[serde(default)]
+    file_index: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -12460,6 +12464,9 @@ struct WebScanIpEndpointsRequest {
     ips: Vec<String>,
     #[serde(default)]
     days: Option<u32>,
+    /// Same semantics as [`WebScanErrorsRequest::file_index`].
+    #[serde(default)]
+    file_index: Option<u32>,
 }
 
 async fn scan_web_errors(
@@ -12472,7 +12479,14 @@ async fn scan_web_errors(
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
-    let params = HashMap::from([("days".to_string(), days.to_string())]);
+    // Chunked: one rotated log file per call. Agent returns `done`
+    // + `totalFiles` so the frontend can orchestrate the loop without
+    // blowing the default command budget.
+    let file_index = body.file_index.unwrap_or(0);
+    let params = HashMap::from([
+        ("days".to_string(), days.to_string()),
+        ("file_index".to_string(), file_index.to_string()),
+    ]);
     run_agent_json_command(&state, server_id, 20, params).await
 }
 
@@ -12490,8 +12504,10 @@ async fn scan_web_ip_endpoints(
     }
     // No top-N cap: this is a forensic report, every offender must be listed.
     let days = body.days.unwrap_or(7).clamp(1, 30);
+    let file_index = body.file_index.unwrap_or(0);
     let params = HashMap::from([
         ("days".to_string(), days.to_string()),
+        ("file_index".to_string(), file_index.to_string()),
         ("ips".to_string(), body.ips.join(",")),
     ]);
     run_agent_json_command(&state, server_id, 21, params).await
@@ -13987,5 +14003,23 @@ mod tests {
         };
 
         assert_eq!(oidc_display_name(&profile), "user@example.com");
+    }
+
+    /// Regression guard for the v1.6.0 504 — the forensic scan used to ship
+    /// a single command that walked every log file at once and blew the 30s
+    /// default command budget on busy hosts. The wire protocol now requires
+    /// a zero-based `file_index` so the frontend drives one file per call.
+    /// Dropping this field would silently re-introduce the timeout.
+    #[test]
+    fn forensic_scan_request_carries_file_index() {
+        let scan: WebScanErrorsRequest =
+            serde_json::from_str(r#"{"days":7,"fileIndex":3}"#)
+                .expect("file_index deserialises");
+        assert_eq!(scan.file_index, Some(3));
+
+        let ep: WebScanIpEndpointsRequest =
+            serde_json::from_str(r#"{"ips":["1.2.3.4"],"days":7,"fileIndex":2}"#)
+                .expect("file_index deserialises");
+        assert_eq!(ep.file_index, Some(2));
     }
 }

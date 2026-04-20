@@ -11,7 +11,10 @@ export interface WebErrorIpEntry {
 export interface WebErrorScanResult {
   days: number;
   cutoff: string;
-  scannedFiles: string[];
+  fileIndex: number;
+  totalFiles: number;
+  done: boolean;
+  filePath: string | null;
   scannedLines: number;
   errorLines: number;
   ips: WebErrorIpEntry[];
@@ -36,6 +39,10 @@ export interface WebIpReport {
 export interface WebIpEndpointsScanResult {
   days: number;
   cutoff: string;
+  fileIndex: number;
+  totalFiles: number;
+  done: boolean;
+  filePath: string | null;
   scannedLines: number;
   matchedLines: number;
   reports: WebIpReport[];

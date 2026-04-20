@@ -508,11 +508,17 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                         let days: u32 = cmd.params.get("days")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(7);
+                        let file_index: u32 = cmd.params.get("file_index")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
+                        // One rotated log file per call — keeps every invocation
+                        // well inside the default 30s command budget. The frontend
+                        // iterates `file_index` until the payload reports `done:true`.
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::metrics::webstats::scan_error_ips(days)
+                                crate::metrics::webstats::scan_error_ips_file(days, file_index)
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
                             let result = CommandResult {
                                 command_id: cmd_id,
@@ -529,6 +535,9 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                         let days: u32 = cmd.params.get("days")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(7);
+                        let file_index: u32 = cmd.params.get("file_index")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
                         let ips: Vec<String> = cmd.params.get("ips")
                             .map(|s| s.split(',')
                                 .map(|p| p.trim().to_string())
@@ -539,7 +548,9 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::metrics::webstats::scan_ip_endpoints(&ips, days)
+                                crate::metrics::webstats::scan_ip_endpoints_file(
+                                    &ips, days, file_index,
+                                )
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
                             let result = CommandResult {
                                 command_id: cmd_id,

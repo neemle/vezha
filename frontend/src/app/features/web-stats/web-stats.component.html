@@ -32,8 +32,10 @@
             <span nz-icon nzType="file-pdf"></span>
             @if (reportStage() === 'scanning') {
               {{ 'webStats.errorReportScanning' | translate }}
+              @if (reportProgress(); as p) { ({{ p.done }}/{{ p.total }}) }
             } @else if (reportStage() === 'collecting') {
               {{ 'webStats.errorReportCollecting' | translate }}
+              @if (reportProgress(); as p) { ({{ p.done }}/{{ p.total }}) }
             } @else if (reportStage() === 'building') {
               {{ 'webStats.errorReportBuilding' | translate }}
             } @else {

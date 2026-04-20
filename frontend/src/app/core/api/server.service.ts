@@ -183,26 +183,28 @@ export class ServerService {
     );
   }
 
-  scanWebErrors(
+  scanWebErrorsFile(
     clusterId: string,
     serverId: string,
+    fileIndex: number,
     days = 7,
   ): Observable<WebErrorScanResult> {
     return this.api.post<WebErrorScanResult>(
       `${this.basePath(clusterId, serverId)}/web-stats/scan-errors`,
-      { days },
+      { days, fileIndex },
     );
   }
 
-  scanWebIpEndpoints(
+  scanWebIpEndpointsFile(
     clusterId: string,
     serverId: string,
     ips: string[],
+    fileIndex: number,
     days = 7,
   ): Observable<WebIpEndpointsScanResult> {
     return this.api.post<WebIpEndpointsScanResult>(
       `${this.basePath(clusterId, serverId)}/web-stats/scan-ip-endpoints`,
-      { ips, days },
+      { ips, days, fileIndex },
     );
   }
 
