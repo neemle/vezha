@@ -504,6 +504,54 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             }).await;
                         });
                     }
+                    CommandType::WebLogScanErrors => {
+                        let days: u32 = cmd.params.get("days")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(7);
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = tokio::task::spawn_blocking(move || {
+                                crate::metrics::webstats::scan_error_ips(days)
+                            }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            let result = CommandResult {
+                                command_id: cmd_id,
+                                success: true,
+                                output: json.to_string(),
+                                ..Default::default()
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
+                    CommandType::WebLogScanIpEndpoints => {
+                        let days: u32 = cmd.params.get("days")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(7);
+                        let ips: Vec<String> = cmd.params.get("ips")
+                            .map(|s| s.split(',')
+                                .map(|p| p.trim().to_string())
+                                .filter(|p| !p.is_empty())
+                                .collect())
+                            .unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = tokio::task::spawn_blocking(move || {
+                                crate::metrics::webstats::scan_ip_endpoints(&ips, days)
+                            }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            let result = CommandResult {
+                                command_id: cmd_id,
+                                success: true,
+                                output: json.to_string(),
+                                ..Default::default()
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
                     _ => {}
                 }
             }

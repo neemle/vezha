@@ -2737,6 +2737,14 @@ async fn run_business_api() -> Result<()> {
             "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune",
             post(prune_docker_images),
         )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/scan-errors",
+            post(scan_web_errors),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/scan-ip-endpoints",
+            post(scan_web_ip_endpoints),
+        )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
         .route("/api/clusters/{cluster_id}/servers/{server_id}/vnc", get(ws_vnc))
         .fallback(spa_fallback);
@@ -12435,6 +12443,98 @@ async fn prune_docker_images(
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     execute_agent_command(&state, server_id, 18, HashMap::new()).await
+}
+
+// ───── Web log forensics (Total plan) ─────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebScanErrorsRequest {
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebScanIpEndpointsRequest {
+    ips: Vec<String>,
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+async fn scan_web_errors(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    Json(body): Json<WebScanErrorsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    let days = body.days.unwrap_or(7).clamp(1, 30);
+    let params = HashMap::from([("days".to_string(), days.to_string())]);
+    run_agent_json_command(&state, server_id, 20, params).await
+}
+
+async fn scan_web_ip_endpoints(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    Json(body): Json<WebScanIpEndpointsRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    if body.ips.is_empty() {
+        return Err(ApiError::bad_request(0x000D0030, "ips must not be empty"));
+    }
+    // No top-N cap: this is a forensic report, every offender must be listed.
+    let days = body.days.unwrap_or(7).clamp(1, 30);
+    let params = HashMap::from([
+        ("days".to_string(), days.to_string()),
+        ("ips".to_string(), body.ips.join(",")),
+    ]);
+    run_agent_json_command(&state, server_id, 21, params).await
+}
+
+async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
+    let Some(ref pool) = state.business_db else {
+        // In-memory store is used in dev/tests only; skip enforcement.
+        return Ok(());
+    };
+    let client_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*client_guard;
+    let level = resolve_effective_license_level(client, server_id).await
+        .unwrap_or_else(|| "Free".to_string());
+    if level == "Total" {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            0x000D0032,
+            "Web log forensics requires the Total license",
+        ))
+    }
+}
+
+/// Runs an agent command whose `output` field contains a JSON document,
+/// parses it, and returns it verbatim to the caller. Used by forensic scans.
+async fn run_agent_json_command(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(result) = execute_agent_command(state, server_id, cmd_type, params).await?;
+    if !result.success {
+        return Err(ApiError::internal(
+            0x000D0033,
+            result.error.unwrap_or_else(|| "agent command failed".into()),
+        ));
+    }
+    let raw = result.output.unwrap_or_else(|| "{}".into());
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| ApiError::internal(0x000D0034, format!("invalid agent JSON: {e}")))?;
+    Ok(Json(parsed))
 }
 
 #[derive(Serialize)]

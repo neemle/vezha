@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
 use regex::Regex;
 
 use crate::grpc::proto::{WebStatsEntry, WebTopUrl};
@@ -453,4 +455,327 @@ fn find_apache_access_log() -> Option<PathBuf> {
         }
     }
     None
+}
+
+// ───── Historical access-log forensics (Total plan) ─────
+
+/// Extended parser: returns the full row needed for forensic reports.
+struct ForensicEntry {
+    ts: DateTime<Utc>,
+    ip: String,
+    method: String,
+    path: String,
+    status: u16,
+}
+
+/// Build a regex that exposes remote-ip + timestamp in addition to method/path/status.
+fn build_forensic_regex() -> Regex {
+    Regex::new(
+        r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d{3}) (\d+|-)"#
+    ).expect("Invalid forensic access log regex")
+}
+
+fn parse_forensic_line(re: &Regex, line: &str) -> Option<ForensicEntry> {
+    let caps = re.captures(line)?;
+    let ip = caps.get(1)?.as_str().to_string();
+    let ts_raw = caps.get(2)?.as_str();
+    let method = caps.get(3)?.as_str().to_string();
+    let mut path = caps.get(4)?.as_str().to_string();
+    let status: u16 = caps.get(5)?.as_str().parse().ok()?;
+    // Strip query string for grouping
+    if let Some(q) = path.find('?') {
+        path.truncate(q);
+    }
+    // Apache/nginx combined: "20/Apr/2026:10:12:34 +0000"
+    let ts = DateTime::parse_from_str(ts_raw, "%d/%b/%Y:%H:%M:%S %z")
+        .ok()?
+        .with_timezone(&Utc);
+    Some(ForensicEntry { ts, ip, method, path, status })
+}
+
+/// Enumerate a primary access log and its rotated siblings
+/// (e.g. access.log + access.log.1 + access.log.2.gz …). Returns a list
+/// of (path, is_gzipped) sorted newest-first using the numeric suffix.
+fn enumerate_rotated_logs(primary: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    let parent = match primary.parent() {
+        Some(p) => p,
+        None => return out,
+    };
+    let base = match primary.file_name().and_then(|f| f.to_str()) {
+        Some(n) => n.to_string(),
+        None => return out,
+    };
+
+    // Current file first
+    if primary.exists() {
+        out.push((primary.to_path_buf(), false));
+    }
+
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let name = match ent.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if name == base {
+            continue;
+        }
+        // Match "<base>.<N>" or "<base>.<N>.gz"
+        if !name.starts_with(&format!("{base}.")) {
+            continue;
+        }
+        let rest = &name[base.len() + 1..];
+        let gz = rest.ends_with(".gz");
+        let numeric_part = rest.trim_end_matches(".gz");
+        if numeric_part.chars().all(|c| c.is_ascii_digit()) && !numeric_part.is_empty() {
+            out.push((ent.path(), gz));
+        }
+    }
+
+    // Sort so that newest (lowest suffix) comes first after the current file.
+    out.sort_by(|a, b| {
+        let score = |p: &PathBuf| -> i64 {
+            if p == primary {
+                return -1;
+            }
+            let n = p.file_name().and_then(|f| f.to_str()).unwrap_or("");
+            let rest = n.strip_prefix(&format!("{base}.")).unwrap_or("");
+            let numeric = rest.trim_end_matches(".gz");
+            numeric.parse::<i64>().unwrap_or(i64::MAX)
+        };
+        score(&a.0).cmp(&score(&b.0))
+    });
+    out
+}
+
+/// Iterate every line of a (possibly gzipped) access log, calling `visit` for each
+/// parsed entry. Stops walking older files once `visit` returns `false` — typically
+/// signalling the caller has seen entries older than the requested cutoff.
+fn walk_log_file<F>(path: &Path, gzipped: bool, re: &Regex, visit: &mut F) -> bool
+where
+    F: FnMut(ForensicEntry) -> bool,
+{
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return true,
+    };
+    let reader: Box<dyn BufRead> = if gzipped {
+        Box::new(BufReader::new(GzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    for line in reader.lines().flatten() {
+        if let Some(entry) = parse_forensic_line(re, &line) {
+            if !visit(entry) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_log_sources() -> Vec<(String, PathBuf)> {
+    let mut sources = Vec::new();
+    if let Some(p) = find_nginx_access_log() {
+        sources.push(("nginx".to_string(), p));
+    }
+    if let Some(p) = find_apache_access_log() {
+        sources.push(("apache".to_string(), p));
+    }
+    sources
+}
+
+/// Aggregated info about a single error-producing client IP.
+#[derive(Default)]
+struct IpErrorAgg {
+    total: u64,
+    count_4xx: u64,
+    count_5xx: u64,
+    statuses: HashMap<u16, u64>,
+    first_seen: Option<DateTime<Utc>>,
+    last_seen: Option<DateTime<Utc>>,
+}
+
+/// Scan the last `days` of access logs and aggregate 4xx/5xx hits by client IP.
+/// Result is a serde_json::Value suitable for CommandResult.output.
+pub fn scan_error_ips(days: u32) -> serde_json::Value {
+    let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
+    let re = build_forensic_regex();
+    let sources = collect_log_sources();
+
+    let mut per_ip: HashMap<String, IpErrorAgg> = HashMap::new();
+    let mut scanned_files: Vec<String> = Vec::new();
+    let mut scanned_lines: u64 = 0;
+    let mut error_lines: u64 = 0;
+
+    for (_server_type, primary) in &sources {
+        for (path, gz) in enumerate_rotated_logs(primary) {
+            scanned_files.push(path.display().to_string());
+            let keep_going = walk_log_file(&path, gz, &re, &mut |e| {
+                scanned_lines += 1;
+                if e.ts < cutoff {
+                    // Rotated files are generally time-ordered; once we cross the
+                    // cutoff we can stop walking this file. We still return true
+                    // for the current file because its first few lines may be
+                    // older than cutoff after log rotation catches up.
+                    return true;
+                }
+                let class = e.status / 100;
+                if class != 4 && class != 5 {
+                    return true;
+                }
+                error_lines += 1;
+                let agg = per_ip.entry(e.ip.clone()).or_default();
+                agg.total += 1;
+                if class == 4 {
+                    agg.count_4xx += 1;
+                } else {
+                    agg.count_5xx += 1;
+                }
+                *agg.statuses.entry(e.status).or_insert(0) += 1;
+                if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+                    agg.first_seen = Some(e.ts);
+                }
+                if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+                    agg.last_seen = Some(e.ts);
+                }
+                true
+            });
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    let mut ips: Vec<serde_json::Value> = per_ip
+        .into_iter()
+        .map(|(ip, agg)| {
+            let mut statuses: Vec<(u16, u64)> = agg.statuses.into_iter().collect();
+            statuses.sort_by(|a, b| b.1.cmp(&a.1));
+            serde_json::json!({
+                "ip": ip,
+                "total": agg.total,
+                "count4xx": agg.count_4xx,
+                "count5xx": agg.count_5xx,
+                "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
+                "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                "topStatuses": statuses.into_iter().take(5)
+                    .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    ips.sort_by(|a, b| {
+        b.get("total").and_then(|v| v.as_u64()).unwrap_or(0)
+            .cmp(&a.get("total").and_then(|v| v.as_u64()).unwrap_or(0))
+    });
+
+    serde_json::json!({
+        "days": days,
+        "cutoff": cutoff.to_rfc3339(),
+        "scannedFiles": scanned_files,
+        "scannedLines": scanned_lines,
+        "errorLines": error_lines,
+        "ips": ips,
+    })
+}
+
+/// For a provided list of IPs, collect every endpoint each IP attempted to reach
+/// in the last `days` of access logs. Result bundles per-IP endpoint tables with
+/// status counts for the report PDF.
+pub fn scan_ip_endpoints(ips: &[String], days: u32) -> serde_json::Value {
+    let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
+    let re = build_forensic_regex();
+    let sources = collect_log_sources();
+    let wanted: HashSet<String> = ips.iter().cloned().collect();
+
+    // ip -> endpoint_key -> aggregate
+    let mut per_ip: HashMap<String, BTreeMap<(String, String), EndpointAgg>> = HashMap::new();
+    let mut scanned_lines: u64 = 0;
+    let mut matched_lines: u64 = 0;
+
+    for (_server_type, primary) in &sources {
+        for (path, gz) in enumerate_rotated_logs(primary) {
+            walk_log_file(&path, gz, &re, &mut |e| {
+                scanned_lines += 1;
+                if e.ts < cutoff {
+                    return true;
+                }
+                if !wanted.contains(&e.ip) {
+                    return true;
+                }
+                matched_lines += 1;
+                let ip_map = per_ip.entry(e.ip.clone()).or_default();
+                let key = (e.method.clone(), e.path.clone());
+                let agg = ip_map.entry(key).or_default();
+                agg.count += 1;
+                *agg.statuses.entry(e.status).or_insert(0) += 1;
+                if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+                    agg.first_seen = Some(e.ts);
+                }
+                if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+                    agg.last_seen = Some(e.ts);
+                }
+                true
+            });
+        }
+    }
+
+    let reports: Vec<serde_json::Value> = ips
+        .iter()
+        .map(|ip| {
+            let empty = BTreeMap::new();
+            let endpoints = per_ip.get(ip).unwrap_or(&empty);
+            let mut rows: Vec<serde_json::Value> = endpoints
+                .iter()
+                .map(|((method, path), agg)| {
+                    let mut statuses: Vec<(u16, u64)> =
+                        agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
+                    statuses.sort_by(|a, b| b.1.cmp(&a.1));
+                    let top_status = statuses.first().map(|s| s.0).unwrap_or(0);
+                    serde_json::json!({
+                        "method": method,
+                        "path": path,
+                        "count": agg.count,
+                        "topStatus": top_status,
+                        "statuses": statuses.into_iter()
+                            .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
+                            .collect::<Vec<_>>(),
+                        "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
+                        "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                b.get("count").and_then(|v| v.as_u64()).unwrap_or(0)
+                    .cmp(&a.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+            });
+            serde_json::json!({
+                "ip": ip,
+                "totalRequests": rows.iter()
+                    .map(|r| r.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .sum::<u64>(),
+                "endpoints": rows,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "days": days,
+        "cutoff": cutoff.to_rfc3339(),
+        "scannedLines": scanned_lines,
+        "matchedLines": matched_lines,
+        "reports": reports,
+    })
+}
+
+#[derive(Default)]
+struct EndpointAgg {
+    count: u64,
+    statuses: HashMap<u16, u64>,
+    first_seen: Option<DateTime<Utc>>,
+    last_seen: Option<DateTime<Utc>>,
 }

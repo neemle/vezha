@@ -25,6 +25,10 @@ import {
   HistoricalMetricsResponse,
   MetricsRangeResponse,
 } from '../models/historical-metrics.model';
+import {
+  WebErrorScanResult,
+  WebIpEndpointsScanResult,
+} from '../models/web-forensics.model';
 
 @Injectable({ providedIn: 'root' })
 export class ServerService {
@@ -176,6 +180,29 @@ export class ServerService {
     return this.api.post<ContainerActionResult>(
       `${this.basePath(clusterId, serverId)}/docker/images/prune`,
       {},
+    );
+  }
+
+  scanWebErrors(
+    clusterId: string,
+    serverId: string,
+    days = 7,
+  ): Observable<WebErrorScanResult> {
+    return this.api.post<WebErrorScanResult>(
+      `${this.basePath(clusterId, serverId)}/web-stats/scan-errors`,
+      { days },
+    );
+  }
+
+  scanWebIpEndpoints(
+    clusterId: string,
+    serverId: string,
+    ips: string[],
+    days = 7,
+  ): Observable<WebIpEndpointsScanResult> {
+    return this.api.post<WebIpEndpointsScanResult>(
+      `${this.basePath(clusterId, serverId)}/web-stats/scan-ip-endpoints`,
+      { ips, days },
     );
   }
 

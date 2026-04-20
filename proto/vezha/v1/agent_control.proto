@@ -187,6 +187,9 @@ enum CommandType {
   COMMAND_TYPE_DOCKER_EXEC_STOP = 17;
   COMMAND_TYPE_DOCKER_IMAGE_PRUNE = 18;
   COMMAND_TYPE_UPGRADE_AGENT = 19;
+  // Total-plan web monitoring forensics. Agent replies with JSON in output.
+  COMMAND_TYPE_WEB_LOG_SCAN_ERRORS = 20;
+  COMMAND_TYPE_WEB_LOG_SCAN_IP_ENDPOINTS = 21;
 }
 
 // Management command from server to agent

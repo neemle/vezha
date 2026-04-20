@@ -6,6 +6,7 @@ import {
   OnDestroy,
   input,
   NgZone,
+  computed,
 } from '@angular/core';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -13,14 +14,19 @@ import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzGridModule } from 'ng-zorro-antd/grid';
+import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { DecimalPipe } from '@angular/common';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { AuthService } from '../../core/auth/auth.service';
 import { Server } from '../../core/models/server.model';
+import {
+  WebErrorScanResult,
+  WebIpEndpointsScanResult,
+} from '../../core/models/web-forensics.model';
 
 interface WebTopUrl {
   path: string;
@@ -66,6 +72,8 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly authService = inject(AuthService);
   private readonly zone = inject(NgZone);
+  private readonly message = inject(NzMessageService);
+  private readonly translate = inject(TranslateService);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -76,6 +84,12 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   readonly licenseError = signal(false);
   readonly connected = signal(false);
   readonly webStats = signal<WebStatsEntry[]>([]);
+  readonly reportBusy = signal(false);
+  readonly reportStage = signal<'' | 'scanning' | 'collecting' | 'building'>('');
+
+  readonly hasTotalLicense = computed(
+    () => this.server()?.effectiveLicenseLevel === 'Total',
+  );
 
   private eventSource: EventSource | null = null;
 
@@ -117,6 +131,145 @@ export class WebStatsComponent implements OnInit, OnDestroy {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  async generateErrorReport(): Promise<void> {
+    const s = this.server();
+    if (!s || this.reportBusy()) return;
+    this.reportBusy.set(true);
+    this.reportStage.set('scanning');
+    try {
+      const errors = await this.serverService
+        .scanWebErrors(s.clusterId, s.id, 7)
+        .toPromise();
+      if (!errors || errors.ips.length === 0) {
+        this.message.info(this.translate.instant('webStats.errorReportEmpty'));
+        return;
+      }
+
+      this.reportStage.set('collecting');
+      // Forensic report: include every offending IP, not a top-N slice.
+      const ips = errors.ips.map((e) => e.ip);
+      const endpoints = await this.serverService
+        .scanWebIpEndpoints(s.clusterId, s.id, ips, 7)
+        .toPromise();
+
+      this.reportStage.set('building');
+      await this.buildPdf(s, errors, endpoints!);
+    } catch (err) {
+      const hint = err instanceof HttpErrorResponse && err.error?.message
+        ? err.error.message
+        : this.translate.instant('webStats.errorReportFailed');
+      this.message.error(hint);
+    } finally {
+      this.reportBusy.set(false);
+      this.reportStage.set('');
+    }
+  }
+
+  private async buildPdf(
+    server: Server,
+    errors: WebErrorScanResult,
+    endpoints: WebIpEndpointsScanResult,
+  ): Promise<void> {
+    // Lazy-load so the PDF bundle stays out of the initial page chunk.
+    const [{ jsPDF }, autoTableModule] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ]);
+    const autoTable = (autoTableModule as unknown as {
+      default: (doc: unknown, opts: unknown) => void;
+    }).default;
+
+    const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+    const identity = server.alias || server.name || server.hostname;
+    const generatedAt = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+    doc.setFontSize(16);
+    doc.text(`Web access log forensics — ${identity}`, 40, 40);
+    doc.setFontSize(10);
+    doc.text(
+      `Window: last ${errors.days} day(s), since ${errors.cutoff}`,
+      40,
+      58,
+    );
+    doc.text(
+      `Scanned ${errors.scannedLines.toLocaleString()} log lines · ${errors.errorLines.toLocaleString()} 4xx/5xx hits · ${errors.ips.length} unique error IPs`,
+      40,
+      72,
+    );
+    doc.text(`Generated: ${generatedAt}`, 40, 86);
+    if (errors.scannedFiles.length > 0) {
+      doc.text(
+        `Sources: ${errors.scannedFiles.slice(0, 4).join(', ')}${
+          errors.scannedFiles.length > 4 ? ` (+${errors.scannedFiles.length - 4} more)` : ''
+        }`,
+        40,
+        100,
+      );
+    }
+
+    // Summary table: IPs with error counts
+    autoTable(doc, {
+      startY: 120,
+      head: [['IP', 'Total', '4xx', '5xx', 'First seen', 'Last seen', 'Top statuses']],
+      body: errors.ips.map((ip) => [
+        ip.ip,
+        ip.total.toString(),
+        ip.count4xx.toString(),
+        ip.count5xx.toString(),
+        this.shortTime(ip.firstSeen),
+        this.shortTime(ip.lastSeen),
+        ip.topStatuses.map((s) => `${s.status}×${s.count}`).join(' '),
+      ]),
+      styles: { fontSize: 8, cellPadding: 3 },
+      headStyles: { fillColor: [230, 80, 50] },
+      columnStyles: { 0: { cellWidth: 110 }, 6: { cellWidth: 130 } },
+    });
+
+    // Per-IP endpoint detail pages
+    for (const report of endpoints.reports) {
+      if (report.endpoints.length === 0) continue;
+      doc.addPage();
+      doc.setFontSize(14);
+      doc.text(`IP ${report.ip}`, 40, 40);
+      doc.setFontSize(10);
+      doc.text(
+        `${report.totalRequests.toLocaleString()} requests over ${endpoints.days} day(s) to ${report.endpoints.length} endpoint(s)`,
+        40,
+        58,
+      );
+      autoTable(doc, {
+        startY: 74,
+        head: [['Method', 'Path', 'Count', 'Status breakdown', 'First', 'Last']],
+        body: report.endpoints.map((row) => [
+          row.method,
+          row.path.length > 80 ? `${row.path.slice(0, 77)}…` : row.path,
+          row.count.toString(),
+          row.statuses.map((s) => `${s.status}×${s.count}`).join(' '),
+          this.shortTime(row.firstSeen),
+          this.shortTime(row.lastSeen),
+        ]),
+        styles: { fontSize: 8, cellPadding: 3 },
+        headStyles: { fillColor: [50, 100, 200] },
+        columnStyles: {
+          0: { cellWidth: 50 },
+          1: { cellWidth: 220 },
+          2: { cellWidth: 45 },
+          3: { cellWidth: 110 },
+        },
+      });
+    }
+
+    const safeName = identity.replace(/[^a-z0-9_.-]+/gi, '_');
+    const stamp = new Date().toISOString().slice(0, 10);
+    doc.save(`web-errors-${safeName}-${stamp}.pdf`);
+  }
+
+  private shortTime(iso: string | null): string {
+    if (!iso) return '';
+    // Keep yyyy-mm-dd HH:MM for compact PDF cells.
+    return iso.replace('T', ' ').slice(0, 16);
   }
 
   private loadServer(): void {

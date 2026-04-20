@@ -44,6 +44,7 @@ sha2 = "0.10"
 enigo = { version = "0.2", features = [], optional = true }
 image = { version = "0.24", default-features = false, features = ["jpeg"] }
 regex = "1"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["user", "fs"] }

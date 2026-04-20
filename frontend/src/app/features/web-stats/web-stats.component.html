@@ -21,6 +21,30 @@
         @if (currentStats) {
           <nz-tag nzColor="blue">{{ currentStats.serverType }}</nz-tag>
         }
+        @if (hasTotalLicense()) {
+          <button
+            nz-button
+            nzType="primary"
+            [nzLoading]="reportBusy()"
+            [disabled]="reportBusy()"
+            [title]="'webStats.errorReportHint' | translate"
+            (click)="generateErrorReport()">
+            <span nz-icon nzType="file-pdf"></span>
+            @if (reportStage() === 'scanning') {
+              {{ 'webStats.errorReportScanning' | translate }}
+            } @else if (reportStage() === 'collecting') {
+              {{ 'webStats.errorReportCollecting' | translate }}
+            } @else if (reportStage() === 'building') {
+              {{ 'webStats.errorReportBuilding' | translate }}
+            } @else {
+              {{ 'webStats.errorReport' | translate }}
+            }
+          </button>
+        } @else {
+          <nz-tag nzColor="default" [title]="'webStats.errorReportTotalOnly' | translate">
+            {{ 'webStats.errorReport' | translate }}
+          </nz-tag>
+        }
       </div>
     </div>
 
