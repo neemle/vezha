@@ -504,21 +504,18 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             }).await;
                         });
                     }
-                    CommandType::WebLogScanErrors => {
+                    CommandType::WebForensicStart => {
                         let days: u32 = cmd.params.get("days")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(7);
-                        let file_index: u32 = cmd.params.get("file_index")
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
-                        // One rotated log file per call — keeps every invocation
-                        // well inside the default 30s command budget. The frontend
-                        // iterates `file_index` until the payload reports `done:true`.
+                        // Returns immediately with a report_id; scan runs in
+                        // a background OS thread so the command-budget is not
+                        // tied to log volume.
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::metrics::webstats::scan_error_ips_file(days, file_index)
+                                crate::metrics::webstats::start_forensic_scan(days)
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
                             let result = CommandResult {
                                 command_id: cmd_id,
@@ -531,27 +528,56 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             }).await;
                         });
                     }
-                    CommandType::WebLogScanIpEndpoints => {
-                        let days: u32 = cmd.params.get("days")
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(7);
-                        let file_index: u32 = cmd.params.get("file_index")
+                    CommandType::WebForensicStatus => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = crate::metrics::webstats::forensic_status(&report_id);
+                            let result = CommandResult {
+                                command_id: cmd_id,
+                                success: true,
+                                output: json.to_string(),
+                                ..Default::default()
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
+                    CommandType::WebForensicFetch => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let offset: u64 = cmd.params.get("offset")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(0);
-                        let ips: Vec<String> = cmd.params.get("ips")
-                            .map(|s| s.split(',')
-                                .map(|p| p.trim().to_string())
-                                .filter(|p| !p.is_empty())
-                                .collect())
-                            .unwrap_or_default();
+                        let max_bytes: usize = cmd.params.get("max_bytes")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(256 * 1024);
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::metrics::webstats::scan_ip_endpoints_file(
-                                    &ips, days, file_index,
+                                crate::metrics::webstats::forensic_fetch(
+                                    &report_id, offset, max_bytes,
                                 )
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            let result = CommandResult {
+                                command_id: cmd_id,
+                                success: true,
+                                output: json.to_string(),
+                                ..Default::default()
+                            };
+                            let _ = tx_cmd.send(AgentToServer {
+                                payload: Some(agent_to_server::Payload::CommandResult(result)),
+                            }).await;
+                        });
+                    }
+                    CommandType::WebForensicDelete => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = crate::metrics::webstats::forensic_delete(&report_id);
                             let result = CommandResult {
                                 command_id: cmd_id,
                                 success: true,

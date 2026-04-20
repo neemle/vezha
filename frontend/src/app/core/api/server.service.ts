@@ -26,8 +26,9 @@ import {
   MetricsRangeResponse,
 } from '../models/historical-metrics.model';
 import {
-  WebErrorScanResult,
-  WebIpEndpointsScanResult,
+  ForensicFetchChunk,
+  ForensicStartResponse,
+  ForensicStatusResponse,
 } from '../models/web-forensics.model';
 
 @Injectable({ providedIn: 'root' })
@@ -183,28 +184,50 @@ export class ServerService {
     );
   }
 
-  scanWebErrorsFile(
+  startForensicReport(
     clusterId: string,
     serverId: string,
-    fileIndex: number,
     days = 7,
-  ): Observable<WebErrorScanResult> {
-    return this.api.post<WebErrorScanResult>(
-      `${this.basePath(clusterId, serverId)}/web-stats/scan-errors`,
-      { days, fileIndex },
+  ): Observable<ForensicStartResponse> {
+    return this.api.post<ForensicStartResponse>(
+      `${this.basePath(clusterId, serverId)}/web-stats/forensic-report`,
+      { days },
     );
   }
 
-  scanWebIpEndpointsFile(
+  getForensicReportStatus(
     clusterId: string,
     serverId: string,
-    ips: string[],
-    fileIndex: number,
-    days = 7,
-  ): Observable<WebIpEndpointsScanResult> {
-    return this.api.post<WebIpEndpointsScanResult>(
-      `${this.basePath(clusterId, serverId)}/web-stats/scan-ip-endpoints`,
-      { ips, days, fileIndex },
+    reportId: string,
+  ): Observable<ForensicStatusResponse> {
+    return this.api.get<ForensicStatusResponse>(
+      `${this.basePath(clusterId, serverId)}/web-stats/forensic-report/${encodeURIComponent(reportId)}`,
+    );
+  }
+
+  fetchForensicReportChunk(
+    clusterId: string,
+    serverId: string,
+    reportId: string,
+    offset: number,
+    maxBytes: number,
+  ): Observable<ForensicFetchChunk> {
+    const params = new HttpParams()
+      .set('offset', offset.toString())
+      .set('maxBytes', maxBytes.toString());
+    return this.api.get<ForensicFetchChunk>(
+      `${this.basePath(clusterId, serverId)}/web-stats/forensic-report/${encodeURIComponent(reportId)}/chunk`,
+      params,
+    );
+  }
+
+  deleteForensicReport(
+    clusterId: string,
+    serverId: string,
+    reportId: string,
+  ): Observable<{ ok: boolean }> {
+    return this.api.delete<{ ok: boolean }>(
+      `${this.basePath(clusterId, serverId)}/web-stats/forensic-report/${encodeURIComponent(reportId)}`,
     );
   }
 

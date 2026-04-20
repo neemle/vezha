@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use regex::Regex;
+use uuid::Uuid;
 
 use crate::grpc::proto::{WebStatsEntry, WebTopUrl};
 
@@ -600,8 +602,7 @@ struct IpErrorAgg {
 }
 
 /// Enumerate every rotated log file across every detected server type.
-/// Returns a flat list [(path, gzipped)] — this is the agent's manifest
-/// that the frontend iterates one-call-per-file.
+/// Returns a flat list [(path, gzipped)].
 fn enumerate_all_rotated_logs() -> Vec<(PathBuf, bool)> {
     let mut files: Vec<(PathBuf, bool)> = Vec::new();
     for (_server_type, primary) in collect_log_sources() {
@@ -610,78 +611,361 @@ fn enumerate_all_rotated_logs() -> Vec<(PathBuf, bool)> {
     files
 }
 
-/// Scan exactly one rotated log file for 4xx/5xx IPs within the last `days`.
-/// The caller iterates `file_index` from 0 until `done == true`. Each call
-/// easily fits inside the default 30s agent-command budget.
-pub fn scan_error_ips_file(days: u32, file_index: u32) -> serde_json::Value {
-    let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
-    let re = build_forensic_regex();
-    let files = enumerate_all_rotated_logs();
-    let total = files.len() as u32;
+// ───── Background forensic scan (Total plan, chunked download) ─────
+//
+// The full 7-day two-pass scan can easily exceed the 30s agent-command
+// budget on busy hosts. We run it as a background job that writes the
+// finished JSON report to a temp file on the agent host; the UI drives
+// the lifecycle via START/STATUS/FETCH/DELETE commands. FETCH returns
+// base64-encoded chunks so the command round-trip stays small and
+// transport-safe.
 
-    if total == 0 {
-        return serde_json::json!({
-            "days": days,
-            "cutoff": cutoff.to_rfc3339(),
-            "fileIndex": file_index,
-            "totalFiles": 0,
-            "done": true,
-            "filePath": null,
-            "scannedLines": 0,
-            "errorLines": 0,
-            "ips": [],
-        });
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForensicProgress {
+    phase: String,
+    files_done: u32,
+    files_total: u32,
+    lines_scanned: u64,
+    offender_count: u64,
+}
+
+impl ForensicProgress {
+    fn new() -> Self {
+        Self {
+            phase: "pending".into(),
+            files_done: 0,
+            files_total: 0,
+            lines_scanned: 0,
+            offender_count: 0,
+        }
     }
-    if file_index >= total {
-        return serde_json::json!({
-            "days": days,
-            "cutoff": cutoff.to_rfc3339(),
-            "fileIndex": file_index,
-            "totalFiles": total,
-            "done": true,
-            "filePath": null,
-            "scannedLines": 0,
-            "errorLines": 0,
-            "ips": [],
-        });
+}
+
+enum ForensicState {
+    Running(ForensicProgress),
+    Done { size_bytes: u64, progress: ForensicProgress },
+    Error { message: String },
+}
+
+struct ForensicJob {
+    temp_path: PathBuf,
+    state: Mutex<ForensicState>,
+    #[allow(dead_code)] // reserved for idle-job reaping
+    created_at: Instant,
+}
+
+/// Global job registry. Jobs live only as long as the agent process — on
+/// restart we sweep the temp dir for stale files (see `cleanup_stale_forensic_files`).
+static FORENSIC_JOBS: Mutex<Option<HashMap<String, Arc<ForensicJob>>>> = Mutex::new(None);
+
+fn forensic_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<ForensicJob>>>> {
+    let mut guard = FORENSIC_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(HashMap::new());
+    }
+    guard
+}
+
+fn forensic_temp_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Best-effort cleanup of orphaned report files. Called on agent start and
+/// lazily on START. Anything older than 6 hours is fair game.
+pub fn cleanup_stale_forensic_files() {
+    let Ok(entries) = std::fs::read_dir(forensic_temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if !name.starts_with("vezha-forensic-") || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|e| e > Duration::from_secs(6 * 3600))
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn update_progress<F: FnOnce(&mut ForensicProgress)>(job: &ForensicJob, f: F) {
+    let mut guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let ForensicState::Running(p) = &mut *guard {
+        f(p);
+    }
+}
+
+/// Kick off a background scan. Returns a small JSON with the report_id.
+/// Returns immediately even if the scan takes minutes.
+pub fn start_forensic_scan(days: u32) -> serde_json::Value {
+    cleanup_stale_forensic_files();
+    let report_id = Uuid::new_v4().to_string();
+    let temp_path = forensic_temp_dir().join(format!("vezha-forensic-{report_id}.json"));
+    let job = Arc::new(ForensicJob {
+        temp_path: temp_path.clone(),
+        state: Mutex::new(ForensicState::Running(ForensicProgress::new())),
+        created_at: Instant::now(),
+    });
+    {
+        let mut guard = forensic_jobs();
+        let map = guard.as_mut().expect("forensic_jobs init");
+        map.insert(report_id.clone(), job.clone());
     }
 
-    let (ref path, gz) = files[file_index as usize];
-    let mut per_ip: HashMap<String, IpErrorAgg> = HashMap::new();
-    let mut scanned_lines: u64 = 0;
-    let mut error_lines: u64 = 0;
-
-    walk_log_file(path, gz, &re, &mut |e| {
-        scanned_lines += 1;
-        if e.ts < cutoff {
-            return true;
+    let days = days.clamp(1, 30);
+    std::thread::spawn(move || {
+        match run_forensic_scan(&job, days) {
+            Ok(size) => {
+                let progress = match &*job.state.lock().unwrap_or_else(|e| e.into_inner()) {
+                    ForensicState::Running(p) => p.clone(),
+                    _ => ForensicProgress::new(),
+                };
+                let mut guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = ForensicState::Done { size_bytes: size, progress };
+            }
+            Err(e) => {
+                let mut guard = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = ForensicState::Error { message: e };
+                // Best-effort cleanup on error
+                let _ = std::fs::remove_file(&job.temp_path);
+            }
         }
-        let class = e.status / 100;
-        if class != 4 && class != 5 {
-            return true;
-        }
-        error_lines += 1;
-        let agg = per_ip.entry(e.ip.clone()).or_default();
-        agg.total += 1;
-        if class == 4 {
-            agg.count_4xx += 1;
-        } else {
-            agg.count_5xx += 1;
-        }
-        *agg.statuses.entry(e.status).or_insert(0) += 1;
-        if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
-            agg.first_seen = Some(e.ts);
-        }
-        if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
-            agg.last_seen = Some(e.ts);
-        }
-        true
     });
 
-    let mut ips: Vec<serde_json::Value> = per_ip
-        .into_iter()
+    serde_json::json!({ "reportId": report_id })
+}
+
+/// Poll a running job.
+pub fn forensic_status(report_id: &str) -> serde_json::Value {
+    let guard = forensic_jobs();
+    let job = match guard.as_ref().and_then(|m| m.get(report_id)) {
+        Some(j) => j.clone(),
+        None => return serde_json::json!({
+            "reportId": report_id,
+            "status": "unknown",
+            "error": "report not found",
+        }),
+    };
+    let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
+        ForensicState::Running(p) => serde_json::json!({
+            "reportId": report_id,
+            "status": "running",
+            "progress": p,
+        }),
+        ForensicState::Done { size_bytes, progress } => serde_json::json!({
+            "reportId": report_id,
+            "status": "done",
+            "sizeBytes": size_bytes,
+            "progress": progress,
+        }),
+        ForensicState::Error { message } => serde_json::json!({
+            "reportId": report_id,
+            "status": "error",
+            "error": message,
+        }),
+    }
+}
+
+/// Read up to `max_bytes` from the finished report starting at `offset`,
+/// returning a base64 chunk. EOF is reported in the response so the caller
+/// can stop polling.
+pub fn forensic_fetch(report_id: &str, offset: u64, max_bytes: usize) -> serde_json::Value {
+    let max_bytes = max_bytes.clamp(1, 2 * 1024 * 1024); // ≤ 2 MiB per chunk
+    let guard = forensic_jobs();
+    let job = match guard.as_ref().and_then(|m| m.get(report_id)) {
+        Some(j) => j.clone(),
+        None => return serde_json::json!({ "error": "report not found" }),
+    };
+    // Confirm the job is done before letting the caller read.
+    {
+        let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            ForensicState::Running(_) => {
+                return serde_json::json!({ "error": "report not ready" });
+            }
+            ForensicState::Error { message } => {
+                return serde_json::json!({ "error": message });
+            }
+            ForensicState::Done { .. } => {}
+        }
+    }
+    drop(guard);
+
+    let mut file = match File::open(&job.temp_path) {
+        Ok(f) => f,
+        Err(e) => return serde_json::json!({ "error": format!("open report: {e}") }),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+        return serde_json::json!({ "error": format!("seek: {e}") });
+    }
+    let mut buf = vec![0u8; max_bytes];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) => return serde_json::json!({ "error": format!("read: {e}") }),
+    };
+    buf.truncate(n);
+
+    let total = std::fs::metadata(&job.temp_path).map(|m| m.len()).unwrap_or(0);
+    let eof = offset + n as u64 >= total;
+
+    let data = base64::engine::general_purpose::STANDARD.encode(&buf);
+    serde_json::json!({
+        "offset": offset,
+        "bytesRead": n,
+        "totalBytes": total,
+        "eof": eof,
+        "data": data,
+    })
+}
+
+/// Delete the temp file + drop the job handle.
+pub fn forensic_delete(report_id: &str) -> serde_json::Value {
+    let mut guard = forensic_jobs();
+    let map = guard.as_mut().expect("forensic_jobs init");
+    if let Some(job) = map.remove(report_id) {
+        let _ = std::fs::remove_file(&job.temp_path);
+        serde_json::json!({ "ok": true })
+    } else {
+        serde_json::json!({ "ok": true, "note": "report not found" })
+    }
+}
+
+/// Two-pass forensic scan. Writes the finished report directly to `temp_path`.
+///
+/// Pass 1 accumulates per-IP 4xx/5xx aggregates in memory — this table is
+/// bounded by *distinct offender IPs* (typically tens of thousands at worst)
+/// and stays well under a megabyte even for pathological workloads.
+///
+/// Pass 2 walks the same files again, keeping only the offender IP set and
+/// streaming each matching request line through the endpoint aggregator.
+/// Nothing per-line is retained beyond what the BTreeMap needs, so memory
+/// stays bounded by `offender_count × distinct_endpoints`.
+fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
+    let cutoff = Utc::now() - chrono::Duration::days(days as i64);
+    let re = build_forensic_regex();
+    let files = enumerate_all_rotated_logs();
+    let files_total = files.len() as u32;
+
+    update_progress(job, |p| {
+        p.phase = "pass1".into();
+        p.files_total = files_total;
+        p.files_done = 0;
+        p.lines_scanned = 0;
+    });
+
+    // ── Pass 1: offender IPs + error aggregates ─────────────────────────
+    let mut per_ip_errors: HashMap<String, IpErrorAgg> = HashMap::new();
+    let mut pass1_lines: u64 = 0;
+    let mut pass1_errors: u64 = 0;
+    for (idx, (path, gz)) in files.iter().enumerate() {
+        let mut local_lines: u64 = 0;
+        walk_log_file(path, *gz, &re, &mut |e| {
+            local_lines += 1;
+            if e.ts < cutoff {
+                return true;
+            }
+            let class = e.status / 100;
+            if class != 4 && class != 5 {
+                return true;
+            }
+            pass1_errors += 1;
+            let agg = per_ip_errors.entry(e.ip).or_default();
+            agg.total += 1;
+            if class == 4 { agg.count_4xx += 1 } else { agg.count_5xx += 1 }
+            *agg.statuses.entry(e.status).or_insert(0) += 1;
+            if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+                agg.first_seen = Some(e.ts);
+            }
+            if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+                agg.last_seen = Some(e.ts);
+            }
+            true
+        });
+        pass1_lines += local_lines;
+        let done = (idx + 1) as u32;
+        let lines = pass1_lines;
+        let offenders = per_ip_errors.len() as u64;
+        update_progress(job, move |p| {
+            p.files_done = done;
+            p.lines_scanned = lines;
+            p.offender_count = offenders;
+        });
+    }
+
+    if per_ip_errors.is_empty() {
+        let json = serde_json::json!({
+            "days": days,
+            "cutoff": cutoff.to_rfc3339(),
+            "scannedLines": pass1_lines,
+            "errorLines": pass1_errors,
+            "ips": [],
+            "reports": [],
+            "filesScanned": files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
+        });
+        return write_report(&job.temp_path, &json);
+    }
+
+    // Freeze offender order for downstream merging & presentation.
+    let mut ip_summary: Vec<(String, IpErrorAgg)> = per_ip_errors.into_iter().collect();
+    ip_summary.sort_by(|a, b| b.1.total.cmp(&a.1.total));
+    let offender_set: HashSet<String> = ip_summary.iter().map(|(ip, _)| ip.clone()).collect();
+
+    // ── Pass 2: per-IP endpoint aggregates ──────────────────────────────
+    update_progress(job, move |p| {
+        p.phase = "pass2".into();
+        p.files_done = 0;
+    });
+    let mut per_ip_endpoints: HashMap<String, BTreeMap<(String, String), EndpointAgg>> =
+        HashMap::new();
+    let mut pass2_lines: u64 = 0;
+    let mut matched_lines: u64 = 0;
+    for (idx, (path, gz)) in files.iter().enumerate() {
+        let mut local_lines: u64 = 0;
+        walk_log_file(path, *gz, &re, &mut |e| {
+            local_lines += 1;
+            if e.ts < cutoff { return true }
+            if !offender_set.contains(&e.ip) { return true }
+            matched_lines += 1;
+            let ip_map = per_ip_endpoints.entry(e.ip).or_default();
+            let key = (e.method, e.path);
+            let agg = ip_map.entry(key).or_default();
+            agg.count += 1;
+            *agg.statuses.entry(e.status).or_insert(0) += 1;
+            if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
+                agg.first_seen = Some(e.ts);
+            }
+            if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
+                agg.last_seen = Some(e.ts);
+            }
+            true
+        });
+        pass2_lines += local_lines;
+        let done = (idx + 1) as u32;
+        let lines = pass1_lines + pass2_lines;
+        update_progress(job, move |p| {
+            p.files_done = done;
+            p.lines_scanned = lines;
+        });
+    }
+
+    update_progress(job, |p| p.phase = "finalize".into());
+
+    // ── Serialize the report ─────────────────────────────────────────────
+    let ips_json: Vec<serde_json::Value> = ip_summary
+        .iter()
         .map(|(ip, agg)| {
-            let mut statuses: Vec<(u16, u64)> = agg.statuses.into_iter().collect();
+            let mut statuses: Vec<(u16, u64)> =
+                agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
             statuses.sort_by(|a, b| b.1.cmp(&a.1));
             serde_json::json!({
                 "ip": ip,
@@ -696,132 +980,75 @@ pub fn scan_error_ips_file(days: u32, file_index: u32) -> serde_json::Value {
             })
         })
         .collect();
-    ips.sort_by(|a, b| {
-        b.get("total").and_then(|v| v.as_u64()).unwrap_or(0)
-            .cmp(&a.get("total").and_then(|v| v.as_u64()).unwrap_or(0))
-    });
 
-    serde_json::json!({
-        "days": days,
-        "cutoff": cutoff.to_rfc3339(),
-        "fileIndex": file_index,
-        "totalFiles": total,
-        "done": file_index + 1 >= total,
-        "filePath": path.display().to_string(),
-        "scannedLines": scanned_lines,
-        "errorLines": error_lines,
-        "ips": ips,
-    })
-}
-
-/// Scan exactly one rotated log file for the supplied IP set, emitting the
-/// method/path/status table the PDF report needs. Same chunking contract as
-/// [`scan_error_ips_file`].
-pub fn scan_ip_endpoints_file(
-    ips: &[String],
-    days: u32,
-    file_index: u32,
-) -> serde_json::Value {
-    let cutoff = Utc::now() - chrono::Duration::days(days.max(1) as i64);
-    let re = build_forensic_regex();
-    let files = enumerate_all_rotated_logs();
-    let total = files.len() as u32;
-    let wanted: HashSet<String> = ips.iter().cloned().collect();
-
-    if total == 0 || file_index >= total {
-        return serde_json::json!({
-            "days": days,
-            "cutoff": cutoff.to_rfc3339(),
-            "fileIndex": file_index,
-            "totalFiles": total,
-            "done": true,
-            "filePath": null,
-            "scannedLines": 0,
-            "matchedLines": 0,
-            "reports": [],
-        });
-    }
-
-    let (ref path, gz) = files[file_index as usize];
-    let mut per_ip: HashMap<String, BTreeMap<(String, String), EndpointAgg>> = HashMap::new();
-    let mut scanned_lines: u64 = 0;
-    let mut matched_lines: u64 = 0;
-
-    walk_log_file(path, gz, &re, &mut |e| {
-        scanned_lines += 1;
-        if e.ts < cutoff {
-            return true;
-        }
-        if !wanted.contains(&e.ip) {
-            return true;
-        }
-        matched_lines += 1;
-        let ip_map = per_ip.entry(e.ip.clone()).or_default();
-        let key = (e.method.clone(), e.path.clone());
-        let agg = ip_map.entry(key).or_default();
-        agg.count += 1;
-        *agg.statuses.entry(e.status).or_insert(0) += 1;
-        if agg.first_seen.map(|t| e.ts < t).unwrap_or(true) {
-            agg.first_seen = Some(e.ts);
-        }
-        if agg.last_seen.map(|t| e.ts > t).unwrap_or(true) {
-            agg.last_seen = Some(e.ts);
-        }
-        true
-    });
-
-    // Emit only IPs that had hits in this file. The frontend merges across
-    // chunks, so absent IPs simply contribute nothing to this chunk.
-    let reports: Vec<serde_json::Value> = per_ip
-        .into_iter()
-        .map(|(ip, endpoints)| {
+    let reports_json: Vec<serde_json::Value> = ip_summary
+        .iter()
+        .map(|(ip, _)| {
+            let endpoints = per_ip_endpoints.get(ip);
             let mut rows: Vec<serde_json::Value> = endpoints
-                .into_iter()
-                .map(|((method, path), agg)| {
-                    let mut statuses: Vec<(u16, u64)> =
-                        agg.statuses.into_iter().collect();
-                    statuses.sort_by(|a, b| b.1.cmp(&a.1));
-                    let top_status = statuses.first().map(|s| s.0).unwrap_or(0);
-                    serde_json::json!({
-                        "method": method,
-                        "path": path,
-                        "count": agg.count,
-                        "topStatus": top_status,
-                        "statuses": statuses.into_iter()
-                            .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
-                            .collect::<Vec<_>>(),
-                        "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
-                        "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                .map(|m| m.iter()
+                    .map(|((method, path), agg)| {
+                        let mut statuses: Vec<(u16, u64)> =
+                            agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
+                        statuses.sort_by(|a, b| b.1.cmp(&a.1));
+                        let top_status = statuses.first().map(|s| s.0).unwrap_or(0);
+                        serde_json::json!({
+                            "method": method,
+                            "path": path,
+                            "count": agg.count,
+                            "topStatus": top_status,
+                            "statuses": statuses.into_iter()
+                                .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
+                                .collect::<Vec<_>>(),
+                            "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
+                            "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                        })
                     })
-                })
-                .collect();
+                    .collect::<Vec<_>>())
+                .unwrap_or_default();
             rows.sort_by(|a, b| {
                 b.get("count").and_then(|v| v.as_u64()).unwrap_or(0)
                     .cmp(&a.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
             });
+            let total_requests = rows.iter()
+                .map(|r| r.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+                .sum::<u64>();
             serde_json::json!({
                 "ip": ip,
-                "totalRequests": rows.iter()
-                    .map(|r| r.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
-                    .sum::<u64>(),
+                "totalRequests": total_requests,
                 "endpoints": rows,
             })
         })
         .collect();
 
-    serde_json::json!({
+    let json = serde_json::json!({
         "days": days,
         "cutoff": cutoff.to_rfc3339(),
-        "fileIndex": file_index,
-        "totalFiles": total,
-        "done": file_index + 1 >= total,
-        "filePath": path.display().to_string(),
-        "scannedLines": scanned_lines,
+        "scannedLines": pass1_lines + pass2_lines,
+        "errorLines": pass1_errors,
         "matchedLines": matched_lines,
-        "reports": reports,
-    })
+        "ips": ips_json,
+        "reports": reports_json,
+        "filesScanned": files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
+    });
+
+    write_report(&job.temp_path, &json)
 }
 
+fn write_report(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
+    let bytes = serde_json::to_vec(json)
+        .map_err(|e| format!("serialise report: {e}"))?;
+    let mut f = File::create(path)
+        .map_err(|e| format!("create temp file {}: {e}", path.display()))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("write report: {e}"))?;
+    f.sync_all().ok();
+    Ok(bytes.len() as u64)
+}
+
+// Legacy per-file scan entry points were removed when the background
+// job + chunked fetch flow replaced them. Nothing outside `run_forensic_scan`
+// consumes the old API.
 #[derive(Default)]
 struct EndpointAgg {
     count: u64,

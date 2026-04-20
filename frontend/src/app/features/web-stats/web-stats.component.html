@@ -30,12 +30,13 @@
             [title]="'webStats.errorReportHint' | translate"
             (click)="generateErrorReport()">
             <span nz-icon nzType="file-pdf"></span>
-            @if (reportStage() === 'scanning') {
+            @if (reportStage() === 'starting') {
+              {{ 'webStats.errorReportStarting' | translate }}
+            } @else if (reportStage() === 'scanning') {
               {{ 'webStats.errorReportScanning' | translate }}
               @if (reportProgress(); as p) { ({{ p.done }}/{{ p.total }}) }
-            } @else if (reportStage() === 'collecting') {
-              {{ 'webStats.errorReportCollecting' | translate }}
-              @if (reportProgress(); as p) { ({{ p.done }}/{{ p.total }}) }
+            } @else if (reportStage() === 'downloading') {
+              {{ 'webStats.errorReportDownloading' | translate }}
             } @else if (reportStage() === 'building') {
               {{ 'webStats.errorReportBuilding' | translate }}
             } @else {

@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.4.1";
+const LATEST_AGENT_VERSION: &str = "0.5.0";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2738,12 +2738,16 @@ async fn run_business_api() -> Result<()> {
             post(prune_docker_images),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/scan-errors",
-            post(scan_web_errors),
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report",
+            post(forensic_start),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/scan-ip-endpoints",
-            post(scan_web_ip_endpoints),
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}",
+            get(forensic_status).delete(forensic_delete),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk",
+            get(forensic_fetch),
         )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
         .route("/api/clusters/{cluster_id}/servers/{server_id}/vnc", get(ws_vnc))
@@ -12445,72 +12449,100 @@ async fn prune_docker_images(
     execute_agent_command(&state, server_id, 18, HashMap::new()).await
 }
 
-// ───── Web log forensics (Total plan) ─────
+// ───── Web forensic report (Total plan, background + chunked fetch) ─────
+//
+// Long-running scan: START kicks off a background job on the agent, STATUS
+// polls progress, FETCH streams the finished JSON in base64 chunks so no
+// single round-trip exceeds the default command budget, DELETE cleans up
+// the on-disk temp file. Each endpoint is a thin proxy that forwards the
+// agent's reply verbatim.
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WebScanErrorsRequest {
+struct ForensicStartRequest {
     #[serde(default)]
     days: Option<u32>,
-    /// Zero-based index into the agent's rotated-log manifest. First call
-    /// sends `0` to learn `totalFiles`, subsequent calls iterate from `1`.
-    #[serde(default)]
-    file_index: Option<u32>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WebScanIpEndpointsRequest {
-    ips: Vec<String>,
+struct ForensicFetchQuery {
     #[serde(default)]
-    days: Option<u32>,
-    /// Same semantics as [`WebScanErrorsRequest::file_index`].
+    offset: Option<u64>,
     #[serde(default)]
-    file_index: Option<u32>,
+    max_bytes: Option<u32>,
 }
 
-async fn scan_web_errors(
+async fn forensic_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
-    Json(body): Json<WebScanErrorsRequest>,
+    Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
-    // Chunked: one rotated log file per call. Agent returns `done`
-    // + `totalFiles` so the frontend can orchestrate the loop without
-    // blowing the default command budget.
-    let file_index = body.file_index.unwrap_or(0);
-    let params = HashMap::from([
-        ("days".to_string(), days.to_string()),
-        ("file_index".to_string(), file_index.to_string()),
-    ]);
+    let params = HashMap::from([("days".to_string(), days.to_string())]);
     run_agent_json_command(&state, server_id, 20, params).await
 }
 
-async fn scan_web_ip_endpoints(
+async fn forensic_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
-    Json(body): Json<WebScanIpEndpointsRequest>,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    if body.ips.is_empty() {
-        return Err(ApiError::bad_request(0x000D0030, "ips must not be empty"));
-    }
-    // No top-N cap: this is a forensic report, every offender must be listed.
-    let days = body.days.unwrap_or(7).clamp(1, 30);
-    let file_index = body.file_index.unwrap_or(0);
-    let params = HashMap::from([
-        ("days".to_string(), days.to_string()),
-        ("file_index".to_string(), file_index.to_string()),
-        ("ips".to_string(), body.ips.join(",")),
-    ]);
+    validate_report_id(&report_id)?;
+    let params = HashMap::from([("report_id".to_string(), report_id)]);
     run_agent_json_command(&state, server_id, 21, params).await
+}
+
+async fn forensic_fetch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    Query(query): Query<ForensicFetchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_report_id(&report_id)?;
+    let offset = query.offset.unwrap_or(0);
+    let max_bytes = query.max_bytes.unwrap_or(256 * 1024).clamp(1, 2 * 1024 * 1024);
+    let params = HashMap::from([
+        ("report_id".to_string(), report_id),
+        ("offset".to_string(), offset.to_string()),
+        ("max_bytes".to_string(), max_bytes.to_string()),
+    ]);
+    run_agent_json_command(&state, server_id, 22, params).await
+}
+
+async fn forensic_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_report_id(&report_id)?;
+    let params = HashMap::from([("report_id".to_string(), report_id)]);
+    run_agent_json_command(&state, server_id, 23, params).await
+}
+
+/// Guard against path-ish or otherwise malicious report IDs before we ship
+/// them down to the agent. Real IDs come from `Uuid::new_v4().to_string()`.
+fn validate_report_id(s: &str) -> Result<(), ApiError> {
+    if s.is_empty() || s.len() > 64 {
+        return Err(ApiError::bad_request(0x000D0035, "invalid report_id"));
+    }
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(ApiError::bad_request(0x000D0036, "invalid report_id"));
+    }
+    Ok(())
 }
 
 async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
@@ -14005,21 +14037,28 @@ mod tests {
         assert_eq!(oidc_display_name(&profile), "user@example.com");
     }
 
-    /// Regression guard for the v1.6.0 504 — the forensic scan used to ship
-    /// a single command that walked every log file at once and blew the 30s
-    /// default command budget on busy hosts. The wire protocol now requires
-    /// a zero-based `file_index` so the frontend drives one file per call.
-    /// Dropping this field would silently re-introduce the timeout.
+    /// Regression guard for the v1.6.x 504s — the forensic scan must stay
+    /// a background job whose command round-trips are tiny. The backend
+    /// talks to the agent via START/STATUS/FETCH/DELETE, not via a single
+    /// synchronous scan that would re-introduce the timeout.
     #[test]
-    fn forensic_scan_request_carries_file_index() {
-        let scan: WebScanErrorsRequest =
-            serde_json::from_str(r#"{"days":7,"fileIndex":3}"#)
-                .expect("file_index deserialises");
-        assert_eq!(scan.file_index, Some(3));
+    fn forensic_report_id_validation_rejects_path_traversal() {
+        assert!(validate_report_id("8f1c2d31-0000-4aaa-8fff-12345678abcd").is_ok());
+        assert!(validate_report_id("").is_err());
+        assert!(validate_report_id("../etc/passwd").is_err());
+        assert!(validate_report_id("a/b").is_err());
+        assert!(validate_report_id("a b").is_err());
+        let too_long = "a".repeat(65);
+        assert!(validate_report_id(&too_long).is_err());
+    }
 
-        let ep: WebScanIpEndpointsRequest =
-            serde_json::from_str(r#"{"ips":["1.2.3.4"],"days":7,"fileIndex":2}"#)
-                .expect("file_index deserialises");
-        assert_eq!(ep.file_index, Some(2));
+    #[test]
+    fn forensic_start_request_accepts_days_only() {
+        let r: ForensicStartRequest =
+            serde_json::from_str(r#"{"days":7}"#).expect("deserialises");
+        assert_eq!(r.days, Some(7));
+        let r: ForensicStartRequest =
+            serde_json::from_str(r#"{}"#).expect("deserialises");
+        assert_eq!(r.days, None);
     }
 }

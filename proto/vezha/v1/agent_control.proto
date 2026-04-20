@@ -187,9 +187,14 @@ enum CommandType {
   COMMAND_TYPE_DOCKER_EXEC_STOP = 17;
   COMMAND_TYPE_DOCKER_IMAGE_PRUNE = 18;
   COMMAND_TYPE_UPGRADE_AGENT = 19;
-  // Total-plan web monitoring forensics. Agent replies with JSON in output.
-  COMMAND_TYPE_WEB_LOG_SCAN_ERRORS = 20;
-  COMMAND_TYPE_WEB_LOG_SCAN_IP_ENDPOINTS = 21;
+  // ── Total-plan web forensic report (background scan + chunked download) ──
+  // Flow: START returns a report_id; STATUS polls progress; FETCH streams the
+  // finished JSON in chunks so a multi-GB log walk isn't bound by the 30s
+  // command budget; DELETE removes the on-disk temp file.
+  COMMAND_TYPE_WEB_FORENSIC_START = 20;
+  COMMAND_TYPE_WEB_FORENSIC_STATUS = 21;
+  COMMAND_TYPE_WEB_FORENSIC_FETCH = 22;
+  COMMAND_TYPE_WEB_FORENSIC_DELETE = 23;
 }
 
 // Management command from server to agent

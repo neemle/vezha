@@ -556,8 +556,9 @@
     "errorReport": "7-day Error Report",
     "errorReportHint": "Scan access logs for 4xx/5xx errors over the last 7 days and download a PDF of the IPs and endpoints they hit.",
     "errorReportTotalOnly": "Available on the Total plan.",
+    "errorReportStarting": "Starting scan…",
     "errorReportScanning": "Scanning access logs…",
-    "errorReportCollecting": "Collecting endpoints per IP…",
+    "errorReportDownloading": "Downloading report…",
     "errorReportBuilding": "Building PDF…",
     "errorReportEmpty": "No 4xx/5xx errors found in the last 7 days.",
     "errorReportFailed": "Failed to build the report."
