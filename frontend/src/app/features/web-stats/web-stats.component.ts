@@ -180,10 +180,17 @@ export class WebStatsComponent implements OnInit, OnDestroy {
       this.reportProgress.set(null);
       await this.buildPdf(s, payload);
     } catch (err) {
-      const hint = err instanceof HttpErrorResponse && err.error?.message
-        ? err.error.message
-        : this.translate.instant('webStats.errorReportFailed');
-      this.message.error(hint);
+      // Log the raw error so ops has something to paste into a bug report
+      // instead of the generic "failed" toast.
+      console.error('[web-stats] forensic report failed', err);
+      const fallback = this.translate.instant('webStats.errorReportFailed');
+      let hint = fallback;
+      if (err instanceof HttpErrorResponse && err.error?.message) {
+        hint = `${fallback}: ${err.error.message}`;
+      } else if (err instanceof Error && err.message) {
+        hint = `${fallback}: ${err.message}`;
+      }
+      this.message.error(hint, { nzDuration: 8000 });
     } finally {
       // Always try to free the temp file. Best-effort.
       if (reportId) {
@@ -276,14 +283,33 @@ export class WebStatsComponent implements OnInit, OnDestroy {
   }
 
   private async buildPdf(server: Server, payload: WebForensicReport): Promise<void> {
-    // Lazy-load so the PDF bundle stays out of the initial page chunk.
-    const [{ jsPDF }, autoTableModule] = await Promise.all([
+    // Lazy-load so the PDF bundle stays out of the initial page chunk. We
+    // resolve the autoTable function defensively: jspdf-autotable ships as
+    // a UMD bundle whose ESM/CJS interop surface varies across bundlers —
+    // dynamic import() may hand us the function directly, under `.default`,
+    // or under `.default.default` depending on the tooling path.
+    const [jspdfMod, autoTableModRaw] = await Promise.all([
       import('jspdf'),
       import('jspdf-autotable'),
     ]);
-    const autoTable = (autoTableModule as unknown as {
-      default: (doc: unknown, opts: unknown) => void;
-    }).default;
+    const jsPDF = (jspdfMod as { jsPDF?: typeof import('jspdf').jsPDF }).jsPDF
+      ?? (jspdfMod as unknown as { default: typeof import('jspdf').jsPDF }).default;
+    const autoTableMod = autoTableModRaw as unknown as {
+      default?: unknown;
+    };
+    const autoTableCandidate =
+      typeof autoTableMod === 'function'
+        ? autoTableMod
+        : (autoTableMod.default as { default?: unknown } | undefined)?.default
+            ?? autoTableMod.default
+            ?? autoTableMod;
+    const autoTable = autoTableCandidate as (doc: unknown, opts: unknown) => void;
+    if (typeof autoTable !== 'function') {
+      throw new Error(
+        'jspdf-autotable did not expose a callable default export; '
+        + `got typeof=${typeof autoTable}`,
+      );
+    }
 
     const doc = new jsPDF({ unit: 'pt', format: 'a4' });
     const identity = server.alias || server.name || server.hostname;
