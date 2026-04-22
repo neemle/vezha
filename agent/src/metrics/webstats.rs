@@ -459,6 +459,182 @@ fn find_apache_access_log() -> Option<PathBuf> {
     None
 }
 
+/// Discover traefik access log from common host paths. Traefik v2+ writes
+/// CLF access logs when `accessLog.filePath` is configured; the usual
+/// deploy places them under `/var/log/traefik`. JSON-formatted access
+/// logs are not covered by the current CLF regex and are skipped by the
+/// parser.
+fn find_traefik_access_log() -> Option<PathBuf> {
+    let candidates = [
+        "/var/log/traefik/access.log",
+        "/var/log/traefik.log",
+        "/opt/traefik/log/access.log",
+        "/etc/traefik/log/access.log",
+    ];
+    for c in &candidates {
+        let p = PathBuf::from(c);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+// ───── Containerised web-server discovery (Docker, Compose, Swarm) ─────
+//
+// nginx/apache/traefik deployed in a container can still expose their
+// access log to the host if the operator bind-mounts a log directory
+// (the by-far most common pattern: `-v /var/log/nginx-host:/var/log/nginx`).
+// We inspect every running container, match the image, and — when the
+// relevant in-container log directory is bind-mounted — add the *host*
+// path to the scanner's source list. Docker Swarm tasks show up here too
+// since they're regular Docker containers on the local node.
+//
+// Out of scope for this pass (containers that write access logs only to
+// stdout — we would need to stream `docker logs --since=7d` — and the
+// traefik JSON access-log format — needs a non-regex parser). Both are
+// tracked for a follow-up release.
+
+struct ContainerLogHit {
+    server_type: String, // "nginx" | "apache" | "traefik"
+    host_path: PathBuf,  // host-side path to the access log file
+    container_hint: String, // image/name for log attribution
+}
+
+fn classify_web_image(image: &str) -> Option<&'static str> {
+    let img = image.to_ascii_lowercase();
+    // Match the image tail so "registry.example.com/library/nginx:1.25" hits.
+    let tail = img.rsplit('/').next().unwrap_or(&img);
+    if tail.contains("nginx") {
+        Some("nginx")
+    } else if tail.contains("openresty") {
+        Some("nginx")
+    } else if tail.contains("apache") || tail.contains("httpd") {
+        Some("apache")
+    } else if tail.contains("traefik") {
+        Some("traefik")
+    } else {
+        None
+    }
+}
+
+/// The in-container log directories we know how to map back to a host
+/// path. Each entry is (server_type, container_dest_path, default_access_filename).
+const CONTAINER_LOG_DESTS: &[(&str, &str, &[&str])] = &[
+    ("nginx", "/var/log/nginx", &["access.log"]),
+    ("apache", "/var/log/apache2", &["access.log", "other_vhosts_access.log"]),
+    ("apache", "/var/log/httpd", &["access_log", "access.log"]),
+    // Traefik commonly uses either of these mount points; file name depends
+    // on the operator's config. We try the typical defaults.
+    ("traefik", "/var/log/traefik", &["access.log"]),
+    ("traefik", "/logs", &["access.log"]),
+    ("traefik", "/data/logs", &["access.log"]),
+    ("traefik", "/etc/traefik/log", &["access.log"]),
+];
+
+fn discover_containerised_web_logs() -> Vec<ContainerLogHit> {
+    // The rest of the forensic scan runs on a synchronous OS thread, so
+    // we spin up a short-lived current-thread tokio runtime for the two
+    // Docker socket round-trips we need. Returns empty on any failure —
+    // discovery is best-effort and must never block the scan.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(%e, "docker discovery: failed to build tokio runtime");
+            return Vec::new();
+        }
+    };
+    rt.block_on(async { discover_containerised_web_logs_async().await })
+}
+
+async fn discover_containerised_web_logs_async() -> Vec<ContainerLogHit> {
+    let containers = match crate::process::docker::list_running_containers().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!(%e, "docker discovery: list_running_containers failed");
+            return Vec::new();
+        }
+    };
+
+    let mut hits: Vec<ContainerLogHit> = Vec::new();
+    for container in containers {
+        let id = match container["Id"].as_str() {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let image = container["Image"].as_str().unwrap_or_default();
+        let expected = match classify_web_image(image) {
+            Some(s) => s,
+            None => continue,
+        };
+
+        let inspect = match crate::process::docker::inspect_container(&id).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(%id, %e, "docker discovery: inspect failed");
+                continue;
+            }
+        };
+        let mounts = match inspect["Mounts"].as_array() {
+            Some(arr) => arr,
+            None => continue,
+        };
+
+        let names = container["Names"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(|s| s.trim_start_matches('/').to_string()))
+                .collect::<Vec<_>>()
+        }).unwrap_or_default();
+        let attribution = names.first().cloned().unwrap_or_else(|| image.to_string());
+
+        for mount in mounts {
+            let dest = mount["Destination"].as_str().unwrap_or("");
+            let source = mount["Source"].as_str().unwrap_or("");
+            if source.is_empty() {
+                continue;
+            }
+            // Find a CONTAINER_LOG_DESTS row whose server_type matches the
+            // classified image and whose dest path is a prefix of — or equal
+            // to — this mount's destination.
+            for (server_type, dest_dir, files) in CONTAINER_LOG_DESTS {
+                if *server_type != expected { continue }
+                // Either the mount exactly targets the log dir, or the
+                // log dir sits under the mount.
+                let dest_trim = dest.trim_end_matches('/');
+                let dir_trim = dest_dir.trim_end_matches('/');
+                let rel_prefix: Option<&str> = if dest_trim == dir_trim {
+                    Some("")
+                } else if let Some(stripped) = dir_trim.strip_prefix(&format!("{dest_trim}/")) {
+                    Some(stripped)
+                } else {
+                    None
+                };
+                let Some(rel) = rel_prefix else { continue };
+                for file in *files {
+                    let mut candidate = PathBuf::from(source);
+                    if !rel.is_empty() {
+                        candidate.push(rel);
+                    }
+                    candidate.push(file);
+                    if candidate.exists() {
+                        hits.push(ContainerLogHit {
+                            server_type: (*server_type).to_string(),
+                            host_path: candidate,
+                            container_hint: attribution.clone(),
+                        });
+                        // One server_type hit per container is enough.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    hits
+}
+
 // ───── Historical access-log forensics (Total plan) ─────
 
 /// Extended parser: returns the full row needed for forensic reports.
@@ -580,13 +756,36 @@ where
 }
 
 fn collect_log_sources() -> Vec<(String, PathBuf)> {
-    let mut sources = Vec::new();
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
     if let Some(p) = find_nginx_access_log() {
         sources.push(("nginx".to_string(), p));
     }
     if let Some(p) = find_apache_access_log() {
         sources.push(("apache".to_string(), p));
     }
+    if let Some(p) = find_traefik_access_log() {
+        sources.push(("traefik".to_string(), p));
+    }
+
+    // Containers (Docker/Compose/Swarm) — discover bind-mounted access logs
+    // on the host filesystem. Never blocks the caller if Docker is absent.
+    for hit in discover_containerised_web_logs() {
+        tracing::info!(
+            container = %hit.container_hint,
+            server = %hit.server_type,
+            path = %hit.host_path.display(),
+            "Discovered containerised access log via bind mount",
+        );
+        sources.push((hit.server_type, hit.host_path));
+    }
+
+    // Deduplicate by canonical host path so a container log that duplicates
+    // a host-installed server's path isn't scanned twice.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    sources.retain(|(_, p)| {
+        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        seen.insert(key)
+    });
     sources
 }
 

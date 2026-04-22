@@ -323,6 +323,30 @@ async fn list_all_containers(
     Ok(containers)
 }
 
+/// Public wrapper: list running containers. Used by log-source discovery
+/// to find containerised nginx/apache/traefik instances whose access logs
+/// are bind-mounted to the host.
+pub async fn list_running_containers(
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    if !docker_socket_exists(socket) {
+        return Ok(Vec::new());
+    }
+    list_containers(socket).await
+}
+
+/// Public wrapper: inspect a container. The returned JSON carries the full
+/// `Mounts` array — that is how we discover where an in-container log path
+/// is exposed on the host filesystem.
+pub async fn inspect_container(
+    id: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    let path = format!("/containers/{id}/json");
+    let body = docker_get(socket, &path).await?;
+    Ok(serde_json::from_str(&body)?)
+}
+
 async fn fetch_container_sample(
     socket: &str,
     id: &str,
