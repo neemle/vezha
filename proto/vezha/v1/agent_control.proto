@@ -195,6 +195,18 @@ enum CommandType {
   COMMAND_TYPE_WEB_FORENSIC_STATUS = 21;
   COMMAND_TYPE_WEB_FORENSIC_FETCH = 22;
   COMMAND_TYPE_WEB_FORENSIC_DELETE = 23;
+  // ── Total-plan directory integrity (AIDE-style) ──
+  // Cheap sync commands (single response):
+  COMMAND_TYPE_DIR_WATCH_GET = 24;              // returns {path, baselineAt, fileCount, sizeBytes, ...}
+  COMMAND_TYPE_DIR_WATCH_SET = 25;              // params: {path}
+  COMMAND_TYPE_DIR_WATCH_DELETE = 26;           // drops watch + every snapshot
+  COMMAND_TYPE_DIR_WATCH_RESET_BASELINE = 27;   // drops snapshots + re-takes baseline
+  COMMAND_TYPE_DIR_SNAPSHOT_LIST = 28;          // returns array of snapshot metadata
+  // Heavy background (same lifecycle as web forensic):
+  COMMAND_TYPE_DIR_DIFF_START = 29;             // params: {fromTs, toTs}
+  COMMAND_TYPE_DIR_DIFF_STATUS = 30;
+  COMMAND_TYPE_DIR_DIFF_FETCH = 31;
+  COMMAND_TYPE_DIR_DIFF_DELETE = 32;
 }
 
 // Management command from server to agent

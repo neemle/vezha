@@ -589,6 +589,73 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             }).await;
                         });
                     }
+                    // ── Directory integrity (Total plan) ──
+                    CommandType::DirWatchGet => {
+                        let json = crate::integrity::cmd_watch_get();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
+                    CommandType::DirWatchSet => {
+                        let path = cmd.params.get("path").cloned().unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = tokio::task::spawn_blocking(move || {
+                                crate::integrity::cmd_watch_set(&path)
+                            }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            send_cmd_json(&tx_cmd, cmd_id, json).await;
+                        });
+                    }
+                    CommandType::DirWatchDelete => {
+                        let json = crate::integrity::cmd_watch_delete();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
+                    CommandType::DirWatchResetBaseline => {
+                        let json = crate::integrity::cmd_watch_reset_baseline();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
+                    CommandType::DirSnapshotList => {
+                        let json = crate::integrity::cmd_snapshot_list();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
+                    CommandType::DirDiffStart => {
+                        let from_ts = cmd.params.get("from_ts").cloned().unwrap_or_default();
+                        let to_ts = cmd.params.get("to_ts").cloned().unwrap_or_default();
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = tokio::task::spawn_blocking(move || {
+                                crate::integrity::cmd_diff_start(&from_ts, &to_ts)
+                            }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            send_cmd_json(&tx_cmd, cmd_id, json).await;
+                        });
+                    }
+                    CommandType::DirDiffStatus => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_diff_status(&report_id);
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
+                    CommandType::DirDiffFetch => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let offset: u64 = cmd.params.get("offset")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        let max_bytes: usize = cmd.params.get("max_bytes")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(256 * 1024);
+                        let cmd_id = cmd.command_id.clone();
+                        let tx_cmd = tx.clone();
+                        tokio::spawn(async move {
+                            let json = tokio::task::spawn_blocking(move || {
+                                crate::integrity::cmd_diff_fetch(&report_id, offset, max_bytes)
+                            }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+                            send_cmd_json(&tx_cmd, cmd_id, json).await;
+                        });
+                    }
+                    CommandType::DirDiffDelete => {
+                        let report_id = cmd.params.get("report_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_diff_delete(&report_id);
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
                     _ => {}
                 }
             }
@@ -628,6 +695,25 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     vnc_mgr.stop_all().await;
 
     Ok(())
+}
+
+/// Helper for the many integrity-command handlers: wrap a JSON document
+/// as the `output` of a successful CommandResult and send it upstream.
+/// Keeps the command match arms short and uniform.
+async fn send_cmd_json(
+    tx: &mpsc::Sender<AgentToServer>,
+    command_id: String,
+    json: serde_json::Value,
+) {
+    let result = CommandResult {
+        command_id,
+        success: true,
+        output: json.to_string(),
+        ..Default::default()
+    };
+    let _ = tx.send(AgentToServer {
+        payload: Some(agent_to_server::Payload::CommandResult(result)),
+    }).await;
 }
 
 fn get_local_ips() -> Vec<String> {

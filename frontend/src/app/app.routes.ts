@@ -225,6 +225,21 @@ export const routes: Routes = [
     },
   },
   {
+    path: 'clusters/:clusterId/servers/:serverId/integrity',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/integrity/integrity.component').then(
+        (m) => m.IntegrityComponent,
+      ),
+    data: {
+      breadcrumb: 'Integrity',
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
+    },
+  },
+  {
     path: 'clusters/:clusterId/servers/:serverId/docker-exec/:containerId',
     canActivate: [authGuard],
     loadComponent: () =>

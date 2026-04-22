@@ -30,6 +30,13 @@ import {
   ForensicStartResponse,
   ForensicStatusResponse,
 } from '../models/web-forensics.model';
+import {
+  IntegrityWatchStatus,
+  IntegritySnapshotListResponse,
+  IntegrityDiffFetchChunk,
+  IntegrityDiffStartResponse,
+  IntegrityDiffStatusResponse,
+} from '../models/integrity.model';
 
 @Injectable({ providedIn: 'root' })
 export class ServerService {
@@ -228,6 +235,104 @@ export class ServerService {
   ): Observable<{ ok: boolean }> {
     return this.api.delete<{ ok: boolean }>(
       `${this.basePath(clusterId, serverId)}/web-stats/forensic-report/${encodeURIComponent(reportId)}`,
+    );
+  }
+
+  // ── Directory integrity (Total plan) ──
+
+  getIntegrityWatch(
+    clusterId: string,
+    serverId: string,
+  ): Observable<IntegrityWatchStatus> {
+    return this.api.get<IntegrityWatchStatus>(
+      `${this.basePath(clusterId, serverId)}/integrity`,
+    );
+  }
+
+  setIntegrityWatch(
+    clusterId: string,
+    serverId: string,
+    path: string,
+  ): Observable<{ ok: boolean; error?: string }> {
+    return this.api.put<{ ok: boolean; error?: string }>(
+      `${this.basePath(clusterId, serverId)}/integrity`,
+      { path },
+    );
+  }
+
+  deleteIntegrityWatch(
+    clusterId: string,
+    serverId: string,
+  ): Observable<{ ok: boolean }> {
+    return this.api.delete<{ ok: boolean }>(
+      `${this.basePath(clusterId, serverId)}/integrity`,
+    );
+  }
+
+  resetIntegrityBaseline(
+    clusterId: string,
+    serverId: string,
+  ): Observable<{ ok: boolean }> {
+    return this.api.post<{ ok: boolean }>(
+      `${this.basePath(clusterId, serverId)}/integrity/reset-baseline`,
+      {},
+    );
+  }
+
+  listIntegritySnapshots(
+    clusterId: string,
+    serverId: string,
+  ): Observable<IntegritySnapshotListResponse> {
+    return this.api.get<IntegritySnapshotListResponse>(
+      `${this.basePath(clusterId, serverId)}/integrity/snapshots`,
+    );
+  }
+
+  startIntegrityDiff(
+    clusterId: string,
+    serverId: string,
+    fromTs: string,
+    toTs: string,
+  ): Observable<IntegrityDiffStartResponse> {
+    return this.api.post<IntegrityDiffStartResponse>(
+      `${this.basePath(clusterId, serverId)}/integrity/diff`,
+      { fromTs, toTs },
+    );
+  }
+
+  getIntegrityDiffStatus(
+    clusterId: string,
+    serverId: string,
+    reportId: string,
+  ): Observable<IntegrityDiffStatusResponse> {
+    return this.api.get<IntegrityDiffStatusResponse>(
+      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}`,
+    );
+  }
+
+  fetchIntegrityDiffChunk(
+    clusterId: string,
+    serverId: string,
+    reportId: string,
+    offset: number,
+    maxBytes: number,
+  ): Observable<IntegrityDiffFetchChunk> {
+    const params = new HttpParams()
+      .set('offset', offset.toString())
+      .set('maxBytes', maxBytes.toString());
+    return this.api.get<IntegrityDiffFetchChunk>(
+      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}/chunk`,
+      params,
+    );
+  }
+
+  deleteIntegrityDiff(
+    clusterId: string,
+    serverId: string,
+    reportId: string,
+  ): Observable<{ ok: boolean }> {
+    return this.api.delete<{ ok: boolean }>(
+      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}`,
     );
   }
 

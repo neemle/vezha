@@ -1,0 +1,261 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'integrity.licenseRequired' | translate }}</h2>
+        <p>{{ 'integrity.licenseHint' | translate }}</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <h1 class="page-title">
+      {{ 'integrity.title' | translate }} — {{ server()!.alias || server()!.name || server()!.hostname }}
+    </h1>
+
+    <!-- Watch card -->
+    <nz-card class="watch-card">
+      @if (!watch() || !watch()!.configured) {
+        <app-empty-state
+          icon="safety-certificate"
+          [title]="'integrity.noWatch' | translate"
+          [message]="'integrity.noWatchHint' | translate" />
+        <div class="watch-setter">
+          <input nz-input
+            [placeholder]="'integrity.pathPlaceholder' | translate"
+            [ngModel]="pathInput()"
+            (ngModelChange)="pathInput.set($event)" />
+          <button nz-button nzType="primary" [nzLoading]="savingPath()" (click)="saveWatchPath()">
+            <span nz-icon nzType="plus"></span>
+            {{ 'integrity.setWatch' | translate }}
+          </button>
+        </div>
+      } @else {
+        <div class="watch-grid">
+          <div class="watch-row">
+            <span class="label">{{ 'integrity.watchedPath' | translate }}</span>
+            @if (editingPath()) {
+              <input nz-input
+                [ngModel]="pathInput()"
+                (ngModelChange)="pathInput.set($event)" />
+              <button nz-button nzType="primary" [nzLoading]="savingPath()" (click)="saveWatchPath()">
+                {{ 'integrity.save' | translate }}
+              </button>
+              <button nz-button (click)="cancelEditPath()">
+                {{ 'integrity.cancel' | translate }}
+              </button>
+            } @else {
+              <span class="value monospace">{{ watch()!.path }}</span>
+              <button nz-button nzSize="small" (click)="startEditPath()">
+                <span nz-icon nzType="edit"></span>
+                {{ 'integrity.replace' | translate }}
+              </button>
+            }
+          </div>
+          <div class="watch-row">
+            <span class="label">{{ 'integrity.baselineAt' | translate }}</span>
+            <span class="value">{{ watch()!.baselineAt || '—' }}</span>
+          </div>
+          <div class="watch-row">
+            <span class="label">{{ 'integrity.fileCount' | translate }}</span>
+            <span class="value">{{ watch()!.fileCount || 0 | number }}</span>
+          </div>
+          <div class="watch-row">
+            <span class="label">{{ 'integrity.size' | translate }}</span>
+            <span class="value">{{ fmtBytes(watch()!.sizeBytes || 0) }}</span>
+          </div>
+          @if (watch()!.lastResetAt) {
+            <div class="watch-row">
+              <span class="label">{{ 'integrity.lastReset' | translate }}</span>
+              <span class="value">{{ watch()!.lastResetAt }}</span>
+            </div>
+          }
+        </div>
+        <div class="watch-actions">
+          <button nz-button (click)="confirmResetBaseline()">
+            <span nz-icon nzType="reload"></span>
+            {{ 'integrity.resetBaseline' | translate }}
+          </button>
+          <button nz-button nzDanger (click)="confirmRemoveWatch()">
+            <span nz-icon nzType="delete"></span>
+            {{ 'integrity.removeWatch' | translate }}
+          </button>
+        </div>
+      }
+    </nz-card>
+
+    <!-- Snapshots card -->
+    @if (watch()?.configured) {
+      <nz-card class="snapshots-card" [nzTitle]="'integrity.snapshots' | translate">
+        @if (snapshots().length === 0) {
+          <p class="muted">{{ 'integrity.noSnapshots' | translate }}</p>
+        } @else {
+          <nz-table
+            #snapTable
+            [nzData]="snapshots()"
+            [nzShowPagination]="false"
+            nzSize="small">
+            <thead>
+              <tr>
+                <th>{{ 'integrity.timestamp' | translate }}</th>
+                <th nzWidth="90px">{{ 'integrity.baseline' | translate }}</th>
+                <th nzWidth="100px">{{ 'integrity.sizeCol' | translate }}</th>
+                <th nzWidth="60px">{{ 'integrity.from' | translate }}</th>
+                <th nzWidth="60px">{{ 'integrity.to' | translate }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (row of snapTable.data; track row.timestamp) {
+                <tr>
+                  <td class="monospace">{{ fmtTimestamp(row.timestamp) }}</td>
+                  <td>
+                    @if (row.isBaseline) {
+                      <nz-tag nzColor="blue">{{ 'integrity.baseline' | translate }}</nz-tag>
+                    }
+                  </td>
+                  <td>{{ fmtBytes(row.sizeBytes) }}</td>
+                  <td>
+                    <label nz-radio
+                      [ngModel]="fromTs() === row.timestamp"
+                      (ngModelChange)="fromTs.set(row.timestamp)"></label>
+                  </td>
+                  <td>
+                    <label nz-radio
+                      [ngModel]="toTs() === row.timestamp"
+                      (ngModelChange)="toTs.set(row.timestamp)"></label>
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </nz-table>
+          <div class="diff-actions">
+            <button nz-button nzType="primary"
+              [nzLoading]="diffBusy()"
+              [disabled]="diffBusy() || !fromTs() || !toTs()"
+              (click)="generateDiff()">
+              <span nz-icon nzType="diff"></span>
+              @if (diffStage() === 'starting') {
+                {{ 'integrity.diffStarting' | translate }}
+              } @else if (diffStage() === 'running') {
+                {{ 'integrity.diffRunning' | translate }}
+              } @else if (diffStage() === 'downloading') {
+                {{ 'integrity.diffDownloading' | translate }}
+              } @else {
+                {{ 'integrity.generateDiff' | translate }}
+              }
+            </button>
+          </div>
+        }
+      </nz-card>
+    }
+
+    <!-- Diff report card -->
+    @if (diff()) {
+      <nz-card class="diff-card" [nzTitle]="'integrity.diffReady' | translate">
+        <div class="diff-summary">
+          <nz-tag nzColor="green">+{{ diff()!.addedCount }} {{ 'integrity.added' | translate }}</nz-tag>
+          <nz-tag nzColor="orange">~{{ diff()!.changedCount }} {{ 'integrity.changed' | translate }}</nz-tag>
+          <nz-tag nzColor="red">−{{ diff()!.deletedCount }} {{ 'integrity.deleted' | translate }}</nz-tag>
+          <button nz-button class="export-btn" (click)="exportPdf()">
+            <span nz-icon nzType="file-pdf"></span>
+            {{ 'integrity.exportPdf' | translate }}
+          </button>
+        </div>
+
+        <nz-tabs>
+          <nz-tab [nzTitle]="(('integrity.added' | translate) + ' (' + diff()!.addedCount + ')')">
+            @if (diff()!.added.length === 0) {
+              <p class="muted">—</p>
+            } @else {
+              <nz-table
+                #addedTable
+                [nzData]="diff()!.added"
+                [nzPageSize]="50"
+                nzSize="small">
+                <thead>
+                  <tr>
+                    <th>{{ 'integrity.path' | translate }}</th>
+                    <th nzWidth="100px">{{ 'integrity.sizeCol' | translate }}</th>
+                    <th nzWidth="200px">{{ 'integrity.hash' | translate }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (row of addedTable.data; track row.path) {
+                    <tr>
+                      <td class="monospace">{{ row.path }}</td>
+                      <td>{{ fmtBytes(row.size) }}</td>
+                      <td class="monospace short-hash">{{ row.hash.slice(0, 16) }}…</td>
+                    </tr>
+                  }
+                </tbody>
+              </nz-table>
+            }
+          </nz-tab>
+          <nz-tab [nzTitle]="(('integrity.changed' | translate) + ' (' + diff()!.changedCount + ')')">
+            @if (diff()!.changed.length === 0) {
+              <p class="muted">—</p>
+            } @else {
+              <nz-table
+                #changedTable
+                [nzData]="diff()!.changed"
+                [nzPageSize]="50"
+                nzSize="small">
+                <thead>
+                  <tr>
+                    <th>{{ 'integrity.path' | translate }}</th>
+                    <th nzWidth="90px">{{ 'integrity.oldSize' | translate }}</th>
+                    <th nzWidth="90px">{{ 'integrity.newSize' | translate }}</th>
+                    <th nzWidth="160px">{{ 'integrity.oldHash' | translate }}</th>
+                    <th nzWidth="160px">{{ 'integrity.newHash' | translate }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (row of changedTable.data; track row.path) {
+                    <tr>
+                      <td class="monospace">{{ row.path }}</td>
+                      <td>{{ fmtBytes(row.oldSize) }}</td>
+                      <td>{{ fmtBytes(row.newSize) }}</td>
+                      <td class="monospace short-hash">{{ row.oldHash.slice(0, 12) }}…</td>
+                      <td class="monospace short-hash">{{ row.newHash.slice(0, 12) }}…</td>
+                    </tr>
+                  }
+                </tbody>
+              </nz-table>
+            }
+          </nz-tab>
+          <nz-tab [nzTitle]="(('integrity.deleted' | translate) + ' (' + diff()!.deletedCount + ')')">
+            @if (diff()!.deleted.length === 0) {
+              <p class="muted">—</p>
+            } @else {
+              <nz-table
+                #deletedTable
+                [nzData]="diff()!.deleted"
+                [nzPageSize]="50"
+                nzSize="small">
+                <thead>
+                  <tr>
+                    <th>{{ 'integrity.path' | translate }}</th>
+                    <th nzWidth="100px">{{ 'integrity.sizeCol' | translate }}</th>
+                    <th nzWidth="200px">{{ 'integrity.hash' | translate }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (row of deletedTable.data; track row.path) {
+                    <tr>
+                      <td class="monospace">{{ row.path }}</td>
+                      <td>{{ fmtBytes(row.size) }}</td>
+                      <td class="monospace short-hash">{{ row.hash.slice(0, 16) }}…</td>
+                    </tr>
+                  }
+                </tbody>
+              </nz-table>
+            }
+          </nz-tab>
+        </nz-tabs>
+      </nz-card>
+    }
+  }
+</div>

@@ -1,0 +1,91 @@
+.page-container {
+  padding: 20px 24px;
+}
+
+.page-title {
+  font-size: 20px;
+  margin: 0 0 16px;
+}
+
+.error-card {
+  max-width: 480px;
+  margin: 80px auto 0;
+  text-align: center;
+  .error-icon {
+    font-size: 40px;
+    color: #faad14;
+    display: block;
+    margin-bottom: 12px;
+  }
+}
+
+.watch-card {
+  margin-bottom: 16px;
+}
+
+.watch-setter {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.watch-grid {
+  display: grid;
+  row-gap: 8px;
+}
+
+.watch-row {
+  display: grid;
+  grid-template-columns: 200px 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+
+  .label {
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.7);
+  }
+  .value {
+    color: rgba(0, 0, 0, 0.85);
+  }
+}
+
+.watch-actions {
+  margin-top: 18px;
+  display: flex;
+  gap: 10px;
+}
+
+.snapshots-card,
+.diff-card {
+  margin-bottom: 16px;
+}
+
+.diff-actions {
+  margin-top: 14px;
+  display: flex;
+  gap: 10px;
+}
+
+.diff-summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 14px;
+
+  .export-btn {
+    margin-left: auto;
+  }
+}
+
+.muted {
+  color: rgba(0, 0, 0, 0.5);
+}
+
+.monospace {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+}
+
+.short-hash {
+  white-space: nowrap;
+}

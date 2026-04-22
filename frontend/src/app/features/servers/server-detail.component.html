@@ -46,6 +46,12 @@
             <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
           </button>
         }
+        <button nz-button (click)="onGatedAction('integrity')">
+          <span nz-icon nzType="safety-certificate"></span> {{ 'servers.integrity' | translate }}
+          @if (!hasLicenseTotal()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+        </button>
         @if (isAdmin()) {
           <button nz-button (click)="onGatedAction('terminal')">
             <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}

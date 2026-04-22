@@ -87,10 +87,10 @@ export class ServerDetailComponent implements OnInit {
     return s.effectiveLicenseLevel === 'Total';
   }
 
-  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers' | 'web-stats' | 'stream-web'): void {
+  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers' | 'web-stats' | 'stream-web' | 'integrity'): void {
     const s = this.server();
     if (!s) return;
-    if (action === 'containers') {
+    if (action === 'containers' || action === 'integrity') {
       if (!this.hasLicenseTotal()) {
         this.showLicenseRequiredModal(action);
         return;
@@ -158,8 +158,11 @@ export class ServerDetailComponent implements OnInit {
       services: 'Service Management',
       containers: 'Container Management',
       'web-stats': 'Web Stats',
+      'stream-web': 'Stream Web',
+      integrity: 'Directory Integrity',
     };
-    const licenseRequired = feature === 'containers' ? 'Total' : 'Level 720 or higher';
+    const totalGated = feature === 'containers' || feature === 'integrity';
+    const licenseRequired = totalGated ? 'Total' : 'Level 720 or higher';
     this.modal.info({
       nzTitle: 'License Upgrade Required',
       nzContent: `"${labels[feature]}" requires a ${licenseRequired} license. `

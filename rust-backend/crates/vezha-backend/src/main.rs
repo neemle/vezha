@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.6.0";
+const LATEST_AGENT_VERSION: &str = "0.7.0";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2757,6 +2757,33 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk",
             get(forensic_fetch),
+        )
+        // Directory integrity (Total plan)
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity",
+            get(integrity_watch_get)
+                .put(integrity_watch_set)
+                .delete(integrity_watch_delete),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/reset-baseline",
+            post(integrity_reset_baseline),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/snapshots",
+            get(integrity_snapshot_list),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff",
+            post(integrity_diff_start),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff/{report_id}",
+            get(integrity_diff_status).delete(integrity_diff_delete),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff/{report_id}/chunk",
+            get(integrity_diff_fetch),
         )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
         .route("/api/clusters/{cluster_id}/servers/{server_id}/vnc", get(ws_vnc))
@@ -12640,6 +12667,195 @@ async fn forensic_delete(
     run_agent_json_command(&state, server_id, 23, params).await
 }
 
+// ───── Directory integrity (Total plan) ─────
+//
+// Thin proxies that forward to the agent. Same Total-plan gate as the
+// forensic report; same START/STATUS/FETCH/DELETE lifecycle for diff
+// reports so an arbitrarily large diff never blocks on a single command
+// round-trip.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IntegrityWatchSetRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IntegrityDiffRequest {
+    from_ts: String,
+    to_ts: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IntegrityDiffFetchQuery {
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u32>,
+}
+
+async fn integrity_watch_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 24, HashMap::new()).await
+}
+
+async fn integrity_watch_set(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    Json(body): Json<IntegrityWatchSetRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_watch_path(&body.path)?;
+    let params = HashMap::from([("path".to_string(), body.path)]);
+    run_agent_json_command(&state, server_id, 25, params).await
+}
+
+async fn integrity_watch_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 26, HashMap::new()).await
+}
+
+async fn integrity_reset_baseline(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 27, HashMap::new()).await
+}
+
+async fn integrity_snapshot_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 28, HashMap::new()).await
+}
+
+async fn integrity_diff_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    Json(body): Json<IntegrityDiffRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_snapshot_ts(&body.from_ts)?;
+    validate_snapshot_ts(&body.to_ts)?;
+    let params = HashMap::from([
+        ("from_ts".to_string(), body.from_ts),
+        ("to_ts".to_string(), body.to_ts),
+    ]);
+    run_agent_json_command(&state, server_id, 29, params).await
+}
+
+async fn integrity_diff_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_report_id(&report_id)?;
+    let params = HashMap::from([("report_id".to_string(), report_id)]);
+    run_agent_json_command(&state, server_id, 30, params).await
+}
+
+async fn integrity_diff_fetch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    Query(query): Query<IntegrityDiffFetchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_report_id(&report_id)?;
+    let offset = query.offset.unwrap_or(0);
+    let max_bytes = query.max_bytes.unwrap_or(256 * 1024).clamp(1, 2 * 1024 * 1024);
+    let params = HashMap::from([
+        ("report_id".to_string(), report_id),
+        ("offset".to_string(), offset.to_string()),
+        ("max_bytes".to_string(), max_bytes.to_string()),
+    ]);
+    run_agent_json_command(&state, server_id, 31, params).await
+}
+
+async fn integrity_diff_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    validate_report_id(&report_id)?;
+    let params = HashMap::from([("report_id".to_string(), report_id)]);
+    run_agent_json_command(&state, server_id, 32, params).await
+}
+
+/// Basic shape check on the watched directory path before we hand it to
+/// the agent. Deeper validation (exists, readable, not root, ...) lives
+/// in the agent — it's the only side that can actually see the FS.
+fn validate_watch_path(path: &str) -> Result<(), ApiError> {
+    if path.is_empty() {
+        return Err(ApiError::bad_request(0x000D0040, "path must not be empty"));
+    }
+    if path.len() > 4096 {
+        return Err(ApiError::bad_request(0x000D0041, "path too long"));
+    }
+    if path.contains('\0') || path.contains('\n') {
+        return Err(ApiError::bad_request(0x000D0042, "path contains illegal byte"));
+    }
+    if !(path.starts_with('/')
+        || (path.len() >= 3 && path.as_bytes()[1] == b':'))
+    {
+        return Err(ApiError::bad_request(0x000D0043, "path must be absolute"));
+    }
+    Ok(())
+}
+
+/// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601
+/// basic-UTC stamp like `20260422T040000Z`. Reject anything else before
+/// forwarding to the agent.
+fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
+    if ts == "baseline" {
+        return Ok(());
+    }
+    if ts.len() != 16 {
+        return Err(ApiError::bad_request(0x000D0044, "invalid snapshot timestamp"));
+    }
+    let valid = ts.bytes().all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z');
+    if !valid {
+        return Err(ApiError::bad_request(0x000D0045, "invalid snapshot timestamp"));
+    }
+    Ok(())
+}
+
 /// Guard against path-ish or otherwise malicious report IDs before we ship
 /// them down to the agent. Real IDs come from `Uuid::new_v4().to_string()`.
 fn validate_report_id(s: &str) -> Result<(), ApiError> {
@@ -14157,6 +14373,25 @@ mod tests {
         assert!(validate_report_id("a b").is_err());
         let too_long = "a".repeat(65);
         assert!(validate_report_id(&too_long).is_err());
+    }
+
+    #[test]
+    fn integrity_watch_path_must_be_absolute_and_clean() {
+        assert!(validate_watch_path("/var/www").is_ok());
+        assert!(validate_watch_path("C:/inetpub/wwwroot").is_ok());
+        assert!(validate_watch_path("").is_err());
+        assert!(validate_watch_path("relative/path").is_err());
+        assert!(validate_watch_path("/var/www\0evil").is_err());
+        assert!(validate_watch_path("/var/www\nnewline").is_err());
+    }
+
+    #[test]
+    fn integrity_snapshot_ts_accepts_baseline_or_iso_basic() {
+        assert!(validate_snapshot_ts("baseline").is_ok());
+        assert!(validate_snapshot_ts("20260422T040000Z").is_ok());
+        assert!(validate_snapshot_ts("2026-04-22T04:00:00Z").is_err());
+        assert!(validate_snapshot_ts("../etc/passwd").is_err());
+        assert!(validate_snapshot_ts("").is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod config;
 mod grpc;
+mod integrity;
 mod metrics;
 mod events;
 mod process;
@@ -129,6 +130,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             let cfg = config::AgentConfig::load(&path)?;
             tracing::info!("Starting agent for server_id={}", cfg.server_id);
+            // Directory-integrity scheduler runs independently of the
+            // gRPC stream — it has no remote dependencies. A failing
+            // snapshot cycle logs a warning but never panics the agent.
+            integrity::spawn_scheduler();
             grpc::stream::run_agent_loop(cfg).await?;
         }
         Commands::Install => {
