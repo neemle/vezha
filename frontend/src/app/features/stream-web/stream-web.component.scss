@@ -1,0 +1,96 @@
+.page-container {
+  padding: 20px 24px;
+}
+
+.page-header {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 16px;
+
+  h1 {
+    margin: 0;
+    font-size: 20px;
+  }
+}
+
+.status-tags {
+  display: flex;
+  gap: 8px;
+}
+
+.error-card {
+  max-width: 480px;
+  margin: 80px auto 0;
+  text-align: center;
+  .error-icon {
+    font-size: 40px;
+    color: #faad14;
+    display: block;
+    margin-bottom: 12px;
+  }
+}
+
+.stream-entry {
+  margin-bottom: 16px;
+
+  .container-name {
+    font-weight: 500;
+    margin-left: 8px;
+  }
+  .format-tag {
+    margin-left: 8px;
+    font-size: 11px;
+  }
+}
+
+.stats-row {
+  margin-bottom: 20px;
+}
+
+.stat {
+  text-align: center;
+  padding: 8px 0;
+
+  .stat-value {
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1;
+
+    &.error { color: #f5222d; }
+    &.warn  { color: #fa8c16; }
+    &.danger { color: #f5222d; }
+  }
+
+  .stat-label {
+    font-size: 12px;
+    color: rgba(0, 0, 0, 0.6);
+    margin-top: 4px;
+  }
+}
+
+.offender-title {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.no-offenders {
+  color: rgba(0, 0, 0, 0.5);
+  font-size: 13px;
+  margin: 0;
+}
+
+.ip-cell {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+}
+
+.warn-cell { color: #fa8c16; }
+.danger-cell { color: #f5222d; }
+
+.time-cell {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11px;
+  color: rgba(0, 0, 0, 0.6);
+}

@@ -32,12 +32,20 @@
             <span nz-icon nzType="warning" class="license-warn"></span>
           }
         </button>
-        <button nz-button (click)="onGatedAction('web-stats')">
-          <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
-          @if (!hasLicense720()) {
-            <span nz-icon nzType="warning" class="license-warn"></span>
-          }
-        </button>
+        <!-- Web Stats: shown only when a host file / bind-mount log source is detected.
+             Source split per Option A (see SDD) — Stream Web below covers
+             stdout-only containerised servers. Users may see both, either, or
+             neither button depending on what's actually running on the server. -->
+        @if (showWebStatsLink()) {
+          <button nz-button (click)="onGatedAction('web-stats')">
+            <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
+          </button>
+        }
+        @if (showStreamWebLink()) {
+          <button nz-button (click)="onGatedAction('stream-web')">
+            <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
+          </button>
+        }
         @if (isAdmin()) {
           <button nz-button (click)="onGatedAction('terminal')">
             <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}

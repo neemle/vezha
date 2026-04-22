@@ -151,7 +151,8 @@
     "upgradeAgent": "Upgrade Agent",
     "upgradeStarted": "Upgrade started",
     "upgradeAvailable": "Upgrade available",
-    "webStats": "Web Stats"
+    "webStats": "Web Stats",
+    "streamWeb": "Stream Web"
   },
   "alertRules": {
     "title": "Alert Rules",
@@ -562,6 +563,28 @@
     "errorReportBuilding": "Building PDF…",
     "errorReportEmpty": "No 4xx/5xx errors found in the last 7 days.",
     "errorReportFailed": "Failed to build the report."
+  },
+  "streamWeb": {
+    "title": "Stream Web:",
+    "live": "Live",
+    "connecting": "Connecting...",
+    "licenseRequired": "License Required",
+    "licenseHint": "Level 720+ required for Stream Web.",
+    "requestsPerMin": "Requests/min",
+    "errorRate": "Error Rate",
+    "status4xx": "4xx/min",
+    "status5xx": "5xx/min",
+    "offenders": "Offender IPs",
+    "worstRate": "Worst IP Rate",
+    "topOffenders": "Top offender IPs (60s window)",
+    "ip": "IP",
+    "total": "Total",
+    "fourxx": "4xx",
+    "fivexx": "5xx",
+    "lastSeen": "Last seen",
+    "noData": "No streamed web containers detected",
+    "noDataHint": "Run nginx/apache/traefik in a container logging to stdout to populate this view.",
+    "noOffenders": "No IPs have crossed the cooldown threshold in the current window."
   },
   "common": {
     "loading": "Loading...",

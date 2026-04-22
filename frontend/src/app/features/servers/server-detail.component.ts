@@ -87,7 +87,7 @@ export class ServerDetailComponent implements OnInit {
     return s.effectiveLicenseLevel === 'Total';
   }
 
-  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers' | 'web-stats'): void {
+  onGatedAction(action: 'processes' | 'terminal' | 'vnc' | 'services' | 'containers' | 'web-stats' | 'stream-web'): void {
     const s = this.server();
     if (!s) return;
     if (action === 'containers') {
@@ -100,6 +100,17 @@ export class ServerDetailComponent implements OnInit {
       return;
     }
     void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, action]);
+  }
+
+  /** Sub-nav visibility rules per Option A (split by source type).
+   *  Absent (undefined) is treated as "unknown / no telemetry yet" →
+   *  hide, same as `false`. */
+  showWebStatsLink(): boolean {
+    return this.hasLicense720() && this.server()?.webNativeDetected === true;
+  }
+
+  showStreamWebLink(): boolean {
+    return this.hasLicense720() && this.server()?.webStreamDetected === true;
   }
 
   navigateToClusterServers(): void {

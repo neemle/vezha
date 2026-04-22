@@ -1,0 +1,123 @@
+<div class="page-container">
+  @if (loading()) {
+    <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
+  } @else if (licenseError()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'streamWeb.licenseRequired' | translate }}</h2>
+        <p>{{ 'streamWeb.licenseHint' | translate }}</p>
+      </nz-card>
+    </div>
+  } @else if (errorMessage()) {
+    <div class="error-message">{{ errorMessage() }}</div>
+  } @else if (server()) {
+    <div class="page-header">
+      <h1>
+        {{ 'streamWeb.title' | translate }}
+        {{ server()!.alias || server()!.name || server()!.hostname }}
+      </h1>
+      <div class="status-tags">
+        <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
+          {{ connected() ? ('streamWeb.live' | translate) : ('streamWeb.connecting' | translate) }}
+        </nz-tag>
+      </div>
+    </div>
+
+    @if (streamWeb().length === 0) {
+      <app-empty-state
+        icon="thunderbolt"
+        [title]="'streamWeb.noData' | translate"
+        [message]="'streamWeb.noDataHint' | translate" />
+    } @else {
+      @for (entry of streamWeb(); track trackEntry($index, entry)) {
+        <nz-card class="stream-entry" [nzTitle]="entryTitle">
+          <ng-template #entryTitle>
+            <nz-tag nzColor="blue">{{ entry.serverType }}</nz-tag>
+            <span class="container-name">{{ entry.containerName }}</span>
+            <nz-tag nzColor="default" class="format-tag">{{ entry.format }}</nz-tag>
+          </ng-template>
+
+          <div nz-row [nzGutter]="16" class="stats-row">
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value">{{ entry.requestsPerMin }}</div>
+                <div class="stat-label">{{ 'streamWeb.requestsPerMin' | translate }}</div>
+              </div>
+            </div>
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value" [class.error]="entry.errorRatePct > 5">
+                  {{ entry.errorRatePct | number:'1.1-1' }}%
+                </div>
+                <div class="stat-label">{{ 'streamWeb.errorRate' | translate }}</div>
+              </div>
+            </div>
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value warn">{{ entry.status4xx }}</div>
+                <div class="stat-label">{{ 'streamWeb.status4xx' | translate }}</div>
+              </div>
+            </div>
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value danger">{{ entry.status5xx }}</div>
+                <div class="stat-label">{{ 'streamWeb.status5xx' | translate }}</div>
+              </div>
+            </div>
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value">{{ entry.offenderCount }}</div>
+                <div class="stat-label">{{ 'streamWeb.offenders' | translate }}</div>
+              </div>
+            </div>
+            <div nz-col [nzSpan]="4">
+              <div class="stat">
+                <div class="stat-value">{{ entry.worstErrorRatePct | number:'1.1-1' }}%</div>
+                <div class="stat-label">{{ 'streamWeb.worstRate' | translate }}</div>
+              </div>
+            </div>
+          </div>
+
+          <h3 class="offender-title">{{ 'streamWeb.topOffenders' | translate }}</h3>
+          @if (entry.topOffenders.length === 0) {
+            <p class="no-offenders">{{ 'streamWeb.noOffenders' | translate }}</p>
+          } @else {
+            <nz-table
+              #t
+              [nzData]="entry.topOffenders"
+              [nzShowPagination]="false"
+              nzSize="small">
+              <thead>
+                <tr>
+                  <th>{{ 'streamWeb.ip' | translate }}</th>
+                  <th nzWidth="90px">{{ 'streamWeb.total' | translate }}</th>
+                  <th nzWidth="80px">{{ 'streamWeb.fourxx' | translate }}</th>
+                  <th nzWidth="80px">{{ 'streamWeb.fivexx' | translate }}</th>
+                  <th nzWidth="100px">{{ 'streamWeb.errorRate' | translate }}</th>
+                  <th nzWidth="160px">{{ 'streamWeb.lastSeen' | translate }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (row of t.data; track trackOffender($index, row)) {
+                  <tr>
+                    <td class="ip-cell">{{ row.ip }}</td>
+                    <td>{{ row.total }}</td>
+                    <td class="warn-cell">{{ row.count4xx }}</td>
+                    <td class="danger-cell">{{ row.count5xx }}</td>
+                    <td>
+                      <nz-tag [nzColor]="severityColor(row.errorRatePct)">
+                        {{ row.errorRatePct | number:'1.1-1' }}%
+                      </nz-tag>
+                    </td>
+                    <td class="time-cell">{{ shortTime(row.lastSeen) }}</td>
+                  </tr>
+                }
+              </tbody>
+            </nz-table>
+          }
+        </nz-card>
+      }
+    }
+  }
+</div>

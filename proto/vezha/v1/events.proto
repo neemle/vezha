@@ -118,6 +118,14 @@ message TelemetrySample {
   repeated ServiceInfo services = 8;
   repeated ContainerInfo containers = 9;
   repeated WebStatsEntry web_stats = 10;
+  // Stream Web (Total plan, containerised web servers whose logs the
+  // agent tails from the Docker API rather than from the host FS).
+  repeated StreamWebEntry stream_web = 11;
+  // Capability advertisement: lets the UI gate the Web Stats and
+  // Stream Web sub-nav entries on what the agent actually sees right
+  // now (re-evaluated every telemetry sample so hot-installing nginx
+  // or rebooting a container flips visibility within a few seconds).
+  WebServerDiscovery web_discovery = 12;
 }
 
 // Individual process entry (license >= 720, for process list view)
@@ -177,4 +185,44 @@ message WebTopUrl {
   double avg_time_ms = 3;
   int64 bytes = 4;
   int32 status = 5;  // most common status for this path
+}
+
+// Stream Web entry — same per-minute shape as WebStatsEntry but
+// carries offender-IP context for the live forensic view. One entry
+// per (server_type, stable container identity).
+message StreamWebEntry {
+  string server_type = 1;     // "nginx" | "apache" | "traefik"
+  string container_key = 2;   // compose service | swarm service | container name
+  string container_name = 3;  // human-readable display name
+  string format = 4;          // "clf" | "traefik-json"
+  int64 requests_per_min = 5;
+  int64 status_2xx = 6;
+  int64 status_3xx = 7;
+  int64 status_4xx = 8;
+  int64 status_5xx = 9;
+  double error_rate_pct = 10;
+  // Top error-producing IPs inside the rolling window, bounded and
+  // filtered by a cooldown so a single 404 can't spawn a series.
+  repeated WebOffenderIp top_offenders = 11;
+  int64 offender_count = 12;           // distinct IPs over cooldown
+  double worst_error_rate_pct = 13;    // highest IP's error rate in window
+}
+
+// A single offender IP row inside StreamWebEntry.
+message WebOffenderIp {
+  string ip = 1;
+  int64 count_4xx = 2;
+  int64 count_5xx = 3;
+  int64 total = 4;
+  double error_rate_pct = 5;
+  google.protobuf.Timestamp last_seen = 6;
+}
+
+// Capability advertisement: what classes of web-log source the agent
+// can see on this host right now. Used by the UI to decide whether to
+// render the "Web Stats" and/or "Stream Web" sub-nav entries.
+message WebServerDiscovery {
+  bool native_detected = 1;         // host file OR container bind-mount log found
+  bool streamed_detected = 2;        // classified container whose logs are stdout-only
+  repeated string streamed_containers = 3; // stable keys (for display)
 }

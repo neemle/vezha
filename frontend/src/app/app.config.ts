@@ -81,6 +81,7 @@ import {
   ShopOutline,
   StarOutline,
   TeamOutline,
+  ThunderboltOutline,
   ToolOutline,
 } from '@ant-design/icons-angular/icons';
 import { routes } from './app.routes';
@@ -177,6 +178,7 @@ export const appConfig: ApplicationConfig = {
       ShopOutline,
       StarOutline,
       TeamOutline,
+      ThunderboltOutline,
       ToolOutline,
     ]),
   ],

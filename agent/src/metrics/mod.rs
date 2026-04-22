@@ -5,6 +5,7 @@ pub mod disk;
 pub mod filesystem;
 pub mod ssl;
 pub mod webstats;
+pub mod streamweb;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,16 +104,23 @@ impl CollectorManager {
             if let Ok(mut c) = SERVICE_INFO_CACHE.lock() { c.clear(); }
         }
 
-        // Web Stats (nginx/apache access log parsing)
+        // Web Stats (nginx/apache access log parsing) — activates both the
+        // file tailer (classic dashboard) and the Stream Web collector
+        // (containerised stdout-only servers). The UI decides which pages
+        // to render based on the discovery capability flags the agent
+        // emits every telemetry sample.
         let want_web_stats = all || set.contains(&(CollectionFeature::WebStats as i32));
         if want_web_stats && !self.web_stats_running.load(Ordering::Relaxed) {
-            tracing::info!("Starting web stats collector");
+            tracing::info!("Starting web stats + stream-web collectors");
             self.web_stats_running.store(true, Ordering::Relaxed);
             webstats::spawn_web_stats_collector(self.web_stats_running.clone());
+            streamweb::spawn_stream_web_collector(self.web_stats_running.clone());
         } else if !want_web_stats && self.web_stats_running.load(Ordering::Relaxed) {
-            tracing::info!("Stopping web stats collector");
+            tracing::info!("Stopping web stats + stream-web collectors");
             self.web_stats_running.store(false, Ordering::Relaxed);
             if let Ok(mut c) = webstats::WEB_STATS_CACHE.lock() { c.clear(); }
+            if let Ok(mut c) = streamweb::STREAM_WEB_SNAPSHOTS.lock() { c.clear(); }
+            if let Ok(mut d) = streamweb::STREAM_WEB_DISCOVERY.lock() { *d = None; }
         }
     }
 
@@ -342,6 +350,18 @@ pub fn collect_telemetry_sample(
         metrics.push(MetricPoint { metric_key: "web.requests_per_sec".into(), labels, value: ws.requests_per_min as f64 / 60.0 });
     }
 
+    // Stream Web (containerised stdout-only sources) — snapshot published
+    // asynchronously by the stream-web collector. Discovery flags advertise
+    // to the UI which sub-nav entries to render.
+    let stream_web = streamweb::STREAM_WEB_SNAPSHOTS
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let web_discovery = streamweb::STREAM_WEB_DISCOVERY
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or(None);
+
     TelemetrySample {
         server_id: server_id.to_string(),
         session_id: session_id.to_string(),
@@ -355,6 +375,8 @@ pub fn collect_telemetry_sample(
         services,
         containers,
         web_stats,
+        stream_web,
+        web_discovery,
     }
 }
 

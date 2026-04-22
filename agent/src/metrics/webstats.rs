@@ -501,6 +501,20 @@ struct ContainerLogHit {
     container_hint: String, // image/name for log attribution
 }
 
+/// Public wrapper: classify a container image as a known web server
+/// ("nginx" / "apache" / "traefik") or return None. Used by the
+/// Stream Web collector to decide which containers to tail.
+pub fn classify_web_image_public(image: &str) -> Option<&'static str> {
+    classify_web_image(image)
+}
+
+/// Public wrapper: return the list of (server_type, host_path) tuples
+/// the file tailer would scan right now. Stream Web uses this to
+/// populate the "native_detected" capability flag.
+pub fn collect_log_sources_public() -> Vec<(String, PathBuf)> {
+    collect_log_sources()
+}
+
 fn classify_web_image(image: &str) -> Option<&'static str> {
     let img = image.to_ascii_lowercase();
     // Match the image tail so "registry.example.com/library/nginx:1.25" hits.

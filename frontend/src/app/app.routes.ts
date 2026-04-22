@@ -210,6 +210,21 @@ export const routes: Routes = [
     },
   },
   {
+    path: 'clusters/:clusterId/servers/:serverId/stream-web',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/stream-web/stream-web.component').then(
+        (m) => m.StreamWebComponent,
+      ),
+    data: {
+      breadcrumb: 'Stream Web',
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
+    },
+  },
+  {
     path: 'clusters/:clusterId/servers/:serverId/docker-exec/:containerId',
     canActivate: [authGuard],
     loadComponent: () =>

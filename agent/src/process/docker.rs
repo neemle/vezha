@@ -347,6 +347,22 @@ pub async fn inspect_container(
     Ok(serde_json::from_str(&body)?)
 }
 
+/// Public wrapper: fetch stdout+stderr log output for a container since
+/// `since_unix` (inclusive). Used by the Stream Web collector which
+/// polls every 60 s rather than holding a persistent stream. The body
+/// is returned as received — callers are responsible for demultiplexing
+/// the 8-byte Docker frame headers (see `streamweb::demux_docker_log_stream`).
+pub async fn fetch_logs_since(
+    id: &str,
+    since_unix: i64,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let socket = docker_socket_path();
+    let path = format!(
+        "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false&tail=0"
+    );
+    docker_get(socket, &path).await
+}
+
 async fn fetch_container_sample(
     socket: &str,
     id: &str,

@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.5.1";
+const LATEST_AGENT_VERSION: &str = "0.6.0";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -490,6 +490,15 @@ struct ServerResponse {
     latest_agent_version: String,
     arch: Option<String>,
     last_ip: Option<String>,
+    /// Capability advertisement from the most recent telemetry sample.
+    /// Used by the UI to decide whether to render the "Web Stats" and/or
+    /// "Stream Web" sub-nav. Null when no telemetry has been seen yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_native_detected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_stream_detected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_stream_containers: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -4715,6 +4724,7 @@ async fn get_server(
 
         let mut resp = server_to_response(&server);
         resp.effective_license_level = resolve_effective_license_level(client, server_id).await;
+        enrich_web_discovery(&mut resp, &state, server_id).await;
         return Ok(Json(resp));
     }
 
@@ -11763,6 +11773,25 @@ fn server_to_response(server: &Server) -> ServerResponse {
         latest_agent_version: LATEST_AGENT_VERSION.to_string(),
         arch: server.arch.clone(),
         last_ip: server.last_ip.clone(),
+        web_native_detected: None,
+        web_stream_detected: None,
+        web_stream_containers: None,
+    }
+}
+
+/// Populate the web-discovery capability flags on a server response from
+/// the most recent telemetry sample. Silently leaves them unset when no
+/// sample is available — UI treats absent as "no data yet" vs. `false`
+/// (which means "agent reports nothing here").
+async fn enrich_web_discovery(resp: &mut ServerResponse, state: &AppState, server_id: Uuid) {
+    let sample = match get_telemetry_sample(state, server_id).await {
+        Some(s) => s,
+        None => return,
+    };
+    if let Some(disc) = sample.web_discovery {
+        resp.web_native_detected = Some(disc.native_detected);
+        resp.web_stream_detected = Some(disc.streamed_detected);
+        resp.web_stream_containers = Some(disc.streamed_containers);
     }
 }
 
@@ -11923,6 +11952,7 @@ struct LiveTelemetryQuery {
     include_services: Option<bool>,
     include_containers: Option<bool>,
     include_web_stats: Option<bool>,
+    include_stream_web: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -11946,6 +11976,37 @@ struct TelemetryEventDto {
     containers: Option<Vec<ContainerInfoDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     web_stats: Option<Vec<WebStatsDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_web: Option<Vec<StreamWebDto>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamWebDto {
+    server_type: String,
+    container_key: String,
+    container_name: String,
+    format: String,
+    requests_per_min: i64,
+    status_2xx: i64,
+    status_3xx: i64,
+    status_4xx: i64,
+    status_5xx: i64,
+    error_rate_pct: f64,
+    top_offenders: Vec<WebOffenderDto>,
+    offender_count: i64,
+    worst_error_rate_pct: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebOffenderDto {
+    ip: String,
+    count_4xx: i64,
+    count_5xx: i64,
+    total: i64,
+    error_rate_pct: f64,
+    last_seen: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -12090,18 +12151,22 @@ async fn stream_live_telemetry(
     let incl_svc = query.include_services.unwrap_or(false);
     let incl_ctr = query.include_containers.unwrap_or(false);
     let incl_ws = query.include_web_stats.unwrap_or(false);
+    let incl_sw = query.include_stream_web.unwrap_or(false);
 
-    // Register viewer presence for on-demand features
+    // Register viewer presence for on-demand features. Stream Web and
+    // classic Web Stats share the same agent-side collector feature flag
+    // ("web_stats") — the agent runs both tailers when it's enabled.
     let mut features: Vec<&'static str> = Vec::new();
     if incl_proc { features.push("processes"); }
     if incl_svc { features.push("services"); }
     if incl_ctr { features.push("containers"); }
+    if incl_ws || incl_sw { features.push("web_stats"); }
     for &f in &features {
         hub.increment_viewers(server_id, f).await;
     }
 
     let s = telemetry_event_stream(
-        hub.clone(), redis, server_id, incl_svc, incl_ctr, incl_ws, features, server_id,
+        hub.clone(), redis, server_id, incl_svc, incl_ctr, incl_ws, incl_sw, features, server_id,
     );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
@@ -12133,6 +12198,7 @@ fn telemetry_event_stream(
     include_services: bool,
     include_containers: bool,
     include_web_stats: bool,
+    include_stream_web: bool,
     features: Vec<&'static str>,
     _viewer_server_id: Uuid,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
@@ -12144,7 +12210,8 @@ fn telemetry_event_stream(
     stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
         tokio::time::sleep(StdDuration::from_secs(1)).await;
         let event = build_sse_event(
-            &hub, &redis, server_id, include_services, include_containers, include_web_stats,
+            &hub, &redis, server_id, include_services, include_containers,
+            include_web_stats, include_stream_web,
         )
         .await;
         Some((Ok(event), (hub, redis, guard)))
@@ -12158,6 +12225,7 @@ async fn build_sse_event(
     include_services: bool,
     include_containers: bool,
     include_web_stats: bool,
+    include_stream_web: bool,
 ) -> SseEvent {
     let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
         s
@@ -12166,7 +12234,9 @@ async fn build_sse_event(
     } else {
         return SseEvent::default().comment("no data");
     };
-    let dto = build_telemetry_dto(&sample, include_services, include_containers, include_web_stats);
+    let dto = build_telemetry_dto(
+        &sample, include_services, include_containers, include_web_stats, include_stream_web,
+    );
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
 }
@@ -12192,6 +12262,7 @@ fn build_telemetry_dto(
     include_services: bool,
     include_containers: bool,
     include_web_stats: bool,
+    include_stream_web: bool,
 ) -> TelemetryEventDto {
     let ts = sample.timestamp.as_ref()
         .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
@@ -12218,6 +12289,42 @@ fn build_telemetry_dto(
         } else {
             None
         },
+        stream_web: if include_stream_web && !sample.stream_web.is_empty() {
+            Some(sample.stream_web.iter().map(convert_stream_web_entry).collect())
+        } else {
+            None
+        },
+    }
+}
+
+fn convert_stream_web_entry(e: &proto::v1::StreamWebEntry) -> StreamWebDto {
+    StreamWebDto {
+        server_type: e.server_type.clone(),
+        container_key: e.container_key.clone(),
+        container_name: e.container_name.clone(),
+        format: e.format.clone(),
+        requests_per_min: e.requests_per_min,
+        status_2xx: e.status_2xx,
+        status_3xx: e.status_3xx,
+        status_4xx: e.status_4xx,
+        status_5xx: e.status_5xx,
+        error_rate_pct: e.error_rate_pct,
+        top_offenders: e.top_offenders.iter().map(convert_web_offender).collect(),
+        offender_count: e.offender_count,
+        worst_error_rate_pct: e.worst_error_rate_pct,
+    }
+}
+
+fn convert_web_offender(o: &proto::v1::WebOffenderIp) -> WebOffenderDto {
+    WebOffenderDto {
+        ip: o.ip.clone(),
+        count_4xx: o.count_4xx,
+        count_5xx: o.count_5xx,
+        total: o.total,
+        error_rate_pct: o.error_rate_pct,
+        last_seen: o.last_seen.as_ref()
+            .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
+            .map(|t| t.to_rfc3339()),
     }
 }
 

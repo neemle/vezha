@@ -14,6 +14,15 @@ export interface Server {
   latestAgentVersion: string;
   arch: string | null;
   lastIp: string | null;
+  /** True when the agent sees host-installed nginx/apache/traefik or a
+   *  container with a bind-mounted access log. Absent when no telemetry
+   *  has been ingested yet. */
+  webNativeDetected?: boolean;
+  /** True when the agent sees at least one classified web-server
+   *  container whose access log is stdout-only (needs Stream Web). */
+  webStreamDetected?: boolean;
+  /** Display keys for the streamed containers, for the Stream Web page. */
+  webStreamContainers?: string[];
 }
 
 export interface OtpResponse {
