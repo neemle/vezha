@@ -130,10 +130,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             let cfg = config::AgentConfig::load(&path)?;
             tracing::info!("Starting agent for server_id={}", cfg.server_id);
-            // Directory-integrity scheduler runs independently of the
-            // gRPC stream — it has no remote dependencies. A failing
-            // snapshot cycle logs a warning but never panics the agent.
+            // Background loops that run independently of the gRPC stream.
+            // Each one logs and swallows its own failures — they must not
+            // panic the agent.
+            //
+            // * integrity_scheduler: 4h directory-integrity snapshots.
+            // * web_discovery: capability advertisement for the Web Stats
+            //   and Stream Web sub-nav. Always-on so the UI links appear
+            //   even when no viewer has ever clicked them (otherwise the
+            //   on-demand collectors never get a chance to start).
             integrity::spawn_scheduler();
+            metrics::streamweb::spawn_discovery_loop();
             grpc::stream::run_agent_loop(cfg).await?;
         }
         Commands::Install => {

@@ -49,6 +49,77 @@ const OFFENDER_TOP_N: usize = 10;
 /// Poll cadence (also the rolling-window width).
 const CYCLE_SECS: u64 = 60;
 
+/// Always-on discovery loop. Runs independently of viewer presence so the
+/// UI capability flags (`webNativeDetected`, `webStreamDetected`) are always
+/// fresh — *without* this, the sub-nav links to Web Stats and Stream Web
+/// only appear after a viewer is already looking at them, which is a
+/// chicken-and-egg deadlock. The loop is cheap: it only lists + classifies
+/// containers and checks file existence; it never tails logs.
+///
+/// Spawned unconditionally at agent startup (see `main.rs`).
+pub fn spawn_discovery_loop() {
+    std::thread::spawn(|| {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%e, "web-discovery: tokio runtime build failed");
+                return;
+            }
+        };
+        rt.block_on(async move {
+            tracing::info!("web-discovery loop started");
+            loop {
+                refresh_discovery().await;
+                tokio::time::sleep(Duration::from_secs(DISCOVERY_CADENCE_SECS)).await;
+            }
+        });
+    });
+}
+
+/// One discovery iteration: compute capability flags and publish them.
+async fn refresh_discovery() {
+    let native = !crate::metrics::webstats::collect_log_sources_public().is_empty();
+
+    // List running containers, classify by image, and skip those whose log
+    // directory is bind-mounted (the file tailer owns those — they belong to
+    // Web Stats, not Stream Web).
+    let mut streamed: Vec<String> = Vec::new();
+    if let Ok(containers) = crate::process::docker::list_running_containers().await {
+        for c in containers {
+            let image = c["Image"].as_str().unwrap_or_default();
+            let Some(server_type) = crate::metrics::webstats::classify_web_image_public(image)
+            else { continue };
+            let id = match c["Id"].as_str() { Some(s) => s, None => continue };
+            let inspect = crate::process::docker::inspect_container(id).await.ok();
+            let bind_mount = inspect.as_ref().and_then(|v| find_bind_mount(server_type, v));
+            if bind_mount.is_some() {
+                continue; // file tailer will handle it
+            }
+            let labels = c["Labels"].clone();
+            let key = stable_container_key(&c, &labels);
+            let display = display_name(&c, &labels, &key);
+            streamed.push(format!("{display} ({key})"));
+        }
+    }
+
+    let discovery = WebServerDiscovery {
+        native_detected: native,
+        streamed_detected: !streamed.is_empty(),
+        streamed_containers: streamed,
+    };
+    if let Ok(mut d) = STREAM_WEB_DISCOVERY.lock() {
+        *d = Some(discovery);
+    }
+}
+
+/// Discovery re-evaluation cadence. Short enough that flipping a container
+/// on or off reflects in the UI within a minute; long enough that we don't
+/// hammer the Docker socket.
+const DISCOVERY_CADENCE_SECS: u64 = 60;
+
 pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -62,22 +133,21 @@ pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
             }
         };
         rt.block_on(async move {
-            tracing::info!("stream-web collector started");
+            tracing::info!("stream-web data collector started");
             let mut state = StreamWebState::new();
             while running.load(Ordering::Relaxed) {
                 state.reconcile().await;
                 state.poll_and_snapshot().await;
-                state.publish();
                 tokio::time::sleep(Duration::from_secs(CYCLE_SECS)).await;
             }
-            tracing::info!("stream-web collector stopped");
+            tracing::info!("stream-web data collector stopped");
         });
-        // Clear published state on exit.
+        // Clear per-window snapshots on exit. The capability flags
+        // (STREAM_WEB_DISCOVERY) are owned by the always-on discovery
+        // loop, not this on-demand data collector — leaving them alone
+        // keeps the UI sub-nav stable across collector restarts.
         if let Ok(mut s) = STREAM_WEB_SNAPSHOTS.lock() {
             s.clear();
-        }
-        if let Ok(mut d) = STREAM_WEB_DISCOVERY.lock() {
-            *d = None;
         }
     });
 }
@@ -218,25 +288,10 @@ impl StreamWebState {
         }
     }
 
-    fn publish(&self) {
-        // Capability advertisement: native = file tailer has any source,
-        // streamed = at least one polled (non bind-mount) container.
-        let native = !crate::metrics::webstats::collect_log_sources_public().is_empty();
-        let streamed_keys: Vec<String> = self
-            .containers
-            .iter()
-            .filter(|(_, c)| c.bind_mount.is_none())
-            .map(|(k, c)| format!("{} ({})", c.display_name, k))
-            .collect();
-        let discovery = WebServerDiscovery {
-            native_detected: native,
-            streamed_detected: !streamed_keys.is_empty(),
-            streamed_containers: streamed_keys,
-        };
-        if let Ok(mut d) = STREAM_WEB_DISCOVERY.lock() {
-            *d = Some(discovery);
-        }
-    }
+    // Capability advertisement (`WebServerDiscovery`) is owned by the
+    // always-on `spawn_discovery_loop` above, not by this data loop.
+    // Keeping the two decoupled ensures the UI sub-nav appears regardless
+    // of whether a viewer is currently looking at Web Stats / Stream Web.
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────

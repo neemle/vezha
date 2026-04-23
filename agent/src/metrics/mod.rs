@@ -116,11 +116,13 @@ impl CollectorManager {
             webstats::spawn_web_stats_collector(self.web_stats_running.clone());
             streamweb::spawn_stream_web_collector(self.web_stats_running.clone());
         } else if !want_web_stats && self.web_stats_running.load(Ordering::Relaxed) {
-            tracing::info!("Stopping web stats + stream-web collectors");
+            tracing::info!("Stopping web stats + stream-web data collectors");
             self.web_stats_running.store(false, Ordering::Relaxed);
             if let Ok(mut c) = webstats::WEB_STATS_CACHE.lock() { c.clear(); }
             if let Ok(mut c) = streamweb::STREAM_WEB_SNAPSHOTS.lock() { c.clear(); }
-            if let Ok(mut d) = streamweb::STREAM_WEB_DISCOVERY.lock() { *d = None; }
+            // `STREAM_WEB_DISCOVERY` is left alone — owned by the always-on
+            // discovery loop. Clearing it here used to cause the UI sub-nav
+            // links to vanish the moment the last viewer disconnected.
         }
     }
 
