@@ -28,8 +28,8 @@
     "chart.js": "^4.4.0",
     "chartjs-plugin-annotation": "^3.1.0",
     "flag-icons": "^7.5.0",
-    "jspdf": "^2.5.2",
-    "jspdf-autotable": "^3.8.4",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.7",
     "ng-zorro-antd": "^21.1.0",
     "rxjs": "~7.8.0",
     "tslib": "^2.6.0"
@@ -41,5 +41,8 @@
     "jsdom": "^25.0.0",
     "typescript": "~5.9.0",
     "vitest": "^4.0.0"
+  },
+  "overrides": {
+    "dompurify": "^3.4.1"
   }
 }
