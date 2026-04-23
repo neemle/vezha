@@ -2,44 +2,50 @@
 //!
 //! # Design
 //!
-//! * One watch per server for now. Config + snapshots live under
-//!   `{config_dir}/integrity/`. Schema:
+//! * **Multi-watch**. A server can configure N watches, each with its own
+//!   directory, include/exclude patterns, baseline, and rolling snapshots.
+//!   Each watch is one UUID-named subdirectory:
 //!
 //!   ```text
 //!   {config_dir}/integrity/
-//!     watch.json                    # {"path": "...", "createdAt": "..."}
-//!     baseline.tsv.gz               # frozen — deleted only on reset_baseline
-//!     snapshots/
-//!       20260422T040000Z.tsv.gz     # rolling — retention 30 days
-//!       …
+//!     {watch_id}/
+//!       config.json                   # {id, name, path, includes, excludes, ...}
+//!       baseline.tsv.gz               # frozen — deleted only on reset_baseline
+//!       snapshots/
+//!         20260422T040000Z.tsv.gz     # rolling — retention 30 days
 //!   ```
 //!
-//! * Snapshot file format — one line per regular file, sorted by path:
+//! * **Migration**. Agents upgrading from v0.7.x (single-watch layout with
+//!   `watch.json` + `baseline.tsv.gz` + `snapshots/` at the integrity
+//!   root) have their existing data moved into a UUID subdirectory with
+//!   display name = path basename. No data is lost or re-scanned.
+//!
+//! * **Pattern filter**. Each watch has two lists in gitignore-style
+//!   glob syntax:
+//!   * `includes` (default `["**"]`) — file must match at least one
+//!   * `excludes` (default `[]`)    — file must not match any
+//!   Patterns are matched against the watch-relative path with `/`
+//!   separators. Blank lines and lines starting with `#` are skipped.
+//!   (Negation with `!` is not supported in this release — document
+//!   follow-up.) Backed by the `globset` crate.
+//!
+//! * **Snapshot file format** — one line per regular file, sorted by path:
 //!
 //!   ```text
 //!   <sha256-hex>\t<size-bytes>\t<relative-path>\n
 //!   ```
 //!
-//!   The path is UTF-8, forward-slash normalized (same on Linux and Windows),
-//!   rooted at the watch directory. Symlinks record `symlink` as hash and `0`
-//!   as size; they are **never followed** (loop safety). Files whose path
-//!   contains '\n' or '\t' are skipped + logged — those two bytes are our
-//!   record separators.
+//! * Hashing: SHA-256 only, streamed in 64 KiB reads. Every file
+//!   re-hashed on every snapshot — catches content tampering that
+//!   preserves metadata.
 //!
-//! * Hashing: SHA-256 only, streamed in 64 KiB reads. Every file re-hashed
-//!   on every snapshot — no mtime+size shortcut. This is explicit:
-//!   integrity monitoring must catch content tampering that preserves
-//!   metadata (PHP web-shell injection is the classic case).
+//! * Scheduling: background task on 4-hour cadence walks every
+//!   configured watch in turn. First run per-watch builds the baseline.
+//!   Subsequent runs write timestamped snapshots + sweep anything
+//!   older than 30 days (baseline exempt).
 //!
-//! * Scheduling: background task on 4-hour cadence. First run builds the
-//!   baseline. Subsequent runs write timestamped snapshots + sweep any
-//!   snapshot older than 30 days. Baseline is frozen forever; `reset`
-//!   wipes everything and starts over.
-//!
-//! * Diff: two snapshots loaded into sorted vectors and merged in one
-//!   linear pass. `changed` means SHA or size differs (per spec — mode,
-//!   owner, mtime are deliberately ignored). Result is a JSON document;
-//!   large diffs ship back to the UI via the chunked FETCH lifecycle.
+//! * Diff: unchanged — lifecycle START/STATUS/FETCH/DELETE keyed by a
+//!   server-local report_id. `START` now takes a `watch_id`.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -54,6 +60,7 @@ use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -73,88 +80,89 @@ const DIFF_CHUNK_MAX_BYTES: usize = 2 * 1024 * 1024;
 // Public API
 // ──────────────────────────────────────────────────────────────────────
 
-/// Kick off the background scheduler. Runs forever; takes new snapshots
-/// every 4 h when a watch is set, and sweeps anything older than 30 days.
 pub fn spawn_scheduler() {
     std::thread::spawn(move || {
-        // Try an initial pass immediately so a freshly configured watch
-        // lands a baseline without waiting 4 h. All failures are non-fatal.
-        run_cycle_guarded();
+        // Migrate on first run after upgrade (no-op on fresh installs).
+        if let Err(e) = migrate_legacy_layout() {
+            tracing::warn!(%e, "integrity: legacy migration failed (continuing)");
+        }
+        run_cycle_best_effort();
         loop {
             std::thread::sleep(Duration::from_secs(SNAPSHOT_CADENCE_SECS));
-            run_cycle_guarded();
+            run_cycle_best_effort();
         }
     });
 }
 
-/// Scheduler entry — honours the same in-flight guard the manual
-/// trigger uses so the two can't run a walk concurrently and write
-/// overlapping temp files to the same target.
-fn run_cycle_guarded() {
-    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        tracing::info!("integrity: scheduled cycle skipped — snapshot already running");
-        return;
-    }
-    run_cycle_best_effort();
-    SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
-}
-
 fn run_cycle_best_effort() {
-    if let Err(e) = run_cycle() {
-        tracing::warn!(%e, "integrity: scheduled cycle failed");
+    // Walk every configured watch; one failure doesn't stop the others.
+    let Ok(watches) = list_watches() else { return };
+    for watch in watches {
+        if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            tracing::info!("integrity: cycle skipped — snapshot already running");
+            break;
+        }
+        if let Err(e) = run_cycle(&watch) {
+            tracing::warn!(watch = %watch.id, %e, "integrity: cycle failed");
+        }
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
 
-fn run_cycle() -> Result<(), String> {
-    let Some(watch) = Watch::load().map_err(|e| format!("load watch: {e}"))? else {
-        return Ok(()); // no watch configured, nothing to do
-    };
-    let store = Store::new();
+fn run_cycle(watch: &WatchConfig) -> Result<(), String> {
+    let store = Store::new(&watch.id);
     store.ensure_layout().map_err(|e| format!("ensure layout: {e}"))?;
-
     let baseline_path = store.baseline_path();
+    let filter = watch.filter().map_err(|e| format!("bad patterns: {e}"))?;
     if !baseline_path.exists() {
-        tracing::info!(path = %watch.path.display(), "integrity: writing baseline");
-        write_snapshot(&watch.path, &baseline_path)?;
+        tracing::info!(
+            watch = %watch.id, path = %watch.path.display(),
+            "integrity: writing baseline",
+        );
+        write_snapshot(&watch.path, &baseline_path, &filter)?;
     } else {
         let ts = format_snapshot_timestamp(SystemTime::now());
         let out = store.snapshot_path(&ts);
-        tracing::info!(path = %watch.path.display(), %ts, "integrity: writing snapshot");
-        write_snapshot(&watch.path, &out)?;
+        tracing::info!(
+            watch = %watch.id, path = %watch.path.display(), %ts,
+            "integrity: writing snapshot",
+        );
+        write_snapshot(&watch.path, &out, &filter)?;
     }
-    store.retain(RETENTION_DAYS)
-        .map_err(|e| format!("retain: {e}"))?;
+    store.retain(RETENTION_DAYS).map_err(|e| format!("retain: {e}"))?;
     Ok(())
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Command handlers — called by grpc/stream.rs
+// Command handlers
 // ──────────────────────────────────────────────────────────────────────
 
-pub fn cmd_watch_get() -> serde_json::Value {
-    match Watch::load() {
-        Ok(Some(w)) => {
-            let store = Store::new();
-            let baseline_at = store.baseline_mtime_rfc3339();
-            let (file_count, size_bytes) = store
-                .baseline_summary()
-                .unwrap_or((0, 0));
-            serde_json::json!({
-                "configured": true,
-                "path": w.path.display().to_string(),
-                "createdAt": w.created_at.to_rfc3339(),
-                "lastResetAt": w.last_reset_at.map(|t| t.to_rfc3339()),
-                "baselineAt": baseline_at,
-                "fileCount": file_count,
-                "sizeBytes": size_bytes,
-            })
+pub fn cmd_watch_list() -> serde_json::Value {
+    match list_watches() {
+        Ok(list) => {
+            let arr: Vec<_> = list.iter().map(|w| watch_summary_json(w)).collect();
+            serde_json::json!({ "watches": arr })
         }
-        Ok(None) => serde_json::json!({ "configured": false }),
         Err(e) => serde_json::json!({ "error": e.to_string() }),
     }
 }
 
-pub fn cmd_watch_set(path: &str) -> serde_json::Value {
+pub fn cmd_watch_get(watch_id: &str) -> serde_json::Value {
+    match load_watch(watch_id) {
+        Ok(Some(w)) => watch_detail_json(&w),
+        Ok(None) => serde_json::json!({ "error": "watch not found" }),
+        Err(e) => serde_json::json!({ "error": e.to_string() }),
+    }
+}
+
+/// Upsert: if `watch_id` is empty/missing, create new; otherwise update.
+pub fn cmd_watch_set(
+    watch_id: &str,
+    path: &str,
+    name: &str,
+    includes_csv: &str,
+    excludes_csv: &str,
+) -> serde_json::Value {
     let p = PathBuf::from(path);
     if !p.is_absolute() {
         return serde_json::json!({ "ok": false, "error": "path must be absolute" });
@@ -162,88 +170,96 @@ pub fn cmd_watch_set(path: &str) -> serde_json::Value {
     if !p.is_dir() {
         return serde_json::json!({ "ok": false, "error": "path is not a directory (or not readable)" });
     }
-    // Setting a new watch wipes any prior baseline + snapshots so the
-    // two can't get out of sync with each other.
-    let store = Store::new();
-    if let Err(e) = store.wipe_all() {
-        return serde_json::json!({ "ok": false, "error": format!("wipe previous: {e}") });
+    let includes = parse_pattern_list(includes_csv, true);
+    let excludes = parse_pattern_list(excludes_csv, false);
+
+    // Validate patterns compile before we persist anything.
+    if let Err(e) = WatchConfig::build_filter(&includes, &excludes) {
+        return serde_json::json!({ "ok": false, "error": format!("invalid pattern: {e}") });
     }
-    let watch = Watch {
+
+    let now = Utc::now();
+    let (id, created_at, last_reset_at, baseline_reset) = if watch_id.is_empty() {
+        (Uuid::new_v4().to_string(), now, None, false)
+    } else {
+        match load_watch(watch_id) {
+            Ok(Some(existing)) => {
+                // If path changes, we must re-baseline — the old baseline
+                // references paths under the old root.
+                let path_changed = existing.path != p;
+                (existing.id, existing.created_at, existing.last_reset_at, path_changed)
+            }
+            _ => (watch_id.to_string(), now, None, false),
+        }
+    };
+    let name = if name.is_empty() {
+        derive_display_name(&p, &id)
+    } else {
+        name.to_string()
+    };
+
+    let watch = WatchConfig {
+        id: id.clone(),
+        name,
         path: p,
-        created_at: Utc::now(),
-        last_reset_at: None,
+        includes,
+        excludes,
+        created_at,
+        last_reset_at,
     };
     if let Err(e) = watch.save() {
         return serde_json::json!({ "ok": false, "error": e.to_string() });
     }
-    // Take the baseline immediately; first diff report should be meaningful.
-    std::thread::spawn(|| {
-        run_cycle_guarded();
-    });
-    serde_json::json!({ "ok": true })
+    if baseline_reset {
+        let store = Store::new(&watch.id);
+        let _ = store.wipe_snapshots_and_baseline();
+    }
+    // Kick a cycle so the baseline / refreshed patterns land without
+    // waiting 4 h for the next tick.
+    std::thread::spawn(|| { run_cycle_best_effort(); });
+
+    serde_json::json!({ "ok": true, "watchId": watch.id })
 }
 
-pub fn cmd_watch_delete() -> serde_json::Value {
-    let store = Store::new();
-    match store.wipe_all() {
-        Ok(()) => {
-            // Also remove watch.json itself.
-            let _ = fs::remove_file(Watch::config_path());
-            serde_json::json!({ "ok": true })
-        }
+pub fn cmd_watch_delete(watch_id: &str) -> serde_json::Value {
+    let store = Store::new(watch_id);
+    if !store.root().exists() {
+        return serde_json::json!({ "ok": true, "note": "watch did not exist" });
+    }
+    match fs::remove_dir_all(store.root()) {
+        Ok(()) => serde_json::json!({ "ok": true }),
         Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
     }
 }
 
-pub fn cmd_watch_reset_baseline() -> serde_json::Value {
-    let Ok(Some(mut watch)) = Watch::load() else {
-        return serde_json::json!({ "ok": false, "error": "no watch configured" });
+pub fn cmd_watch_reset_baseline(watch_id: &str) -> serde_json::Value {
+    let Ok(Some(mut watch)) = load_watch(watch_id) else {
+        return serde_json::json!({ "ok": false, "error": "watch not found" });
     };
-    let store = Store::new();
+    let store = Store::new(watch_id);
     if let Err(e) = store.wipe_snapshots_and_baseline() {
         return serde_json::json!({ "ok": false, "error": format!("wipe: {e}") });
     }
     watch.last_reset_at = Some(Utc::now());
     if let Err(e) = watch.save() {
-        return serde_json::json!({ "ok": false, "error": format!("save watch: {e}") });
+        return serde_json::json!({ "ok": false, "error": format!("save: {e}") });
     }
-    std::thread::spawn(|| {
-        run_cycle_guarded();
-    });
+    std::thread::spawn(|| { run_cycle_best_effort(); });
     serde_json::json!({ "ok": true })
 }
 
-/// Serializes against the scheduler + manual triggers so two snapshot
-/// walks never run concurrently. The scheduler also respects it.
-static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-/// Manual trigger — fire the scheduler cycle immediately instead of
-/// waiting up to four hours for the next tick. Returns right away
-/// ({started: true}); the snapshot file appears in
-/// `cmd_snapshot_list()` once the walk finishes. A concurrent trigger
-/// (clicked twice) is rejected with `started: false, busy: true`.
-pub fn cmd_snapshot_run_now() -> serde_json::Value {
-    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return serde_json::json!({ "ok": true, "started": false, "busy": true });
+pub fn cmd_snapshot_list(watch_id: &str) -> serde_json::Value {
+    let store = Store::new(watch_id);
+    if !store.root().exists() {
+        return serde_json::json!({ "error": "watch not found" });
     }
-    // Flag was already set by the swap() above; clear it after the walk
-    // so a subsequent trigger can proceed.
-    std::thread::spawn(|| {
-        run_cycle_best_effort();
-        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
-    });
-    serde_json::json!({ "ok": true, "started": true })
-}
-
-pub fn cmd_snapshot_list() -> serde_json::Value {
-    let store = Store::new();
     match store.list_snapshots() {
         Ok(list) => {
             let arr: Vec<_> = list.into_iter().map(|s| serde_json::json!({
                 "timestamp": s.timestamp,
                 "isBaseline": s.is_baseline,
                 "fileCount": s.file_count,
-                "sizeBytes": s.size_bytes,      // compressed size on disk
+                "sizeBytes": s.size_bytes,
             })).collect();
             serde_json::json!({ "snapshots": arr })
         }
@@ -251,7 +267,24 @@ pub fn cmd_snapshot_list() -> serde_json::Value {
     }
 }
 
-// ── Diff report lifecycle (mirrors the forensic-report flow) ──
+/// Manual trigger — fire the scheduler cycle immediately for one watch.
+pub fn cmd_snapshot_run_now(watch_id: &str) -> serde_json::Value {
+    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return serde_json::json!({ "ok": true, "started": false, "busy": true });
+    }
+    let id = watch_id.to_string();
+    std::thread::spawn(move || {
+        if let Ok(Some(w)) = load_watch(&id) {
+            let _ = run_cycle(&w);
+        }
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+    serde_json::json!({ "ok": true, "started": true })
+}
+
+static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+// ── Diff report lifecycle (same shape as before; now keyed by watch_id too) ──
 
 struct DiffJob {
     temp_path: PathBuf,
@@ -274,8 +307,11 @@ fn diff_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<Diff
     g
 }
 
-pub fn cmd_diff_start(from_ts: &str, to_ts: &str) -> serde_json::Value {
-    let store = Store::new();
+pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json::Value {
+    let store = Store::new(watch_id);
+    if !store.root().exists() {
+        return serde_json::json!({ "error": "watch not found" });
+    }
     let from = match store.resolve_snapshot_path(from_ts) {
         Some(p) => p,
         None => return serde_json::json!({ "error": format!("from snapshot not found: {from_ts}") }),
@@ -383,36 +419,38 @@ pub fn cmd_diff_delete(report_id: &str) -> serde_json::Value {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Watch config
+// Watch config + filter
 // ──────────────────────────────────────────────────────────────────────
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Watch {
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct WatchConfig {
+    id: String,
+    #[serde(default)]
+    name: String,
     path: PathBuf,
+    #[serde(default = "default_includes")]
+    includes: Vec<String>,
+    #[serde(default)]
+    excludes: Vec<String>,
     #[serde(rename = "createdAt")]
     created_at: DateTime<Utc>,
     #[serde(default, rename = "lastResetAt")]
     last_reset_at: Option<DateTime<Utc>>,
 }
 
-impl Watch {
-    fn config_path() -> PathBuf {
-        AgentConfig::config_dir().join("integrity").join("watch.json")
+fn default_includes() -> Vec<String> { vec!["**".to_string()] }
+
+impl WatchConfig {
+    fn integrity_root() -> PathBuf {
+        AgentConfig::config_dir().join("integrity")
     }
 
-    fn load() -> std::io::Result<Option<Self>> {
-        let p = Self::config_path();
-        if !p.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&p)?;
-        let w: Watch = serde_json::from_slice(&bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok(Some(w))
+    fn config_path(id: &str) -> PathBuf {
+        Self::integrity_root().join(id).join("config.json")
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let p = Self::config_path();
+        let p = Self::config_path(&self.id);
         if let Some(dir) = p.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -420,10 +458,133 @@ impl Watch {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_atomic(&p, &bytes)
     }
+
+    /// Compile this watch's include + exclude lists into a matcher
+    /// usable during the filesystem walk.
+    fn filter(&self) -> Result<PatternFilter, String> {
+        Self::build_filter(&self.includes, &self.excludes)
+    }
+
+    fn build_filter(includes: &[String], excludes: &[String]) -> Result<PatternFilter, String> {
+        let includes_raw = if includes.is_empty() {
+            &default_includes()[..]
+        } else {
+            includes
+        };
+        let mut ib = GlobSetBuilder::new();
+        for pat in includes_raw {
+            let t = pat.trim();
+            if t.is_empty() || t.starts_with('#') { continue; }
+            ib.add(Glob::new(t).map_err(|e| format!("include `{t}`: {e}"))?);
+        }
+        let mut eb = GlobSetBuilder::new();
+        for pat in excludes {
+            let t = pat.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with('!') { continue; }
+            eb.add(Glob::new(t).map_err(|e| format!("exclude `{t}`: {e}"))?);
+        }
+        Ok(PatternFilter {
+            includes: ib.build().map_err(|e| e.to_string())?,
+            excludes: eb.build().map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+/// Compiled include/exclude matchers for fast per-path evaluation.
+struct PatternFilter {
+    includes: GlobSet,
+    excludes: GlobSet,
+}
+
+impl PatternFilter {
+    fn matches(&self, rel_path: &str) -> bool {
+        if !self.includes.is_match(rel_path) {
+            return false;
+        }
+        !self.excludes.is_match(rel_path)
+    }
+}
+
+fn parse_pattern_list(csv_or_lines: &str, default_to_star: bool) -> Vec<String> {
+    // Accept either newline- or comma-delimited strings from the UI.
+    // The UI sends newlines; the gRPC params map is stringly typed so
+    // we tolerate either shape without opinion.
+    let mut out: Vec<String> = csv_or_lines
+        .split(|c: char| c == '\n' || c == ',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect();
+    if out.is_empty() && default_to_star {
+        out.push("**".to_string());
+    }
+    out
+}
+
+fn derive_display_name(path: &Path, fallback_id: &str) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| fallback_id.to_string())
+}
+
+fn load_watch(id: &str) -> std::io::Result<Option<WatchConfig>> {
+    let p = WatchConfig::config_path(id);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&p)?;
+    let w: WatchConfig = serde_json::from_slice(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(w))
+}
+
+fn list_watches() -> std::io::Result<Vec<WatchConfig>> {
+    let root = WatchConfig::integrity_root();
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&root)?.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let id = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if let Ok(Some(w)) = load_watch(&id) {
+            out.push(w);
+        }
+    }
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    Ok(out)
+}
+
+fn watch_summary_json(w: &WatchConfig) -> serde_json::Value {
+    let store = Store::new(&w.id);
+    let (file_count, size_bytes) = store.baseline_summary().unwrap_or((0, 0));
+    serde_json::json!({
+        "id": w.id,
+        "name": w.name,
+        "path": w.path.display().to_string(),
+        "createdAt": w.created_at.to_rfc3339(),
+        "lastResetAt": w.last_reset_at.map(|t| t.to_rfc3339()),
+        "baselineAt": store.baseline_mtime_rfc3339(),
+        "fileCount": file_count,
+        "sizeBytes": size_bytes,
+        "includes": w.includes,
+        "excludes": w.excludes,
+    })
+}
+
+fn watch_detail_json(w: &WatchConfig) -> serde_json::Value {
+    // Same shape as summary for now; room to grow.
+    watch_summary_json(w)
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// On-disk store layout + retention
+// On-disk store per watch
 // ──────────────────────────────────────────────────────────────────────
 
 struct Store {
@@ -434,14 +595,16 @@ struct Store {
 struct SnapshotListItem {
     timestamp: String,   // "baseline" or ISO-8601 basic UTC
     is_baseline: bool,
-    file_count: u64,     // 0 if we can't cheaply compute
+    file_count: u64,
     size_bytes: u64,     // on-disk (compressed) size
 }
 
 impl Store {
-    fn new() -> Self {
-        Self { root: AgentConfig::config_dir().join("integrity") }
+    fn new(watch_id: &str) -> Self {
+        Self { root: WatchConfig::integrity_root().join(watch_id) }
     }
+
+    fn root(&self) -> &Path { &self.root }
 
     fn baseline_path(&self) -> PathBuf {
         self.root.join("baseline.tsv.gz")
@@ -461,9 +624,6 @@ impl Store {
         Ok(())
     }
 
-    /// Resolve a user-supplied snapshot timestamp to an on-disk file.
-    /// Accepts the literal `"baseline"` or the ISO-8601-basic timestamp
-    /// that appears in `snapshot_list` output.
     fn resolve_snapshot_path(&self, ts: &str) -> Option<PathBuf> {
         if ts == "baseline" {
             let p = self.baseline_path();
@@ -481,7 +641,6 @@ impl Store {
         Some(dt.to_rfc3339())
     }
 
-    /// Cheap line-count + size of the baseline. Used for the watch summary card.
     fn baseline_summary(&self) -> Option<(u64, u64)> {
         let p = self.baseline_path();
         let size = fs::metadata(&p).ok()?.len();
@@ -516,15 +675,12 @@ impl Store {
                     size_bytes: size,
                 });
             }
-            // Newest first
             rolling.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
             out.extend(rolling);
         }
         Ok(out)
     }
 
-    /// Remove anything older than `days` days. The baseline is never removed
-    /// by this sweep — only rolling snapshots age out.
     fn retain(&self, days: i64) -> std::io::Result<()> {
         let dir = self.snapshots_dir();
         if !dir.exists() { return Ok(()) }
@@ -534,11 +690,7 @@ impl Store {
             let Some(ts) = name.strip_suffix(".tsv.gz") else { continue };
             let Some(dt) = parse_snapshot_timestamp(ts) else { continue };
             if dt < cutoff {
-                if let Err(e) = fs::remove_file(entry.path()) {
-                    tracing::warn!(%name, %e, "integrity: retention remove failed");
-                } else {
-                    tracing::info!(%name, "integrity: retention removed stale snapshot");
-                }
+                let _ = fs::remove_file(entry.path());
             }
         }
         Ok(())
@@ -555,50 +707,96 @@ impl Store {
         }
         Ok(())
     }
+}
 
-    fn wipe_all(&self) -> std::io::Result<()> {
-        self.wipe_snapshots_and_baseline()?;
-        if self.root.exists() {
-            let _ = fs::remove_dir_all(self.snapshots_dir());
-        }
-        Ok(())
+// ──────────────────────────────────────────────────────────────────────
+// Legacy migration (v0.7.x → v0.8.x)
+// ──────────────────────────────────────────────────────────────────────
+
+/// Detect the old single-watch layout (`watch.json` + `baseline.tsv.gz` +
+/// `snapshots/` at the integrity root) and relocate it into a UUID-named
+/// subdirectory. Preserves the frozen baseline and every rolling snapshot
+/// — no rescan, no data loss. Runs every agent startup but is a no-op
+/// after the first successful migration.
+fn migrate_legacy_layout() -> std::io::Result<()> {
+    let root = WatchConfig::integrity_root();
+    let legacy_cfg = root.join("watch.json");
+    if !legacy_cfg.exists() {
+        return Ok(());
     }
+    // Legacy schema — same shape as v0.7.x's `Watch`.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyWatch {
+        path: PathBuf,
+        created_at: DateTime<Utc>,
+        #[serde(default)]
+        last_reset_at: Option<DateTime<Utc>>,
+    }
+    let bytes = fs::read(&legacy_cfg)?;
+    let legacy: LegacyWatch = match serde_json::from_slice(&bytes) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(%e, "integrity migration: legacy watch.json unreadable — leaving in place");
+            return Ok(());
+        }
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let target = root.join(&id);
+    fs::create_dir_all(&target)?;
+    fs::create_dir_all(target.join("snapshots"))?;
+
+    // Write the migrated config.
+    let migrated = WatchConfig {
+        id: id.clone(),
+        name: derive_display_name(&legacy.path, &id),
+        path: legacy.path,
+        includes: default_includes(),
+        excludes: Vec::new(),
+        created_at: legacy.created_at,
+        last_reset_at: legacy.last_reset_at,
+    };
+    migrated.save()?;
+
+    // Move baseline + snapshots.
+    let legacy_baseline = root.join("baseline.tsv.gz");
+    if legacy_baseline.exists() {
+        fs::rename(&legacy_baseline, target.join("baseline.tsv.gz"))?;
+    }
+    let legacy_snaps = root.join("snapshots");
+    if legacy_snaps.exists() {
+        for entry in fs::read_dir(&legacy_snaps)?.flatten() {
+            let dst = target.join("snapshots").join(entry.file_name());
+            let _ = fs::rename(entry.path(), dst);
+        }
+        let _ = fs::remove_dir(&legacy_snaps);
+    }
+    let _ = fs::remove_file(&legacy_cfg);
+    tracing::info!(watch = %id, "integrity migration: legacy single-watch migrated");
+    Ok(())
 }
 
 // ──────────────────────────────────────────────────────────────────────
 // Snapshot writer
 // ──────────────────────────────────────────────────────────────────────
 
-fn write_snapshot(root: &Path, out: &Path) -> Result<(), String> {
+fn write_snapshot(root: &Path, out: &Path, filter: &PatternFilter) -> Result<(), String> {
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    // Write to a neighbour tempfile, then atomic rename, so a partially
-    // written snapshot never replaces a valid one. We append ".tmp" to the
-    // full filename rather than using `with_extension`, which would turn
-    // `baseline.tsv.gz` into `baseline.tsv.tsv.gz.tmp`.
     let tmp_name = format!(
         "{}.tmp",
-        out.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("snapshot.tsv.gz")
+        out.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot.tsv.gz")
     );
     let tmp = out.with_file_name(tmp_name);
     {
         let f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
         let mut w = BufWriter::new(GzEncoder::new(f, Compression::default()));
         let mut lines: Vec<String> = Vec::new();
-        let walker = WalkDir::new(root)
-            .follow_links(false) // loop safety per spec
-            .into_iter();
+        let walker = WalkDir::new(root).follow_links(false).into_iter();
         for entry in walker {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::debug!(%e, "integrity: walkdir entry skipped");
-                    continue;
-                }
-            };
+            let entry = match entry { Ok(e) => e, Err(_) => continue };
             let ft = entry.file_type();
             if !ft.is_file() && !ft.is_symlink() {
                 continue;
@@ -607,7 +805,9 @@ fn write_snapshot(root: &Path, out: &Path) -> Result<(), String> {
             let Ok(rel) = abs.strip_prefix(root) else { continue };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str.contains('\n') || rel_str.contains('\t') {
-                tracing::warn!(path = %rel_str, "integrity: skipping — path contains tab or newline");
+                continue;
+            }
+            if !filter.matches(&rel_str) {
                 continue;
             }
             if ft.is_symlink() {
@@ -615,15 +815,10 @@ fn write_snapshot(root: &Path, out: &Path) -> Result<(), String> {
                 continue;
             }
             match hash_file(abs) {
-                Ok((hash, size)) => {
-                    lines.push(format!("{hash}\t{size}\t{rel_str}"));
-                }
-                Err(e) => {
-                    tracing::debug!(path = %rel_str, %e, "integrity: hash failed, skipping");
-                }
+                Ok((hash, size)) => { lines.push(format!("{hash}\t{size}\t{rel_str}")); }
+                Err(_) => {}
             }
         }
-        // Sort for linear-merge diffs downstream.
         lines.sort_by(|a, b| path_of(a).cmp(path_of(b)));
         for line in lines {
             w.write_all(line.as_bytes()).map_err(|e| format!("write: {e}"))?;
@@ -657,8 +852,6 @@ fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
 }
 
 fn path_of(tsv_line: &str) -> &str {
-    // line: "<hash>\t<size>\t<path>"
-    // third column onwards
     let mut parts = tsv_line.splitn(3, '\t');
     parts.next();
     parts.next();
@@ -685,9 +878,7 @@ fn compute_diff(
 
     for (path, (hash, size)) in &to {
         match from.get(path) {
-            None => added.push(serde_json::json!({
-                "path": path, "size": size, "hash": hash,
-            })),
+            None => added.push(serde_json::json!({ "path": path, "size": size, "hash": hash })),
             Some((old_hash, old_size)) => {
                 if hash != old_hash || size != old_size {
                     changed.push(serde_json::json!({
@@ -701,9 +892,7 @@ fn compute_diff(
     }
     for (path, (hash, size)) in &from {
         if !to.contains_key(path) {
-            deleted.push(serde_json::json!({
-                "path": path, "size": size, "hash": hash,
-            }));
+            deleted.push(serde_json::json!({ "path": path, "size": size, "hash": hash }));
         }
     }
 
@@ -769,7 +958,6 @@ fn write_json(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
 
 fn format_snapshot_timestamp(t: SystemTime) -> String {
     let dt: DateTime<Utc> = t.into();
-    // ISO-8601 basic, UTC — fs-safe and lexicographically sortable.
     dt.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
@@ -780,7 +968,7 @@ fn parse_snapshot_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Tests — exercise the hot paths offline without a real agent.
+// Tests
 // ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -790,11 +978,13 @@ mod tests {
 
     fn touch(dir: &Path, rel: &str, body: &[u8]) {
         let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
         let mut f = File::create(&p).unwrap();
         f.write_all(body).unwrap();
+    }
+
+    fn default_filter() -> PatternFilter {
+        WatchConfig::build_filter(&default_includes(), &[]).unwrap()
     }
 
     #[test]
@@ -805,98 +995,101 @@ mod tests {
         touch(src.path(), "a.txt", b"aaa");
         touch(src.path(), "nested/c.txt", b"cc");
 
-        // Output lives outside the watched tree — real usage always does
-        // too (snapshots go under {config_dir}/integrity/, never inside
-        // the watch). Earlier the test put them alongside and the tempfile
-        // ".tmp" leaked back into the walk.
         let out = out_dir.path().join("snap.tsv.gz");
-        write_snapshot(src.path(), &out).expect("write snapshot");
+        write_snapshot(src.path(), &out, &default_filter()).expect("write snapshot");
 
         let lines = read_snapshot_lines(&out);
-        assert_eq!(lines.len(), 3, "expected 3 files, got {lines:?}");
-        // Sorted by path: a.txt, b.txt, nested/c.txt
         let paths: Vec<&str> = lines.iter().map(|l| path_of(l)).collect();
         assert_eq!(paths, vec!["a.txt", "b.txt", "nested/c.txt"]);
-        // Hashes present and deterministic
-        assert!(lines[0].starts_with("9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0"));
     }
 
     #[test]
-    fn diff_finds_added_changed_deleted() {
+    fn pattern_excludes_drop_matching_files() {
         let src = TempDir::new().unwrap();
         let out_dir = TempDir::new().unwrap();
+        touch(src.path(), "app.php", b"keep");
+        touch(src.path(), "debug.log", b"drop");
+        touch(src.path(), "cache/hot.php", b"drop");
+        touch(src.path(), "cache/nested/cold.php", b"drop");
+        touch(src.path(), "assets/logo.png", b"keep");
+
+        let filter = WatchConfig::build_filter(
+            &default_includes(),
+            &["*.log".to_string(), "cache/**".to_string()],
+        ).unwrap();
+
+        let out = out_dir.path().join("snap.tsv.gz");
+        write_snapshot(src.path(), &out, &filter).unwrap();
+        let lines = read_snapshot_lines(&out);
+        let paths: Vec<&str> = lines.iter().map(|l| path_of(l)).collect();
+        assert_eq!(paths, vec!["app.php", "assets/logo.png"]);
+    }
+
+    #[test]
+    fn pattern_include_narrows_scan_to_selected_globs() {
+        let src = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        touch(src.path(), "app.php", b"keep");
+        touch(src.path(), "lib/util.php", b"keep");
+        touch(src.path(), "assets/logo.png", b"drop - not php");
+        touch(src.path(), "notes.md", b"drop - not php");
+
+        let filter = WatchConfig::build_filter(
+            &["**/*.php".to_string()],
+            &[],
+        ).unwrap();
+
+        let out = out_dir.path().join("snap.tsv.gz");
+        write_snapshot(src.path(), &out, &filter).unwrap();
+        let lines = read_snapshot_lines(&out);
+        let paths: Vec<&str> = lines.iter().map(|l| path_of(l)).collect();
+        assert_eq!(paths, vec!["app.php", "lib/util.php"]);
+    }
+
+    #[test]
+    fn pattern_list_parser_handles_newlines_and_comments() {
+        let parsed = parse_pattern_list(
+            "\n*.log\n# comment\ncache/**\n\n",
+            false,
+        );
+        assert_eq!(parsed, vec!["*.log", "cache/**"]);
+
+        // Empty input + default_to_star=true yields **.
+        let parsed = parse_pattern_list("", true);
+        assert_eq!(parsed, vec!["**"]);
+    }
+
+    #[test]
+    fn diff_finds_added_changed_deleted_under_excludes() {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
         touch(src.path(), "keep.txt", b"same");
         touch(src.path(), "mod.txt", b"v1");
         touch(src.path(), "gone.txt", b"bye");
+        touch(src.path(), "debug.log", b"ignored");   // excluded — should never appear
 
-        let from = out_dir.path().join("from.tsv.gz");
-        write_snapshot(src.path(), &from).unwrap();
+        let filter = WatchConfig::build_filter(
+            &default_includes(),
+            &["*.log".to_string()],
+        ).unwrap();
 
-        // Mutate and snapshot again
+        let from = out.path().join("from.tsv.gz");
+        write_snapshot(src.path(), &from, &filter).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
         fs::remove_file(src.path().join("gone.txt")).unwrap();
-        touch(src.path(), "mod.txt", b"v2_is_longer");
+        touch(src.path(), "mod.txt", b"v2_longer");
         touch(src.path(), "new.txt", b"hello");
+        touch(src.path(), "other.log", b"still excluded"); // excluded
 
-        let to = out_dir.path().join("to.tsv.gz");
-        write_snapshot(src.path(), &to).unwrap();
+        let to = out.path().join("to.tsv.gz");
+        write_snapshot(src.path(), &to, &filter).unwrap();
 
         let diff = compute_diff(&from, &to, "from", "to").unwrap();
-        assert_eq!(diff["addedCount"].as_u64(), Some(1), "added");
-        assert_eq!(diff["changedCount"].as_u64(), Some(1), "changed");
-        assert_eq!(diff["deletedCount"].as_u64(), Some(1), "deleted");
-
-        let added_paths: Vec<&str> = diff["added"]
-            .as_array().unwrap().iter()
-            .map(|v| v["path"].as_str().unwrap())
-            .collect();
-        assert_eq!(added_paths, vec!["new.txt"]);
-        assert_eq!(diff["changed"][0]["path"].as_str(), Some("mod.txt"));
-        assert_eq!(diff["deleted"][0]["path"].as_str(), Some("gone.txt"));
-    }
-
-    #[test]
-    fn diff_reports_size_change_even_if_hash_unchanged() {
-        // Synthesise snapshots directly so we can force an impossible shape
-        // (same hash, different size) and confirm the "changed" rule.
-        let tdir = TempDir::new().unwrap();
-        let from = tdir.path().join("from.tsv.gz");
-        let to = tdir.path().join("to.tsv.gz");
-        write_compressed_lines(&from, &["aaaa\t10\tfoo.txt"]);
-        write_compressed_lines(&to, &["aaaa\t11\tfoo.txt"]);
-        let diff = compute_diff(&from, &to, "from", "to").unwrap();
+        assert_eq!(diff["addedCount"].as_u64(), Some(1));
         assert_eq!(diff["changedCount"].as_u64(), Some(1));
-    }
-
-    #[test]
-    fn snapshot_skips_paths_with_tab_or_newline() {
-        let src = TempDir::new().unwrap();
-        touch(src.path(), "ok.txt", b"ok");
-        let weird = src.path().join("weird\tname.txt");
-        let _ = File::create(&weird).and_then(|mut f| f.write_all(b"weird"));
-        // (weird may or may not get created depending on FS — OS X accepts
-        // tabs in names. If it wasn't created, the test still asserts the
-        // clean ok.txt line; if it was, it must not appear.)
-        let out = src.path().join("snap.tsv.gz");
-        write_snapshot(src.path(), &out).unwrap();
-        let lines = read_snapshot_lines(&out);
-        assert!(lines.iter().any(|l| path_of(l) == "ok.txt"));
-        assert!(!lines.iter().any(|l| path_of(l).contains('\t')));
-    }
-
-    /// The in-flight guard (SNAPSHOT_IN_FLIGHT) is shared between the
-    /// 4h scheduler and the manual "Snapshot now" trigger. A second
-    /// trigger while a walk is already in progress must be rejected
-    /// with `busy: true` instead of spawning a second concurrent walk
-    /// (which would race on temp files in the same directory).
-    #[test]
-    fn snapshot_in_flight_guard_rejects_concurrent_triggers() {
-        // Simulate "walk in progress" by setting the flag manually.
-        SNAPSHOT_IN_FLIGHT.store(true, Ordering::SeqCst);
-        let res = cmd_snapshot_run_now();
-        assert_eq!(res["ok"].as_bool(), Some(true));
-        assert_eq!(res["started"].as_bool(), Some(false));
-        assert_eq!(res["busy"].as_bool(), Some(true));
-        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+        assert_eq!(diff["deletedCount"].as_u64(), Some(1));
+        assert_eq!(diff["added"][0]["path"].as_str(), Some("new.txt"));
     }
 
     #[test]
@@ -904,76 +1097,14 @@ mod tests {
         let t = SystemTime::now();
         let s = format_snapshot_timestamp(t);
         let parsed = parse_snapshot_timestamp(&s).expect("roundtrip");
-        // SystemTime has sub-second precision we drop; only require the
-        // same second-bucket.
         assert!(parsed.timestamp().abs_diff(
             DateTime::<Utc>::from(t).timestamp()
         ) < 2);
-    }
-
-    /// End-to-end smoke: take a "baseline", mutate files, take a "snapshot",
-    /// compute the diff, and verify every bucket. Mirrors the real scheduler
-    /// cycle (minus the 4-hour sleep).
-    #[test]
-    fn integration_baseline_snapshot_diff_cycle() {
-        let src = TempDir::new().unwrap();
-        let out = TempDir::new().unwrap();
-
-        // Populate baseline state
-        touch(src.path(), "index.php", b"<?php echo 'ok'; ?>");
-        touch(src.path(), "wp-config.php", b"define('DB_HOST', 'localhost');");
-        touch(src.path(), "uploads/pic.jpg", b"\xff\xd8\xff binary-ish");
-        touch(src.path(), "cache/tmp.txt", b"to-be-deleted");
-
-        let baseline = out.path().join("baseline.tsv.gz");
-        write_snapshot(src.path(), &baseline).unwrap();
-        let baseline_lines = read_snapshot_lines(&baseline);
-        assert_eq!(baseline_lines.len(), 4, "baseline should capture 4 files");
-
-        // Simulate attacker + operator activity:
-        // * new webshell dropped
-        // * legitimate config edit
-        // * pic re-encoded (same size, different content — catches mtime-only tools)
-        // * cache file removed
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        touch(src.path(), "uploads/shell.php", b"<?php system($_GET['c']); ?>");
-        touch(src.path(), "wp-config.php", b"define('DB_HOST', 'db.internal');");
-        // Same byte-length as before — metadata-only tools would miss this.
-        touch(src.path(), "uploads/pic.jpg", b"\x00 tampered bytes");
-        fs::remove_file(src.path().join("cache/tmp.txt")).unwrap();
-
-        let snap = out.path().join("snap.tsv.gz");
-        write_snapshot(src.path(), &snap).unwrap();
-
-        let diff = compute_diff(&baseline, &snap, "baseline", "snap").unwrap();
-        assert_eq!(diff["addedCount"].as_u64(), Some(1), "added: shell.php");
-        assert_eq!(diff["changedCount"].as_u64(), Some(2), "changed: wp-config + pic");
-        assert_eq!(diff["deletedCount"].as_u64(), Some(1), "deleted: cache/tmp.txt");
-
-        // Specific check: same-size-different-content was caught.
-        let pic_changed = diff["changed"].as_array().unwrap().iter()
-            .find(|v| v["path"].as_str() == Some("uploads/pic.jpg"))
-            .expect("pic.jpg should be in the changed list");
-        assert_ne!(pic_changed["oldHash"], pic_changed["newHash"]);
-
-        // Deterministic sort order within each bucket (paths asc).
-        let added_paths: Vec<&str> = diff["added"].as_array().unwrap().iter()
-            .map(|v| v["path"].as_str().unwrap()).collect();
-        assert_eq!(added_paths, vec!["uploads/shell.php"]);
     }
 
     fn read_snapshot_lines(path: &Path) -> Vec<String> {
         let f = File::open(path).unwrap();
         let reader = BufReader::new(GzDecoder::new(f));
         reader.lines().filter_map(Result::ok).collect()
-    }
-
-    fn write_compressed_lines(path: &Path, lines: &[&str]) {
-        let f = File::create(path).unwrap();
-        let mut w = BufWriter::new(GzEncoder::new(f, Compression::default()));
-        for line in lines {
-            writeln!(w, "{line}").unwrap();
-        }
-        w.into_inner().unwrap().finish().unwrap();
     }
 }

@@ -19,6 +19,7 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzRadioModule } from 'ng-zorro-antd/radio';
+import { NzCollapseModule } from 'ng-zorro-antd/collapse';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { LoadingSpinnerComponent } from '../../shared/components';
@@ -28,11 +29,36 @@ import { Server } from '../../core/models/server.model';
 import {
   IntegrityDiffReport,
   IntegritySnapshot,
-  IntegrityWatchStatus,
+  IntegrityWatch,
 } from '../../core/models/integrity.model';
 
 const STATUS_POLL_MS = 2000;
 const FETCH_CHUNK_BYTES = 256 * 1024;
+
+/** Per-watch UI state — snapshots, diff, editing, run-now. Kept in a
+ *  parallel Map keyed by watch.id so the template can iterate watches
+ *  without threading this through every signal. */
+interface WatchUi {
+  snapshots: IntegritySnapshot[];
+  fromTs: string;
+  toTs: string;
+  diffBusy: boolean;
+  diffStage: '' | 'starting' | 'running' | 'downloading';
+  diff: IntegrityDiffReport | null;
+  runningSnapshot: boolean;
+  pollTimer: number | null;
+}
+
+/** Editor dialog state for creating/editing a watch in place. */
+interface WatchEditor {
+  // Empty id = new watch. Non-empty = edit that one.
+  id: string;
+  name: string;
+  path: string;
+  includes: string;  // textarea lines
+  excludes: string;  // textarea lines
+  saving: boolean;
+}
 
 @Component({
   selector: 'app-integrity',
@@ -49,6 +75,7 @@ const FETCH_CHUNK_BYTES = 256 * 1024;
     NzTableModule,
     NzTabsModule,
     NzRadioModule,
+    NzCollapseModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
   ],
@@ -69,21 +96,10 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   readonly errorMessage = signal('');
   readonly licenseError = signal(false);
 
-  readonly watch = signal<IntegrityWatchStatus | null>(null);
-  readonly snapshots = signal<IntegritySnapshot[]>([]);
-  readonly pathInput = signal('');
-  readonly editingPath = signal(false);
-  readonly savingPath = signal(false);
-
-  readonly fromTs = signal<string>('baseline');
-  readonly toTs = signal<string>('');
-
-  readonly diffBusy = signal(false);
-  readonly diffStage = signal<'' | 'starting' | 'running' | 'downloading'>('');
-  readonly diff = signal<IntegrityDiffReport | null>(null);
-
-  readonly runningSnapshot = signal(false);
-  private pollTimer: number | null = null;
+  readonly watches = signal<IntegrityWatch[]>([]);
+  readonly ui = signal<Record<string, WatchUi>>({});
+  readonly expanded = signal<string | null>(null);
+  readonly editor = signal<WatchEditor | null>(null);
 
   readonly hasLicenseTotal = computed(
     () => this.server()?.effectiveLicenseLevel === 'Total',
@@ -94,9 +110,8 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    if (this.pollTimer !== null) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
+    for (const u of Object.values(this.ui())) {
+      if (u.pollTimer !== null) clearInterval(u.pollTimer);
     }
   }
 
@@ -111,8 +126,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
         this.licenseError.set(true);
         return;
       }
-      await this.refreshWatch();
-      await this.refreshSnapshots();
+      await this.refreshWatches();
     } catch (err) {
       this.errorMessage.set(this.humanError(err));
     } finally {
@@ -120,67 +134,106 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async refreshWatch(): Promise<void> {
-    const w = await this.serverService
-      .getIntegrityWatch(this.clusterId(), this.serverId())
+  private async refreshWatches(): Promise<void> {
+    const res = await this.serverService
+      .listIntegrityWatches(this.clusterId(), this.serverId())
       .toPromise();
-    this.watch.set(w ?? null);
-    if (w?.path) {
-      this.pathInput.set(w.path);
-    }
-  }
-
-  private async refreshSnapshots(): Promise<void> {
-    const list = await this.serverService
-      .listIntegritySnapshots(this.clusterId(), this.serverId())
-      .toPromise();
-    const snaps = list?.snapshots ?? [];
-    this.snapshots.set(snaps);
-    // Default selection: baseline (from) → latest rolling (to).
-    if (snaps.length > 0 && !this.toTs()) {
-      const firstNonBaseline = snaps.find((s) => !s.isBaseline);
-      if (firstNonBaseline) {
-        this.toTs.set(firstNonBaseline.timestamp);
+    const list = res?.watches ?? [];
+    this.watches.set(list);
+    // Seed per-watch UI state for any new watches; leave existing state.
+    const next = { ...this.ui() };
+    for (const w of list) {
+      if (!next[w.id]) {
+        next[w.id] = {
+          snapshots: [],
+          fromTs: 'baseline',
+          toTs: '',
+          diffBusy: false,
+          diffStage: '',
+          diff: null,
+          runningSnapshot: false,
+          pollTimer: null,
+        };
       }
     }
+    // Drop state for removed watches (e.g. after delete).
+    const keep = new Set(list.map((w) => w.id));
+    for (const k of Object.keys(next)) {
+      if (!keep.has(k)) {
+        const u = next[k];
+        if (u.pollTimer !== null) clearInterval(u.pollTimer);
+        delete next[k];
+      }
+    }
+    this.ui.set(next);
   }
 
-  // ── Watch management ──
+  // ── Editor ──
 
-  startEditPath(): void {
-    this.pathInput.set(this.watch()?.path ?? '');
-    this.editingPath.set(true);
+  openNewWatch(): void {
+    this.editor.set({
+      id: '',
+      name: '',
+      path: '',
+      includes: '**',
+      excludes: '',
+      saving: false,
+    });
   }
 
-  cancelEditPath(): void {
-    this.editingPath.set(false);
-    this.pathInput.set(this.watch()?.path ?? '');
+  openEditWatch(w: IntegrityWatch): void {
+    this.editor.set({
+      id: w.id,
+      name: w.name,
+      path: w.path,
+      includes: (w.includes.length ? w.includes : ['**']).join('\n'),
+      excludes: w.excludes.join('\n'),
+      saving: false,
+    });
   }
 
-  async saveWatchPath(): Promise<void> {
-    const path = this.pathInput().trim();
-    if (!path) return;
-    this.savingPath.set(true);
+  cancelEditor(): void {
+    this.editor.set(null);
+  }
+
+  async saveEditor(): Promise<void> {
+    const e = this.editor();
+    if (!e) return;
+    if (!e.path.trim()) {
+      this.message.warning('Path is required');
+      return;
+    }
+    this.editor.update((s) => s && { ...s, saving: true });
     try {
-      const res = await this.serverService
-        .setIntegrityWatch(this.clusterId(), this.serverId(), path)
-        .toPromise();
-      if (!res || res.ok === false) {
-        this.message.error(res?.error ?? 'Failed to set watch');
+      const body = {
+        path: e.path.trim(),
+        name: e.name.trim() || undefined,
+        includes: splitLines(e.includes),
+        excludes: splitLines(e.excludes),
+      };
+      const res = e.id
+        ? await this.serverService
+            .updateIntegrityWatch(this.clusterId(), this.serverId(), e.id, body)
+            .toPromise()
+        : await this.serverService
+            .createIntegrityWatch(this.clusterId(), this.serverId(), body)
+            .toPromise();
+      if (!res?.ok) {
+        this.message.error(res?.error ?? 'Failed to save watch');
         return;
       }
-      this.message.success(this.translate.instant('integrity.save'));
-      this.editingPath.set(false);
-      await this.refreshWatch();
-      await this.refreshSnapshots();
+      this.editor.set(null);
+      await this.refreshWatches();
     } catch (err) {
       this.message.error(this.humanError(err));
     } finally {
-      this.savingPath.set(false);
+      this.editor.update((s) => s && { ...s, saving: false });
     }
   }
 
-  confirmRemoveWatch(): void {
+  // ── Watch actions ──
+
+  confirmDeleteWatch(w: IntegrityWatch): void {
     this.modal.confirm({
       nzTitle: this.translate.instant('integrity.removeWatch'),
       nzContent: this.translate.instant('integrity.removeWatchConfirm'),
@@ -189,12 +242,9 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       nzOnOk: async () => {
         try {
           await this.serverService
-            .deleteIntegrityWatch(this.clusterId(), this.serverId())
+            .deleteIntegrityWatch(this.clusterId(), this.serverId(), w.id)
             .toPromise();
-          this.watch.set({ configured: false });
-          this.snapshots.set([]);
-          this.diff.set(null);
-          this.pathInput.set('');
+          await this.refreshWatches();
         } catch (err) {
           this.message.error(this.humanError(err));
         }
@@ -202,7 +252,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     });
   }
 
-  confirmResetBaseline(): void {
+  confirmResetBaseline(w: IntegrityWatch): void {
     this.modal.confirm({
       nzTitle: this.translate.instant('integrity.resetBaseline'),
       nzContent: this.translate.instant('integrity.resetBaselineConfirm'),
@@ -211,12 +261,14 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       nzOnOk: async () => {
         try {
           await this.serverService
-            .resetIntegrityBaseline(this.clusterId(), this.serverId())
+            .resetIntegrityBaseline(this.clusterId(), this.serverId(), w.id)
             .toPromise();
-          this.diff.set(null);
-          this.toTs.set('');
-          await this.refreshWatch();
-          await this.refreshSnapshots();
+          this.mutateUi(w.id, (u) => {
+            u.diff = null;
+            u.toTs = '';
+          });
+          await this.refreshWatches();
+          await this.loadSnapshots(w.id);
         } catch (err) {
           this.message.error(this.humanError(err));
         }
@@ -224,94 +276,130 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     });
   }
 
-  // ── Manual snapshot trigger ──
+  toggle(w: IntegrityWatch): void {
+    if (this.expanded() === w.id) {
+      this.expanded.set(null);
+      return;
+    }
+    this.expanded.set(w.id);
+    if (this.ui()[w.id]?.snapshots.length === 0) {
+      void this.loadSnapshots(w.id);
+    }
+  }
 
-  async runSnapshotNow(): Promise<void> {
-    if (this.runningSnapshot()) return;
-    this.runningSnapshot.set(true);
+  private async loadSnapshots(watchId: string): Promise<void> {
     try {
       const res = await this.serverService
-        .runIntegritySnapshotNow(this.clusterId(), this.serverId())
+        .listIntegritySnapshots(this.clusterId(), this.serverId(), watchId)
+        .toPromise();
+      const list = res?.snapshots ?? [];
+      this.mutateUi(watchId, (u) => {
+        u.snapshots = list;
+        if (!u.toTs) {
+          const firstRolling = list.find((s) => !s.isBaseline);
+          if (firstRolling) u.toTs = firstRolling.timestamp;
+        }
+      });
+    } catch (err) {
+      this.message.error(this.humanError(err));
+    }
+  }
+
+  async runSnapshotNow(w: IntegrityWatch): Promise<void> {
+    if (this.ui()[w.id]?.runningSnapshot) return;
+    this.mutateUi(w.id, (u) => { u.runningSnapshot = true; });
+    try {
+      const res = await this.serverService
+        .runIntegritySnapshotNow(this.clusterId(), this.serverId(), w.id)
         .toPromise();
       if (res?.busy) {
         this.message.warning(this.translate.instant('integrity.snapshotAlreadyRunning'));
       } else if (res?.started) {
         this.message.success(this.translate.instant('integrity.snapshotStarted'));
-        this.schedulePolling();
+        this.schedulePolling(w.id);
       }
     } catch (err) {
       this.message.error(this.humanError(err));
     } finally {
-      this.runningSnapshot.set(false);
+      this.mutateUi(w.id, (u) => { u.runningSnapshot = false; });
     }
   }
 
-  /** Re-fetch the snapshot list every 15s for up to 3 minutes after a
-   *  manual trigger. Big-directory walks (120k+ files) can take a while
-   *  and the scheduler runs on its own thread, so polling is the simplest
-   *  way to surface "done". Cancels any prior timer to avoid overlap. */
-  private schedulePolling(): void {
-    if (this.pollTimer !== null) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
+  private schedulePolling(watchId: string): void {
+    const current = this.ui()[watchId];
+    if (current?.pollTimer !== null && current?.pollTimer !== undefined) {
+      clearInterval(current.pollTimer);
     }
-    const startCount = this.snapshots().length;
+    const startCount = current?.snapshots.length ?? 0;
     const deadline = Date.now() + 3 * 60 * 1000;
-    this.pollTimer = setInterval(() => {
+    const timer = setInterval(() => {
       if (Date.now() > deadline) {
-        if (this.pollTimer !== null) {
-          clearInterval(this.pollTimer);
-          this.pollTimer = null;
-        }
+        this.mutateUi(watchId, (u) => {
+          if (u.pollTimer !== null) { clearInterval(u.pollTimer); u.pollTimer = null; }
+        });
         return;
       }
-      this.refreshSnapshots().then(() => {
-        if (this.snapshots().length > startCount && this.pollTimer !== null) {
-          clearInterval(this.pollTimer);
-          this.pollTimer = null;
+      void this.loadSnapshots(watchId).then(() => {
+        const u = this.ui()[watchId];
+        if (u && u.snapshots.length > startCount && u.pollTimer !== null) {
+          clearInterval(u.pollTimer);
+          this.mutateUi(watchId, (s) => { s.pollTimer = null; });
           this.message.success(this.translate.instant('integrity.snapshotReady'));
         }
-      }).catch(() => { /* silent — next tick will retry */ });
+      });
     }, 15_000) as unknown as number;
+    this.mutateUi(watchId, (u) => { u.pollTimer = timer; });
+  }
+
+  setFrom(watchId: string, ts: string): void {
+    this.mutateUi(watchId, (u) => { u.fromTs = ts; });
+  }
+
+  setTo(watchId: string, ts: string): void {
+    this.mutateUi(watchId, (u) => { u.toTs = ts; });
   }
 
   // ── Diff lifecycle ──
 
-  async generateDiff(): Promise<void> {
-    if (this.diffBusy()) return;
-    const from = this.fromTs();
-    const to = this.toTs();
-    if (!from || !to) {
+  async generateDiff(w: IntegrityWatch): Promise<void> {
+    const u = this.ui()[w.id];
+    if (!u || u.diffBusy) return;
+    const { fromTs, toTs } = u;
+    if (!fromTs || !toTs) {
       this.message.warning('Select both snapshots');
       return;
     }
-    this.diffBusy.set(true);
-    this.diffStage.set('starting');
-    this.diff.set(null);
+    this.mutateUi(w.id, (s) => {
+      s.diffBusy = true;
+      s.diffStage = 'starting';
+      s.diff = null;
+    });
     let reportId: string | null = null;
     try {
       const started = await this.serverService
-        .startIntegrityDiff(this.clusterId(), this.serverId(), from, to)
+        .startIntegrityDiff(this.clusterId(), this.serverId(), w.id, fromTs, toTs)
         .toPromise();
       reportId = started?.reportId ?? null;
       if (!reportId) throw new Error('agent did not return a report id');
 
-      this.diffStage.set('running');
-      const done = await this.pollDiffStatus(reportId);
+      this.mutateUi(w.id, (s) => { s.diffStage = 'running'; });
+      const done = await this.pollDiffStatus(w.id, reportId);
       if ((done.sizeBytes ?? 0) === 0) {
-        this.diff.set({
-          from, to,
-          addedCount: 0, changedCount: 0, deletedCount: 0,
-          added: [], changed: [], deleted: [],
+        this.mutateUi(w.id, (s) => {
+          s.diff = {
+            from: fromTs, to: toTs,
+            addedCount: 0, changedCount: 0, deletedCount: 0,
+            added: [], changed: [], deleted: [],
+          };
         });
         return;
       }
 
-      this.diffStage.set('downloading');
-      const bytes = await this.fetchAllChunks(reportId, done.sizeBytes ?? 0);
+      this.mutateUi(w.id, (s) => { s.diffStage = 'downloading'; });
+      const bytes = await this.fetchAllChunks(w.id, reportId, done.sizeBytes ?? 0);
       const text = new TextDecoder('utf-8').decode(bytes);
       const payload: IntegrityDiffReport = JSON.parse(text);
-      this.diff.set(payload);
+      this.mutateUi(w.id, (s) => { s.diff = payload; });
     } catch (err) {
       console.error('[integrity] diff failed', err);
       const hint = this.humanError(err);
@@ -323,21 +411,21 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       if (reportId) {
         try {
           await this.serverService
-            .deleteIntegrityDiff(this.clusterId(), this.serverId(), reportId)
+            .deleteIntegrityDiff(this.clusterId(), this.serverId(), w.id, reportId)
             .toPromise();
-        } catch {
-          /* best effort */
-        }
+        } catch { /* best effort */ }
       }
-      this.diffBusy.set(false);
-      this.diffStage.set('');
+      this.mutateUi(w.id, (s) => {
+        s.diffBusy = false;
+        s.diffStage = '';
+      });
     }
   }
 
-  private async pollDiffStatus(reportId: string) {
+  private async pollDiffStatus(watchId: string, reportId: string) {
     for (;;) {
       const status = await this.serverService
-        .getIntegrityDiffStatus(this.clusterId(), this.serverId(), reportId)
+        .getIntegrityDiffStatus(this.clusterId(), this.serverId(), watchId, reportId)
         .toPromise();
       if (!status) throw new Error('empty status');
       if (status.status === 'error') throw new Error(status.error ?? 'scan failed');
@@ -347,14 +435,18 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async fetchAllChunks(reportId: string, totalBytes: number): Promise<Uint8Array> {
+  private async fetchAllChunks(
+    watchId: string,
+    reportId: string,
+    totalBytes: number,
+  ): Promise<Uint8Array> {
     const parts: Uint8Array[] = [];
     let offset = 0;
     const maxIter = Math.ceil(totalBytes / FETCH_CHUNK_BYTES) + 4;
     for (let i = 0; i < maxIter; i += 1) {
       const chunk = await this.serverService
         .fetchIntegrityDiffChunk(
-          this.clusterId(), this.serverId(), reportId, offset, FETCH_CHUNK_BYTES,
+          this.clusterId(), this.serverId(), watchId, reportId, offset, FETCH_CHUNK_BYTES,
         )
         .toPromise();
       if (!chunk) throw new Error('empty chunk');
@@ -370,17 +462,13 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     for (const p of parts) size += p.byteLength;
     const out = new Uint8Array(size);
     let pos = 0;
-    for (const p of parts) {
-      out.set(p, pos);
-      pos += p.byteLength;
-    }
+    for (const p of parts) { out.set(p, pos); pos += p.byteLength; }
     return out;
   }
 
-  // ── PDF export (same defensive jspdf-autotable pattern as forensic) ──
-
-  async exportPdf(): Promise<void> {
-    const d = this.diff();
+  async exportPdf(w: IntegrityWatch): Promise<void> {
+    const u = this.ui()[w.id];
+    const d = u?.diff;
     const srv = this.server();
     if (!d || !srv) return;
     try {
@@ -406,17 +494,18 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
       doc.setFontSize(16);
-      doc.text(`Directory integrity diff — ${identity}`, 40, 40);
+      doc.text(`Directory integrity diff — ${identity} / ${w.name}`, 40, 40);
       doc.setFontSize(10);
-      doc.text(`From: ${d.from}`, 40, 60);
-      doc.text(`To:   ${d.to}`, 40, 74);
+      doc.text(`Path: ${w.path}`, 40, 58);
+      doc.text(`From: ${d.from}`, 40, 72);
+      doc.text(`To:   ${d.to}`, 40, 86);
       doc.text(
         `Added ${d.addedCount} · Changed ${d.changedCount} · Deleted ${d.deletedCount}`,
-        40, 88,
+        40, 100,
       );
-      doc.text(`Generated: ${stamp}`, 40, 102);
+      doc.text(`Generated: ${stamp}`, 40, 114);
 
-      let y = 124;
+      let y = 138;
       if (d.added.length) {
         doc.setFontSize(12);
         doc.text('Added', 40, y); y += 6;
@@ -463,8 +552,9 @@ export class IntegrityComponent implements OnInit, OnDestroy {
       }
 
       const safe = identity.replace(/[^a-z0-9_.-]+/gi, '_');
+      const safeWatch = w.name.replace(/[^a-z0-9_.-]+/gi, '_');
       const date = new Date().toISOString().slice(0, 10);
-      doc.save(`integrity-diff-${safe}-${date}.pdf`);
+      doc.save(`integrity-diff-${safe}-${safeWatch}-${date}.pdf`);
     } catch (err) {
       console.error('[integrity] PDF failed', err);
       this.message.error(this.humanError(err), { nzDuration: 8000 });
@@ -472,6 +562,14 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   }
 
   // ── helpers ──
+
+  uiFor(watchId: string): WatchUi | null {
+    return this.ui()[watchId] ?? null;
+  }
+
+  isExpanded(watchId: string): boolean {
+    return this.expanded() === watchId;
+  }
 
   fmtBytes(n: number): string {
     if (n < 1024) return `${n} B`;
@@ -482,7 +580,6 @@ export class IntegrityComponent implements OnInit, OnDestroy {
 
   fmtTimestamp(ts: string): string {
     if (ts === 'baseline') return ts;
-    // 20260422T040000Z → 2026-04-22 04:00 UTC
     if (ts.length === 16) {
       return `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)} `
            + `${ts.slice(9, 11)}:${ts.slice(11, 13)} UTC`;
@@ -490,11 +587,26 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     return ts;
   }
 
+  private mutateUi(watchId: string, fn: (ui: WatchUi) => void): void {
+    const map = { ...this.ui() };
+    const cur = map[watchId];
+    if (!cur) return;
+    const next = { ...cur };
+    fn(next);
+    map[watchId] = next;
+    this.ui.set(map);
+  }
+
   private humanError(err: unknown): string {
-    if (err instanceof HttpErrorResponse && err.error?.message) {
-      return err.error.message;
-    }
+    if (err instanceof HttpErrorResponse && err.error?.message) return err.error.message;
     if (err instanceof Error) return err.message;
     return String(err);
   }
+}
+
+function splitLines(raw: string): string[] {
+  return raw
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.startsWith('#'));
 }

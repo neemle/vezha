@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.7.4";
+const LATEST_AGENT_VERSION: &str = "0.8.0";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2768,35 +2768,39 @@ async fn run_business_api() -> Result<()> {
             "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk",
             get(forensic_fetch),
         )
-        // Directory integrity (Total plan)
+        // Directory integrity (Total plan, multi-watch)
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+            get(integrity_watch_list).post(integrity_watch_create),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}",
             get(integrity_watch_get)
-                .put(integrity_watch_set)
+                .put(integrity_watch_update)
                 .delete(integrity_watch_delete),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/reset-baseline",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/reset-baseline",
             post(integrity_reset_baseline),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/snapshots",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots",
             get(integrity_snapshot_list),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/snapshots/run-now",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots/run-now",
             post(integrity_snapshot_run_now),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff",
             post(integrity_diff_start),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff/{report_id}",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}",
             get(integrity_diff_status).delete(integrity_diff_delete),
         )
         .route(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff/{report_id}/chunk",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk",
             get(integrity_diff_fetch),
         )
         .route("/api/clusters/{cluster_id}/servers/{server_id}/terminal", get(ws_terminal))
@@ -12692,8 +12696,19 @@ async fn forensic_delete(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IntegrityWatchSetRequest {
+struct IntegrityWatchBody {
+    /// Absolute path on the agent host.
     path: String,
+    /// Display name. Optional — agent defaults to path basename.
+    #[serde(default)]
+    name: Option<String>,
+    /// Gitignore-style globs; empty list means match everything (default
+    /// `["**"]` on the agent side).
+    #[serde(default)]
+    includes: Vec<String>,
+    /// Gitignore-style globs to skip.
+    #[serde(default)]
+    excludes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -12712,91 +12727,127 @@ struct IntegrityDiffFetchQuery {
     max_bytes: Option<u32>,
 }
 
+// ───── List + CRUD on watches ─────
+
+async fn integrity_watch_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 34, HashMap::new()).await
+}
+
+async fn integrity_watch_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    Json(body): Json<IntegrityWatchBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    let params = build_watch_set_params(None, &body)?;
+    run_agent_json_command(&state, server_id, 25, params).await
+}
+
 async fn integrity_watch_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    run_agent_json_command(&state, server_id, 24, HashMap::new()).await
+    validate_report_id(&watch_id)?;  // same char set as a report id
+    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
+    run_agent_json_command(&state, server_id, 24, params).await
 }
 
-async fn integrity_watch_set(
+async fn integrity_watch_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
-    Json(body): Json<IntegrityWatchSetRequest>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
+    Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    validate_watch_path(&body.path)?;
-    let params = HashMap::from([("path".to_string(), body.path)]);
+    validate_report_id(&watch_id)?;
+    let params = build_watch_set_params(Some(&watch_id), &body)?;
     run_agent_json_command(&state, server_id, 25, params).await
 }
 
 async fn integrity_watch_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    run_agent_json_command(&state, server_id, 26, HashMap::new()).await
+    validate_report_id(&watch_id)?;
+    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
+    run_agent_json_command(&state, server_id, 26, params).await
 }
+
+// ───── Per-watch lifecycle ─────
 
 async fn integrity_reset_baseline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    run_agent_json_command(&state, server_id, 27, HashMap::new()).await
+    validate_report_id(&watch_id)?;
+    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
+    run_agent_json_command(&state, server_id, 27, params).await
 }
 
 async fn integrity_snapshot_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    run_agent_json_command(&state, server_id, 28, HashMap::new()).await
+    validate_report_id(&watch_id)?;
+    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
+    run_agent_json_command(&state, server_id, 28, params).await
 }
 
-/// Manual trigger — ask the agent to run the integrity cycle right now
-/// rather than waiting up to four hours for the scheduler tick. Response
-/// is fire-and-forget from the user's perspective; the new snapshot
-/// lands in the snapshots list when the walk finishes.
 async fn integrity_snapshot_run_now(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    run_agent_json_command(&state, server_id, 33, HashMap::new()).await
+    validate_report_id(&watch_id)?;
+    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
+    run_agent_json_command(&state, server_id, 33, params).await
 }
 
 async fn integrity_diff_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+    AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
+    validate_report_id(&watch_id)?;
     validate_snapshot_ts(&body.from_ts)?;
     validate_snapshot_ts(&body.to_ts)?;
     let params = HashMap::from([
+        ("watch_id".to_string(), watch_id),
         ("from_ts".to_string(), body.from_ts),
         ("to_ts".to_string(), body.to_ts),
     ]);
@@ -12806,7 +12857,8 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
+        AxumPath<(String, Uuid, String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -12819,7 +12871,8 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
+        AxumPath<(String, Uuid, String, String)>,
     Query(query): Query<IntegrityDiffFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -12839,7 +12892,8 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
+        AxumPath<(String, Uuid, String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -12847,6 +12901,32 @@ async fn integrity_diff_delete(
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
     run_agent_json_command(&state, server_id, 32, params).await
+}
+
+/// Shared upsert-params builder. The agent treats empty `watch_id` as
+/// "create new with fresh UUID" and non-empty as "update that id".
+/// Include/exclude patterns come as newline-joined strings so the
+/// gRPC params map (string→string) carries them without the agent
+/// parsing a nested JSON array.
+fn build_watch_set_params(
+    watch_id: Option<&str>,
+    body: &IntegrityWatchBody,
+) -> Result<HashMap<String, String>, ApiError> {
+    validate_watch_path(&body.path)?;
+    for p in body.includes.iter().chain(body.excludes.iter()) {
+        if p.contains('\0') {
+            return Err(ApiError::bad_request(0x000D0046, "pattern contains NUL"));
+        }
+    }
+    let mut params: HashMap<String, String> = HashMap::new();
+    if let Some(id) = watch_id {
+        params.insert("watch_id".to_string(), id.to_string());
+    }
+    params.insert("path".to_string(), body.path.clone());
+    params.insert("name".to_string(), body.name.clone().unwrap_or_default());
+    params.insert("includes".to_string(), body.includes.join("\n"));
+    params.insert("excludes".to_string(), body.excludes.join("\n"));
+    Ok(params)
 }
 
 /// Basic shape check on the watched directory path before we hand it to

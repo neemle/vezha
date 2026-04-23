@@ -1,16 +1,32 @@
 // ────────────────────────────────────────────────────────────────────
-// Directory integrity (Total plan, AIDE-style).
+// Directory integrity (Total plan, multi-watch AIDE-style).
 // ────────────────────────────────────────────────────────────────────
 
-export interface IntegrityWatchStatus {
-  configured: boolean;
-  path?: string;
-  createdAt?: string;       // ISO-8601
+/** One configured watch with on-agent stats. */
+export interface IntegrityWatch {
+  id: string;
+  name: string;
+  path: string;
+  createdAt: string;       // ISO-8601
   lastResetAt?: string | null;
   baselineAt?: string | null;
   fileCount?: number;       // files in baseline; 0 when we can't cheaply count
   sizeBytes?: number;       // on-disk compressed size of baseline
+  includes: string[];       // gitignore-style globs; default `["**"]`
+  excludes: string[];       // gitignore-style globs; default `[]`
+}
+
+export interface IntegrityWatchListResponse {
+  watches: IntegrityWatch[];
   error?: string;
+}
+
+/** Body for create + update. */
+export interface IntegrityWatchBody {
+  path: string;
+  name?: string;
+  includes?: string[];
+  excludes?: string[];
 }
 
 export interface IntegritySnapshot {
@@ -71,7 +87,7 @@ export interface IntegrityChangedFile {
 }
 
 export interface IntegrityDiffReport {
-  from: string; // "baseline" or timestamp
+  from: string;
   to: string;
   addedCount: number;
   changedCount: number;

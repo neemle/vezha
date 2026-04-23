@@ -31,7 +31,8 @@ import {
   ForensicStatusResponse,
 } from '../models/web-forensics.model';
 import {
-  IntegrityWatchStatus,
+  IntegrityWatchBody,
+  IntegrityWatchListResponse,
   IntegritySnapshotListResponse,
   IntegrityDiffFetchChunk,
   IntegrityDiffStartResponse,
@@ -238,43 +239,61 @@ export class ServerService {
     );
   }
 
-  // ── Directory integrity (Total plan) ──
+  // ── Directory integrity (Total plan, multi-watch) ──
 
-  getIntegrityWatch(
+  private integrityBase(clusterId: string, serverId: string): string {
+    return `${this.basePath(clusterId, serverId)}/integrity/watches`;
+  }
+
+  listIntegrityWatches(
     clusterId: string,
     serverId: string,
-  ): Observable<IntegrityWatchStatus> {
-    return this.api.get<IntegrityWatchStatus>(
-      `${this.basePath(clusterId, serverId)}/integrity`,
+  ): Observable<IntegrityWatchListResponse> {
+    return this.api.get<IntegrityWatchListResponse>(
+      this.integrityBase(clusterId, serverId),
     );
   }
 
-  setIntegrityWatch(
+  createIntegrityWatch(
     clusterId: string,
     serverId: string,
-    path: string,
+    body: IntegrityWatchBody,
+  ): Observable<{ ok: boolean; watchId?: string; error?: string }> {
+    return this.api.post<{ ok: boolean; watchId?: string; error?: string }>(
+      this.integrityBase(clusterId, serverId),
+      body,
+    );
+  }
+
+  updateIntegrityWatch(
+    clusterId: string,
+    serverId: string,
+    watchId: string,
+    body: IntegrityWatchBody,
   ): Observable<{ ok: boolean; error?: string }> {
     return this.api.put<{ ok: boolean; error?: string }>(
-      `${this.basePath(clusterId, serverId)}/integrity`,
-      { path },
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}`,
+      body,
     );
   }
 
   deleteIntegrityWatch(
     clusterId: string,
     serverId: string,
+    watchId: string,
   ): Observable<{ ok: boolean }> {
     return this.api.delete<{ ok: boolean }>(
-      `${this.basePath(clusterId, serverId)}/integrity`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}`,
     );
   }
 
   resetIntegrityBaseline(
     clusterId: string,
     serverId: string,
+    watchId: string,
   ): Observable<{ ok: boolean }> {
     return this.api.post<{ ok: boolean }>(
-      `${this.basePath(clusterId, serverId)}/integrity/reset-baseline`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/reset-baseline`,
       {},
     );
   }
@@ -282,20 +301,20 @@ export class ServerService {
   listIntegritySnapshots(
     clusterId: string,
     serverId: string,
+    watchId: string,
   ): Observable<IntegritySnapshotListResponse> {
     return this.api.get<IntegritySnapshotListResponse>(
-      `${this.basePath(clusterId, serverId)}/integrity/snapshots`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/snapshots`,
     );
   }
 
-  /** Manual trigger. Returns {ok, started, busy?} — "busy" means the
-   *  agent is already mid-walk; UI surfaces that as a warning. */
   runIntegritySnapshotNow(
     clusterId: string,
     serverId: string,
+    watchId: string,
   ): Observable<{ ok: boolean; started: boolean; busy?: boolean }> {
     return this.api.post<{ ok: boolean; started: boolean; busy?: boolean }>(
-      `${this.basePath(clusterId, serverId)}/integrity/snapshots/run-now`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/snapshots/run-now`,
       {},
     );
   }
@@ -303,11 +322,12 @@ export class ServerService {
   startIntegrityDiff(
     clusterId: string,
     serverId: string,
+    watchId: string,
     fromTs: string,
     toTs: string,
   ): Observable<IntegrityDiffStartResponse> {
     return this.api.post<IntegrityDiffStartResponse>(
-      `${this.basePath(clusterId, serverId)}/integrity/diff`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/diff`,
       { fromTs, toTs },
     );
   }
@@ -315,16 +335,18 @@ export class ServerService {
   getIntegrityDiffStatus(
     clusterId: string,
     serverId: string,
+    watchId: string,
     reportId: string,
   ): Observable<IntegrityDiffStatusResponse> {
     return this.api.get<IntegrityDiffStatusResponse>(
-      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/diff/${encodeURIComponent(reportId)}`,
     );
   }
 
   fetchIntegrityDiffChunk(
     clusterId: string,
     serverId: string,
+    watchId: string,
     reportId: string,
     offset: number,
     maxBytes: number,
@@ -333,7 +355,7 @@ export class ServerService {
       .set('offset', offset.toString())
       .set('maxBytes', maxBytes.toString());
     return this.api.get<IntegrityDiffFetchChunk>(
-      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}/chunk`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/diff/${encodeURIComponent(reportId)}/chunk`,
       params,
     );
   }
@@ -341,10 +363,11 @@ export class ServerService {
   deleteIntegrityDiff(
     clusterId: string,
     serverId: string,
+    watchId: string,
     reportId: string,
   ): Observable<{ ok: boolean }> {
     return this.api.delete<{ ok: boolean }>(
-      `${this.basePath(clusterId, serverId)}/integrity/diff/${encodeURIComponent(reportId)}`,
+      `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}/diff/${encodeURIComponent(reportId)}`,
     );
   }
 

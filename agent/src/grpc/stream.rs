@@ -589,46 +589,62 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                             }).await;
                         });
                     }
-                    // ── Directory integrity (Total plan) ──
+                    // ── Directory integrity (Total plan, multi-watch) ──
+                    CommandType::DirWatchList => {
+                        let json = crate::integrity::cmd_watch_list();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
                     CommandType::DirWatchGet => {
-                        let json = crate::integrity::cmd_watch_get();
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_watch_get(&watch_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
                     CommandType::DirWatchSet => {
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
                         let path = cmd.params.get("path").cloned().unwrap_or_default();
+                        let name = cmd.params.get("name").cloned().unwrap_or_default();
+                        let includes = cmd.params.get("includes").cloned().unwrap_or_default();
+                        let excludes = cmd.params.get("excludes").cloned().unwrap_or_default();
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::integrity::cmd_watch_set(&path)
+                                crate::integrity::cmd_watch_set(
+                                    &watch_id, &path, &name, &includes, &excludes,
+                                )
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
                             send_cmd_json(&tx_cmd, cmd_id, json).await;
                         });
                     }
                     CommandType::DirWatchDelete => {
-                        let json = crate::integrity::cmd_watch_delete();
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_watch_delete(&watch_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
                     CommandType::DirWatchResetBaseline => {
-                        let json = crate::integrity::cmd_watch_reset_baseline();
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_watch_reset_baseline(&watch_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
                     CommandType::DirSnapshotList => {
-                        let json = crate::integrity::cmd_snapshot_list();
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_snapshot_list(&watch_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
                     CommandType::DirSnapshotRunNow => {
-                        let json = crate::integrity::cmd_snapshot_run_now();
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
+                        let json = crate::integrity::cmd_snapshot_run_now(&watch_id);
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
                     CommandType::DirDiffStart => {
+                        let watch_id = cmd.params.get("watch_id").cloned().unwrap_or_default();
                         let from_ts = cmd.params.get("from_ts").cloned().unwrap_or_default();
                         let to_ts = cmd.params.get("to_ts").cloned().unwrap_or_default();
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
                             let json = tokio::task::spawn_blocking(move || {
-                                crate::integrity::cmd_diff_start(&from_ts, &to_ts)
+                                crate::integrity::cmd_diff_start(&watch_id, &from_ts, &to_ts)
                             }).await.unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
                             send_cmd_json(&tx_cmd, cmd_id, json).await;
                         });

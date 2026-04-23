@@ -1,6 +1,6 @@
 [package]
 name = "vezha-agent"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2021"
 description = "Vezha server monitoring agent"
 
@@ -46,6 +46,7 @@ image = { version = "0.24", default-features = false, features = ["jpeg"] }
 regex = "1"
 flate2 = "1"
 base64 = "0.22"
+globset = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["user", "fs"] }

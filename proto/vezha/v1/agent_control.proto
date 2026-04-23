@@ -203,14 +203,17 @@ enum CommandType {
   COMMAND_TYPE_DIR_WATCH_RESET_BASELINE = 27;   // drops snapshots + re-takes baseline
   COMMAND_TYPE_DIR_SNAPSHOT_LIST = 28;          // returns array of snapshot metadata
   // Heavy background (same lifecycle as web forensic):
-  COMMAND_TYPE_DIR_DIFF_START = 29;             // params: {fromTs, toTs}
+  COMMAND_TYPE_DIR_DIFF_START = 29;             // params: {watchId, fromTs, toTs}
   COMMAND_TYPE_DIR_DIFF_STATUS = 30;
   COMMAND_TYPE_DIR_DIFF_FETCH = 31;
   COMMAND_TYPE_DIR_DIFF_DELETE = 32;
   // Fire-and-forget: ask the agent to take a snapshot right now instead
   // of waiting for the next 4h tick. Returns immediately; the snapshot
   // appears in DIR_SNAPSHOT_LIST when the scan completes.
-  COMMAND_TYPE_DIR_SNAPSHOT_RUN_NOW = 33;
+  COMMAND_TYPE_DIR_SNAPSHOT_RUN_NOW = 33;     // params: {watchId}
+  // Multi-watch support. Existing watch commands now accept an
+  // optional `watchId` param; absent = first (legacy) watch.
+  COMMAND_TYPE_DIR_WATCH_LIST = 34;
 }
 
 // Management command from server to agent
