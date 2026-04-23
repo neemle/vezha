@@ -393,13 +393,6 @@ fn extract_first_san(
     None
 }
 
-fn format_serial(raw: &[u8]) -> String {
-    raw.iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
 fn format_epoch(epoch: i64) -> String {
     chrono::DateTime::from_timestamp(epoch, 0)
         .map(|dt| dt.format("%Y-%m-%d").to_string())

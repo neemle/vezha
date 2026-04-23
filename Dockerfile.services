@@ -13,7 +13,8 @@ RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
 COPY frontend/.npmrc* frontend/package.json frontend/package-lock.json ./
-RUN npm ci --maxsockets 5
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --maxsockets 5
 
 COPY frontend/ ./
 RUN npm run build
@@ -36,10 +37,15 @@ ENV CARGO_HTTP_CHECK_REVOKE=false
 COPY rust-backend/ ./rust-backend/
 COPY proto/ ./proto/
 
-RUN cargo build \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/rust-backend/target,id=services-backend-target \
+    cargo build \
       --manifest-path rust-backend/Cargo.toml \
       -p vezha-backend \
-      --release
+      --release && \
+    mkdir -p /out && \
+    cp rust-backend/target/release/vezha-backend /out/vezha-backend
 
 
 FROM alpine:3.22
@@ -56,7 +62,7 @@ RUN apk add --no-cache ca-certificates libgcc \
 
 WORKDIR /app
 
-COPY --from=backend-build /src/rust-backend/target/release/vezha-backend /app/vezha-backend
+COPY --from=backend-build /out/vezha-backend /app/vezha-backend
 COPY --from=frontend-build /src/frontend/dist/vezha/browser/ /app/wwwroot/
 COPY docker/geoip/*.mmdb /app/geoip/
 

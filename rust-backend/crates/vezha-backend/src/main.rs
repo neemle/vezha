@@ -251,6 +251,7 @@ struct Cluster {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // last_seen_at reserved for heartbeat-based presence calc
 struct Server {
     id: Uuid,
     cluster_id: Uuid,
@@ -336,6 +337,7 @@ struct GlobalGeoBlock {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // fields populated from DB and kept for audit/logging
 struct RefreshSession {
     user_id: Uuid,
     expires_at: DateTime<Utc>,
@@ -576,6 +578,7 @@ struct UpdateChannelDisplayNameRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // cluster_id taken from URL path, DTO mirrors the public API
 struct CreateAlertRuleGroupRequest {
     cluster_id: String,
     name: String,
@@ -606,6 +609,7 @@ struct AlertRuleGroupResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // cluster_id taken from URL path, DTO mirrors the public API
 struct CreateProcessFavoriteRequest {
     cluster_id: String,
     cmdline_pattern: String,
@@ -648,6 +652,7 @@ struct IssueLicenseToServerRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // cluster_id taken from URL path, DTO mirrors the public API
 struct CreateAlertRuleRequest {
     cluster_id: String,
     metric_key: String,

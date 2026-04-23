@@ -5,7 +5,6 @@ mod metrics;
 mod events;
 mod process;
 mod service;
-mod proxy;
 mod vnc;
 mod terminal;
 mod tls;

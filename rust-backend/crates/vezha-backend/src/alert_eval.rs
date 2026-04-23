@@ -34,6 +34,7 @@ pub struct MetricPoint {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // cluster_id/channels_json reserved for group-join + delivery
 struct AlertRule {
     id: Uuid,
     user_id: Uuid,
@@ -51,6 +52,7 @@ struct AlertRule {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // id/channels_json loaded eagerly, used only inside group-cooldown logic
 struct AlertRuleGroup {
     id: Uuid,
     user_id: Uuid,

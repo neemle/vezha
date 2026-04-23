@@ -36,7 +36,14 @@ ENV CARGO_HTTP_CHECK_REVOKE=false
 COPY rust-backend/ ./rust-backend/
 COPY proto/ ./proto/
 
-RUN set -eux; \
+# BuildKit cache mounts persist the cargo registry + per-target target/
+# across CI runs via GHA buildx cache (docker/build-push-action with
+# cache-to: type=gha,mode=max). Saves ~400 dependency crate recompiles
+# per build.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/rust-backend/target,id=backend-target-${TARGETARCH} \
+    set -eux; \
     case "${TARGETARCH}" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
       arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \

@@ -314,6 +314,7 @@ impl AgentHub {
     }
 
     /// Stop the NATS relay for a server (only when truly removing).
+    #[allow(dead_code)] // kept for future server-delete cleanup path
     pub async fn stop_nats_relay(&self, server_id: Uuid) {
         if let Some(cancel) = self.nats_relays.write().await.remove(&server_id) {
             cancel.cancel();

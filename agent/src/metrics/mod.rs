@@ -126,15 +126,6 @@ impl CollectorManager {
         }
     }
 
-    pub fn processes_active(&self) -> bool {
-        self.process_running.load(Ordering::Relaxed)
-    }
-    pub fn containers_active(&self) -> bool {
-        self.container_running.load(Ordering::Relaxed)
-    }
-    pub fn services_active(&self) -> bool {
-        self.service_running.load(Ordering::Relaxed)
-    }
 }
 
 /// Dedicated OS thread: refreshes sysinfo processes, builds groups

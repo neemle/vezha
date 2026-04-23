@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1.7
+#
 # Cross-build Dockerfile for vezha-agent Linux binaries.
 # Supports x86_64 and aarch64 via Docker buildx --platform.
 #
@@ -5,6 +7,13 @@
 #   docker buildx build --platform linux/amd64 \
 #     -f docker/Dockerfile.agent-linux --target output \
 #     --output type=local,dest=./dist .
+#
+# Incremental build cache: the two `cargo build` invocations below mount
+# BuildKit caches for the cargo registry, the cargo git index, and the
+# per-target `target/` directory. In CI these are persisted across runs
+# via `docker/build-push-action@v6` with `cache-to: type=gha,mode=max`,
+# so subsequent CI runs reuse the ~400+ already-compiled dependency
+# crates instead of rebuilding them from scratch.
 
 FROM rust:1.93-alpine AS build
 
@@ -81,19 +90,25 @@ RUN RUST_TARGET="" && \
 ENV OPENSSL_STATIC=1 \
     OPENSSL_DIR=/usr \
     CARGO_HTTP_CHECK_REVOKE=false \
-    RUSTFLAGS="-C link-arg=-lX11 -C link-arg=-lxcb -C link-arg=-lXau -C link-arg=-lXdmcp -C link-arg=-lXinerama -C link-arg=-lXi -C link-arg=-lXext -C link-arg=-lXfixes -C link-arg=-lXtst -C link-arg=-lxkbcommon -C link-arg=-lxcb-shm -C link-arg=-lxcb-randr"
+    RUSTFLAGS="-C link-arg=-lX11 -C link-arg=-lxcb -C link-arg=-lXau -C link-arg=-lXdmcp -C link-arg=-lXinerama -C link-arg=-lXi -C link-arg=-lXext -C link-arg=-lXfixes -C link-arg=-lXtst -C link-arg=-lxkbcommon -C link-arg=-lxcb-shm -C link-arg=-lxcb-randr" \
+    # `agent/.cargo/config.toml` sets the musl linker to
+    # `x86_64-linux-musl-gcc`, which exists on developer laptops with a
+    # cross-compiler installed but NOT inside this musl-native Alpine
+    # container where `cc` IS the musl gcc. Override so the full-agent
+    # COPY below doesn't pull in a linker name the container can't find.
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc
 
 COPY proto/ /build/proto/
-COPY agent/Cargo.toml agent/Cargo.lock agent/build.rs /build/agent/
+COPY agent/ /build/agent/
 
-# Dependency cache layer: build with dummy source
-RUN mkdir -p /build/agent/src && \
-    echo "fn main() {}" > /build/agent/src/main.rs && \
-    cd /build/agent && \
-    cargo build --release --target "$(cat /tmp/rust-target)" 2>/dev/null || true
-
-COPY agent/src/ /build/agent/src/
-RUN touch /build/agent/src/main.rs && \
+# Single-build-step: BuildKit cache mounts make the historical two-step
+# "dummy-source first, real source second" trick redundant. The cargo
+# registry index + downloaded crates + target/ directory all persist
+# across CI runs via the GHA buildx cache.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/agent/target,id=agent-target-${TARGETARCH:-amd64} \
     cd /build/agent && \
     cargo build --release --target "$(cat /tmp/rust-target)" && \
     cp "target/$(cat /tmp/rust-target)/release/vezha-agent" /out-binary

@@ -1379,3 +1379,76 @@ struct EndpointAgg {
     first_seen: Option<DateTime<Utc>>,
     last_seen: Option<DateTime<Utc>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_web_image_matches_official_tags() {
+        assert_eq!(classify_web_image("nginx"), Some("nginx"));
+        assert_eq!(classify_web_image("nginx:1.25"), Some("nginx"));
+        assert_eq!(classify_web_image("registry.example.com/library/nginx:1.25"), Some("nginx"));
+        assert_eq!(classify_web_image("openresty/openresty:1.21.4.1"), Some("nginx"));
+        assert_eq!(classify_web_image("httpd:2.4"), Some("apache"));
+        assert_eq!(classify_web_image("apache:latest"), Some("apache"));
+        assert_eq!(classify_web_image("traefik:v3.1"), Some("traefik"));
+        assert_eq!(classify_web_image("traefik"), Some("traefik"));
+    }
+
+    #[test]
+    fn classify_web_image_catches_wordpress_apache_variants() {
+        // Default `wordpress` image embeds Apache — previously missed.
+        assert_eq!(classify_web_image("wordpress"), Some("apache"));
+        assert_eq!(classify_web_image("wordpress:latest"), Some("apache"));
+        assert_eq!(classify_web_image("wordpress:6.4-php8.2-apache"), Some("apache"));
+        // Bitrix official apache image
+        assert_eq!(classify_web_image("bitrix/bitrix:latest"), Some("apache"));
+    }
+
+    #[test]
+    fn classify_web_image_excludes_fpm_variants() {
+        // fpm variants have no web server inside — a separate nginx/apache
+        // container fronts them and gets classified on its own.
+        assert_eq!(classify_web_image("wordpress:php8.2-fpm"), None);
+        assert_eq!(classify_web_image("wordpress:6.4-fpm-alpine"), None);
+        assert_eq!(classify_web_image("bitrix/bitrix:fpm"), None);
+    }
+
+    #[test]
+    fn classify_web_image_ignores_unknown_images() {
+        assert_eq!(classify_web_image("postgres:16"), None);
+        assert_eq!(classify_web_image("redis:7-alpine"), None);
+        assert_eq!(classify_web_image("mariadb:10.11"), None);
+        assert_eq!(classify_web_image(""), None);
+    }
+
+    #[test]
+    fn is_plausible_access_log_accepts_real_paths() {
+        assert!(is_plausible_access_log(Path::new("/var/log/apache2/access.log")));
+        assert!(is_plausible_access_log(Path::new("/var/log/httpd/access_log")));
+        assert!(is_plausible_access_log(Path::new("/var/log/nginx/access.log")));
+        assert!(is_plausible_access_log(Path::new("/opt/myapp/logs/access.log.1")));
+        assert!(is_plausible_access_log(Path::new(
+            "/var/log/apache2/other_vhosts_access.log"
+        )));
+    }
+
+    #[test]
+    fn is_plausible_access_log_rejects_transient_and_non_logs() {
+        // Transient/virtual paths we never want to tail.
+        assert!(!is_plausible_access_log(Path::new("/dev/null")));
+        assert!(!is_plausible_access_log(Path::new("/dev/stderr")));
+        assert!(!is_plausible_access_log(Path::new("/proc/self/status")));
+        assert!(!is_plausible_access_log(Path::new("/tmp/scratch.log")));
+        assert!(!is_plausible_access_log(Path::new("/run/nginx.pid")));
+        // Non-access-log open files (error log, config) shouldn't match.
+        assert!(!is_plausible_access_log(Path::new("/var/log/nginx/error.log")));
+        assert!(!is_plausible_access_log(Path::new("/etc/nginx/nginx.conf")));
+        // Kernel pseudo-fds that sometimes appear in /proc/<pid>/fd
+        // (symlink targets like "socket:[12345]"). We never want these.
+        assert!(!is_plausible_access_log(Path::new("socket:[12345]")));
+        assert!(!is_plausible_access_log(Path::new("anon_inode:[eventpoll]")));
+        assert!(!is_plausible_access_log(Path::new("pipe:[67890]")));
+    }
+}

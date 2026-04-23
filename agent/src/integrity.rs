@@ -47,7 +47,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -881,6 +881,22 @@ mod tests {
         let lines = read_snapshot_lines(&out);
         assert!(lines.iter().any(|l| path_of(l) == "ok.txt"));
         assert!(!lines.iter().any(|l| path_of(l).contains('\t')));
+    }
+
+    /// The in-flight guard (SNAPSHOT_IN_FLIGHT) is shared between the
+    /// 4h scheduler and the manual "Snapshot now" trigger. A second
+    /// trigger while a walk is already in progress must be rejected
+    /// with `busy: true` instead of spawning a second concurrent walk
+    /// (which would race on temp files in the same directory).
+    #[test]
+    fn snapshot_in_flight_guard_rejects_concurrent_triggers() {
+        // Simulate "walk in progress" by setting the flag manually.
+        SNAPSHOT_IN_FLIGHT.store(true, Ordering::SeqCst);
+        let res = cmd_snapshot_run_now();
+        assert_eq!(res["ok"].as_bool(), Some(true));
+        assert_eq!(res["started"].as_bool(), Some(false));
+        assert_eq!(res["busy"].as_bool(), Some(true));
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 
     #[test]

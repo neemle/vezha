@@ -1,5 +1,3 @@
-pub mod collector;
-pub mod topn;
 pub mod docker;
 pub mod services;
 

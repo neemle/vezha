@@ -5,6 +5,12 @@
 **/obj
 **/TestResults
 **/.angular
+# Cargo target dirs — never ship local build output into docker context.
+# BuildKit cache mounts in the Dockerfiles handle incremental compile
+# artifacts between CI runs; local target/ would pollute the build
+# and break cross-compile linker resolution.
+agent/target
+rust-backend/target
 !rust-backend/target/x86_64-unknown-linux-musl/release/vezha-backend
 data
 .env
