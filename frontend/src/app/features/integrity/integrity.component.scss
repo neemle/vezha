@@ -42,10 +42,12 @@
 
   .label {
     font-weight: 500;
-    color: rgba(0, 0, 0, 0.7);
+    // Theme-aware: reads correctly on both light and dark. Direct
+    // rgba(0,0,0,x) values were unreadable on the dark scheme.
+    color: var(--vzh-text-secondary);
   }
   .value {
-    color: rgba(0, 0, 0, 0.85);
+    color: var(--vzh-text);
   }
 }
 
@@ -78,7 +80,7 @@
 }
 
 .muted {
-  color: rgba(0, 0, 0, 0.5);
+  color: var(--vzh-text-secondary);
 }
 
 .monospace {

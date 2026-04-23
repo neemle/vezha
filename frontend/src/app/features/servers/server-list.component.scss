@@ -26,8 +26,11 @@
 
 .join-command-block {
   position: relative;
-  background: rgba(0, 0, 0, 0.04);
-  border: 1px solid rgba(0, 0, 0, 0.08);
+  // Theme-aware surface so the block is visible on both light and
+  // dark schemes. The app already exposes these vars for exactly
+  // this pattern.
+  background: var(--vzh-bg-subtle, rgba(0, 0, 0, 0.04));
+  border: 1px solid var(--vzh-divider, rgba(0, 0, 0, 0.08));
   border-radius: 4px;
   padding: 12px 14px;
 

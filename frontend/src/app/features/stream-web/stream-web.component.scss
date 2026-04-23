@@ -64,7 +64,7 @@
 
   .stat-label {
     font-size: 12px;
-    color: rgba(0, 0, 0, 0.6);
+    color: var(--vzh-text-secondary);
     margin-top: 4px;
   }
 }
@@ -76,7 +76,7 @@
 }
 
 .no-offenders {
-  color: rgba(0, 0, 0, 0.5);
+  color: var(--vzh-text-secondary);
   font-size: 13px;
   margin: 0;
 }
@@ -92,5 +92,5 @@
 .time-cell {
   font-family: ui-monospace, 'SF Mono', Menlo, monospace;
   font-size: 11px;
-  color: rgba(0, 0, 0, 0.6);
+  color: var(--vzh-text-secondary);
 }
