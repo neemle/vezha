@@ -6,72 +6,112 @@
   } @else if (server()) {
     <div class="page-header">
       <h1>{{ server()!.alias || server()!.name || server()!.hostname }}</h1>
+      <!-- Per-server sub-nav. Organised into semantic groups so the
+           row scans cleanly and wraps gracefully on narrow screens:
+           Monitor | Inspect | Web | Forensics | Access. Every button
+           is preserved — nothing is hidden behind a dropdown. Groups
+           that produce no visible buttons (license / capability
+           gates hide them all) collapse out of the layout. -->
       <div class="header-actions">
-        <button nz-button nzType="primary"
-                (click)="navigateToLiveView()">
-          <span nz-icon nzType="line-chart"></span> {{ 'servers.liveView' | translate }}
-        </button>
-        <button nz-button (click)="navigateToHistorical()">
-          <span nz-icon nzType="history"></span> {{ 'servers.historical' | translate }}
-        </button>
-        <button nz-button (click)="onGatedAction('processes')">
-          <span nz-icon nzType="bar-chart"></span> {{ 'servers.processes' | translate }}
-          @if (!hasLicense720()) {
-            <span nz-icon nzType="warning" class="license-warn"></span>
-          }
-        </button>
-        <button nz-button (click)="onGatedAction('services')">
-          <span nz-icon nzType="tool"></span> {{ 'servers.services' | translate }}
-          @if (!hasLicense720()) {
-            <span nz-icon nzType="warning" class="license-warn"></span>
-          }
-        </button>
-        <button nz-button (click)="onGatedAction('containers')">
-          <span nz-icon nzType="container"></span> {{ 'servers.containers' | translate }}
-          @if (!hasLicenseTotal()) {
-            <span nz-icon nzType="warning" class="license-warn"></span>
-          }
-        </button>
-        <!-- Web Stats: shown only when a host file / bind-mount log source is detected.
-             Source split per Option A (see SDD) — Stream Web below covers
-             stdout-only containerised servers. Users may see both, either, or
-             neither button depending on what's actually running on the server. -->
-        @if (showWebStatsLink()) {
-          <button nz-button (click)="onGatedAction('web-stats')">
-            <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
+        <div class="action-group">
+          <button nz-button nzType="primary"
+                  (click)="navigateToLiveView()"
+                  [title]="'servers.liveView' | translate">
+            <span nz-icon nzType="line-chart"></span> {{ 'servers.liveView' | translate }}
           </button>
-        }
-        @if (showStreamWebLink()) {
-          <button nz-button (click)="onGatedAction('stream-web')">
-            <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
+          <button nz-button (click)="navigateToHistorical()"
+                  [title]="'servers.historical' | translate">
+            <span nz-icon nzType="history"></span> {{ 'servers.historical' | translate }}
           </button>
+        </div>
+
+        <span class="action-divider" aria-hidden="true"></span>
+
+        <div class="action-group">
+          <button nz-button (click)="onGatedAction('processes')"
+                  [title]="'servers.processes' | translate">
+            <span nz-icon nzType="bar-chart"></span> {{ 'servers.processes' | translate }}
+            @if (!hasLicense720()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+          <button nz-button (click)="onGatedAction('services')"
+                  [title]="'servers.services' | translate">
+            <span nz-icon nzType="tool"></span> {{ 'servers.services' | translate }}
+            @if (!hasLicense720()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+          <button nz-button (click)="onGatedAction('containers')"
+                  [title]="'servers.containers' | translate">
+            <span nz-icon nzType="container"></span> {{ 'servers.containers' | translate }}
+            @if (!hasLicenseTotal()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+        </div>
+
+        <!-- Web Stats: host-file / bind-mount log source detected.
+             Stream Web: stdout-only containerised server detected.
+             Both hidden when the agent reports neither (then this
+             whole group and its divider are absent). Logs-disabled
+             tag rides along so the state is legible even when no
+             button in this group renders. -->
+        @if (showWebStatsLink() || showStreamWebLink() || webLogsDisabled().length > 0) {
+          <span class="action-divider" aria-hidden="true"></span>
+          <div class="action-group">
+            @if (showWebStatsLink()) {
+              <button nz-button (click)="onGatedAction('web-stats')"
+                      [title]="'servers.webStats' | translate">
+                <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
+              </button>
+            }
+            @if (showStreamWebLink()) {
+              <button nz-button (click)="onGatedAction('stream-web')"
+                      [title]="'servers.streamWeb' | translate">
+                <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
+              </button>
+            }
+            @if (webLogsDisabled().length > 0) {
+              <nz-tag nzColor="gold"
+                [title]="webLogsDisabled().join(' · ')">
+                <span nz-icon nzType="warning"></span>
+                {{ 'servers.webLogsDisabled' | translate }} ({{ webLogsDisabled().length }})
+              </nz-tag>
+            }
+          </div>
         }
-        @if (webLogsDisabled().length > 0) {
-          <nz-tag nzColor="gold"
-            [title]="webLogsDisabled().join(' · ')">
-            <span nz-icon nzType="warning"></span>
-            {{ 'servers.webLogsDisabled' | translate }} ({{ webLogsDisabled().length }})
-          </nz-tag>
-        }
-        <button nz-button (click)="onGatedAction('integrity')">
-          <span nz-icon nzType="safety-certificate"></span> {{ 'servers.integrity' | translate }}
-          @if (!hasLicenseTotal()) {
-            <span nz-icon nzType="warning" class="license-warn"></span>
-          }
-        </button>
+
+        <span class="action-divider" aria-hidden="true"></span>
+
+        <div class="action-group">
+          <button nz-button (click)="onGatedAction('integrity')"
+                  [title]="'servers.integrity' | translate">
+            <span nz-icon nzType="safety-certificate"></span> {{ 'servers.integrity' | translate }}
+            @if (!hasLicenseTotal()) {
+              <span nz-icon nzType="warning" class="license-warn"></span>
+            }
+          </button>
+        </div>
+
         @if (isAdmin()) {
-          <button nz-button (click)="onGatedAction('terminal')">
-            <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}
-            @if (!hasLicense720()) {
-              <span nz-icon nzType="warning" class="license-warn"></span>
-            }
-          </button>
-          <button nz-button (click)="onGatedAction('vnc')">
-            <span nz-icon nzType="desktop"></span> {{ 'servers.remoteDesktop' | translate }}
-            @if (!hasLicense720()) {
-              <span nz-icon nzType="warning" class="license-warn"></span>
-            }
-          </button>
+          <span class="action-divider" aria-hidden="true"></span>
+          <div class="action-group">
+            <button nz-button (click)="onGatedAction('terminal')"
+                    [title]="'servers.terminal' | translate">
+              <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}
+              @if (!hasLicense720()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </button>
+            <button nz-button (click)="onGatedAction('vnc')"
+                    [title]="'servers.remoteDesktop' | translate">
+              <span nz-icon nzType="desktop"></span> {{ 'servers.remoteDesktop' | translate }}
+              @if (!hasLicense720()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </button>
+          </div>
         }
       </div>
     </div>
