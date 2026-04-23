@@ -3,6 +3,7 @@ import {
   computed,
   inject,
   input,
+  OnDestroy,
   OnInit,
   signal,
 } from '@angular/core';
@@ -54,7 +55,7 @@ const FETCH_CHUNK_BYTES = 256 * 1024;
   templateUrl: './integrity.component.html',
   styleUrl: './integrity.component.scss',
 })
-export class IntegrityComponent implements OnInit {
+export class IntegrityComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly modal = inject(NzModalService);
   private readonly message = inject(NzMessageService);
@@ -81,12 +82,22 @@ export class IntegrityComponent implements OnInit {
   readonly diffStage = signal<'' | 'starting' | 'running' | 'downloading'>('');
   readonly diff = signal<IntegrityDiffReport | null>(null);
 
+  readonly runningSnapshot = signal(false);
+  private pollTimer: number | null = null;
+
   readonly hasLicenseTotal = computed(
     () => this.server()?.effectiveLicenseLevel === 'Total',
   );
 
   ngOnInit(): void {
     this.bootstrap();
+  }
+
+  ngOnDestroy(): void {
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -211,6 +222,57 @@ export class IntegrityComponent implements OnInit {
         }
       },
     });
+  }
+
+  // ── Manual snapshot trigger ──
+
+  async runSnapshotNow(): Promise<void> {
+    if (this.runningSnapshot()) return;
+    this.runningSnapshot.set(true);
+    try {
+      const res = await this.serverService
+        .runIntegritySnapshotNow(this.clusterId(), this.serverId())
+        .toPromise();
+      if (res?.busy) {
+        this.message.warning(this.translate.instant('integrity.snapshotAlreadyRunning'));
+      } else if (res?.started) {
+        this.message.success(this.translate.instant('integrity.snapshotStarted'));
+        this.schedulePolling();
+      }
+    } catch (err) {
+      this.message.error(this.humanError(err));
+    } finally {
+      this.runningSnapshot.set(false);
+    }
+  }
+
+  /** Re-fetch the snapshot list every 15s for up to 3 minutes after a
+   *  manual trigger. Big-directory walks (120k+ files) can take a while
+   *  and the scheduler runs on its own thread, so polling is the simplest
+   *  way to surface "done". Cancels any prior timer to avoid overlap. */
+  private schedulePolling(): void {
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    const startCount = this.snapshots().length;
+    const deadline = Date.now() + 3 * 60 * 1000;
+    this.pollTimer = setInterval(() => {
+      if (Date.now() > deadline) {
+        if (this.pollTimer !== null) {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+        }
+        return;
+      }
+      this.refreshSnapshots().then(() => {
+        if (this.snapshots().length > startCount && this.pollTimer !== null) {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+          this.message.success(this.translate.instant('integrity.snapshotReady'));
+        }
+      }).catch(() => { /* silent — next tick will retry */ });
+    }, 15_000) as unknown as number;
   }
 
   // ── Diff lifecycle ──

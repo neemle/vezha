@@ -45,6 +45,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,12 +79,24 @@ pub fn spawn_scheduler() {
     std::thread::spawn(move || {
         // Try an initial pass immediately so a freshly configured watch
         // lands a baseline without waiting 4 h. All failures are non-fatal.
-        run_cycle_best_effort();
+        run_cycle_guarded();
         loop {
             std::thread::sleep(Duration::from_secs(SNAPSHOT_CADENCE_SECS));
-            run_cycle_best_effort();
+            run_cycle_guarded();
         }
     });
+}
+
+/// Scheduler entry — honours the same in-flight guard the manual
+/// trigger uses so the two can't run a walk concurrently and write
+/// overlapping temp files to the same target.
+fn run_cycle_guarded() {
+    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        tracing::info!("integrity: scheduled cycle skipped — snapshot already running");
+        return;
+    }
+    run_cycle_best_effort();
+    SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
 }
 
 fn run_cycle_best_effort() {
@@ -165,7 +178,7 @@ pub fn cmd_watch_set(path: &str) -> serde_json::Value {
     }
     // Take the baseline immediately; first diff report should be meaningful.
     std::thread::spawn(|| {
-        run_cycle_best_effort();
+        run_cycle_guarded();
     });
     serde_json::json!({ "ok": true })
 }
@@ -195,9 +208,31 @@ pub fn cmd_watch_reset_baseline() -> serde_json::Value {
         return serde_json::json!({ "ok": false, "error": format!("save watch: {e}") });
     }
     std::thread::spawn(|| {
-        run_cycle_best_effort();
+        run_cycle_guarded();
     });
     serde_json::json!({ "ok": true })
+}
+
+/// Serializes against the scheduler + manual triggers so two snapshot
+/// walks never run concurrently. The scheduler also respects it.
+static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Manual trigger — fire the scheduler cycle immediately instead of
+/// waiting up to four hours for the next tick. Returns right away
+/// ({started: true}); the snapshot file appears in
+/// `cmd_snapshot_list()` once the walk finishes. A concurrent trigger
+/// (clicked twice) is rejected with `started: false, busy: true`.
+pub fn cmd_snapshot_run_now() -> serde_json::Value {
+    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return serde_json::json!({ "ok": true, "started": false, "busy": true });
+    }
+    // Flag was already set by the swap() above; clear it after the walk
+    // so a subsequent trigger can proceed.
+    std::thread::spawn(|| {
+        run_cycle_best_effort();
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+    serde_json::json!({ "ok": true, "started": true })
 }
 
 pub fn cmd_snapshot_list() -> serde_json::Value {

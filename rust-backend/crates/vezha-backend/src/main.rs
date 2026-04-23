@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.7.1";
+const LATEST_AGENT_VERSION: &str = "0.7.2";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2772,6 +2772,10 @@ async fn run_business_api() -> Result<()> {
         .route(
             "/api/clusters/{cluster_id}/servers/{server_id}/integrity/snapshots",
             get(integrity_snapshot_list),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/snapshots/run-now",
+            post(integrity_snapshot_run_now),
         )
         .route(
             "/api/clusters/{cluster_id}/servers/{server_id}/integrity/diff",
@@ -12752,6 +12756,21 @@ async fn integrity_snapshot_list(
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     run_agent_json_command(&state, server_id, 28, HashMap::new()).await
+}
+
+/// Manual trigger — ask the agent to run the integrity cycle right now
+/// rather than waiting up to four hours for the scheduler tick. Response
+/// is fire-and-forget from the user's perspective; the new snapshot
+/// lands in the snapshots list when the walk finishes.
+async fn integrity_snapshot_run_now(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    verify_server_access(&state, server_id, &auth).await?;
+    require_total_license(&state, server_id).await?;
+    run_agent_json_command(&state, server_id, 33, HashMap::new()).await
 }
 
 async fn integrity_diff_start(

@@ -617,6 +617,10 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                         let json = crate::integrity::cmd_snapshot_list();
                         send_cmd_json(&tx, cmd.command_id.clone(), json).await;
                     }
+                    CommandType::DirSnapshotRunNow => {
+                        let json = crate::integrity::cmd_snapshot_run_now();
+                        send_cmd_json(&tx, cmd.command_id.clone(), json).await;
+                    }
                     CommandType::DirDiffStart => {
                         let from_ts = cmd.params.get("from_ts").cloned().unwrap_or_default();
                         let to_ts = cmd.params.get("to_ts").cloned().unwrap_or_default();

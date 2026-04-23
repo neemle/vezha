@@ -288,6 +288,18 @@ export class ServerService {
     );
   }
 
+  /** Manual trigger. Returns {ok, started, busy?} — "busy" means the
+   *  agent is already mid-walk; UI surfaces that as a warning. */
+  runIntegritySnapshotNow(
+    clusterId: string,
+    serverId: string,
+  ): Observable<{ ok: boolean; started: boolean; busy?: boolean }> {
+    return this.api.post<{ ok: boolean; started: boolean; busy?: boolean }>(
+      `${this.basePath(clusterId, serverId)}/integrity/snapshots/run-now`,
+      {},
+    );
+  }
+
   startIntegrityDiff(
     clusterId: string,
     serverId: string,

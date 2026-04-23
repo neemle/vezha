@@ -207,6 +207,10 @@ enum CommandType {
   COMMAND_TYPE_DIR_DIFF_STATUS = 30;
   COMMAND_TYPE_DIR_DIFF_FETCH = 31;
   COMMAND_TYPE_DIR_DIFF_DELETE = 32;
+  // Fire-and-forget: ask the agent to take a snapshot right now instead
+  // of waiting for the next 4h tick. Returns immediately; the snapshot
+  // appears in DIR_SNAPSHOT_LIST when the scan completes.
+  COMMAND_TYPE_DIR_SNAPSHOT_RUN_NOW = 33;
 }
 
 // Management command from server to agent

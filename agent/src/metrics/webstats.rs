@@ -407,16 +407,28 @@ fn parse_access_log_line(re: &Regex, line: &str) -> Option<LogEntry> {
     })
 }
 
-/// Discover nginx access log path from `nginx -T`.
+/// Discover nginx access log path.
+///
+/// Primary method: find the running nginx process(es) and read each one's
+/// `/proc/<pid>/fd` symlinks to locate an access-log file descriptor the
+/// master or its workers have open for writing. This works regardless of
+/// config file location, vhost setup, or distro — it asks the living
+/// process what it is actually writing to.
+///
+/// Fallbacks, in order: `nginx -T` config dump (covers the case where
+/// access logging is configured but nothing has been logged yet so the
+/// fd isn't open); then a small list of common install paths (covers
+/// macOS Homebrew etc. where /proc doesn't exist).
 fn find_nginx_access_log() -> Option<PathBuf> {
-    // Try nginx -T to get config
+    if let Some(p) = find_access_log_via_running_process(&["nginx"]) {
+        return Some(p);
+    }
     if let Ok(output) = Command::new("nginx").arg("-T").output() {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("access_log") && !trimmed.contains("off") {
-                    // access_log /path/to/file format;
                     let parts: Vec<&str> = trimmed.split_whitespace().collect();
                     if parts.len() >= 2 {
                         let path = PathBuf::from(parts[1].trim_end_matches(';'));
@@ -428,7 +440,6 @@ fn find_nginx_access_log() -> Option<PathBuf> {
             }
         }
     }
-    // Fallback: common paths
     let candidates = [
         "/var/log/nginx/access.log",
         "/usr/local/var/log/nginx/access.log", // macOS Homebrew
@@ -442,13 +453,26 @@ fn find_nginx_access_log() -> Option<PathBuf> {
     None
 }
 
-/// Discover apache access log from common paths.
+/// Discover apache access log.
+///
+/// Primary method (same rationale as nginx): locate the apache2/httpd
+/// process and inspect its open file descriptors. Apache keeps the
+/// access log open for write across its lifecycle, so the fd symlink
+/// in `/proc/<pid>/fd/*` points straight at the host path the operator
+/// configured — whether that's Debian's `/var/log/apache2/access.log`,
+/// RHEL's `/var/log/httpd/access_log`, or a custom `CustomLog
+/// /opt/myapp/logs/access.log` buried in a vhost file.
+///
+/// Fallback: common distro paths (for macOS / BSDs without `/proc`).
 fn find_apache_access_log() -> Option<PathBuf> {
+    if let Some(p) = find_access_log_via_running_process(&["apache2", "httpd"]) {
+        return Some(p);
+    }
     let candidates = [
-        "/var/log/apache2/access.log",           // Debian/Ubuntu
-        "/var/log/httpd/access_log",              // RHEL/CentOS
+        "/var/log/apache2/access.log",
+        "/var/log/httpd/access_log",
         "/var/log/apache2/other_vhosts_access.log",
-        "/usr/local/var/log/httpd/access_log",    // macOS Homebrew
+        "/usr/local/var/log/httpd/access_log",
     ];
     for c in &candidates {
         let p = PathBuf::from(c);
@@ -457,6 +481,83 @@ fn find_apache_access_log() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Linux-only: scan `/proc/*/comm` for a process whose name matches any of
+/// `process_names`, then walk its `/proc/<pid>/fd/*` symlinks looking for
+/// an open file whose resolved path is an access log. "Access log" = the
+/// basename contains "access" and the file is outside transient
+/// directories (/dev, /proc, /tmp, /run). Returns the first match.
+///
+/// This approach works regardless of how Apache/nginx was configured —
+/// we're asking the kernel what the live process is actually writing to.
+fn find_access_log_via_running_process(process_names: &[&str]) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let proc_root = Path::new("/proc");
+    if !proc_root.exists() {
+        return None;
+    }
+    let entries = std::fs::read_dir(proc_root).ok()?;
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        // Only numeric entries are process dirs.
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let comm_path = entry.path().join("comm");
+        let Ok(comm) = std::fs::read_to_string(&comm_path) else { continue };
+        let comm = comm.trim().to_lowercase();
+        let matches = process_names.iter().any(|needle| comm == *needle);
+        if !matches {
+            continue;
+        }
+        if let Some(log) = scan_fd_for_access_log(&entry.path().join("fd")) {
+            return Some(log);
+        }
+    }
+    None
+}
+
+fn scan_fd_for_access_log(fd_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(fd_dir).ok()?;
+    for entry in entries.flatten() {
+        let link_target = match std::fs::read_link(entry.path()) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if !is_plausible_access_log(&link_target) {
+            continue;
+        }
+        // Confirm the target is a regular file the agent can actually open.
+        if link_target.is_file() {
+            return Some(link_target);
+        }
+    }
+    None
+}
+
+fn is_plausible_access_log(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with("/dev/")
+        || s.starts_with("/proc/")
+        || s.starts_with("/tmp/")
+        || s.starts_with("/run/")
+        || s.contains("socket:[")
+        || s.contains("anon_inode:")
+        || s.contains("pipe:[")
+    {
+        return false;
+    }
+    let Some(base) = path.file_name().and_then(|s| s.to_str()) else { return false };
+    let low = base.to_ascii_lowercase();
+    // Match access, access.log, access_log, other_vhosts_access.log,
+    // access.log.1 (rotated but still-open), etc.
+    low.contains("access") && (low.contains("log") || low.contains(".log"))
 }
 
 /// Discover traefik access log from common host paths. Traefik v2+ writes
@@ -527,6 +628,15 @@ fn classify_web_image(image: &str) -> Option<&'static str> {
         Some("apache")
     } else if tail.contains("traefik") {
         Some("traefik")
+    } else if tail.contains("wordpress") && !tail.contains("fpm") {
+        // Official `wordpress` image embeds Apache 2.4 (see Docker Hub
+        // "wordpress" library). The `-fpm` variants ship PHP-FPM only and
+        // sit behind a separate nginx/apache container that we classify
+        // on its own — so don't claim those here.
+        Some("apache")
+    } else if tail.contains("bitrix") && !tail.contains("fpm") {
+        // Bitrix's official image also bundles Apache; same fpm exception.
+        Some("apache")
     } else {
         None
     }

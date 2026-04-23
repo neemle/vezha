@@ -89,7 +89,18 @@
 
     <!-- Snapshots card -->
     @if (watch()?.configured) {
-      <nz-card class="snapshots-card" [nzTitle]="'integrity.snapshots' | translate">
+      <nz-card class="snapshots-card" [nzTitle]="snapshotsTitle" [nzExtra]="snapshotsExtra">
+        <ng-template #snapshotsTitle>{{ 'integrity.snapshots' | translate }}</ng-template>
+        <ng-template #snapshotsExtra>
+          <button nz-button nzSize="small"
+            [nzLoading]="runningSnapshot()"
+            [disabled]="runningSnapshot()"
+            [title]="'integrity.snapshotNowHint' | translate"
+            (click)="runSnapshotNow()">
+            <span nz-icon nzType="thunderbolt"></span>
+            {{ 'integrity.snapshotNow' | translate }}
+          </button>
+        </ng-template>
         @if (snapshots().length === 0) {
           <p class="muted">{{ 'integrity.noSnapshots' | translate }}</p>
         } @else {
