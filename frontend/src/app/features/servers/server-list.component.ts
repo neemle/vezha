@@ -54,6 +54,28 @@ export class ServerListComponent implements OnInit {
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
 
+  /** Pre-computed CLI command the operator runs on the server being
+   *  enrolled. Shape differs between first-join and reconnect because
+   *  the agent needs `--cluster-id` on join but `--server-id` on
+   *  reconnect (it already has the cluster association). Distinguished
+   *  via OtpResponse.serverId (populated only for the reconnect flow). */
+  joinCommand(otp: OtpResponse): string {
+    if (otp.serverId) {
+      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}`;
+    }
+    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}`;
+  }
+
+  async copyJoinCommand(otp: OtpResponse): Promise<void> {
+    const cmd = this.joinCommand(otp);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      this.message.success('Command copied to clipboard');
+    } catch {
+      this.message.error('Clipboard access denied');
+    }
+  }
+
   searchTerm = '';
   private searchTimeout: ReturnType<typeof setTimeout> | null = null;
 

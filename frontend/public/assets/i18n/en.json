@@ -100,6 +100,8 @@
     "joinOtp": "Join OTP",
     "expires": "Expires:",
     "dismiss": "Dismiss",
+    "runOnServer": "Run this on the server you are enrolling:",
+    "copy": "Copy",
     "searchServers": "Search servers",
     "noServers": "No servers",
     "noServersHint": "Generate a join OTP and install the agent on a server to get started.",

@@ -11,6 +11,18 @@
     <nz-card [nzTitle]="'servers.joinOtp' | translate" class="otp-card">
       <div class="otp-display">{{ otpResult()!.otp }}</div>
       <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt }}</p>
+
+      <p class="join-command-label">{{ 'servers.runOnServer' | translate }}</p>
+      <div class="join-command-block">
+        <pre class="join-command">{{ joinCommand(otpResult()!) }}</pre>
+        <button nz-button nzSize="small" class="copy-btn"
+          [title]="'servers.copy' | translate"
+          (click)="copyJoinCommand(otpResult()!)">
+          <span nz-icon nzType="copy"></span>
+          {{ 'servers.copy' | translate }}
+        </button>
+      </div>
+
       <div class="card-actions">
         <button nz-button (click)="otpResult.set(null)">{{ 'servers.dismiss' | translate }}</button>
       </div>

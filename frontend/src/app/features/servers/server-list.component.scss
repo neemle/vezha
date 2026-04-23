@@ -18,6 +18,35 @@
   color: var(--vzh-text-secondary);
 }
 
+.join-command-label {
+  margin: 20px 0 6px;
+  font-size: 13px;
+  color: var(--vzh-text-secondary);
+}
+
+.join-command-block {
+  position: relative;
+  background: rgba(0, 0, 0, 0.04);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 4px;
+  padding: 12px 14px;
+
+  .join-command {
+    margin: 0;
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre;
+    overflow-x: auto;
+  }
+
+  .copy-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+  }
+}
+
 .card-actions {
   text-align: right;
   margin-top: 12px;
