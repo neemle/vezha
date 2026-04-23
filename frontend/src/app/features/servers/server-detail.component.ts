@@ -113,6 +113,14 @@ export class ServerDetailComponent implements OnInit {
     return this.hasLicense720() && this.server()?.webStreamDetected === true;
   }
 
+  /** Non-empty when the agent saw a web server running but its access
+   *  log is disabled (→ /dev/null). We render a warning tag so the
+   *  operator knows why Web Stats / Stream Web shows nothing rather
+   *  than leaving them to guess. */
+  webLogsDisabled(): string[] {
+    return this.server()?.webLogsDisabled ?? [];
+  }
+
   navigateToClusterServers(): void {
     const s = this.server();
     if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers']);

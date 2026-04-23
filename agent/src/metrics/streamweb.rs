@@ -93,9 +93,29 @@ async fn refresh_discovery() {
     let host_sources = crate::metrics::webstats::host_file_log_sources();
     let mut native = !host_sources.is_empty();
 
+    // 1a) Host process probe — detect `apache -> /dev/null` / nginx
+    //     `access_log /dev/null;`. The process is running, just not
+    //     producing any data for us to tail. UI surfaces this so the
+    //     operator sees "app is live but logs disabled" instead of a
+    //     silently missing page.
+    let mut logs_disabled: Vec<String> = Vec::new();
+    for (kind, probe) in crate::metrics::webstats::probe_host_web_server_logs() {
+        match probe {
+            crate::metrics::webstats::AccessLogProbe::DisabledToDevNull => {
+                logs_disabled.push(format!("{kind} (host, /dev/null)"));
+            }
+            // Found / NoLogFd / NotRunning: no extra UI signal needed.
+            // Found is already in `host_sources`; NoLogFd fades in as
+            // soon as the first request hits the server.
+            _ => {}
+        }
+    }
+
     // 2) Containerised: iterate live containers and split into
     //    bind-mount (→ native, the file tailer will read the host
     //    path) and stdout-only (→ streamed, Stream Web owns these).
+    //    A container whose args/env redirect logs to /dev/null goes
+    //    into `logs_disabled` instead.
     let mut streamed: Vec<String> = Vec::new();
     if let Ok(containers) = crate::process::docker::list_running_containers().await {
         for c in containers {
@@ -104,16 +124,26 @@ async fn refresh_discovery() {
             else { continue };
             let id = match c["Id"].as_str() { Some(s) => s, None => continue };
             let inspect = crate::process::docker::inspect_container(id).await.ok();
-            let bind_mount = inspect.as_ref().and_then(|v| find_bind_mount(server_type, v));
-            if bind_mount.is_some() {
-                // A bind-mounted container log is reachable from the
-                // host FS — counts toward the classic Web Stats page.
-                native = true;
-                continue;
-            }
+
             let labels = c["Labels"].clone();
             let key = stable_container_key(&c, &labels);
             let display = display_name(&c, &labels, &key);
+
+            // Disabled-logs probe first — a container with access_log
+            // redirected to /dev/null has nothing to tail regardless of
+            // how its mounts are wired up.
+            if let Some(ref v) = inspect {
+                if crate::metrics::webstats::container_logs_disabled(v) {
+                    logs_disabled.push(format!("{server_type} ({display} — {key})"));
+                    continue;
+                }
+            }
+
+            let bind_mount = inspect.as_ref().and_then(|v| find_bind_mount(server_type, v));
+            if bind_mount.is_some() {
+                native = true;
+                continue;
+            }
             streamed.push(format!("{display} ({key})"));
         }
     }
@@ -122,6 +152,7 @@ async fn refresh_discovery() {
         native_detected: native,
         streamed_detected: !streamed.is_empty(),
         streamed_containers: streamed,
+        logs_disabled,
     };
     if let Ok(mut d) = STREAM_WEB_DISCOVERY.lock() {
         *d = Some(discovery);

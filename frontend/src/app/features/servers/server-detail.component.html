@@ -46,6 +46,13 @@
             <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
           </button>
         }
+        @if (webLogsDisabled().length > 0) {
+          <nz-tag nzColor="gold"
+            [title]="webLogsDisabled().join(' · ')">
+            <span nz-icon nzType="warning"></span>
+            {{ 'servers.webLogsDisabled' | translate }} ({{ webLogsDisabled().length }})
+          </nz-tag>
+        }
         <button nz-button (click)="onGatedAction('integrity')">
           <span nz-icon nzType="safety-certificate"></span> {{ 'servers.integrity' | translate }}
           @if (!hasLicenseTotal()) {

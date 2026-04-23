@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.7.3";
+const LATEST_AGENT_VERSION: &str = "0.7.4";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -501,6 +501,11 @@ struct ServerResponse {
     web_stream_detected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     web_stream_containers: Option<Vec<String>>,
+    /// Web servers detected running but with access logging disabled
+    /// (/dev/null or access_log off). UI shows a warning instead of
+    /// silently hiding the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_logs_disabled: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -11812,6 +11817,7 @@ fn server_to_response(server: &Server) -> ServerResponse {
         web_native_detected: None,
         web_stream_detected: None,
         web_stream_containers: None,
+        web_logs_disabled: None,
     }
 }
 
@@ -11828,6 +11834,7 @@ async fn enrich_web_discovery(resp: &mut ServerResponse, state: &AppState, serve
         resp.web_native_detected = Some(disc.native_detected);
         resp.web_stream_detected = Some(disc.streamed_detected);
         resp.web_stream_containers = Some(disc.streamed_containers);
+        resp.web_logs_disabled = Some(disc.logs_disabled);
     }
 }
 

@@ -225,4 +225,10 @@ message WebServerDiscovery {
   bool native_detected = 1;         // host file OR container bind-mount log found
   bool streamed_detected = 2;        // classified container whose logs are stdout-only
   repeated string streamed_containers = 3; // stable keys (for display)
+  // Web servers where the agent saw the process/container running but
+  // found access logging intentionally disabled (fd resolves to
+  // /dev/null, or config args point at /dev/null / access_log off).
+  // The UI surfaces this as "App is running here but logs are
+  // disabled" instead of silently hiding the page.
+  repeated string logs_disabled = 4;
 }

@@ -155,7 +155,8 @@
     "upgradeAvailable": "Upgrade available",
     "webStats": "Web Stats",
     "streamWeb": "Stream Web",
-    "integrity": "Integrity"
+    "integrity": "Integrity",
+    "webLogsDisabled": "Access logs disabled"
   },
   "alertRules": {
     "title": "Alert Rules",

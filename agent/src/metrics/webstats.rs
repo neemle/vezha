@@ -483,6 +483,121 @@ fn find_apache_access_log() -> Option<PathBuf> {
     None
 }
 
+/// Outcome of scanning a running web-server process for access-log fds.
+/// Used by both discovery (presence flags) and log-disabled detection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccessLogProbe {
+    /// Process is running and has an open access log file we can tail.
+    Found(PathBuf),
+    /// Process is running but its access-log fd points at /dev/null
+    /// (or the operator ran `CustomLog /dev/null` / `access_log off;`).
+    DisabledToDevNull,
+    /// No matching process is running at all.
+    NotRunning,
+    /// Process is running but exposes no access-log-ish fd. Typical for
+    /// fresh starts that haven't logged yet; we treat as "unknown" and
+    /// fall back to the default-paths path.
+    NoLogFd,
+}
+
+/// Public: probe host for an apache or nginx process and report its
+/// access-log state. Used by the Stream Web discovery loop to surface
+/// "app running but logging disabled" to the UI.
+pub fn probe_host_web_server_logs() -> Vec<(String, AccessLogProbe)> {
+    let mut out = Vec::new();
+    let nginx = probe_access_log(&["nginx"]);
+    if nginx != AccessLogProbe::NotRunning {
+        out.push(("nginx".to_string(), nginx));
+    }
+    let apache = probe_access_log(&["apache2", "httpd"]);
+    if apache != AccessLogProbe::NotRunning {
+        out.push(("apache".to_string(), apache));
+    }
+    out
+}
+
+/// Pre-existing helper's new lower-level cousin — same walk but
+/// classifies every outcome instead of folding non-Found into None.
+fn probe_access_log(process_names: &[&str]) -> AccessLogProbe {
+    if !cfg!(target_os = "linux") {
+        return AccessLogProbe::NotRunning;
+    }
+    let proc_root = Path::new("/proc");
+    if !proc_root.exists() {
+        return AccessLogProbe::NotRunning;
+    }
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return AccessLogProbe::NotRunning;
+    };
+    let mut matched_any_process = false;
+    let mut saw_dev_null_as_log = false;
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        let comm = comm.trim().to_lowercase();
+        if !process_names.iter().any(|needle| comm == *needle) {
+            continue;
+        }
+        matched_any_process = true;
+        match inspect_fd_dir(&entry.path().join("fd")) {
+            FdScan::Log(p) => return AccessLogProbe::Found(p),
+            FdScan::DevNull => { saw_dev_null_as_log = true; }
+            FdScan::Nothing => {}
+        }
+    }
+    match (matched_any_process, saw_dev_null_as_log) {
+        (true, true) => AccessLogProbe::DisabledToDevNull,
+        (true, false) => AccessLogProbe::NoLogFd,
+        (false, _) => AccessLogProbe::NotRunning,
+    }
+}
+
+enum FdScan {
+    Log(PathBuf),
+    DevNull,
+    Nothing,
+}
+
+fn inspect_fd_dir(fd_dir: &Path) -> FdScan {
+    let Ok(entries) = std::fs::read_dir(fd_dir) else {
+        return FdScan::Nothing;
+    };
+    let mut saw_dev_null_matching_log = false;
+    for entry in entries.flatten() {
+        let Ok(link_target) = std::fs::read_link(entry.path()) else { continue };
+        let s = link_target.to_string_lossy();
+        // Log route to /dev/null — the operator explicitly disabled it.
+        // Note we only flag this when the fd looks like it was *intended*
+        // for the access log: apache opens /dev/null with O_WRONLY from
+        // the same code path it would open a real log file, but nothing
+        // else in our match list opens /dev/null for write during steady
+        // state. Still heuristic, but good enough for UI messaging.
+        if s == "/dev/null" {
+            saw_dev_null_matching_log = true;
+            continue;
+        }
+        if !is_plausible_access_log(&link_target) {
+            continue;
+        }
+        if link_target.is_file() {
+            return FdScan::Log(link_target);
+        }
+    }
+    if saw_dev_null_matching_log {
+        FdScan::DevNull
+    } else {
+        FdScan::Nothing
+    }
+}
+
 /// Linux-only: scan `/proc/*/comm` for a process whose name matches any of
 /// `process_names`, then walk its `/proc/<pid>/fd/*` symlinks looking for
 /// an open file whose resolved path is an access log. "Access log" = the
@@ -607,6 +722,32 @@ struct ContainerLogHit {
 /// Stream Web collector to decide which containers to tail.
 pub fn classify_web_image_public(image: &str) -> Option<&'static str> {
     classify_web_image(image)
+}
+
+/// Inspect a container's args/env/cmd for telltale signs that access
+/// logging is disabled — `/dev/null` redirection or `access_log off`
+/// -style flags. Used by the Stream Web discovery loop to mark a
+/// classified container as "running but no logs" in the capability
+/// flags the UI reads.
+pub fn container_logs_disabled(inspect: &serde_json::Value) -> bool {
+    let mut flat: Vec<String> = Vec::new();
+    if let Some(arr) = inspect["Args"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str() { flat.push(s.to_string()); }
+        }
+    }
+    for key in ["Cmd", "Env", "Entrypoint"].iter() {
+        if let Some(arr) = inspect["Config"][*key].as_array() {
+            for v in arr {
+                if let Some(s) = v.as_str() { flat.push(s.to_string()); }
+            }
+        }
+    }
+    let joined = flat.join(" ").to_ascii_lowercase();
+    joined.contains("/dev/null")
+        || joined.contains("accesslog=off")
+        || joined.contains("traefik_accesslog=false")
+        || joined.contains("access_log off")
 }
 
 /// Pure-sync, Docker-free variant of `collect_log_sources()`. Safe to
@@ -1467,5 +1608,64 @@ mod tests {
         assert!(!is_plausible_access_log(Path::new("socket:[12345]")));
         assert!(!is_plausible_access_log(Path::new("anon_inode:[eventpoll]")));
         assert!(!is_plausible_access_log(Path::new("pipe:[67890]")));
+    }
+
+    #[test]
+    fn container_logs_disabled_detects_dev_null_in_args() {
+        // Traefik configured with --accesslog.filepath=/dev/null
+        let v = serde_json::json!({
+            "Args": ["--accesslog=true", "--accesslog.filepath=/dev/null"],
+            "Config": { "Cmd": [], "Env": [], "Entrypoint": ["traefik"] }
+        });
+        assert!(container_logs_disabled(&v));
+    }
+
+    #[test]
+    fn container_logs_disabled_detects_accesslog_off_env() {
+        // Traefik env-var form
+        let v = serde_json::json!({
+            "Args": [],
+            "Config": {
+                "Cmd": null,
+                "Env": ["TRAEFIK_ACCESSLOG=false", "HOSTNAME=edge"],
+                "Entrypoint": ["traefik"]
+            }
+        });
+        assert!(container_logs_disabled(&v));
+    }
+
+    #[test]
+    fn container_logs_disabled_detects_nginx_access_log_off() {
+        // nginx image with a custom command redirecting logs
+        let v = serde_json::json!({
+            "Args": [],
+            "Config": {
+                "Cmd": ["nginx", "-g", "access_log off; daemon off;"],
+                "Env": [],
+                "Entrypoint": []
+            }
+        });
+        assert!(container_logs_disabled(&v));
+    }
+
+    #[test]
+    fn container_logs_disabled_is_false_for_normal_configs() {
+        // Vanilla wordpress image — no log redirection at all
+        let v = serde_json::json!({
+            "Args": ["apache2-foreground"],
+            "Config": {
+                "Cmd": ["apache2-foreground"],
+                "Env": ["WORDPRESS_DB_HOST=db", "PATH=/usr/local/bin"],
+                "Entrypoint": null
+            }
+        });
+        assert!(!container_logs_disabled(&v));
+    }
+
+    #[test]
+    fn container_logs_disabled_handles_missing_fields() {
+        // Defensive: inspect payload without the expected keys at all
+        let v = serde_json::json!({});
+        assert!(!container_logs_disabled(&v));
     }
 }

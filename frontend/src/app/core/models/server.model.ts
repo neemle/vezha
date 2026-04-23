@@ -23,6 +23,11 @@ export interface Server {
   webStreamDetected?: boolean;
   /** Display keys for the streamed containers, for the Stream Web page. */
   webStreamContainers?: string[];
+  /** Servers / containers where a web server was detected running but
+   *  access logging is intentionally disabled (logs → /dev/null or
+   *  access_log off). UI surfaces these so the operator knows the app
+   *  is live but generates no data for Web Stats / Stream Web. */
+  webLogsDisabled?: string[];
 }
 
 export interface OtpResponse {
