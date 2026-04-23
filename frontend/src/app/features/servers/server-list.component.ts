@@ -15,7 +15,7 @@ import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
-import { RelativeTimePipe } from '../../shared/pipes';
+import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
@@ -37,6 +37,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,
+    LocalDatetimePipe,
   ],
   templateUrl: './server-list.component.html',
   styleUrl: './server-list.component.scss',

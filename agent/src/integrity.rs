@@ -214,11 +214,37 @@ pub fn cmd_watch_set(
         let store = Store::new(&watch.id);
         let _ = store.wipe_snapshots_and_baseline();
     }
-    // Kick a cycle so the baseline / refreshed patterns land without
-    // waiting 4 h for the next tick.
-    std::thread::spawn(|| { run_cycle_best_effort(); });
+    // Kick a cycle for **just this watch** so the baseline / refreshed
+    // patterns land without waiting 4 h for the next tick. We do NOT
+    // call `run_cycle_best_effort` here — that iterates every configured
+    // watch and would hold `SNAPSHOT_IN_FLIGHT` across all of them,
+    // blocking the user's "Snapshot now" click for unrelated watches
+    // (and even for *this* watch if the directory is large and the
+    // initial baseline takes minutes to hash).
+    spawn_targeted_cycle(watch.clone());
 
-    serde_json::json!({ "ok": true, "watchId": watch.id })
+    serde_json::json!({ "ok": true, "watchId": watch.id, "baselineBuilding": true })
+}
+
+/// Spawn a background cycle for a single watch, honouring the global
+/// `SNAPSHOT_IN_FLIGHT` guard but only for the duration of *this* watch's
+/// work. If the lock is already held, this is a no-op — the running
+/// cycle will pick up the new watch on its next iteration (or the 4-h
+/// scheduler will).
+fn spawn_targeted_cycle(watch: WatchConfig) {
+    std::thread::spawn(move || {
+        if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                watch = %watch.id,
+                "integrity: targeted cycle skipped — snapshot already running",
+            );
+            return;
+        }
+        if let Err(e) = run_cycle(&watch) {
+            tracing::warn!(watch = %watch.id, %e, "integrity: targeted cycle failed");
+        }
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
 }
 
 pub fn cmd_watch_delete(watch_id: &str) -> serde_json::Value {
@@ -244,8 +270,8 @@ pub fn cmd_watch_reset_baseline(watch_id: &str) -> serde_json::Value {
     if let Err(e) = watch.save() {
         return serde_json::json!({ "ok": false, "error": format!("save: {e}") });
     }
-    std::thread::spawn(|| { run_cycle_best_effort(); });
-    serde_json::json!({ "ok": true })
+    spawn_targeted_cycle(watch);
+    serde_json::json!({ "ok": true, "baselineBuilding": true })
 }
 
 pub fn cmd_snapshot_list(watch_id: &str) -> serde_json::Value {

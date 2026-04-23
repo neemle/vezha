@@ -17,7 +17,7 @@ import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
-import { RelativeTimePipe } from '../../shared/pipes';
+import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import {
   ServerLicenseAssignment,
@@ -45,6 +45,7 @@ const DURATION_OPTIONS = [1, 3, 6, 12, 24];
     LoadingSpinnerComponent,
     EmptyStateComponent,
     RelativeTimePipe,
+    LocalDatetimePipe,
   ],
   templateUrl: './admin-server-licenses.component.html',
   styleUrl: './admin-server-licenses.component.scss',

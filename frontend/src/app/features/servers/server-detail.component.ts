@@ -8,12 +8,14 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzDividerModule } from 'ng-zorro-antd/divider';
 import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzDropDownModule } from 'ng-zorro-antd/dropdown';
+import { NzMenuModule } from 'ng-zorro-antd/menu';
 import { TranslateModule } from '@ngx-translate/core';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
-import { RelativeTimePipe } from '../../shared/pipes';
+import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server } from '../../core/models/server.model';
@@ -34,9 +36,12 @@ import {
     NzTableModule,
     NzDividerModule,
     NzInputModule,
+    NzDropDownModule,
+    NzMenuModule,
     TranslateModule,
     LoadingSpinnerComponent,
     RelativeTimePipe,
+    LocalDatetimePipe,
   ],
   templateUrl: './server-detail.component.html',
   styleUrl: './server-detail.component.scss',

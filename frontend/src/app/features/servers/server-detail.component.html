@@ -6,112 +6,170 @@
   } @else if (server()) {
     <div class="page-header">
       <h1>{{ server()!.alias || server()!.name || server()!.hostname }}</h1>
-      <!-- Per-server sub-nav. Organised into semantic groups so the
-           row scans cleanly and wraps gracefully on narrow screens:
-           Monitor | Inspect | Web | Forensics | Access. Every button
-           is preserved — nothing is hidden behind a dropdown. Groups
-           that produce no visible buttons (license / capability
-           gates hide them all) collapse out of the layout. -->
+      <!-- Per-server sub-nav. Each semantic group is a single dropdown
+           button so the row stays tight on narrow viewports and the
+           choices read as a menu rather than a wall of buttons. The
+           primary "Live view" action stays inline so the most common
+           click is still one hop away. License warnings and the
+           logs-disabled tag ride beside the dropdowns. -->
       <div class="header-actions">
-        <div class="action-group">
-          <button nz-button nzType="primary"
-                  (click)="navigateToLiveView()"
-                  [title]="'servers.liveView' | translate">
-            <span nz-icon nzType="line-chart"></span> {{ 'servers.liveView' | translate }}
-          </button>
-          <button nz-button (click)="navigateToHistorical()"
-                  [title]="'servers.historical' | translate">
-            <span nz-icon nzType="history"></span> {{ 'servers.historical' | translate }}
-          </button>
-        </div>
+        <button nz-button nzType="primary"
+                (click)="navigateToLiveView()"
+                [title]="'servers.liveView' | translate">
+          <span nz-icon nzType="line-chart"></span> {{ 'servers.liveView' | translate }}
+        </button>
 
-        <span class="action-divider" aria-hidden="true"></span>
+        <!-- Monitor: live charts + historical playback. -->
+        <button nz-button nz-dropdown [nzDropdownMenu]="monitorMenu"
+                nzTrigger="click"
+                [title]="'servers.monitorGroup' | translate">
+          <span nz-icon nzType="dashboard"></span>
+          {{ 'servers.monitorGroup' | translate }}
+          <span nz-icon nzType="down"></span>
+        </button>
+        <nz-dropdown-menu #monitorMenu="nzDropdownMenu">
+          <ul nz-menu>
+            <li nz-menu-item (click)="navigateToLiveView()">
+              <span nz-icon nzType="line-chart"></span>
+              {{ 'servers.liveView' | translate }}
+            </li>
+            <li nz-menu-item (click)="navigateToHistorical()">
+              <span nz-icon nzType="history"></span>
+              {{ 'servers.historical' | translate }}
+            </li>
+          </ul>
+        </nz-dropdown-menu>
 
-        <div class="action-group">
-          <button nz-button (click)="onGatedAction('processes')"
-                  [title]="'servers.processes' | translate">
-            <span nz-icon nzType="bar-chart"></span> {{ 'servers.processes' | translate }}
-            @if (!hasLicense720()) {
-              <span nz-icon nzType="warning" class="license-warn"></span>
-            }
-          </button>
-          <button nz-button (click)="onGatedAction('services')"
-                  [title]="'servers.services' | translate">
-            <span nz-icon nzType="tool"></span> {{ 'servers.services' | translate }}
-            @if (!hasLicense720()) {
-              <span nz-icon nzType="warning" class="license-warn"></span>
-            }
-          </button>
-          <button nz-button (click)="onGatedAction('containers')"
-                  [title]="'servers.containers' | translate">
-            <span nz-icon nzType="container"></span> {{ 'servers.containers' | translate }}
-            @if (!hasLicenseTotal()) {
-              <span nz-icon nzType="warning" class="license-warn"></span>
-            }
-          </button>
-        </div>
+        <!-- Inspect: processes / services / containers. -->
+        <button nz-button nz-dropdown [nzDropdownMenu]="inspectMenu"
+                nzTrigger="click"
+                [title]="'servers.inspectGroup' | translate">
+          <span nz-icon nzType="search"></span>
+          {{ 'servers.inspectGroup' | translate }}
+          @if (!hasLicense720()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+          <span nz-icon nzType="down"></span>
+        </button>
+        <nz-dropdown-menu #inspectMenu="nzDropdownMenu">
+          <ul nz-menu>
+            <li nz-menu-item (click)="onGatedAction('processes')">
+              <span nz-icon nzType="bar-chart"></span>
+              {{ 'servers.processes' | translate }}
+              @if (!hasLicense720()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </li>
+            <li nz-menu-item (click)="onGatedAction('services')">
+              <span nz-icon nzType="tool"></span>
+              {{ 'servers.services' | translate }}
+              @if (!hasLicense720()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </li>
+            <li nz-menu-item (click)="onGatedAction('containers')">
+              <span nz-icon nzType="container"></span>
+              {{ 'servers.containers' | translate }}
+              @if (!hasLicenseTotal()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </li>
+          </ul>
+        </nz-dropdown-menu>
 
-        <!-- Web Stats: host-file / bind-mount log source detected.
-             Stream Web: stdout-only containerised server detected.
-             Both hidden when the agent reports neither (then this
-             whole group and its divider are absent). Logs-disabled
-             tag rides along so the state is legible even when no
-             button in this group renders. -->
-        @if (showWebStatsLink() || showStreamWebLink() || webLogsDisabled().length > 0) {
-          <span class="action-divider" aria-hidden="true"></span>
-          <div class="action-group">
-            @if (showWebStatsLink()) {
-              <button nz-button (click)="onGatedAction('web-stats')"
-                      [title]="'servers.webStats' | translate">
-                <span nz-icon nzType="line-chart"></span> {{ 'servers.webStats' | translate }}
-              </button>
-            }
-            @if (showStreamWebLink()) {
-              <button nz-button (click)="onGatedAction('stream-web')"
-                      [title]="'servers.streamWeb' | translate">
-                <span nz-icon nzType="thunderbolt"></span> {{ 'servers.streamWeb' | translate }}
-              </button>
-            }
-            @if (webLogsDisabled().length > 0) {
-              <nz-tag nzColor="gold"
-                [title]="webLogsDisabled().join(' · ')">
-                <span nz-icon nzType="warning"></span>
-                {{ 'servers.webLogsDisabled' | translate }} ({{ webLogsDisabled().length }})
-              </nz-tag>
-            }
-          </div>
+        <!-- Web: only rendered when the agent has detected something to
+             route to; keeps the bar uncluttered on non-web hosts. -->
+        @if (showWebStatsLink() || showStreamWebLink()) {
+          <button nz-button nz-dropdown [nzDropdownMenu]="webMenu"
+                  nzTrigger="click"
+                  [title]="'servers.webGroup' | translate">
+            <span nz-icon nzType="global"></span>
+            {{ 'servers.webGroup' | translate }}
+            <span nz-icon nzType="down"></span>
+          </button>
+          <nz-dropdown-menu #webMenu="nzDropdownMenu">
+            <ul nz-menu>
+              @if (showWebStatsLink()) {
+                <li nz-menu-item (click)="onGatedAction('web-stats')">
+                  <span nz-icon nzType="line-chart"></span>
+                  {{ 'servers.webStats' | translate }}
+                </li>
+              }
+              @if (showStreamWebLink()) {
+                <li nz-menu-item (click)="onGatedAction('stream-web')">
+                  <span nz-icon nzType="thunderbolt"></span>
+                  {{ 'servers.streamWeb' | translate }}
+                </li>
+              }
+            </ul>
+          </nz-dropdown-menu>
         }
 
-        <span class="action-divider" aria-hidden="true"></span>
+        <!-- Forensics: integrity today, more tomorrow. Single-item
+             dropdowns are intentional for consistency — feels less
+             lopsided than a lone button wedged between menus. -->
+        <button nz-button nz-dropdown [nzDropdownMenu]="forensicsMenu"
+                nzTrigger="click"
+                [title]="'servers.forensicsGroup' | translate">
+          <span nz-icon nzType="safety-certificate"></span>
+          {{ 'servers.forensicsGroup' | translate }}
+          @if (!hasLicenseTotal()) {
+            <span nz-icon nzType="warning" class="license-warn"></span>
+          }
+          <span nz-icon nzType="down"></span>
+        </button>
+        <nz-dropdown-menu #forensicsMenu="nzDropdownMenu">
+          <ul nz-menu>
+            <li nz-menu-item (click)="onGatedAction('integrity')">
+              <span nz-icon nzType="safety-certificate"></span>
+              {{ 'servers.integrity' | translate }}
+              @if (!hasLicenseTotal()) {
+                <span nz-icon nzType="warning" class="license-warn"></span>
+              }
+            </li>
+          </ul>
+        </nz-dropdown-menu>
 
-        <div class="action-group">
-          <button nz-button (click)="onGatedAction('integrity')"
-                  [title]="'servers.integrity' | translate">
-            <span nz-icon nzType="safety-certificate"></span> {{ 'servers.integrity' | translate }}
-            @if (!hasLicenseTotal()) {
+        <!-- Access: admin-only; terminal + remote desktop. -->
+        @if (isAdmin()) {
+          <button nz-button nz-dropdown [nzDropdownMenu]="accessMenu"
+                  nzTrigger="click"
+                  [title]="'servers.accessGroup' | translate">
+            <span nz-icon nzType="key"></span>
+            {{ 'servers.accessGroup' | translate }}
+            @if (!hasLicense720()) {
               <span nz-icon nzType="warning" class="license-warn"></span>
             }
+            <span nz-icon nzType="down"></span>
           </button>
-        </div>
+          <nz-dropdown-menu #accessMenu="nzDropdownMenu">
+            <ul nz-menu>
+              <li nz-menu-item (click)="onGatedAction('terminal')">
+                <span nz-icon nzType="code"></span>
+                {{ 'servers.terminal' | translate }}
+                @if (!hasLicense720()) {
+                  <span nz-icon nzType="warning" class="license-warn"></span>
+                }
+              </li>
+              <li nz-menu-item (click)="onGatedAction('vnc')">
+                <span nz-icon nzType="desktop"></span>
+                {{ 'servers.remoteDesktop' | translate }}
+                @if (!hasLicense720()) {
+                  <span nz-icon nzType="warning" class="license-warn"></span>
+                }
+              </li>
+            </ul>
+          </nz-dropdown-menu>
+        }
 
-        @if (isAdmin()) {
-          <span class="action-divider" aria-hidden="true"></span>
-          <div class="action-group">
-            <button nz-button (click)="onGatedAction('terminal')"
-                    [title]="'servers.terminal' | translate">
-              <span nz-icon nzType="code"></span> {{ 'servers.terminal' | translate }}
-              @if (!hasLicense720()) {
-                <span nz-icon nzType="warning" class="license-warn"></span>
-              }
-            </button>
-            <button nz-button (click)="onGatedAction('vnc')"
-                    [title]="'servers.remoteDesktop' | translate">
-              <span nz-icon nzType="desktop"></span> {{ 'servers.remoteDesktop' | translate }}
-              @if (!hasLicense720()) {
-                <span nz-icon nzType="warning" class="license-warn"></span>
-              }
-            </button>
-          </div>
+        <!-- Tag not inside a group: always readable, one glance tells
+             the operator why Web Stats / Stream Web renders nothing. -->
+        @if (webLogsDisabled().length > 0) {
+          <nz-tag nzColor="gold"
+            [title]="webLogsDisabled().join(' · ')">
+            <span nz-icon nzType="warning"></span>
+            {{ 'servers.webLogsDisabled' | translate }} ({{ webLogsDisabled().length }})
+          </nz-tag>
         }
       </div>
     </div>
@@ -209,13 +267,13 @@
                 <td class="monospace">{{ a.licenseId.substring(0, 8) }}...</td>
                 <td><nz-tag>{{ a.level }}</nz-tag></td>
                 <td>{{ a.durationMonths }} {{ 'admin.months' | translate }}</td>
-                <td>{{ a.activatesAt }}</td>
-                <td>{{ a.endDate }}</td>
+                <td>{{ a.activatesAt | localDatetime:'date' }}</td>
+                <td>{{ a.endDate | localDatetime:'date' }}</td>
                 <td>
                   @if (a.isPending) {
                     <nz-tag nzColor="blue">{{ 'servers.pending' | translate }}</nz-tag>
                   } @else if (a.deactivatedAt) {
-                    <nz-tag>{{ 'servers.deactivated' | translate }} {{ a.deactivatedAt }}</nz-tag>
+                    <nz-tag>{{ 'servers.deactivated' | translate }} {{ a.deactivatedAt | localDatetime:'date' }}</nz-tag>
                   } @else {
                     <nz-tag nzColor="green">{{ 'servers.active' | translate }}</nz-tag>
                   }
@@ -241,7 +299,7 @@
           <tbody>
             @for (l of logTable.data; track l.id) {
               <tr>
-                <td>{{ l.date }}</td>
+                <td>{{ l.date | localDatetime:'date' }}</td>
                 <td>
                   <nz-tag>{{ l.level }}</nz-tag>
                 </td>

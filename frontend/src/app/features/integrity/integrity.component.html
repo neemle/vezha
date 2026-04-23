@@ -40,7 +40,12 @@
           <div class="watch-head-stats">
             <nz-tag nzColor="default">{{ (w.fileCount || 0) | number }} {{ 'integrity.files' | translate }}</nz-tag>
             <nz-tag nzColor="default">{{ fmtBytes(w.sizeBytes || 0) }}</nz-tag>
-            @if (w.baselineAt) {
+            @if (uiFor(w.id)?.buildingBaseline) {
+              <nz-tag nzColor="processing">
+                <span nz-icon nzType="loading"></span>
+                {{ 'integrity.baselineBuilding' | translate }}
+              </nz-tag>
+            } @else if (w.baselineAt) {
               <nz-tag nzColor="blue" [title]="w.baselineAt">{{ 'integrity.baselineFrozen' | translate }}</nz-tag>
             } @else {
               <nz-tag nzColor="orange">{{ 'integrity.noBaseline' | translate }}</nz-tag>
@@ -52,9 +57,9 @@
           <div class="watch-body">
             <div class="watch-meta">
               <div><span class="label">{{ 'integrity.watchedPath' | translate }}</span><span class="monospace">{{ w.path }}</span></div>
-              <div><span class="label">{{ 'integrity.baselineAt' | translate }}</span><span>{{ w.baselineAt || '—' }}</span></div>
+              <div><span class="label">{{ 'integrity.baselineAt' | translate }}</span><span>{{ w.baselineAt | localDatetime }}</span></div>
               @if (w.lastResetAt) {
-                <div><span class="label">{{ 'integrity.lastReset' | translate }}</span><span>{{ w.lastResetAt }}</span></div>
+                <div><span class="label">{{ 'integrity.lastReset' | translate }}</span><span>{{ w.lastResetAt | localDatetime }}</span></div>
               }
               <div><span class="label">{{ 'integrity.includes' | translate }}</span>
                 <span class="patterns">
@@ -88,11 +93,16 @@
                 {{ 'integrity.removeWatch' | translate }}
               </button>
               <button nz-button nzSize="small"
-                [nzLoading]="uiFor(w.id)?.runningSnapshot ?? false"
-                [disabled]="uiFor(w.id)?.runningSnapshot ?? false"
+                [nzLoading]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
+                [disabled]="(uiFor(w.id)?.runningSnapshot ?? false) || (uiFor(w.id)?.buildingBaseline ?? false)"
+                [title]="uiFor(w.id)?.buildingBaseline ? ('integrity.baselineInProgress' | translate) : ''"
                 (click)="runSnapshotNow(w)">
                 <span nz-icon nzType="thunderbolt"></span>
-                {{ 'integrity.snapshotNow' | translate }}
+                @if (uiFor(w.id)?.buildingBaseline) {
+                  {{ 'integrity.baselineBuilding' | translate }}
+                } @else {
+                  {{ 'integrity.snapshotNow' | translate }}
+                }
               </button>
             </div>
 

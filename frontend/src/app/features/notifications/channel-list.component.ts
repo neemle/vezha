@@ -14,6 +14,7 @@ import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
+import { LocalDatetimePipe } from '../../shared/pipes';
 import { NotificationService } from '../../core/api/notification.service';
 import {
   NotificationChannel,
@@ -39,6 +40,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
     TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
+    LocalDatetimePipe,
   ],
   templateUrl: './channel-list.component.html',
   styleUrl: './channel-list.component.scss',

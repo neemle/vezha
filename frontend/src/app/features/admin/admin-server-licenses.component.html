@@ -40,8 +40,8 @@
               <td>
                 <nz-tag nzColor="blue">{{ a.level }}</nz-tag>
               </td>
-              <td>{{ a.activatesAt }}</td>
-              <td>{{ a.endDate }}</td>
+              <td>{{ a.activatesAt | localDatetime:'date' }}</td>
+              <td>{{ a.endDate | localDatetime:'date' }}</td>
               <td>
                 @if (a.durationMonths > 0) {
                   {{ a.durationMonths }} {{ a.durationMonths !== 1 ? ('admin.months' | translate) : ('admin.month' | translate) }}

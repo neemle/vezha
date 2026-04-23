@@ -10,7 +10,7 @@
   @if (otpResult()) {
     <nz-card [nzTitle]="'servers.joinOtp' | translate" class="otp-card">
       <div class="otp-display">{{ otpResult()!.otp }}</div>
-      <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt }}</p>
+      <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt | localDatetime }}</p>
 
       <p class="join-command-label">{{ 'servers.runOnServer' | translate }}</p>
       <div class="join-command-block">

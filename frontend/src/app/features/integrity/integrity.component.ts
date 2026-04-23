@@ -24,6 +24,7 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
+import { LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { Server } from '../../core/models/server.model';
 import {
@@ -47,6 +48,10 @@ interface WatchUi {
   diff: IntegrityDiffReport | null;
   runningSnapshot: boolean;
   pollTimer: number | null;
+  /** Set when the agent reports a background baseline build is in
+   *  progress (e.g. just after the watch was created or reset). The
+   *  polling loop clears it once the baseline snapshot appears. */
+  buildingBaseline: boolean;
 }
 
 /** Editor dialog state for creating/editing a watch in place. */
@@ -78,6 +83,7 @@ interface WatchEditor {
     NzCollapseModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
+    LocalDatetimePipe,
   ],
   templateUrl: './integrity.component.html',
   styleUrl: './integrity.component.scss',
@@ -153,6 +159,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
           diff: null,
           runningSnapshot: false,
           pollTimer: null,
+          buildingBaseline: false,
         };
       }
     }
@@ -222,13 +229,58 @@ export class IntegrityComponent implements OnInit, OnDestroy {
         this.message.error(res?.error ?? 'Failed to save watch');
         return;
       }
+      const newId = (res as { watchId?: string }).watchId ?? e.id;
       this.editor.set(null);
       await this.refreshWatches();
+      // If the agent kicked off a background baseline build, open the
+      // accordion for this watch, flag it as "baseline building", and
+      // start polling so the UI reflects progress instead of just
+      // saying "already in progress" when the user clicks Snapshot now.
+      if (newId && res?.baselineBuilding) {
+        this.expanded.set(newId);
+        this.mutateUi(newId, (u) => { u.buildingBaseline = true; });
+        this.scheduleBaselinePolling(newId);
+      }
     } catch (err) {
       this.message.error(this.humanError(err));
     } finally {
       this.editor.update((s) => s && { ...s, saving: false });
     }
+  }
+
+  /** Watch for the first baseline snapshot to appear, then clear
+   *  `buildingBaseline`. Kept separate from `schedulePolling` because
+   *  the completion signal is different (we want *any* new snapshot,
+   *  not "one more than before"). */
+  private scheduleBaselinePolling(watchId: string): void {
+    const cur = this.ui()[watchId];
+    if (cur?.pollTimer !== null && cur?.pollTimer !== undefined) {
+      clearInterval(cur.pollTimer);
+    }
+    // Baseline builds can take a while on large directories — poll for
+    // up to 15 minutes before giving up.
+    const deadline = Date.now() + 15 * 60 * 1000;
+    const timer = setInterval(() => {
+      if (Date.now() > deadline) {
+        this.mutateUi(watchId, (u) => {
+          if (u.pollTimer !== null) { clearInterval(u.pollTimer); u.pollTimer = null; }
+          u.buildingBaseline = false;
+        });
+        return;
+      }
+      void this.loadSnapshots(watchId).then(() => {
+        const u = this.ui()[watchId];
+        if (u && u.snapshots.length > 0 && u.pollTimer !== null) {
+          clearInterval(u.pollTimer);
+          this.mutateUi(watchId, (s) => {
+            s.pollTimer = null;
+            s.buildingBaseline = false;
+          });
+          this.message.success(this.translate.instant('integrity.baselineReady'));
+        }
+      });
+    }, 10_000) as unknown as number;
+    this.mutateUi(watchId, (u) => { u.pollTimer = timer; });
   }
 
   // ── Watch actions ──
@@ -306,14 +358,22 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   }
 
   async runSnapshotNow(w: IntegrityWatch): Promise<void> {
-    if (this.ui()[w.id]?.runningSnapshot) return;
-    this.mutateUi(w.id, (u) => { u.runningSnapshot = true; });
+    const u = this.ui()[w.id];
+    if (u?.runningSnapshot || u?.buildingBaseline) return;
+    this.mutateUi(w.id, (s) => { s.runningSnapshot = true; });
     try {
       const res = await this.serverService
         .runIntegritySnapshotNow(this.clusterId(), this.serverId(), w.id)
         .toPromise();
       if (res?.busy) {
-        this.message.warning(this.translate.instant('integrity.snapshotAlreadyRunning'));
+        // Typically this happens right after adding a watch — the
+        // initial baseline build is still hashing files. Be explicit
+        // about *why* we can't start a second one.
+        this.message.info(this.translate.instant('integrity.baselineInProgress'));
+        // Make sure the accordion reflects it even if the user didn't
+        // see the create response (e.g. cross-tab / reload).
+        this.mutateUi(w.id, (s) => { s.buildingBaseline = true; });
+        this.scheduleBaselinePolling(w.id);
       } else if (res?.started) {
         this.message.success(this.translate.instant('integrity.snapshotStarted'));
         this.schedulePolling(w.id);
@@ -321,7 +381,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     } catch (err) {
       this.message.error(this.humanError(err));
     } finally {
-      this.mutateUi(w.id, (u) => { u.runningSnapshot = false; });
+      this.mutateUi(w.id, (s) => { s.runningSnapshot = false; });
     }
   }
 

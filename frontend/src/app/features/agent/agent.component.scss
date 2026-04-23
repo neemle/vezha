@@ -12,7 +12,7 @@
   }
 
   .subtitle {
-    color: rgba(0, 0, 0, 0.45);
+    color: var(--vzh-text-secondary);
     font-size: 14px;
     margin: 0;
   }
@@ -53,7 +53,7 @@
 
 .platform-icon {
   font-size: 32px;
-  color: rgba(0, 0, 0, 0.65);
+  color: var(--vzh-text);
 }
 
 .download-btn {
@@ -77,14 +77,15 @@
   }
 
   p {
-    color: rgba(0, 0, 0, 0.65);
+    color: var(--vzh-text);
     margin-bottom: 12px;
   }
 }
 
 .code-block {
   position: relative;
-  background: #f5f5f5;
+  background: var(--vzh-bg-subtle, #f5f5f5);
+  border: 1px solid var(--vzh-divider, transparent);
   border-radius: 6px;
   padding: 16px;
   font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;

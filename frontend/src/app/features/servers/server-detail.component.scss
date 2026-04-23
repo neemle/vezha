@@ -1,29 +1,11 @@
-// Per-server sub-nav. Flex row that wraps on narrow viewports.
-// Each semantic group is its own flex container so the row hangs
-// together without dropping individual buttons mid-group.
+// Per-server sub-nav. Dropdown buttons laid out in a single wrapping
+// flex row. Each semantic group is one dropdown so the bar stays
+// tight — even on a 1280px viewport all groups fit on one line.
 .header-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   align-items: center;
-}
-
-.action-group {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-// Thin vertical rule between groups. Hidden when an adjacent group
-// wraps onto a new line so you don't get a floating divider.
-.action-divider {
-  width: 1px;
-  height: 22px;
-  background: var(--vzh-divider, rgba(128, 128, 128, 0.35));
-  margin: 0 2px;
-  align-self: center;
-  flex: 0 0 auto;
 }
 
 .detail-card { margin-bottom: 24px; }

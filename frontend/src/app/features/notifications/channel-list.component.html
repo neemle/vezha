@@ -17,7 +17,7 @@
     <nz-card [nzTitle]="'notifications.telegramToken' | translate" class="telegram-card">
       <p>{{ 'notifications.telegramHint' | translate }}</p>
       <div class="telegram-command">/link {{ telegramLink()!.token }}</div>
-      <p class="token-expiry">{{ 'notifications.expires' | translate }} {{ telegramLink()!.expiresAt }}</p>
+      <p class="token-expiry">{{ 'notifications.expires' | translate }} {{ telegramLink()!.expiresAt | localDatetime }}</p>
       <div class="card-actions">
         <button nz-button (click)="telegramLink.set(null)">{{ 'notifications.dismiss' | translate }}</button>
       </div>

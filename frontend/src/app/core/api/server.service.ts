@@ -258,8 +258,8 @@ export class ServerService {
     clusterId: string,
     serverId: string,
     body: IntegrityWatchBody,
-  ): Observable<{ ok: boolean; watchId?: string; error?: string }> {
-    return this.api.post<{ ok: boolean; watchId?: string; error?: string }>(
+  ): Observable<{ ok: boolean; watchId?: string; baselineBuilding?: boolean; error?: string }> {
+    return this.api.post<{ ok: boolean; watchId?: string; baselineBuilding?: boolean; error?: string }>(
       this.integrityBase(clusterId, serverId),
       body,
     );
@@ -270,8 +270,8 @@ export class ServerService {
     serverId: string,
     watchId: string,
     body: IntegrityWatchBody,
-  ): Observable<{ ok: boolean; error?: string }> {
-    return this.api.put<{ ok: boolean; error?: string }>(
+  ): Observable<{ ok: boolean; baselineBuilding?: boolean; error?: string }> {
+    return this.api.put<{ ok: boolean; baselineBuilding?: boolean; error?: string }>(
       `${this.integrityBase(clusterId, serverId)}/${encodeURIComponent(watchId)}`,
       body,
     );

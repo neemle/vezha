@@ -16,6 +16,26 @@
     "logout": "Logout",
     "settings": "Settings"
   },
+  "breadcrumb": {
+    "clusters": "Clusters",
+    "servers": "Servers",
+    "incidents": "Incidents",
+    "incident": "Incident",
+    "audit": "Audit Log",
+    "tool": {
+      "live-view": "Live View",
+      "historical": "Historical",
+      "terminal": "Terminal",
+      "vnc": "Remote Desktop",
+      "processes": "Processes",
+      "services": "Services",
+      "containers": "Containers",
+      "web-stats": "Web Stats",
+      "stream-web": "Stream Web",
+      "integrity": "Integrity",
+      "docker-exec": "Docker Exec"
+    }
+  },
   "auth": {
     "signIn": "Sign in to Vezha",
     "createAccount": "Create Account",
@@ -156,7 +176,12 @@
     "webStats": "Web Stats",
     "streamWeb": "Stream Web",
     "integrity": "Integrity",
-    "webLogsDisabled": "Access logs disabled"
+    "webLogsDisabled": "Access logs disabled",
+    "monitorGroup": "Monitor",
+    "inspectGroup": "Inspect",
+    "webGroup": "Web",
+    "forensicsGroup": "Forensics",
+    "accessGroup": "Access"
   },
   "alertRules": {
     "title": "Alert Rules",
@@ -610,6 +635,9 @@
     "snapshotStarted": "Snapshot started — it will appear in the list shortly.",
     "snapshotAlreadyRunning": "A snapshot is already in progress; try again after it finishes.",
     "snapshotReady": "New snapshot is ready.",
+    "baselineBuilding": "Building baseline…",
+    "baselineInProgress": "Initial baseline is still being hashed — the first snapshot will appear automatically when it finishes.",
+    "baselineReady": "Baseline ready.",
     "timestamp": "Timestamp",
     "baseline": "Baseline",
     "from": "From",
