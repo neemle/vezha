@@ -100,6 +100,8 @@ describe('App Routes', () => {
     const lazyRoutes = routes.filter(
       (r) => r.loadComponent !== undefined,
     );
-    expect(lazyRoutes.length).toBe(31);
+    // Bump this when adding or removing a lazy-loaded feature route.
+    // Current count reflects every feature page wired into app.routes.ts.
+    expect(lazyRoutes.length).toBe(33);
   });
 });
