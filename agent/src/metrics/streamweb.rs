@@ -80,12 +80,22 @@ pub fn spawn_discovery_loop() {
 }
 
 /// One discovery iteration: compute capability flags and publish them.
+///
+/// IMPORTANT: this runs inside a tokio current-thread runtime (see
+/// `spawn_discovery_loop` above), so every call here must avoid
+/// starting a nested runtime. That's why we go through
+/// `host_file_log_sources()` (pure sync, no Docker) + inline async
+/// Docker calls — NOT through `collect_log_sources_public()`, whose
+/// internal `discover_containerised_web_logs()` spins up its own
+/// runtime and panics if one is already in flight.
 async fn refresh_discovery() {
-    let native = !crate::metrics::webstats::collect_log_sources_public().is_empty();
+    // 1) Host-installed web servers (pure sync, safe in any context).
+    let host_sources = crate::metrics::webstats::host_file_log_sources();
+    let mut native = !host_sources.is_empty();
 
-    // List running containers, classify by image, and skip those whose log
-    // directory is bind-mounted (the file tailer owns those — they belong to
-    // Web Stats, not Stream Web).
+    // 2) Containerised: iterate live containers and split into
+    //    bind-mount (→ native, the file tailer will read the host
+    //    path) and stdout-only (→ streamed, Stream Web owns these).
     let mut streamed: Vec<String> = Vec::new();
     if let Ok(containers) = crate::process::docker::list_running_containers().await {
         for c in containers {
@@ -96,7 +106,10 @@ async fn refresh_discovery() {
             let inspect = crate::process::docker::inspect_container(id).await.ok();
             let bind_mount = inspect.as_ref().and_then(|v| find_bind_mount(server_type, v));
             if bind_mount.is_some() {
-                continue; // file tailer will handle it
+                // A bind-mounted container log is reachable from the
+                // host FS — counts toward the classic Web Stats page.
+                native = true;
+                continue;
             }
             let labels = c["Labels"].clone();
             let key = stable_container_key(&c, &labels);
@@ -579,3 +592,32 @@ fn build_entry(
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression guard for the missing-web-pages outage: a previous
+    /// implementation of `refresh_discovery` called
+    /// `collect_log_sources_public()`, which internally spins up a
+    /// tokio runtime and `block_on`s inside it. When the discovery
+    /// loop is already running under a tokio current-thread runtime
+    /// (see `spawn_discovery_loop`), that nested `block_on` panics
+    /// with "Cannot start a runtime from within a runtime", the
+    /// background thread dies, `STREAM_WEB_DISCOVERY` stays `None`,
+    /// and the Web Stats + Stream Web sub-nav links never appear.
+    ///
+    /// We exercise `refresh_discovery` inside a tokio current-thread
+    /// runtime (same shape as production) and require that it
+    /// completes without panicking. Host discovery on a dev box finds
+    /// nothing and any attempted Docker call swallows its own error,
+    /// so the function is safe to run in CI; the test is specifically
+    /// about proving the function does not panic under an ambient
+    /// tokio context.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_discovery_does_not_panic_in_async_context() {
+        // If this line panics the test fails — regression is caught.
+        refresh_discovery().await;
+    }
+}

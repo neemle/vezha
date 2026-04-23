@@ -609,11 +609,28 @@ pub fn classify_web_image_public(image: &str) -> Option<&'static str> {
     classify_web_image(image)
 }
 
-/// Public wrapper: return the list of (server_type, host_path) tuples
-/// the file tailer would scan right now. Stream Web uses this to
-/// populate the "native_detected" capability flag.
-pub fn collect_log_sources_public() -> Vec<(String, PathBuf)> {
-    collect_log_sources()
+/// Pure-sync, Docker-free variant of `collect_log_sources()`. Safe to
+/// call from any context — used by the always-on Stream Web discovery
+/// loop which runs inside a tokio context and therefore cannot safely
+/// nest a runtime. Caller handles container discovery via the async
+/// docker API directly.
+///
+/// A previous "public" wrapper that forwarded to `collect_log_sources()`
+/// existed here but was removed: internally it nested tokio runtimes
+/// (via the container-discovery path) and would panic if called from
+/// an async context.
+pub fn host_file_log_sources() -> Vec<(String, PathBuf)> {
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(p) = find_nginx_access_log() {
+        sources.push(("nginx".to_string(), p));
+    }
+    if let Some(p) = find_apache_access_log() {
+        sources.push(("apache".to_string(), p));
+    }
+    if let Some(p) = find_traefik_access_log() {
+        sources.push(("traefik".to_string(), p));
+    }
+    sources
 }
 
 fn classify_web_image(image: &str) -> Option<&'static str> {
