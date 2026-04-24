@@ -896,11 +896,19 @@ async fn resolve_admission(
     let record_ip: Option<String> = effective_ip_for_record(
         hello, peer_ip, forwarded_ip,
     );
+    // `has_gui` — the agent always sends a concrete bool, but legacy
+    // agents still send the proto default (false). We don't have a
+    // way to distinguish "no GUI" from "old agent", so the UI treats
+    // a NULL column as "unknown → show the Remote Desktop button as
+    // before". Persist as Some(b) and let the column stay non-null
+    // once a modern agent connects.
+    let has_gui: bool = hello.has_gui;
     let _ = db
         .execute(
             "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch), \
-             last_ip = COALESCE($3, last_ip), last_seen_at = NOW() WHERE id = $4",
-            &[&agent_ver, &arch, &record_ip, &server_id],
+             last_ip = COALESCE($3, last_ip), has_gui = $4, last_seen_at = NOW() \
+             WHERE id = $5",
+            &[&agent_ver, &arch, &record_ip, &has_gui, &server_id],
         )
         .await;
     let geo_ip = effective_ip_for_geo(hello, peer_ip, forwarded_ip);

@@ -59,6 +59,13 @@ message Hello {
 
   // Session tracking
   string session_id = 11;        // unique per connection attempt
+
+  // Capability flags
+  // True when the agent's host has a running graphical session
+  // (X11/Wayland on Linux, assumed true on Windows & macOS).
+  // The UI uses this to hide the Remote Desktop button on headless
+  // servers — there's nothing to show there.
+  bool has_gui = 12;
 }
 
 // First message from server — admission result

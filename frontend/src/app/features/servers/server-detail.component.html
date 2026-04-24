@@ -130,7 +130,10 @@
           </ul>
         </nz-dropdown-menu>
 
-        <!-- Access: admin-only; terminal + remote desktop. -->
+        <!-- Access: admin-only; terminal always present, Remote Desktop
+             only when the agent reports a graphical session.
+             `showRemoteDesktop()` returns true for unknown-capability
+             servers so we don't regress legacy agents. -->
         @if (isAdmin()) {
           <button nz-button nz-dropdown [nzDropdownMenu]="accessMenu"
                   nzTrigger="click"
@@ -151,13 +154,15 @@
                   <span nz-icon nzType="warning" class="license-warn"></span>
                 }
               </li>
-              <li nz-menu-item (click)="onGatedAction('vnc')">
-                <span nz-icon nzType="desktop"></span>
-                {{ 'servers.remoteDesktop' | translate }}
-                @if (!hasLicense720()) {
-                  <span nz-icon nzType="warning" class="license-warn"></span>
-                }
-              </li>
+              @if (showRemoteDesktop()) {
+                <li nz-menu-item (click)="onGatedAction('vnc')">
+                  <span nz-icon nzType="desktop"></span>
+                  {{ 'servers.remoteDesktop' | translate }}
+                  @if (!hasLicense720()) {
+                    <span nz-icon nzType="warning" class="license-warn"></span>
+                  }
+                </li>
+              }
             </ul>
           </nz-dropdown-menu>
         }

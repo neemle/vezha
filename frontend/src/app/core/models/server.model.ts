@@ -28,6 +28,13 @@ export interface Server {
    *  access_log off). UI surfaces these so the operator knows the app
    *  is live but generates no data for Web Stats / Stream Web. */
   webLogsDisabled?: string[];
+  /** True when the agent detects a graphical session on the host
+   *  (X11/Wayland on Linux, always true on Windows & macOS).
+   *  `undefined` for legacy agents or servers that haven't connected
+   *  since the capability was added — UI treats absent as "unknown"
+   *  and keeps the Remote Desktop button visible.
+   *  Only explicit `false` hides it. */
+  hasGui?: boolean;
 }
 
 export interface OtpResponse {

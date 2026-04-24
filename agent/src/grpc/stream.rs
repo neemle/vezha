@@ -110,6 +110,7 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     // Send Hello as first message
     let local_ips = get_local_ips();
     let agent_public_ip = discover_public_ip().await.unwrap_or_default();
+    let has_gui = detect_gui_available();
 
     tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::Hello(Hello {
@@ -126,6 +127,7 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
             agent_public_ip,
             local_ips,
             session_id: session_id.clone(),
+            has_gui,
         })),
     })
     .await?;
@@ -756,5 +758,57 @@ async fn discover_public_ip() -> Option<String> {
     match client.get("https://api.ipify.org").send().await {
         Ok(resp) => resp.text().await.ok(),
         Err(_) => None,
+    }
+}
+
+/// Does this host have a running graphical session?
+///
+/// The UI uses this to decide whether to offer the "Remote Desktop"
+/// button — headless servers have no display to mirror, and showing
+/// the button just leads to a blank VNC window.
+///
+/// Heuristics per OS:
+///  * **Windows / macOS** — assume true. Windows Server Core is rare
+///    and usually administered head-less via RDP, which we don't
+///    expose anyway; macOS always has WindowServer.
+///  * **Linux** — true if any of these are present:
+///      - `DISPLAY` environment variable (X11 already running for us)
+///      - `WAYLAND_DISPLAY` environment variable
+///      - `/tmp/.X11-unix` exists and is non-empty (X server socket)
+///      - `systemctl get-default` returns `graphical.target`
+///    Otherwise assume headless.
+fn detect_gui_available() -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("DISPLAY").is_some() {
+            return true;
+        }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return true;
+        }
+        if let Ok(mut read) = std::fs::read_dir("/tmp/.X11-unix") {
+            if read.next().is_some() {
+                return true;
+            }
+        }
+        // Last-resort: ask systemd what the default boot target is.
+        // This works even when the agent daemon itself runs without
+        // DISPLAY inherited (typical for a systemd service unit).
+        if let Ok(out) = std::process::Command::new("systemctl")
+            .arg("get-default")
+            .output()
+        {
+            if out.status.success() {
+                let target = String::from_utf8_lossy(&out.stdout);
+                if target.trim() == "graphical.target" {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }

@@ -76,6 +76,7 @@ import {
   HistoryOutline,
   HomeOutline,
   InfoOutline,
+  KeyOutline,
   LinkOutline,
   ReloadOutline,
   SafetyCertificateOutline,
@@ -97,8 +98,11 @@ export const appConfig: ApplicationConfig = {
     provideNzI18n(en_US),
     importProvidersFrom(NzModalModule),
     importProvidersFrom(
+      // `defaultLanguage` was renamed to `fallbackLang` in recent
+      // @ngx-translate/core. The old key still works but prints a
+      // deprecation warning to the console on every page load.
       TranslateModule.forRoot({
-        defaultLanguage: 'en',
+        fallbackLang: 'en',
       }),
     ),
     provideTranslateHttpLoader({
@@ -174,6 +178,7 @@ export const appConfig: ApplicationConfig = {
       HistoryOutline,
       HomeOutline,
       InfoOutline,
+      KeyOutline,
       LinkOutline,
       ReloadOutline,
       SafetyCertificateOutline,

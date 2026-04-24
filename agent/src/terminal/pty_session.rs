@@ -33,6 +33,7 @@ impl PtySession {
         let mut cmd = CommandBuilder::new(&shell);
         if !cfg!(windows) {
             cmd.arg("-l"); // login shell
+            apply_unix_terminal_env(&mut cmd);
         }
 
         let child = pair.slave.spawn_command(cmd)?;
@@ -126,7 +127,20 @@ impl PtySession {
         let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
 
         let mut cmd = CommandBuilder::new(docker_cmd);
-        cmd.args(["exec", "-it", container_id, "/bin/sh"]);
+        // `-e` env flags hand TERM/LC_ALL through to the exec'd shell
+        // inside the container. docker(1) doesn't forward the outer
+        // env unless asked; without TERM, xterm-256color escape codes
+        // render as garbage.
+        cmd.args([
+            "exec", "-it",
+            "-e", "TERM=xterm-256color",
+            "-e", "LC_ALL=en_US.UTF-8",
+            "-e", "TMOUT=0",
+            container_id, "/bin/sh",
+        ]);
+        if !cfg!(windows) {
+            apply_unix_terminal_env(&mut cmd);
+        }
 
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -220,6 +234,29 @@ impl PtySession {
             let _ = child.kill();
         }
     }
+}
+
+/// Apply the env overrides we always want for a browser-terminal
+/// session on a Unix host:
+///
+///  * `TERM=xterm-256color` — the xterm.js front-end speaks the
+///    256-colour escape set; without this, prompts and `ls --color`
+///    render as literal escape sequences or fall back to 16 colours.
+///  * `LC_ALL=en_US.UTF-8` — box-drawing characters and non-ASCII
+///    output (commit messages, log lines) render correctly regardless
+///    of what the login shell inherited.
+///  * `TMOUT=0` — neutralises the bash idle-session timeout that
+///    some distros bake into `/etc/profile.d/tmout.sh`. Readonly
+///    declarations in profile will still win, but most installs are
+///    not readonly and this stops the shell from auto-exiting after
+///    ~60 s of inactivity.
+///
+/// These are inherited by the child; the login shell can still
+/// override them via `.bashrc` / `/etc/profile` — that's intentional.
+fn apply_unix_terminal_env(cmd: &mut CommandBuilder) {
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("LC_ALL", "en_US.UTF-8");
+    cmd.env("TMOUT", "0");
 }
 
 fn which_exists(name: &str) -> bool {

@@ -126,6 +126,15 @@ export class ServerDetailComponent implements OnInit {
     return this.server()?.webLogsDisabled ?? [];
   }
 
+  /** The Remote Desktop action is pointless on a headless server.
+   *  Keep it visible when the capability is unknown (legacy agents,
+   *  pre-connect) and only hide on an explicit `false` from a modern
+   *  agent — so the worst failure mode is "button visible, VNC shows
+   *  blank" instead of "useful feature silently missing". */
+  showRemoteDesktop(): boolean {
+    return this.server()?.hasGui !== false;
+  }
+
   navigateToClusterServers(): void {
     const s = this.server();
     if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers']);

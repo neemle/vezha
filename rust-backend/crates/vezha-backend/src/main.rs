@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.1";
+const LATEST_AGENT_VERSION: &str = "0.8.2";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -268,6 +268,7 @@ struct Server {
     arch: Option<String>,
     last_ip: Option<String>,
     last_seen_at: Option<DateTime<Utc>>,
+    has_gui: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -506,6 +507,13 @@ struct ServerResponse {
     /// silently hiding the page.
     #[serde(skip_serializing_if = "Option::is_none")]
     web_logs_disabled: Option<Vec<String>>,
+    /// Whether the server has a graphical session (X11/Wayland on
+    /// Linux, assumed true on Windows/macOS). Reported by the agent
+    /// on Hello; `None` on legacy agents or before the first connect.
+    /// UI hides the "Remote Desktop" action when this is explicitly
+    /// false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_gui: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2038,6 +2046,10 @@ ALTER TABLE servers ADD COLUMN IF NOT EXISTS agent_version TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS arch TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS last_ip TEXT NULL;
 ALTER TABLE servers ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NULL;
+-- Capability advertised by the agent at Hello. NULL on legacy agents
+-- or before the first connect; false for headless Linux hosts;
+-- true otherwise. The UI hides the Remote Desktop action when false.
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS has_gui BOOLEAN NULL;
 
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS dimension_filter_json TEXT NULL;
 ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS cooldown_seconds INTEGER NOT NULL DEFAULT 300;
@@ -11271,6 +11283,7 @@ fn server_from_row(row: &tokio_postgres::Row) -> Server {
         arch: row.try_get("arch").ok().flatten(),
         last_ip: row.try_get("last_ip").ok().flatten(),
         last_seen_at: row.try_get("last_seen_at").ok().flatten(),
+        has_gui: row.try_get("has_gui").ok().flatten(),
     }
 }
 
@@ -11822,6 +11835,7 @@ fn server_to_response(server: &Server) -> ServerResponse {
         web_stream_detected: None,
         web_stream_containers: None,
         web_logs_disabled: None,
+        has_gui: server.has_gui,
     }
 }
 
@@ -13515,8 +13529,12 @@ async fn run_terminal_local_with_audit(
     if hub.fire_command(server_id, 8, params).await.is_err() {
         let _ = socket.close().await;
     } else {
+        // 10 s keeps us comfortably under the 60 s idle-timeout that
+        // many L7 ingresses default to. Browsers auto-Pong these, so
+        // it doesn't surface to the user — it just resets the
+        // middle-box read timer on both legs of the hop.
         let mut ping_interval = tokio::time::interval(
-            tokio::time::Duration::from_secs(15),
+            tokio::time::Duration::from_secs(10),
         );
         ping_interval.tick().await;
         loop {
@@ -13592,9 +13610,10 @@ async fn run_terminal_nats_with_audit(
         let _ = socket.close().await;
         return;
     }
-    // Relay loop with command capture
+    // Relay loop with command capture. 10 s keeps us under the 60 s
+    // idle-timeout used by typical L7 ingresses.
     let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(15),
+        tokio::time::Duration::from_secs(10),
     );
     ping_interval.tick().await;
     loop {
@@ -13710,8 +13729,9 @@ async fn relay_local_loop(
     mut tunnel_rx: mpsc::Receiver<Vec<u8>>,
     kind: &str,
 ) {
+    // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(15),
+        tokio::time::Duration::from_secs(10),
     );
     ping_interval.tick().await; // skip immediate first tick
     loop {
@@ -13816,8 +13836,9 @@ async fn relay_nats_loop(
     socket: &mut WebSocket,
     sub: &mut async_nats::Subscriber,
 ) {
+    // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(15),
+        tokio::time::Duration::from_secs(10),
     );
     ping_interval.tick().await;
     loop {
