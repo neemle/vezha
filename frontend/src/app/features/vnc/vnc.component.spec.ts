@@ -11,7 +11,10 @@ describe('VncComponent', () => {
   let component: VncComponent;
   let fixture: ComponentFixture<VncComponent>;
   let serverServiceSpy: { getById: ReturnType<typeof vi.fn> };
-  let webSocketServiceSpy: { connect: ReturnType<typeof vi.fn> };
+  let webSocketServiceSpy: {
+    connect: ReturnType<typeof vi.fn>;
+    connectReconnecting: ReturnType<typeof vi.fn>;
+  };
 
   const createConnection = () => ({
     ws: {
@@ -25,10 +28,24 @@ describe('VncComponent', () => {
     close: vi.fn(),
   });
 
+  const createReconnectingConnection = () => ({
+    socket: () => null,
+    send: vi.fn().mockReturnValue(false),
+    isConnected: () => false,
+    reconnectNow: vi.fn(),
+    close: vi.fn(),
+  });
+
   beforeEach(async () => {
     serverServiceSpy = { getById: vi.fn() };
-    webSocketServiceSpy = { connect: vi.fn() };
+    webSocketServiceSpy = {
+      connect: vi.fn(),
+      connectReconnecting: vi.fn(),
+    };
     webSocketServiceSpy.connect.mockReturnValue(createConnection());
+    webSocketServiceSpy.connectReconnecting.mockReturnValue(
+      createReconnectingConnection(),
+    );
 
     serverServiceSpy.getById.mockReturnValue(of({
       id: 'test-id',

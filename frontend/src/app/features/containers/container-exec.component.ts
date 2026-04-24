@@ -18,7 +18,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
+import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -44,7 +44,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
 
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
-  private wsConn: WebSocketConnection | null = null;
+  private wsConn: ReconnectingConnection | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
   ngOnInit(): void {
@@ -103,33 +103,8 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
     this.terminal.open(container);
     this.fitAddon.fit();
 
-    const wsPath = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/docker/containers/${this.containerId()}/exec`;
-    this.wsConn = this.wsService.connect(wsPath);
-    const ws = this.wsConn.ws;
-
-    ws.onopen = () => {
-      this.connected.set(true);
-      this.sendResize();
-    };
-
-    ws.onmessage = (event: MessageEvent) => {
-      const data = new Uint8Array(event.data as ArrayBuffer);
-      this.terminal?.write(data);
-    };
-
-    ws.onclose = () => {
-      this.connected.set(false);
-      this.terminal?.write('\r\n\x1b[31m--- Session ended ---\x1b[0m\r\n');
-    };
-
-    ws.onerror = () => {
-      this.connected.set(false);
-    };
-
     this.terminal.onData((data: string) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(new TextEncoder().encode(data));
-      }
+      this.wsConn?.send(new TextEncoder().encode(data));
     });
 
     this.resizeObserver = new ResizeObserver(() => {
@@ -137,15 +112,38 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
       this.sendResize();
     });
     this.resizeObserver.observe(container);
+
+    const wsPath = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/docker/containers/${this.containerId()}/exec`;
+    this.wsConn = this.wsService.connectReconnecting(wsPath, {
+      onOpen: ({ reconnect }) => {
+        this.connected.set(true);
+        this.sendResize();
+        if (reconnect) {
+          this.terminal?.write('\r\n\x1b[32m[reconnected]\x1b[0m\r\n');
+        }
+      },
+      onMessage: (ev) => {
+        const data = new Uint8Array(ev.data as ArrayBuffer);
+        if (data.byteLength > 0) this.terminal?.write(data);
+      },
+      onReconnecting: ({ reason, idleMs, delayMs }) => {
+        this.connected.set(false);
+        const note =
+          reason === 'stale'
+            ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
+            : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+        this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
+      },
+    });
   }
 
   private sendResize(): void {
-    if (!this.terminal || !this.wsConn || this.wsConn.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.terminal || !this.wsConn?.isConnected()) return;
     const payload = JSON.stringify({
       action: 'resize',
       rows: this.terminal.rows,
       cols: this.terminal.cols,
     });
-    this.wsConn.ws.send(new TextEncoder().encode(payload));
+    this.wsConn.send(new TextEncoder().encode(payload));
   }
 }

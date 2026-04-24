@@ -11,7 +11,10 @@ describe('TerminalComponent', () => {
   let component: TerminalComponent;
   let fixture: ComponentFixture<TerminalComponent>;
   let serverServiceSpy: { getById: ReturnType<typeof vi.fn> };
-  let webSocketServiceSpy: { connect: ReturnType<typeof vi.fn> };
+  let webSocketServiceSpy: {
+    connect: ReturnType<typeof vi.fn>;
+    connectReconnecting: ReturnType<typeof vi.fn>;
+  };
 
   const createConnection = () => ({
     ws: {
@@ -25,10 +28,28 @@ describe('TerminalComponent', () => {
     close: vi.fn(),
   });
 
+  // Thin stand-in for the reconnecting connection. The component
+  // never looks at the returned object in tests, but the
+  // terminal/initialization paths still call `connectReconnecting()`
+  // and expect it to return something callable.
+  const createReconnectingConnection = () => ({
+    socket: () => null,
+    send: vi.fn().mockReturnValue(false),
+    isConnected: () => false,
+    reconnectNow: vi.fn(),
+    close: vi.fn(),
+  });
+
   beforeEach(async () => {
     serverServiceSpy = { getById: vi.fn() };
-    webSocketServiceSpy = { connect: vi.fn() };
+    webSocketServiceSpy = {
+      connect: vi.fn(),
+      connectReconnecting: vi.fn(),
+    };
     webSocketServiceSpy.connect.mockReturnValue(createConnection());
+    webSocketServiceSpy.connectReconnecting.mockReturnValue(
+      createReconnectingConnection(),
+    );
 
     serverServiceSpy.getById.mockReturnValue(of({
       id: 'test-id',

@@ -1,8 +1,52 @@
 import { Injectable, inject } from '@angular/core';
 import { AuthService } from '../auth/auth.service';
 
+/**
+ * Raw one-shot WebSocket connection — exposed for callers that need
+ * full control (tests, legacy paths). For new code prefer
+ * `connectReconnecting()` so you get stale-detection + retry for free.
+ */
 export interface WebSocketConnection {
   ws: WebSocket;
+  close(): void;
+}
+
+export interface ReconnectingOptions {
+  /**
+   * How long to wait between inbound frames before we assume the
+   * pipeline has stalled and force a reconnect. Set to 0 to disable.
+   * Default 75 s — covers the agent's 30 s heartbeat twice over.
+   */
+  staleThresholdMs?: number;
+  /** First back-off. Doubles each attempt, capped at `maxBackoffMs`. */
+  initialBackoffMs?: number;
+  /** Upper bound for back-off. Default 10 s. */
+  maxBackoffMs?: number;
+  /** Called every time the socket opens (including reconnects). */
+  onOpen?: (ctx: { reconnect: boolean; attempt: number }) => void;
+  /** Called for every inbound message. */
+  onMessage?: (ev: MessageEvent) => void;
+  /** Called when a reconnect is scheduled (after close or stale). */
+  onReconnecting?: (ctx: {
+    reason: 'close' | 'stale' | 'error';
+    idleMs: number;
+    delayMs: number;
+    attempt: number;
+  }) => void;
+  /** Called once the user explicitly closes or the component tears down. */
+  onClose?: () => void;
+}
+
+export interface ReconnectingConnection {
+  /** Currently active socket (or null during reconnect). */
+  readonly socket: () => WebSocket | null;
+  /** Queue-less send. Returns `false` if the socket isn't open. */
+  send(data: string | ArrayBuffer | ArrayBufferView): boolean;
+  /** `true` once the *first* open has completed and the socket is OPEN. */
+  isConnected(): boolean;
+  /** Force a reconnect now (closes current socket if open). */
+  reconnectNow(): void;
+  /** Tear down permanently — no further retries. */
   close(): void;
 }
 
@@ -10,21 +54,200 @@ export interface WebSocketConnection {
 export class WebSocketService {
   private readonly authService = inject(AuthService);
 
-  connect(path: string): WebSocketConnection {
+  private buildUrl(path: string): string {
     const token = this.authService.getAccessToken();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host;
-    const url = `${protocol}//${host}${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token ?? '')}`;
+    return `${protocol}//${host}${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token ?? '')}`;
+  }
 
-    const ws = new WebSocket(url);
+  /**
+   * Open a single WebSocket. The caller owns the `ws` and is
+   * responsible for all lifecycle. Kept for back-compat.
+   */
+  connect(path: string): WebSocketConnection {
+    const ws = new WebSocket(this.buildUrl(path));
     ws.binaryType = 'arraybuffer';
-
     return {
       ws,
       close() {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();
         }
+      },
+    };
+  }
+
+  /**
+   * Open a WebSocket with automatic reconnect + stale-detection.
+   *
+   * Behaviour:
+   *   * Watchdog polls every 10 s. If the socket looks OPEN but
+   *     nothing has arrived in `staleThresholdMs`, it force-closes
+   *     the socket, which triggers the same reconnect path as a
+   *     network drop.
+   *   * On any close (network, server, stale-watchdog) we retry
+   *     with exponential back-off starting at `initialBackoffMs`
+   *     and capped at `maxBackoffMs`. A successful `onopen` resets
+   *     the ladder.
+   *   * `onMessage` is called with the same `MessageEvent` each WS
+   *     fires, so callers see one stream regardless of how many
+   *     underlying sockets existed. Binary frames carry an
+   *     `ArrayBuffer` in `event.data` (we set `binaryType` for you).
+   *   * Zero-byte frames (agents use these as tunnel heartbeats)
+   *     still invoke `onMessage` — callers filter them out if they
+   *     don't want the render tick.
+   *   * `reconnectNow()` tears the current socket and reconnects
+   *     immediately (useful after an auth token refresh).
+   *   * `close()` cancels everything permanently. Does NOT fire
+   *     `onClose` — `onClose` is fired only when the service
+   *     itself gives up (never, currently).
+   */
+  connectReconnecting(
+    path: string,
+    opts: ReconnectingOptions = {},
+  ): ReconnectingConnection {
+    const staleThresholdMs = opts.staleThresholdMs ?? 75_000;
+    const initialBackoffMs = opts.initialBackoffMs ?? 1_000;
+    const maxBackoffMs = opts.maxBackoffMs ?? 10_000;
+    const watchdogPollMs = 10_000;
+
+    let ws: WebSocket | null = null;
+    let lastRxAt = 0;
+    let staleTimer: ReturnType<typeof setInterval> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    let disposed = false;
+    let hadFirstOpen = false;
+
+    const cancelStale = () => {
+      if (staleTimer !== null) {
+        clearInterval(staleTimer);
+        staleTimer = null;
+      }
+    };
+    const cancelReconnect = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const scheduleReconnect = (
+      reason: 'close' | 'stale' | 'error',
+      idleMs: number,
+    ) => {
+      if (disposed) return;
+      if (reconnectTimer !== null) return;
+      attempt += 1;
+      const delayMs = Math.min(
+        maxBackoffMs,
+        initialBackoffMs * Math.pow(2, attempt - 1),
+      );
+      opts.onReconnecting?.({ reason, idleMs, delayMs, attempt });
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        open();
+      }, delayMs);
+    };
+
+    const armWatchdog = () => {
+      if (staleThresholdMs <= 0) return;
+      cancelStale();
+      staleTimer = setInterval(() => {
+        if (disposed) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const idleMs = Date.now() - lastRxAt;
+        if (idleMs > staleThresholdMs) {
+          // Force close → onclose → scheduleReconnect. The close
+          // reason here is informational only; the server sees a
+          // 1000 close.
+          try { ws.close(1000, 'stale'); } catch { /* already closing */ }
+        }
+      }, watchdogPollMs);
+    };
+
+    const open = () => {
+      if (disposed) return;
+      // Replace any existing socket.
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch { /* ignore */ }
+      }
+
+      const sock = new WebSocket(this.buildUrl(path));
+      sock.binaryType = 'arraybuffer';
+      ws = sock;
+      lastRxAt = Date.now();
+
+      sock.onopen = () => {
+        const reconnect = hadFirstOpen;
+        hadFirstOpen = true;
+        opts.onOpen?.({ reconnect, attempt });
+        // A successful connection resets the back-off ladder.
+        attempt = 0;
+        armWatchdog();
+      };
+
+      sock.onmessage = (ev: MessageEvent) => {
+        lastRxAt = Date.now();
+        opts.onMessage?.(ev);
+      };
+
+      sock.onclose = () => {
+        cancelStale();
+        const idleMs = Date.now() - lastRxAt;
+        scheduleReconnect('close', idleMs);
+      };
+
+      sock.onerror = () => {
+        // Don't reconnect here — onclose will fire right after and
+        // own the reconnect. Double-scheduling is guarded anyway.
+      };
+    };
+
+    open();
+
+    return {
+      socket: () => ws,
+      send(data) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(data);
+          return true;
+        }
+        return false;
+      },
+      isConnected() {
+        return !!ws && ws.readyState === WebSocket.OPEN;
+      },
+      reconnectNow() {
+        if (disposed) return;
+        try { ws?.close(1000, 'manual-reconnect'); } catch { /* ignore */ }
+      },
+      close() {
+        disposed = true;
+        cancelStale();
+        cancelReconnect();
+        if (ws) {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onclose = null;
+          ws.onerror = null;
+          try {
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              ws.close();
+            }
+          } catch { /* ignore */ }
+          ws = null;
+        }
+        opts.onClose?.();
       },
     };
   }

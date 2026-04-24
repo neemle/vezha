@@ -18,7 +18,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
+import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -43,31 +43,12 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
-  private wsConn: WebSocketConnection | null = null;
-  private resizeObserver: ResizeObserver | null = null;
-
   /**
-   * Auto-reconnect / stale-detection state.
-   *
-   * Even with the agent's 30 s heartbeat, the WS can wedge — a proxy
-   * can silently half-close the TCP, a pod can restart, NATS can
-   * hiccup. We track the last inbound frame timestamp and, if nothing
-   * arrives for `STALE_THRESHOLD_MS`, we force-close and reconnect.
-   *
-   * On any close (stale, network error, intentional) we retry with
-   * exponential back-off capped at `RECONNECT_MAX_MS`, resetting the
-   * counter on a successful `onopen`. The component is torn down on
-   * navigation, which cancels everything via `ngOnDestroy`.
+   * Reconnecting connection — owns its own retry + stale-detection.
+   * Null until after `initTerminal` runs (i.e. after server load).
    */
-  private readonly STALE_THRESHOLD_MS = 75_000; // 2.5 × heartbeat interval
-  private readonly WATCHDOG_POLL_MS = 10_000;
-  private readonly RECONNECT_BASE_MS = 1_000;
-  private readonly RECONNECT_MAX_MS = 10_000;
-  private lastRxAt = 0;
-  private staleTimer: number | null = null;
-  private reconnectTimer: number | null = null;
-  private reconnectAttempts = 0;
-  private disposed = false;
+  private wsConn: ReconnectingConnection | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   ngOnInit(): void {
     this.loadServer();
@@ -78,9 +59,6 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.disposed = true;
-    this.cancelStaleWatchdog();
-    this.cancelReconnectTimer();
     this.resizeObserver?.disconnect();
     this.wsConn?.close();
     this.terminal?.dispose();
@@ -128,14 +106,10 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
     this.terminal.open(container);
     this.fitAddon.fit();
 
-    // User input → whatever WebSocket is current. Single listener
-    // survives reconnects because xterm owns it for the lifetime of
-    // the Terminal instance.
+    // User input → the reconnecting WS. The connection wraps a
+    // rotating socket, so the listener survives every reconnect.
     this.terminal.onData((data: string) => {
-      const ws = this.wsConn?.ws;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(new TextEncoder().encode(data));
-      }
+      this.wsConn?.send(new TextEncoder().encode(data));
     });
 
     // Resize handling
@@ -145,117 +119,45 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
     });
     this.resizeObserver.observe(container);
 
-    this.openWebSocket();
-  }
-
-  /** (Re)open the terminal WebSocket. Safe to call from reconnect. */
-  private openWebSocket(): void {
-    if (this.disposed) return;
-    // Tear down any lingering socket before replacing it.
-    if (this.wsConn) {
-      this.wsConn.ws.onopen = null;
-      this.wsConn.ws.onmessage = null;
-      this.wsConn.ws.onclose = null;
-      this.wsConn.ws.onerror = null;
-      this.wsConn.close();
-      this.wsConn = null;
-    }
-
-    this.wsConn = this.wsService.connect(
+    this.wsConn = this.wsService.connectReconnecting(
       `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/terminal`,
+      {
+        onOpen: ({ reconnect }) => {
+          this.connected.set(true);
+          // Resend viewport dimensions so the new PTY matches the
+          // xterm size, especially after a reconnect where the
+          // browser window may have been resized during the outage.
+          this.sendResize();
+          if (reconnect) {
+            this.terminal?.write(
+              '\r\n\x1b[32m[reconnected]\x1b[0m\r\n',
+            );
+          }
+        },
+        onMessage: (ev) => {
+          const data = new Uint8Array(ev.data as ArrayBuffer);
+          // Agent heartbeat frames are zero-length; skip the render.
+          if (data.byteLength > 0) this.terminal?.write(data);
+        },
+        onReconnecting: ({ reason, idleMs, delayMs }) => {
+          this.connected.set(false);
+          const note =
+            reason === 'stale'
+              ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
+              : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+          this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
+        },
+      },
     );
-    const ws = this.wsConn.ws;
-    this.lastRxAt = Date.now();
-
-    ws.onopen = () => {
-      this.connected.set(true);
-      // A successful connect resets the back-off ladder.
-      this.reconnectAttempts = 0;
-      // Send initial resize so the remote PTY matches the xterm
-      // viewport (it may have changed while we were reconnecting).
-      this.sendResize();
-      this.armStaleWatchdog();
-    };
-
-    ws.onmessage = (event: MessageEvent) => {
-      this.lastRxAt = Date.now();
-      const data = new Uint8Array(event.data as ArrayBuffer);
-      // Empty frames are the agent's 30 s keepalive heartbeat —
-      // they're just here to keep the pipeline warm. Skip the
-      // `terminal.write` so xterm doesn't waste a render pass.
-      if (data.byteLength > 0) this.terminal?.write(data);
-    };
-
-    ws.onclose = () => {
-      this.connected.set(false);
-      this.cancelStaleWatchdog();
-      this.scheduleReconnect();
-    };
-
-    ws.onerror = () => {
-      this.connected.set(false);
-    };
-  }
-
-  /** Periodically check whether we've received any bytes recently.
-   *  If the socket appears open but nothing has come through for
-   *  longer than `STALE_THRESHOLD_MS`, force-close so `onclose`
-   *  triggers the reconnect path. */
-  private armStaleWatchdog(): void {
-    this.cancelStaleWatchdog();
-    this.staleTimer = setInterval(() => {
-      if (this.disposed) return;
-      const ws = this.wsConn?.ws;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const idle = Date.now() - this.lastRxAt;
-      if (idle > this.STALE_THRESHOLD_MS) {
-        this.terminal?.write(
-          '\r\n\x1b[33m[no data for ' +
-            Math.round(idle / 1000) +
-            's, reconnecting…]\x1b[0m\r\n',
-        );
-        // Force close — onclose will schedule a reconnect.
-        this.wsConn?.close();
-      }
-    }, this.WATCHDOG_POLL_MS) as unknown as number;
-  }
-
-  private cancelStaleWatchdog(): void {
-    if (this.staleTimer !== null) {
-      clearInterval(this.staleTimer);
-      this.staleTimer = null;
-    }
-  }
-
-  /** Exponential back-off: 1 s, 2 s, 4 s, …, capped at 10 s. */
-  private scheduleReconnect(): void {
-    if (this.disposed) return;
-    if (this.reconnectTimer !== null) return; // already scheduled
-    this.reconnectAttempts += 1;
-    const delay = Math.min(
-      this.RECONNECT_MAX_MS,
-      this.RECONNECT_BASE_MS * Math.pow(2, this.reconnectAttempts - 1),
-    );
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.openWebSocket();
-    }, delay) as unknown as number;
-  }
-
-  private cancelReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
   }
 
   private sendResize(): void {
-    if (!this.terminal || !this.wsConn || this.wsConn.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.terminal || !this.wsConn?.isConnected()) return;
     const payload = JSON.stringify({
       action: 'resize',
       rows: this.terminal.rows,
       cols: this.terminal.cols,
     });
-    this.wsConn.ws.send(new TextEncoder().encode(payload));
+    this.wsConn.send(new TextEncoder().encode(payload));
   }
 }

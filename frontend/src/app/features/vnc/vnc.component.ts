@@ -16,7 +16,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { WebSocketService, WebSocketConnection } from '../../core/services/websocket.service';
+import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -39,7 +39,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly errorMessage = signal('');
   readonly connected = signal(false);
 
-  private wsConn: WebSocketConnection | null = null;
+  private wsConn: ReconnectingConnection | null = null;
   private canvasWidth = 0;
   private canvasHeight = 0;
 
@@ -102,45 +102,41 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     const canvas = this.vncCanvas()?.nativeElement;
     if (!canvas) return;
 
-    this.wsConn = this.wsService.connect(`/api/clusters/${this.clusterId()}/servers/${this.serverId()}/vnc`);
-    const ws = this.wsConn.ws;
     const ctx = canvas.getContext('2d');
-
-    ws.onopen = () => {
-      this.connected.set(true);
-    };
-
-    ws.onmessage = (event: MessageEvent) => {
-      const data = event.data as ArrayBuffer;
-      const blob = new Blob([data], { type: 'image/jpeg' });
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        // Update canvas dimensions to match frame
-        if (canvas.width !== img.width || canvas.height !== img.height) {
-          canvas.width = img.width;
-          canvas.height = img.height;
-          this.canvasWidth = img.width;
-          this.canvasHeight = img.height;
-        }
-        ctx?.drawImage(img, 0, 0);
-        URL.revokeObjectURL(url);
-      };
-      img.src = url;
-    };
-
-    ws.onclose = () => {
-      this.connected.set(false);
-    };
-
-    ws.onerror = () => {
-      this.connected.set(false);
-    };
+    this.wsConn = this.wsService.connectReconnecting(
+      `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/vnc`,
+      {
+        // VNC frames arrive ~10 fps, so anything past 10 s of silence
+        // is almost certainly a stall. Be more aggressive than the
+        // terminal's 75 s here.
+        staleThresholdMs: 15_000,
+        onOpen: () => this.connected.set(true),
+        onReconnecting: () => this.connected.set(false),
+        onMessage: (ev) => {
+          const data = ev.data as ArrayBuffer;
+          if (!data || (data as ArrayBuffer).byteLength === 0) return;
+          const blob = new Blob([data], { type: 'image/jpeg' });
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            if (canvas.width !== img.width || canvas.height !== img.height) {
+              canvas.width = img.width;
+              canvas.height = img.height;
+              this.canvasWidth = img.width;
+              this.canvasHeight = img.height;
+            }
+            ctx?.drawImage(img, 0, 0);
+            URL.revokeObjectURL(url);
+          };
+          img.src = url;
+        },
+      },
+    );
   }
 
   private sendMouseEvent(type: string, event: MouseEvent): void {
     const canvas = this.vncCanvas()?.nativeElement;
-    if (!canvas || !this.wsConn || this.wsConn.ws.readyState !== WebSocket.OPEN) return;
+    if (!canvas || !this.wsConn?.isConnected()) return;
     if (this.canvasWidth === 0 || this.canvasHeight === 0) return;
 
     const rect = canvas.getBoundingClientRect();
@@ -153,7 +149,6 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private sendInputEvent(data: Record<string, unknown>): void {
-    if (!this.wsConn || this.wsConn.ws.readyState !== WebSocket.OPEN) return;
-    this.wsConn.ws.send(new TextEncoder().encode(JSON.stringify(data)));
+    this.wsConn?.send(new TextEncoder().encode(JSON.stringify(data)));
   }
 }
