@@ -728,6 +728,11 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         request: Request<tonic::Streaming<grpc::AgentToServer>>,
     ) -> Result<Response<Self::AgentStreamStream>, Status> {
         let peer_ip = request.remote_addr().map(|a| a.ip());
+        // Behind an L7 ingress (nginx, envoy, cloud LB) the gRPC peer
+        // is the proxy, not the agent. Honour an `x-forwarded-for`
+        // metadata entry set by the ingress — first value in the
+        // left-to-right chain is the original client.
+        let forwarded_ip = extract_forwarded_ip(request.metadata());
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(8);
         let first = read_first_message(&mut inbound).await?;
@@ -735,13 +740,14 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             return Ok(wrap_stream(rx));
         };
         let hello = extract_hello(first_message)?;
-        let geo_ip = effective_ip_for_geo(&hello, peer_ip);
+        let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
         let (server_id, admitted) = {
             let db = self.state.db().await?;
             resolve_admission(
                 &db,
                 &hello,
                 peer_ip,
+                forwarded_ip,
                 self.state.geoip_reader.as_deref(),
             )
             .await?
@@ -810,23 +816,61 @@ async fn read_first_message(
 }
 
 /// Derive the effective IP for geo-blocking: prefer the agent's
-/// self-reported public IP, fall back to the gRPC peer address.
+/// self-reported public IP (what the agent thinks the internet sees
+/// it as), then the ingress-forwarded IP (useful when the agent
+/// couldn't hit ipify but the ingress knows the real client), and
+/// finally the gRPC peer address (the proxy itself in ingress-fronted
+/// deployments — only reliable when the backend is exposed directly).
 fn effective_ip_for_geo(
     hello: &grpc::Hello,
     peer_ip: Option<IpAddr>,
+    forwarded_ip: Option<IpAddr>,
 ) -> Option<IpAddr> {
     if !hello.agent_public_ip.is_empty() {
         if let Ok(ip) = hello.agent_public_ip.parse::<IpAddr>() {
             return Some(ip);
         }
     }
-    peer_ip
+    forwarded_ip.or(peer_ip)
+}
+
+/// Same precedence, but returns a string for persisting to
+/// `servers.last_ip`. Same rationale — the peer address is almost
+/// always the ingress proxy in hosted deployments, so treat it as
+/// the last-resort fallback, not the primary source.
+fn effective_ip_for_record(
+    hello: &grpc::Hello,
+    peer_ip: Option<IpAddr>,
+    forwarded_ip: Option<IpAddr>,
+) -> Option<String> {
+    if !hello.agent_public_ip.is_empty() {
+        if hello.agent_public_ip.parse::<IpAddr>().is_ok() {
+            return Some(hello.agent_public_ip.clone());
+        }
+    }
+    forwarded_ip
+        .or(peer_ip)
+        .map(|ip| ip.to_string())
+}
+
+/// Read the first IP from an `x-forwarded-for` gRPC metadata entry.
+/// The header is a comma-separated left-to-right list; the left-most
+/// entry is the original client. Returns `None` if the metadata is
+/// absent, malformed, or empty.
+fn extract_forwarded_ip(md: &tonic::metadata::MetadataMap) -> Option<IpAddr> {
+    let raw = md.get("x-forwarded-for")?.to_str().ok()?;
+    raw.split(',')
+        .next()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<IpAddr>().ok())
 }
 
 async fn resolve_admission(
     db: &Client,
     hello: &grpc::Hello,
     peer_ip: Option<IpAddr>,
+    forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
@@ -847,15 +891,19 @@ async fn resolve_admission(
     } else {
         Some(&hello.arch)
     };
-    let peer_ip_str: Option<String> = peer_ip.map(|ip| ip.to_string());
+    // `last_ip` — prefer the agent's self-reported public IP over the
+    // raw gRPC peer (the peer is the ingress proxy in hosted deploys).
+    let record_ip: Option<String> = effective_ip_for_record(
+        hello, peer_ip, forwarded_ip,
+    );
     let _ = db
         .execute(
             "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch), \
              last_ip = COALESCE($3, last_ip), last_seen_at = NOW() WHERE id = $4",
-            &[&agent_ver, &arch, &peer_ip_str, &server_id],
+            &[&agent_ver, &arch, &record_ip, &server_id],
         )
         .await;
-    let geo_ip = effective_ip_for_geo(hello, peer_ip);
+    let geo_ip = effective_ip_for_geo(hello, peer_ip, forwarded_ip);
     let policy = resolve_server_policy(db, server_id, geo_ip, geoip)
         .await?;
     let welcome = grpc::Welcome {
@@ -1892,3 +1940,110 @@ Gc0sh0gKKasw9RGmd/YSH8Q=
 "#;
 
 const DEV_CA_CERT_PEM: &str = DEV_CLIENT_CERT_PEM;
+
+#[cfg(test)]
+mod ip_resolution_tests {
+    use super::*;
+
+    fn hello_with(agent_ip: &str) -> grpc::Hello {
+        grpc::Hello {
+            server_id: String::new(),
+            agent_version: String::new(),
+            hostname: String::new(),
+            os: String::new(),
+            os_version: String::new(),
+            arch: String::new(),
+            proxy_in_use: false,
+            proxy_type: String::new(),
+            agent_public_ip: agent_ip.to_string(),
+            local_ips: Vec::new(),
+            session_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn agent_public_ip_wins_when_present() {
+        let hello = hello_with("203.0.113.7");
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(
+            effective_ip_for_record(&hello, Some(peer), Some(forwarded)),
+            Some("203.0.113.7".to_string()),
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_wins_over_peer_when_agent_ip_empty() {
+        let hello = hello_with("");
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(
+            effective_ip_for_record(&hello, Some(peer), Some(forwarded)),
+            Some("198.51.100.9".to_string()),
+        );
+    }
+
+    #[test]
+    fn peer_ip_used_as_last_resort() {
+        let hello = hello_with("");
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(
+            effective_ip_for_record(&hello, Some(peer), None),
+            Some("10.0.0.5".to_string()),
+        );
+    }
+
+    #[test]
+    fn garbage_agent_ip_does_not_poison_the_result() {
+        // Malformed `agent_public_ip` should not mask a valid forwarded
+        // address — drop it and fall through.
+        let hello = hello_with("not-an-ip");
+        let forwarded: IpAddr = "198.51.100.9".parse().unwrap();
+        assert_eq!(
+            effective_ip_for_record(&hello, None, Some(forwarded)),
+            Some("198.51.100.9".to_string()),
+        );
+    }
+
+    #[test]
+    fn no_sources_yields_none() {
+        let hello = hello_with("");
+        assert_eq!(effective_ip_for_record(&hello, None, None), None);
+    }
+
+    #[test]
+    fn geo_uses_the_same_precedence() {
+        let hello = hello_with("203.0.113.7");
+        let peer: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(
+            effective_ip_for_geo(&hello, Some(peer), None),
+            Some("203.0.113.7".parse().unwrap()),
+        );
+    }
+
+    #[test]
+    fn extract_forwarded_ip_takes_left_most_entry() {
+        let mut md = tonic::metadata::MetadataMap::new();
+        md.insert(
+            "x-forwarded-for",
+            "198.51.100.9, 10.0.0.1, 10.0.0.2".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_forwarded_ip(&md),
+            Some("198.51.100.9".parse().unwrap()),
+        );
+    }
+
+    #[test]
+    fn extract_forwarded_ip_absent_metadata_is_none() {
+        let md = tonic::metadata::MetadataMap::new();
+        assert_eq!(extract_forwarded_ip(&md), None);
+    }
+
+    #[test]
+    fn extract_forwarded_ip_rejects_malformed_entry() {
+        let mut md = tonic::metadata::MetadataMap::new();
+        md.insert("x-forwarded-for", "garbage, 10.0.0.1".parse().unwrap());
+        assert_eq!(extract_forwarded_ip(&md), None);
+    }
+}
