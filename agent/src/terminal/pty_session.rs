@@ -33,14 +33,38 @@ impl PtySession {
         let mut cmd = CommandBuilder::new(&shell);
         if !cfg!(windows) {
             cmd.arg("-l"); // login shell
-            apply_unix_terminal_env(&mut cmd);
+            // Advertise xterm-256color so xterm.js escape sequences
+            // render correctly.
+            cmd.env("TERM", "xterm-256color");
         }
 
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave); // Close slave after spawning
 
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
         let mut reader = pair.master.try_clone_reader()?;
+
+        // On Linux, many distros ship `/etc/profile.d/tmout.sh` with
+        // `readonly TMOUT=60`, which logs the shell out after a
+        // minute of idle input and makes the terminal appear to
+        // freeze. Pre-setting `TMOUT=0` via env doesn't help because
+        // the profile override is readonly — by the time the shell
+        // sources it, our value is overwritten and locked. Instead
+        // we push a couple of lines into the PTY stdin right after
+        // spawn: Ctrl-U clears any stray characters, `unset TMOUT`
+        // tries to free it (noop if truly readonly — bash just warns
+        // to stderr), `TMOUT=0` then sets it. `clear` wipes the
+        // visual echo so the operator sees a fresh prompt.
+        if !cfg!(windows) {
+            // `{ ... } 2>/dev/null` groups the two commands so the
+            // redirect hides bash's "readonly variable" warning when
+            // TMOUT actually *is* locked by profile. `clear` wipes
+            // the echo of this init line so the operator sees a
+            // fresh prompt.
+            let init = b"{ unset TMOUT; TMOUT=0; } 2>/dev/null; clear\n";
+            let _ = writer.write_all(init);
+            let _ = writer.flush();
+        }
 
         let sid = session_id.to_string();
         let tx_read = tx.clone();
@@ -127,20 +151,15 @@ impl PtySession {
         let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
 
         let mut cmd = CommandBuilder::new(docker_cmd);
-        // `-e` env flags hand TERM/LC_ALL through to the exec'd shell
-        // inside the container. docker(1) doesn't forward the outer
-        // env unless asked; without TERM, xterm-256color escape codes
-        // render as garbage.
+        // `-e` env flags hand TERM through to the exec'd shell inside
+        // the container. docker(1) doesn't forward the outer env
+        // unless asked; without TERM, xterm-256color escape codes
+        // render as garbage on the operator's side.
         cmd.args([
             "exec", "-it",
             "-e", "TERM=xterm-256color",
-            "-e", "LC_ALL=en_US.UTF-8",
-            "-e", "TMOUT=0",
             container_id, "/bin/sh",
         ]);
-        if !cfg!(windows) {
-            apply_unix_terminal_env(&mut cmd);
-        }
 
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -234,29 +253,6 @@ impl PtySession {
             let _ = child.kill();
         }
     }
-}
-
-/// Apply the env overrides we always want for a browser-terminal
-/// session on a Unix host:
-///
-///  * `TERM=xterm-256color` — the xterm.js front-end speaks the
-///    256-colour escape set; without this, prompts and `ls --color`
-///    render as literal escape sequences or fall back to 16 colours.
-///  * `LC_ALL=en_US.UTF-8` — box-drawing characters and non-ASCII
-///    output (commit messages, log lines) render correctly regardless
-///    of what the login shell inherited.
-///  * `TMOUT=0` — neutralises the bash idle-session timeout that
-///    some distros bake into `/etc/profile.d/tmout.sh`. Readonly
-///    declarations in profile will still win, but most installs are
-///    not readonly and this stops the shell from auto-exiting after
-///    ~60 s of inactivity.
-///
-/// These are inherited by the child; the login shell can still
-/// override them via `.bashrc` / `/etc/profile` — that's intentional.
-fn apply_unix_terminal_env(cmd: &mut CommandBuilder) {
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("LC_ALL", "en_US.UTF-8");
-    cmd.env("TMOUT", "0");
 }
 
 fn which_exists(name: &str) -> bool {

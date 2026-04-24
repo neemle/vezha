@@ -1966,6 +1966,7 @@ mod ip_resolution_tests {
             agent_public_ip: agent_ip.to_string(),
             local_ips: Vec::new(),
             session_id: String::new(),
+            has_gui: false,
         }
     }
 
