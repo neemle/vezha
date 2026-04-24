@@ -86,8 +86,9 @@
             <nz-table
               #t
               [nzData]="entry.topOffenders"
-              [nzShowPagination]="false"
-              [nzFrontPagination]="false"
+              [nzPageSize]="10"
+              [nzPageSizeOptions]="[10, 20, 50]"
+              nzShowSizeChanger
               nzSize="small">
               <thead>
                 <tr>

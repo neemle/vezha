@@ -113,8 +113,9 @@
               <nz-table
                 #snapTable
                 [nzData]="uiFor(w.id)?.snapshots ?? []"
-                [nzShowPagination]="false"
-                [nzFrontPagination]="false"
+                [nzPageSize]="10"
+                [nzPageSizeOptions]="[10, 20, 50]"
+                nzShowSizeChanger
                 nzSize="small">
                 <thead>
                   <tr>

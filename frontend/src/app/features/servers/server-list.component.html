@@ -50,8 +50,9 @@
     <nz-table
       #serverTable
       [nzData]="servers()"
-      [nzShowPagination]="false"
-      [nzFrontPagination]="false"
+      [nzPageSize]="20"
+      [nzPageSizeOptions]="[10, 20, 50, 100]"
+      nzShowSizeChanger
       nzSize="middle"
       class="data-table">
       <thead>

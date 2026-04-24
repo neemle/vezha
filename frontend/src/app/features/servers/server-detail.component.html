@@ -249,8 +249,9 @@
         <nz-divider [nzText]="'servers.licenseAssignments' | translate" />
         <nz-table #assignTable
                   [nzData]="assignments()"
-                  [nzShowPagination]="false"
-                  [nzFrontPagination]="false"
+                  [nzPageSize]="10"
+                  [nzPageSizeOptions]="[10, 20, 50]"
+                  nzShowSizeChanger
                   nzSize="small" nzBordered>
           <thead>
             <tr>
@@ -289,8 +290,9 @@
         <nz-divider [nzText]="'servers.billingLog' | translate" />
         <nz-table #logTable
                   [nzData]="licenseLog()"
-                  [nzShowPagination]="false"
-                  [nzFrontPagination]="false"
+                  [nzPageSize]="10"
+                  [nzPageSizeOptions]="[10, 20, 50]"
+                  nzShowSizeChanger
                   nzSize="small" nzBordered>
           <thead>
             <tr>

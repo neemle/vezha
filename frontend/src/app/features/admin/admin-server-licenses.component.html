@@ -21,8 +21,9 @@
       <nz-table
         #assignmentTable
         [nzData]="assignments()"
-        [nzShowPagination]="false"
-        [nzFrontPagination]="false"
+        [nzPageSize]="10"
+        [nzPageSizeOptions]="[10, 20, 50]"
+        nzShowSizeChanger
         nzSize="middle">
         <thead>
           <tr>

@@ -114,8 +114,9 @@
         <nz-table
           #memberTable
           [nzData]="members()"
-          [nzShowPagination]="false"
-          [nzFrontPagination]="false"
+          [nzPageSize]="10"
+          [nzPageSizeOptions]="[10, 20, 50]"
+          nzShowSizeChanger
           nzSize="small"
           class="data-table">
           <thead>
@@ -171,8 +172,9 @@
         <nz-table
           #invitationTable
           [nzData]="invitations()"
-          [nzShowPagination]="false"
-          [nzFrontPagination]="false"
+          [nzPageSize]="10"
+          [nzPageSizeOptions]="[10, 20, 50]"
+          nzShowSizeChanger
           nzSize="small"
           class="data-table">
           <thead>
