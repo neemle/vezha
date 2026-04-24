@@ -110,6 +110,11 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         // is almost certainly a stall. Be more aggressive than the
         // terminal's 75 s here.
         staleThresholdMs: 15_000,
+        // VNC protocol interprets every Binary frame as an input
+        // event (mouse / key). Disable the empty-frame client
+        // keepalive — the never-idle downstream video flow already
+        // keeps middleboxes warm.
+        clientKeepaliveMs: 0,
         onOpen: () => this.connected.set(true),
         onReconnecting: () => this.connected.set(false),
         onMessage: (ev) => {

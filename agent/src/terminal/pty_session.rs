@@ -14,16 +14,17 @@ use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalA
 ///     agent → ingress (gRPC) → NATS `vezha.tunnel-out.{sess}` →
 ///     business-api → WebSocket → browser
 ///
-/// Without this, an idle interactive session goes ~60 s without a
-/// single byte on the tunnel-out NATS subject, and some middleboxes
-/// (Traefik / h2c proxy defaults) or NATS subscriptions quietly
-/// stall. The terminal then *looks* connected but can't echo input
-/// ("60 s freeze" that operators have been reporting).
+/// We tick every 15 s — two beats comfortably under the browser's
+/// 45 s stale watchdog. 30 s used to cut it too close: a single
+/// dropped beat (GC pause, NATS hiccup) left the browser thinking
+/// the pipeline was dead and forced a reconnect. Two-beat margin
+/// means one lost frame is absorbed.
 ///
-/// 30 s is short enough to cross a 60 s idle-timeout with a margin
-/// of one full tick, and infrequent enough that the generated
-/// traffic is negligible.
-const KEEPALIVE_INTERVAL_SECS: u64 = 30;
+/// Also: the first 15 s after a new PTY session starts used to be
+/// the highest-risk window — one initial prompt byte, then 30 s of
+/// silence. Shortening to 15 s means idle middleboxes see traffic
+/// at 15, 30, 45 s regardless of operator input.
+const KEEPALIVE_INTERVAL_SECS: u64 = 15;
 
 pub struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,

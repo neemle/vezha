@@ -30,6 +30,19 @@ export interface ReconnectingOptions {
    * a heartbeat within 1–2 s of connect, so 10 s is very generous.
    */
   firstByteTimeoutMs?: number;
+  /**
+   * Interval at which the client emits a zero-length Binary frame
+   * to keep middleboxes warm in the *upstream* direction (browser →
+   * backend → NATS → ingress). The agent-side heartbeat already
+   * handles the downstream leg; this closes the other half.
+   *
+   * Default 20 s. Set to 0 to disable. The empty frame is
+   * indistinguishable from "user hit keys but typed nothing" so the
+   * backend forwards it to the agent which writes 0 bytes to the
+   * PTY (bash ignores) — pure pipeline plumbing, no protocol side
+   * effect.
+   */
+  clientKeepaliveMs?: number;
   /** First back-off. Doubles each attempt, capped at `maxBackoffMs`. */
   initialBackoffMs?: number;
   /** Upper bound for back-off. Default 10 s. */
@@ -127,6 +140,7 @@ export class WebSocketService {
     // tick. Back-off is snappier too — 0.5 s first, capped at 5 s.
     const staleThresholdMs = opts.staleThresholdMs ?? 45_000;
     const firstByteTimeoutMs = opts.firstByteTimeoutMs ?? 10_000;
+    const clientKeepaliveMs = opts.clientKeepaliveMs ?? 20_000;
     const initialBackoffMs = opts.initialBackoffMs ?? 500;
     const maxBackoffMs = opts.maxBackoffMs ?? 5_000;
     const watchdogPollMs = 5_000;
@@ -137,9 +151,13 @@ export class WebSocketService {
     let firstByteTimer: ReturnType<typeof setTimeout> | null = null;
     let staleTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     let attempt = 0;
     let disposed = false;
     let hadFirstOpen = false;
+    // Empty Uint8Array used as the client keepalive payload. Reused
+    // across ticks — no allocation per interval.
+    const EMPTY_FRAME = new Uint8Array(0);
 
     const cancelStale = () => {
       if (staleTimer !== null) {
@@ -151,6 +169,12 @@ export class WebSocketService {
       if (firstByteTimer !== null) {
         clearTimeout(firstByteTimer);
         firstByteTimer = null;
+      }
+    };
+    const cancelKeepalive = () => {
+      if (keepaliveTimer !== null) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
       }
     };
     const cancelReconnect = () => {
@@ -223,6 +247,7 @@ export class WebSocketService {
         attempt = 0;
         armWatchdog();
         armFirstByte();
+        armKeepalive();
       };
 
       sock.onmessage = (ev: MessageEvent) => {
@@ -239,6 +264,7 @@ export class WebSocketService {
       sock.onclose = () => {
         cancelStale();
         cancelFirstByte();
+        cancelKeepalive();
         const idleMs = Date.now() - lastRxAt;
         scheduleReconnect('close', idleMs);
       };
@@ -260,6 +286,16 @@ export class WebSocketService {
         // instead of waiting the full stale threshold.
         try { ws?.close(1000, 'first-byte-timeout'); } catch { /* ignore */ }
       }, firstByteTimeoutMs);
+    };
+
+    const armKeepalive = () => {
+      if (clientKeepaliveMs <= 0) return;
+      cancelKeepalive();
+      keepaliveTimer = setInterval(() => {
+        if (disposed) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        try { ws.send(EMPTY_FRAME); } catch { /* ignore — close will clean up */ }
+      }, clientKeepaliveMs);
     };
 
     open();
@@ -284,6 +320,7 @@ export class WebSocketService {
         disposed = true;
         cancelStale();
         cancelFirstByte();
+        cancelKeepalive();
         cancelReconnect();
         if (ws) {
           ws.onopen = null;
