@@ -15,9 +15,21 @@ export interface ReconnectingOptions {
   /**
    * How long to wait between inbound frames before we assume the
    * pipeline has stalled and force a reconnect. Set to 0 to disable.
-   * Default 75 s — covers the agent's 30 s heartbeat twice over.
+   * Default 45 s — covers one missed 30 s heartbeat with slack.
    */
   staleThresholdMs?: number;
+  /**
+   * Grace period after a fresh (re)connect during which we expect to
+   * see *any* inbound traffic. If the new socket opens but produces
+   * zero frames within this window, the pipeline downstream of the
+   * WS is probably still broken and waiting another full
+   * `staleThresholdMs` is pointless — reconnect immediately.
+   *
+   * Default 10 s. Set to 0 to disable (fall back to stale watchdog
+   * only). In practice a healthy session emits an initial prompt or
+   * a heartbeat within 1–2 s of connect, so 10 s is very generous.
+   */
+  firstByteTimeoutMs?: number;
   /** First back-off. Doubles each attempt, capped at `maxBackoffMs`. */
   initialBackoffMs?: number;
   /** Upper bound for back-off. Default 10 s. */
@@ -114,12 +126,15 @@ export class WebSocketService {
     // 5 s so we don't sit past the threshold by up to a full
     // tick. Back-off is snappier too — 0.5 s first, capped at 5 s.
     const staleThresholdMs = opts.staleThresholdMs ?? 45_000;
+    const firstByteTimeoutMs = opts.firstByteTimeoutMs ?? 10_000;
     const initialBackoffMs = opts.initialBackoffMs ?? 500;
     const maxBackoffMs = opts.maxBackoffMs ?? 5_000;
     const watchdogPollMs = 5_000;
 
     let ws: WebSocket | null = null;
     let lastRxAt = 0;
+    let gotAnyFrame = false;
+    let firstByteTimer: ReturnType<typeof setTimeout> | null = null;
     let staleTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
@@ -130,6 +145,12 @@ export class WebSocketService {
       if (staleTimer !== null) {
         clearInterval(staleTimer);
         staleTimer = null;
+      }
+    };
+    const cancelFirstByte = () => {
+      if (firstByteTimer !== null) {
+        clearTimeout(firstByteTimer);
+        firstByteTimer = null;
       }
     };
     const cancelReconnect = () => {
@@ -192,6 +213,7 @@ export class WebSocketService {
       sock.binaryType = 'arraybuffer';
       ws = sock;
       lastRxAt = Date.now();
+      gotAnyFrame = false;
 
       sock.onopen = () => {
         const reconnect = hadFirstOpen;
@@ -200,15 +222,23 @@ export class WebSocketService {
         // A successful connection resets the back-off ladder.
         attempt = 0;
         armWatchdog();
+        armFirstByte();
       };
 
       sock.onmessage = (ev: MessageEvent) => {
         lastRxAt = Date.now();
+        // First byte — cancel the short grace timer; the pipeline
+        // is visibly alive. The regular stale watchdog takes over.
+        if (!gotAnyFrame) {
+          gotAnyFrame = true;
+          cancelFirstByte();
+        }
         opts.onMessage?.(ev);
       };
 
       sock.onclose = () => {
         cancelStale();
+        cancelFirstByte();
         const idleMs = Date.now() - lastRxAt;
         scheduleReconnect('close', idleMs);
       };
@@ -217,6 +247,19 @@ export class WebSocketService {
         // Don't reconnect here — onclose will fire right after and
         // own the reconnect. Double-scheduling is guarded anyway.
       };
+    };
+
+    const armFirstByte = () => {
+      if (firstByteTimeoutMs <= 0) return;
+      cancelFirstByte();
+      firstByteTimer = setTimeout(() => {
+        firstByteTimer = null;
+        if (disposed || gotAnyFrame) return;
+        // Socket opened but never emitted a frame — the pipeline
+        // downstream of the WS is dead on arrival. Force a reconnect
+        // instead of waiting the full stale threshold.
+        try { ws?.close(1000, 'first-byte-timeout'); } catch { /* ignore */ }
+      }, firstByteTimeoutMs);
     };
 
     open();
@@ -240,6 +283,7 @@ export class WebSocketService {
       close() {
         disposed = true;
         cancelStale();
+        cancelFirstByte();
         cancelReconnect();
         if (ws) {
           ws.onopen = null;
