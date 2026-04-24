@@ -1,14 +1,29 @@
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, MasterPty, Child};
 use tokio::sync::mpsc;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
 
+/// Interval at which the host-PTY session pushes a no-op byte into
+/// stdin to keep the session alive. Bash's `readline` loop silently
+/// absorbs NUL (0x00), but the underlying `read()` syscall returns —
+/// which cancels the pending SIGALRM that powers `TMOUT`. The net
+/// effect: distros that ship `readonly TMOUT=60` in
+/// `/etc/profile.d/tmout.sh` stop auto-logging-out the operator.
+///
+/// 30 s keeps us comfortably under a 60 s TMOUT without flooding the
+/// tty. Subprocesses that happen to be reading stdin (cat / vim /
+/// less / mysql etc.) tolerate stray NULs — no printable output,
+/// no state change.
+const KEEPALIVE_INTERVAL_SECS: u64 = 30;
+
 pub struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    alive: Arc<AtomicBool>,
     _read_handle: std::thread::JoinHandle<()>,
 }
 
@@ -100,10 +115,32 @@ impl PtySession {
             }).await;
         });
 
+        let writer = Arc::new(Mutex::new(writer));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        // Keepalive thread — see comment on KEEPALIVE_INTERVAL_SECS.
+        // Spawned last so that if anything above fails we don't leave
+        // a thread writing to a dead PTY. Uses std::thread (not tokio)
+        // to stay consistent with the read loop and to avoid creating
+        // a tokio runtime dependency at keepalive tick time.
+        let ka_writer = writer.clone();
+        let ka_alive = alive.clone();
+        std::thread::spawn(move || {
+            let interval = std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS);
+            while ka_alive.load(Ordering::Relaxed) {
+                std::thread::sleep(interval);
+                if !ka_alive.load(Ordering::Relaxed) { break; }
+                let Ok(mut w) = ka_writer.lock() else { break };
+                if w.write_all(&[0x00]).is_err() { break; }
+                let _ = w.flush();
+            }
+        });
+
         Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             master: Arc::new(Mutex::new(pair.master)),
             child: Arc::new(Mutex::new(child)),
+            alive,
             _read_handle: read_handle,
         })
     }
@@ -193,6 +230,12 @@ impl PtySession {
             writer: Arc::new(Mutex::new(writer)),
             master: Arc::new(Mutex::new(pair.master)),
             child: Arc::new(Mutex::new(child)),
+            // Docker exec sessions don't need TMOUT keepalive: /bin/sh
+            // inside a container rarely has the /etc/profile.d/tmout
+            // file, and if they do the user can fix it inside the
+            // container. Keep `alive` around for struct uniformity but
+            // no keepalive thread is spawned.
+            alive: Arc::new(AtomicBool::new(true)),
             _read_handle: read_handle,
         })
     }
@@ -216,9 +259,20 @@ impl PtySession {
     }
 
     pub fn kill(self) {
+        // Signal the keepalive thread to stop before we kill the
+        // child. The thread wakes on its next poll and exits.
+        self.alive.store(false, Ordering::Relaxed);
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
+    }
+}
+
+impl Drop for PtySession {
+    /// Best-effort stop of the keepalive thread when the session is
+    /// dropped without an explicit `kill()` (e.g. on agent shutdown).
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
     }
 }
 
