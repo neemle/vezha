@@ -13598,7 +13598,7 @@ async fn run_terminal_nats_with_audit(
 ) {
     let session_id = Uuid::new_v4().to_string();
     let out_subject = format!("vezha.tunnel-out.{session_id}.>");
-    let Ok(mut sub) = nats.subscribe(out_subject).await else {
+    let Ok(mut sub) = nats.subscribe(out_subject.clone()).await else {
         let _ = socket.close().await;
         return;
     };
@@ -13616,12 +13616,40 @@ async fn run_terminal_nats_with_audit(
         tokio::time::Duration::from_secs(10),
     );
     ping_interval.tick().await;
+    // Sub-refresh watchdog. NATS auto-reconnects but messages
+    // published *during* a reconnect window are lost (non-JetStream
+    // subjects). Agents heartbeat every 15 s, so anything more than
+    // ~25 s of silence on the tunnel-out subject means we're
+    // downstream of a NATS hiccup — unsubscribe + re-subscribe
+    // unconditionally so any queued activity we can see reaches us.
+    let mut refresh_interval = tokio::time::interval(
+        tokio::time::Duration::from_secs(5),
+    );
+    refresh_interval.tick().await;
+    let mut last_rx_at = std::time::Instant::now();
+    let silence_threshold = std::time::Duration::from_secs(25);
     loop {
         tokio::select! {
             msg = sub.next() => {
-                let Some(msg) = msg else { break };
-                if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
-                    break;
+                match msg {
+                    Some(msg) => {
+                        last_rx_at = std::time::Instant::now();
+                        if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        // Subscription stream ended — client shutdown or
+                        // explicit unsubscribe. Try once to re-establish
+                        // it; if that fails too, give up.
+                        match nats.subscribe(out_subject.clone()).await {
+                            Ok(new_sub) => {
+                                sub = new_sub;
+                                last_rx_at = std::time::Instant::now();
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
             ws_msg = socket.next() => {
@@ -13659,6 +13687,30 @@ async fn run_terminal_nats_with_audit(
             }
             _ = ping_interval.tick() => {
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+            _ = refresh_interval.tick() => {
+                if last_rx_at.elapsed() > silence_threshold {
+                    // Silence longer than the agent's heartbeat cycle —
+                    // the sub probably missed messages across a NATS
+                    // reconnect. Drop and re-subscribe; any in-flight
+                    // agent heartbeat will land on the new sub.
+                    let _ = sub.unsubscribe().await;
+                    match nats.subscribe(out_subject.clone()).await {
+                        Ok(new_sub) => {
+                            sub = new_sub;
+                            last_rx_at = std::time::Instant::now();
+                            tracing::warn!(
+                                %session_id,
+                                "terminal NATS sub re-subscribed after {}s silence",
+                                silence_threshold.as_secs()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(%session_id, %e, "terminal NATS re-subscribe failed");
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -13812,7 +13864,7 @@ async fn run_tunnel_via_nats(
 ) {
     let session_id = Uuid::new_v4().to_string();
     let out_subject = format!("vezha.tunnel-out.{session_id}.>");
-    let Ok(mut sub) = nats.subscribe(out_subject).await else {
+    let Ok(mut sub) = nats.subscribe(out_subject.clone()).await else {
         let _ = socket.close().await;
         return;
     };
@@ -13822,10 +13874,12 @@ async fn run_tunnel_via_nats(
         let _ = socket.close().await;
         return;
     }
-    relay_nats_loop(nats, server_id, &session_id, kind, socket, &mut sub).await;
+    let final_sub = relay_nats_loop(
+        nats, server_id, &session_id, kind, socket, sub, out_subject,
+    ).await;
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
-    let _ = sub.unsubscribe().await;
+    if let Some(mut s) = final_sub { let _ = s.unsubscribe().await; }
 }
 
 async fn relay_nats_loop(
@@ -13834,19 +13888,44 @@ async fn relay_nats_loop(
     session_id: &str,
     kind: &str,
     socket: &mut WebSocket,
-    sub: &mut async_nats::Subscriber,
-) {
+    mut sub: async_nats::Subscriber,
+    out_subject: String,
+) -> Option<async_nats::Subscriber> {
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(
         tokio::time::Duration::from_secs(10),
     );
     ping_interval.tick().await;
+    // Re-subscribe if the NATS tunnel-out subject goes quiet — same
+    // reason as run_terminal_nats_with_audit (non-JetStream publishes
+    // during a NATS reconnect are dropped). Terminal agents emit a
+    // heartbeat every 15 s, VNC fires ~10 fps; 25 s of silence on
+    // either is evidence the sub missed traffic.
+    let mut refresh_interval = tokio::time::interval(
+        tokio::time::Duration::from_secs(5),
+    );
+    refresh_interval.tick().await;
+    let mut last_rx_at = std::time::Instant::now();
+    let silence_threshold = std::time::Duration::from_secs(25);
     loop {
         tokio::select! {
             msg = sub.next() => {
-                let Some(msg) = msg else { break };
-                if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
-                    break;
+                match msg {
+                    Some(msg) => {
+                        last_rx_at = std::time::Instant::now();
+                        if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        match nats.subscribe(out_subject.clone()).await {
+                            Ok(new_sub) => {
+                                sub = new_sub;
+                                last_rx_at = std::time::Instant::now();
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
             ws_msg = socket.next() => {
@@ -13855,8 +13934,29 @@ async fn relay_nats_loop(
             _ = ping_interval.tick() => {
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
+            _ = refresh_interval.tick() => {
+                if last_rx_at.elapsed() > silence_threshold {
+                    let _ = sub.unsubscribe().await;
+                    match nats.subscribe(out_subject.clone()).await {
+                        Ok(new_sub) => {
+                            sub = new_sub;
+                            last_rx_at = std::time::Instant::now();
+                            tracing::warn!(
+                                %session_id, %kind,
+                                "tunnel NATS sub re-subscribed after {}s silence",
+                                silence_threshold.as_secs()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(%session_id, %kind, %e, "tunnel NATS re-subscribe failed");
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
+    Some(sub)
 }
 
 async fn handle_ws_to_nats(
