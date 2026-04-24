@@ -6,17 +6,23 @@ use tokio::sync::mpsc;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
 
-/// Interval at which the host-PTY session pushes a no-op byte into
-/// stdin to keep the session alive. Bash's `readline` loop silently
-/// absorbs NUL (0x00), but the underlying `read()` syscall returns —
-/// which cancels the pending SIGALRM that powers `TMOUT`. The net
-/// effect: distros that ship `readonly TMOUT=60` in
-/// `/etc/profile.d/tmout.sh` stop auto-logging-out the operator.
+/// Interval at which an idle terminal session emits an empty
+/// `TerminalData` frame on the gRPC stream to the ingress. The frame
+/// carries no bytes (xterm.js writes `Uint8Array(0)` → no-op) but
+/// forces traffic along the full pipeline:
 ///
-/// 30 s keeps us comfortably under a 60 s TMOUT without flooding the
-/// tty. Subprocesses that happen to be reading stdin (cat / vim /
-/// less / mysql etc.) tolerate stray NULs — no printable output,
-/// no state change.
+///     agent → ingress (gRPC) → NATS `vezha.tunnel-out.{sess}` →
+///     business-api → WebSocket → browser
+///
+/// Without this, an idle interactive session goes ~60 s without a
+/// single byte on the tunnel-out NATS subject, and some middleboxes
+/// (Traefik / h2c proxy defaults) or NATS subscriptions quietly
+/// stall. The terminal then *looks* connected but can't echo input
+/// ("60 s freeze" that operators have been reporting).
+///
+/// 30 s is short enough to cross a 60 s idle-timeout with a margin
+/// of one full tick, and infrequent enough that the generated
+/// traffic is negligible.
 const KEEPALIVE_INTERVAL_SECS: u64 = 30;
 
 pub struct PtySession {
@@ -118,21 +124,31 @@ impl PtySession {
         let writer = Arc::new(Mutex::new(writer));
         let alive = Arc::new(AtomicBool::new(true));
 
-        // Keepalive thread — see comment on KEEPALIVE_INTERVAL_SECS.
-        // Spawned last so that if anything above fails we don't leave
-        // a thread writing to a dead PTY. Uses std::thread (not tokio)
-        // to stay consistent with the read loop and to avoid creating
-        // a tokio runtime dependency at keepalive tick time.
-        let ka_writer = writer.clone();
+        // Keepalive — see comment on KEEPALIVE_INTERVAL_SECS. We emit
+        // empty `TerminalData` frames via the existing outbound tx
+        // instead of writing to the PTY, because the real risk is a
+        // stale NATS subscription / idle ingress hop, not TMOUT. An
+        // empty Binary frame is a no-op for xterm.js but IS traffic
+        // on every hop of the tunnel-out pipeline.
+        let ka_tx = tx.clone();
+        let ka_sid = session_id.to_string();
         let ka_alive = alive.clone();
+        let ka_rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let interval = std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS);
             while ka_alive.load(Ordering::Relaxed) {
                 std::thread::sleep(interval);
                 if !ka_alive.load(Ordering::Relaxed) { break; }
-                let Ok(mut w) = ka_writer.lock() else { break };
-                if w.write_all(&[0x00]).is_err() { break; }
-                let _ = w.flush();
+                let heartbeat = AgentToServer {
+                    payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
+                        session_id: ka_sid.clone(),
+                        data: Vec::new(),
+                        action: TerminalAction::Data.into(),
+                    })),
+                };
+                if ka_rt.block_on(ka_tx.send(heartbeat)).is_err() {
+                    break;
+                }
             }
         });
 
