@@ -107,10 +107,16 @@ export class WebSocketService {
     path: string,
     opts: ReconnectingOptions = {},
   ): ReconnectingConnection {
-    const staleThresholdMs = opts.staleThresholdMs ?? 75_000;
-    const initialBackoffMs = opts.initialBackoffMs ?? 1_000;
-    const maxBackoffMs = opts.maxBackoffMs ?? 10_000;
-    const watchdogPollMs = 10_000;
+    // Tight defaults: the agent heartbeats every 30 s, so after 45 s
+    // of silence the pipeline is definitely stalled. Catching it at
+    // 45 s instead of 75 s means a single bad reconnect cycle
+    // recovers in ~45 s total instead of ~85 s. Watchdog polls every
+    // 5 s so we don't sit past the threshold by up to a full
+    // tick. Back-off is snappier too — 0.5 s first, capped at 5 s.
+    const staleThresholdMs = opts.staleThresholdMs ?? 45_000;
+    const initialBackoffMs = opts.initialBackoffMs ?? 500;
+    const maxBackoffMs = opts.maxBackoffMs ?? 5_000;
+    const watchdogPollMs = 5_000;
 
     let ws: WebSocket | null = null;
     let lastRxAt = 0;
