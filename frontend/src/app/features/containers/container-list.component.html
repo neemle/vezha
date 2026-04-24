@@ -47,9 +47,9 @@
             <nz-tag nzColor="blue">{{ group.containers.length }}</nz-tag>
           </ng-template>
           <nz-table
-            #ctrTable
             [nzData]="group.containers"
             [nzShowPagination]="false"
+            [nzFrontPagination]="false"
             nzSize="small"
             class="container-table">
             <thead>
@@ -66,7 +66,12 @@
               </tr>
             </thead>
             <tbody>
-              @for (c of ctrTable.data; track c.containerId) {
+              <!-- Iterate the *source* array, not `ctrTable.data`.
+                   `[nzShowPagination]=false` only hides the pager;
+                   nz-table still internally paginates at 10/page
+                   unless `[nzFrontPagination]=false` is also set.
+                   Both the flag and direct iteration are belt+braces. -->
+              @for (c of group.containers; track c.containerId) {
                 <tr>
                   <td>{{ c.name }}</td>
                   <td class="image-cell">{{ shortenImage(c.image) }}</td>
