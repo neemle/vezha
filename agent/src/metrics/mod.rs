@@ -43,6 +43,28 @@ pub struct CollectorManager {
     web_stats_running: Arc<AtomicBool>,
 }
 
+impl Drop for CollectorManager {
+    /// Stop every collector this manager owns when it's dropped.
+    ///
+    /// Critical: a fresh `CollectorManager` is created in every
+    /// `run_stream` call. Without this Drop, a flaky cloud — or a
+    /// rejected auth token, which forces a reconnect every 5 s — leaks
+    /// the entire collector set on every cycle (host-process thread,
+    /// docker task, container task, service thread, web-stats threads).
+    /// Each collector also takes a `sysinfo::System::new_all()`
+    /// snapshot every 2 s, so the leak compounds into ~3 cores of CPU
+    /// and 4 000+ tokio tasks within a few days. Setting the running
+    /// flags to `false` here lets each collector exit on its next
+    /// 2-second polling tick.
+    fn drop(&mut self) {
+        self.process_running.store(false, Ordering::Relaxed);
+        self.docker_running.store(false, Ordering::Relaxed);
+        self.container_running.store(false, Ordering::Relaxed);
+        self.service_running.store(false, Ordering::Relaxed);
+        self.web_stats_running.store(false, Ordering::Relaxed);
+    }
+}
+
 impl CollectorManager {
     pub fn new() -> Self {
         Self {
