@@ -469,7 +469,7 @@ pub struct GrpcRuntimeState {
     bootstrap_tokens: Arc<RwLock<HashMap<String, BootstrapSession>>>,
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    redis_conn: Option<redis::aio::MultiplexedConnection>,
+    redis_conn: Option<redis::aio::ConnectionManager>,
     nats_client: Option<async_nats::Client>,
 }
 
@@ -484,7 +484,7 @@ impl GrpcRuntimeState {
         business_db: crate::PgPool,
         agent_hub: Arc<AgentHub>,
         geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-        redis_conn: Option<redis::aio::MultiplexedConnection>,
+        redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
         Self {
@@ -977,7 +977,7 @@ async fn run_agent_loop(
     server_id: Uuid,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
     _hold: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
-    redis: Option<redis::aio::MultiplexedConnection>,
+    redis: Option<redis::aio::ConnectionManager>,
     nats: Option<async_nats::Client>,
 ) {
     loop {
@@ -998,7 +998,7 @@ async fn handle_agent_message(
     hub: &AgentHub,
     server_id: Uuid,
     msg: grpc::AgentToServer,
-    redis: &Option<redis::aio::MultiplexedConnection>,
+    redis: &Option<redis::aio::ConnectionManager>,
     nats: &Option<async_nats::Client>,
 ) {
     let Some(payload) = msg.payload else { return };
@@ -1033,7 +1033,7 @@ async fn handle_agent_message(
 }
 
 async fn publish_telemetry_to_redis(
-    redis: &Option<redis::aio::MultiplexedConnection>,
+    redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
 ) {

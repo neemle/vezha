@@ -94,7 +94,7 @@ struct IncidentMetadata {
 pub async fn run(
     business_pool: PgPool,
     metrics_pool: PgPool,
-    mut redis: redis::aio::MultiplexedConnection,
+    mut redis: redis::aio::ConnectionManager,
     nats: async_nats::Client,
 ) {
     info!("AlertEvaluator worker starting");
@@ -106,12 +106,30 @@ pub async fn run(
         .unwrap_or(30);
     info!(retention_days, "metrics retention configured");
 
-    let sub = match nats.subscribe("vezha.telemetry.accepted").await {
-        Ok(s) => s,
-        Err(e) => {
-            error!(%e, "[0x00050001] failed to subscribe to telemetry subject");
-            return;
+    // Subscribe in a retry loop. async-nats auto-reconnects the
+    // underlying client and replays subscribes on reconnect, so
+    // `sub.next()` should keep yielding messages indefinitely; this
+    // outer retry covers the rare case where the subscriber stream
+    // ends entirely (e.g. NATS server taken offline + restored).
+    let make_subscription = || {
+        let nats = nats.clone();
+        async move {
+            for backoff_secs in [1_u64, 2, 5, 10, 30] {
+                match nats.subscribe("vezha.telemetry.accepted").await {
+                    Ok(s) => return Some(s),
+                    Err(e) => {
+                        warn!(%e, backoff_secs, "alert_eval: NATS subscribe failed, retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    }
+                }
+            }
+            error!("[0x00050001] alert_eval: NATS subscribe exhausted retries");
+            None
         }
+    };
+    let sub = match make_subscription().await {
+        Some(s) => s,
+        None => return,
     };
 
     // Run retention cleanup every hour
@@ -149,7 +167,12 @@ pub async fn run(
     let mut rule_cache: Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)> = None;
     let mut server_cluster_cache: HashMap<Uuid, Uuid> = HashMap::new();
 
-    while let Some(msg) = sub.next().await {
+    // Outer loop: if the subscription stream ends for any reason,
+    // re-subscribe and keep going. Without this, a NATS server
+    // restart could permanently silence the alert evaluator until
+    // the orchestrator restarts the binary.
+    'outer: loop {
+        while let Some(msg) = sub.next().await {
         let mut telemetry: TelemetryAccepted = match serde_json::from_slice(&msg.payload) {
             Ok(t) => t,
             Err(e) => {
@@ -223,9 +246,23 @@ pub async fn run(
         {
             warn!(%e, "alert evaluation failed");
         }
+        }
+
+        // Inner stream ended — re-subscribe and try again. If the
+        // re-subscribe itself can't find a healthy NATS for a long
+        // stretch, give up and exit the loop so the orchestrator
+        // restarts us.
+        warn!("alert_eval: NATS subscription ended; re-subscribing");
+        match make_subscription().await {
+            Some(s) => sub = s,
+            None => {
+                error!("alert_eval: re-subscribe exhausted, exiting");
+                break 'outer;
+            }
+        }
     }
 
-    info!("AlertEvaluator NATS subscription ended");
+    info!("AlertEvaluator main loop exited");
 }
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
@@ -372,7 +409,7 @@ async fn load_rules(
 async fn evaluate(
     db: &PgClient,
     metrics_db: &PgClient,
-    redis: &mut redis::aio::MultiplexedConnection,
+    redis: &mut redis::aio::ConnectionManager,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
     rules: &[AlertRule],
@@ -452,7 +489,7 @@ async fn evaluate(
 }
 
 async fn update_window_and_get_avg(
-    redis: &mut redis::aio::MultiplexedConnection,
+    redis: &mut redis::aio::ConnectionManager,
     key: &str,
     value: f64,
     window_size: usize,

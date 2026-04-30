@@ -176,7 +176,7 @@ struct AppState {
     store: Arc<RwLock<Store>>,
     agent_hub: Arc<grpc_modes::AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    redis_conn: Option<redis::aio::MultiplexedConnection>,
+    redis_conn: Option<redis::aio::ConnectionManager>,
     nats_client: Option<async_nats::Client>,
     metrics: Arc<metrics::VezhaMetrics>,
     smtp_config: Option<SmtpConfig>,
@@ -1830,7 +1830,7 @@ pub(crate) async fn connect_postgres(connection: &str, label: &str) -> Result<to
     Ok(client)
 }
 
-async fn connect_redis() -> Option<redis::aio::MultiplexedConnection> {
+async fn connect_redis() -> Option<redis::aio::ConnectionManager> {
     let addr = env::var("REDIS_CONNECTION").ok()?;
     let url = if addr.starts_with("redis://") {
         addr.clone()
@@ -1838,30 +1838,54 @@ async fn connect_redis() -> Option<redis::aio::MultiplexedConnection> {
         format!("redis://{addr}")
     };
     let client = redis::Client::open(url).ok()?;
-    match client.get_multiplexed_tokio_connection().await {
-        Ok(conn) => {
-            info!(%addr, "connected to Redis");
-            Some(conn)
-        }
-        Err(e) => {
-            warn!(?e, "failed to connect to Redis; telemetry relay disabled");
-            None
+    // `ConnectionManager` (vs `MultiplexedConnection`) auto-reconnects
+    // on TCP / Redis error with internal exponential backoff. Without
+    // this, a single Redis hiccup permanently kills the connection
+    // and silently breaks every telemetry-backed page (live view,
+    // process list, container list, services list) until the binary
+    // is restarted. v1.11.10 redeploy hit this exact gap.
+    //
+    // We also retry the *initial* connect — Redis may be slower to
+    // come up than this binary during a redeploy. After a successful
+    // first connection, the manager handles any subsequent drops
+    // transparently.
+    for backoff_secs in [1_u64, 2, 5, 10] {
+        match redis::aio::ConnectionManager::new(client.clone()).await {
+            Ok(conn) => {
+                info!(%addr, "connected to Redis (auto-reconnecting)");
+                return Some(conn);
+            }
+            Err(e) => {
+                warn!(?e, %addr, backoff_secs, "Redis connect failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            }
         }
     }
+    warn!(%addr, "Redis connect exhausted retries; telemetry relay disabled");
+    None
 }
 
 async fn connect_nats() -> Option<async_nats::Client> {
     let url = env::var("NATS_URL").ok()?;
-    match async_nats::connect(&url).await {
-        Ok(client) => {
-            info!(%url, "connected to NATS");
-            Some(client)
-        }
-        Err(e) => {
-            warn!(?e, "failed to connect to NATS; command relay disabled");
-            None
+    // Retry the initial connect a few times — NATS may be slower to
+    // come up than this binary during compose/k8s redeploys, and we
+    // don't want to silently disable command relay for the whole
+    // process lifetime over a transient startup race. async-nats
+    // itself auto-reconnects after a successful initial connect.
+    for backoff_secs in [1_u64, 2, 5, 10] {
+        match async_nats::connect(&url).await {
+            Ok(client) => {
+                info!(%url, "connected to NATS (auto-reconnecting)");
+                return Some(client);
+            }
+            Err(e) => {
+                warn!(?e, %url, backoff_secs, "NATS connect failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            }
         }
     }
+    warn!(%url, "NATS connect exhausted retries; command relay disabled");
+    None
 }
 
 fn normalize_pg_connection_string(raw: &str) -> Result<String> {
@@ -12254,7 +12278,7 @@ impl Drop for ViewerGuard {
 
 fn telemetry_event_stream(
     hub: Arc<grpc_modes::AgentHub>,
-    redis: Option<redis::aio::MultiplexedConnection>,
+    redis: Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
     include_services: bool,
     include_containers: bool,
@@ -12281,7 +12305,7 @@ fn telemetry_event_stream(
 
 async fn build_sse_event(
     hub: &grpc_modes::AgentHub,
-    redis: &Option<redis::aio::MultiplexedConnection>,
+    redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
     include_services: bool,
     include_containers: bool,
@@ -12303,7 +12327,7 @@ async fn build_sse_event(
 }
 
 async fn read_telemetry_from_redis(
-    redis: &Option<redis::aio::MultiplexedConnection>,
+    redis: &Option<redis::aio::ConnectionManager>,
     server_id: Uuid,
 ) -> Option<proto::v1::TelemetrySample> {
     use prost::Message;
