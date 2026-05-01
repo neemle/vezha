@@ -67,23 +67,22 @@
   SPIFFE-style URI SAN. Hardcoded `DEV_CLIENT_CERT_PEM` /
   `DEV_CLIENT_KEY_PEM` / `DEV_CA_CERT_PEM` constants removed
   (~50 lines of source-tree-resident private key gone).
-- 🟡 TASK-039-A (v1.11.26, phase 1b) — Dual-port ingress. The
-  backend now optionally spawns a SECOND gRPC listener on
-  `INGRESS_MTLS_BIND` (e.g. `0.0.0.0:50443`) that does TLS+mTLS
-  termination directly. Server cert is auto-signed by the same
-  internal CA agents trust (CN/SAN = `INGRESS_TLS_HOSTNAME`,
-  1-year TTL, persisted into `ca_credentials.server_*` columns,
-  auto-renewed at 30 days remaining). `agent_stream` extracts the
-  client cert's SPIFFE SAN (or CN fallback) and rejects connections
-  whose cert UUID doesn't match `Hello.server_id`. Connections
-  without a client cert (legacy h2c via Traefik) bypass the check
-  for now — phase 2 will flip verification to required.
-  `docs/traefik/stack.yml` updated with the dual-route labels
-  (existing h2c + new TCP-passthrough). Operators add a `mtls`
-  entrypoint at Traefik's static config to activate.
+- ⏸ TASK-039-A (v1.11.26 → reverted in v1.11.27) — Dual-port
+  Traefik-bypass mTLS architecture rolled back per operator
+  preference: keep h2c between Traefik and backend, no Traefik
+  static-config changes, no separate mTLS port. v1.11.25's
+  CA-in-DB + real cert minting remains shipped and useful (no
+  more hardcoded private keys; agents now have real
+  per-server certs they could use elsewhere).
+  Residual TASK-039-A intent ("prove `Hello.server_id` matches
+  what we issued the cert to") needs an application-layer
+  identity proof — e.g. agent signs the Hello payload with its
+  cert's private key, backend verifies against the cert it
+  minted. Tracked as future work.
 
-Remaining: 1 sub-task per the table below (TASK-039-D, couples
-with the SPA cookie cutover).
+Remaining: 2 sub-tasks per the table below — TASK-039-A
+(application-layer identity proof) and TASK-039-D (couples with
+the SPA cookie cutover).
 
 ## Raw Request
 

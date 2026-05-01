@@ -24,8 +24,8 @@
 
 use anyhow::{Context, Result, anyhow};
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
-    ExtendedKeyUsagePurpose, SanType, SerialNumber,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType, SerialNumber,
 };
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -87,83 +87,11 @@ async fn load_ca(client: &Client) -> Result<Option<CaMaterial>> {
     Ok(Some(parse_ca_pem(&cert_pem, &key_pem)?))
 }
 
-/// Loaded server cert PEMs (the cert itself + its key) for the
-/// backend's mTLS gRPC listener.
-pub struct ServerCertMaterial {
-    pub cert_pem: String,
-    pub key_pem: String,
-    pub ca_chain_pem: String,
-}
-
-/// Load the persisted server cert if present and still valid for
-/// `hostname`, otherwise mint+persist a fresh one. Renewed
-/// automatically once `not_after` is < 30 days away. Concurrent
-/// renewals across replicas race-safely via the singleton id=1 row.
-pub async fn ensure_server_cert(
-    client: &Client,
-    ca: &CaMaterial,
-    hostname: &str,
-) -> Result<ServerCertMaterial> {
-    let row = client
-        .query_opt(
-            "SELECT server_cert_pem, server_key_pem, server_cert_hostname, \
-                    server_cert_not_after \
-             FROM ca_credentials WHERE id = 1",
-            &[],
-        )
-        .await
-        .context("select server cert")?;
-
-    if let Some(row) = row {
-        let cert_pem: Option<String> = row.get("server_cert_pem");
-        let key_pem: Option<String> = row.get("server_key_pem");
-        let stored_hostname: Option<String> = row.get("server_cert_hostname");
-        let not_after: Option<chrono::DateTime<chrono::Utc>> = row.get("server_cert_not_after");
-        let renewal_threshold = chrono::Utc::now() + chrono::Duration::days(30);
-        let still_valid = match (cert_pem.as_deref(), key_pem.as_deref(), stored_hostname.as_deref(), not_after) {
-            (Some(c), Some(k), Some(h), Some(t))
-                if h == hostname && !c.is_empty() && !k.is_empty() && t > renewal_threshold =>
-            {
-                Some((c.to_string(), k.to_string()))
-            }
-            _ => None,
-        };
-        if let Some((cert_pem, key_pem)) = still_valid {
-            return Ok(ServerCertMaterial {
-                cert_pem,
-                key_pem,
-                ca_chain_pem: ca.cert_pem.clone(),
-            });
-        }
-    }
-
-    let minted = issue_server_cert(ca, hostname)?;
-    let not_after_chrono = chrono::DateTime::<chrono::Utc>::from_timestamp(
-        minted.not_after.unix_timestamp(),
-        0,
-    )
-    .ok_or_else(|| anyhow!("not_after out of chrono range"))?;
-    client
-        .execute(
-            "UPDATE ca_credentials \
-             SET server_cert_pem = $1, server_key_pem = $2, \
-                 server_cert_hostname = $3, server_cert_not_after = $4 \
-             WHERE id = 1",
-            &[
-                &minted.cert_pem,
-                &minted.key_pem,
-                &hostname,
-                &not_after_chrono,
-            ],
-        )
-        .await
-        .context("persist server cert")?;
-    Ok(ServerCertMaterial {
-        cert_pem: minted.cert_pem,
-        key_pem: minted.key_pem,
-        ca_chain_pem: ca.cert_pem.clone(),
-    })
-}
+// (mTLS phase 1b's `ensure_server_cert` / `ServerCertMaterial` helpers
+// were removed in v1.11.27 — the dual-port architecture they enabled
+// was reverted. The h2c-only deployment continues to use Traefik for
+// TLS termination; agent identity proof at the application layer is
+// tracked as future work, not as a network-layer concern here.)
 
 fn parse_ca_pem(cert_pem: &str, key_pem: &str) -> Result<CaMaterial> {
     // rcgen 0.13 dropped `CertificateParams::from_ca_cert_pem`, so we
@@ -241,92 +169,10 @@ pub struct MintedCert {
     pub not_after: time::OffsetDateTime,
 }
 
-/// Server cert for the backend's mTLS gRPC listener. Signed by the
-/// same internal CA as agent certs so an agent that has the CA cert
-/// (received via `mint_cert`) automatically trusts our gRPC server.
-///
-/// SAN includes both the configured DNS hostname and the
-/// `vezha-ingress` symbolic name — agents connecting via the
-/// configured FQDN match the DNS SAN, while internal callers (e.g.
-/// alert-evaluator → ingress over the docker network) match the
-/// hostname-less variant. 1-year TTL — short enough that we don't
-/// have to think about long-lived rotation, long enough that the
-/// backend doesn't need a daily renew cycle.
-pub fn issue_server_cert(ca: &CaMaterial, hostname: &str) -> Result<MintedCert> {
-    let key_pair = KeyPair::generate().map_err(|e| anyhow!("generate server keypair: {e}"))?;
-    let mut params = CertificateParams::new(vec![hostname.to_string(), "vezha-ingress".to_string()])
-        .map_err(|e| anyhow!("build server params: {e}"))?;
-    params
-        .distinguished_name
-        .push(DnType::CommonName, hostname);
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let now = time::OffsetDateTime::now_utc();
-    let not_after = now + time::Duration::days(365);
-    params.not_before = now;
-    params.not_after = not_after;
-    let serial_bytes = Uuid::new_v4().as_bytes().to_vec();
-    let serial_hex = serial_bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    params.serial_number = Some(SerialNumber::from_slice(&serial_bytes));
-    let cert = params
-        .signed_by(&key_pair, &ca.ca_cert, &ca.ca_keypair)
-        .map_err(|e| anyhow!("sign server cert: {e}"))?;
-    Ok(MintedCert {
-        cert_pem: cert.pem(),
-        key_pem: key_pair.serialize_pem(),
-        serial_hex,
-        not_before: now,
-        not_after,
-    })
-}
-
-/// Pull the SPIFFE-format server_id out of a presented client cert.
-/// Returns the UUID encoded in `URI=spiffe://vezha/server/{uuid}`
-/// SAN (or, fallback, the cert's CN if it parses as a UUID). None
-/// means we couldn't extract a server_id; the caller should reject
-/// the connection.
-///
-/// (TASK-039-A phase 1b — used by `Hello` admission to confirm the
-/// agent's claimed `server_id` matches the cert it presented.)
-pub fn extract_server_id_from_cert(cert_der: &[u8]) -> Option<Uuid> {
-    use x509_parser::prelude::*;
-    let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
-
-    // Prefer the SAN URI. The SPIFFE URI is unambiguous (no risk of
-    // collision with a CN that happens to be a hostname).
-    if let Ok(Some(san)) = cert.tbs_certificate.subject_alternative_name() {
-        for name in &san.value.general_names {
-            if let GeneralName::URI(uri) = name {
-                if let Some(rest) = uri.strip_prefix("spiffe://vezha/server/") {
-                    if let Ok(id) = Uuid::parse_str(rest) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: CN. Only accept if it parses as a UUID.
-    for rdn in cert.subject().iter() {
-        for attr in rdn.iter() {
-            if attr.attr_type() == &x509_parser::oid_registry::OID_X509_COMMON_NAME {
-                if let Ok(s) = attr.attr_value().as_str() {
-                    if let Ok(id) = Uuid::parse_str(s) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
+// (`issue_server_cert` and `extract_server_id_from_cert` were
+// removed alongside the dual-port mTLS revert in v1.11.27. They
+// were only useful when the backend terminated TLS itself; under
+// the Traefik-h2c architecture they have no caller.)
 
 /// Sign a new client certificate for `server_id`. The CN and the
 /// `URI` SAN both encode the server_id so the ingress can verify

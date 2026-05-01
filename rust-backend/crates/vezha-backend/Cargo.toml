@@ -34,7 +34,6 @@ uuid = { workspace = true }
 lettre = { workspace = true }
 prometheus-client = { workspace = true }
 rcgen = { workspace = true }
-x509-parser = { workspace = true }
 time = { workspace = true }
 
 [build-dependencies]
