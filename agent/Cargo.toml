@@ -1,6 +1,6 @@
 [package]
 name = "vezha-agent"
-version = "0.8.15"
+version = "0.8.16"
 edition = "2021"
 description = "Vezha server monitoring agent"
 

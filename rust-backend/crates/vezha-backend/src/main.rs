@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.15";
+const LATEST_AGENT_VERSION: &str = "0.8.16";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2533,6 +2533,7 @@ async fn run_business_api() -> Result<()> {
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/refresh", post(refresh))
+        .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/oidc-config", get(oidc_config))
         .route("/api/clusters", post(create_cluster).get(list_clusters))
@@ -3537,7 +3538,7 @@ async fn register(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(payload): Json<RegisterRequest>,
-) -> Result<Json<AuthResponse>, ApiError> {
+) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
     enforce_auth_rate_limit(&headers, "register")?;
     // TASK-039-I — self-serve registration is off by default. Set
     // `ALLOW_SELF_SERVE_REGISTRATION=1` in the environment to enable.
@@ -3575,27 +3576,34 @@ async fn register(
         password: password.to_string(),
     };
     let response = login_oidc(&state, &login_req).await?;
-    Ok(Json(response))
+    Ok((set_auth_cookies(&response), Json(response)))
 }
 
 async fn login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, ApiError> {
+) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
     enforce_auth_rate_limit(&headers, "login")?;
     let response = login_oidc(&state, &payload).await?;
-    Ok(Json(response))
+    Ok((set_auth_cookies(&response), Json(response)))
 }
 
 async fn refresh(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(payload): Json<RefreshRequest>,
-) -> Result<Json<AuthResponse>, ApiError> {
+) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
     enforce_auth_rate_limit(&headers, "refresh")?;
     let response = refresh_oidc(&state, &payload).await?;
-    Ok(Json(response))
+    Ok((set_auth_cookies(&response), Json(response)))
+}
+
+/// TASK-040-K — clear the httpOnly auth cookies. Must be called
+/// from the SPA before navigating to Keycloak's end-session endpoint
+/// because the SPA can't clear httpOnly cookies itself.
+async fn logout() -> (HeaderMap, StatusCode) {
+    (clear_auth_cookies(), StatusCode::NO_CONTENT)
 }
 
 async fn auth_me(
@@ -11853,9 +11861,115 @@ fn escape_like(input: &str) -> String {
     input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
+/// Pull the access token from either the Authorization header (legacy
+/// path, used by API consumers / CLI / curl) or from the
+/// `auth_token` cookie set by `set_auth_cookies` (TASK-040-K). The
+/// header wins when both are present so that an ad-hoc `curl` against
+/// a logged-in session's cookie jar doesn't accidentally pick up a
+/// stale browser session.
+///
+/// Returned as a borrowed `&str` so existing callers don't have to
+/// allocate. We re-borrow the header value's lifetime; the cookie
+/// path borrows from the Cookie header. Either way the caller's
+/// `&HeaderMap` lifetime bounds the result.
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ")
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        if let Ok(s) = value.to_str() {
+            if let Some(token) = s.strip_prefix("Bearer ") {
+                return Some(token);
+            }
+        }
+    }
+    extract_cookie_token(headers, "auth_token")
+}
+
+/// Read a cookie by name from the Cookie header. Cookie syntax is a
+/// `; ` separated list of `name=value` pairs (RFC 6265). We don't
+/// handle quoted-string values because Keycloak's bearer tokens are
+/// base64url-safe — no whitespace, semicolons, or quotes.
+fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for piece in raw.split(';') {
+        let piece = piece.trim();
+        if let Some(value) = piece.strip_prefix(&format!("{cookie_name}=")) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Build the `Set-Cookie` header set attached to login / refresh
+/// responses (TASK-040-K). Returns a HeaderMap rather than a `Cookie`
+/// jar abstraction to avoid pulling in a fresh dep — Set-Cookie
+/// values are simple enough to format inline.
+///
+/// Two cookies, both `HttpOnly` + `SameSite=Strict` + `Secure`:
+///   * `auth_token`     — short-lived access JWT, scoped to `/`
+///   * `auth_refresh_token` — long-lived refresh JWT, scoped to
+///     `/api/auth` so it isn't sent on the bulk of API traffic
+///
+/// `Secure` matters in production; on localhost dev we still want
+/// the cookies to flow over plain HTTP, so we omit `Secure` when
+/// `INSECURE_DEV_COOKIES=1`. The flag is opt-in so the production
+/// default stays Secure even if someone forgets to set it.
+fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    let secure = !is_truthy_env_flag(
+        &std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default(),
+    );
+    let secure_attr = if secure { "; Secure" } else { "" };
+    // Compute access-token Max-Age from the AuthResponse's
+    // `expires_at` (RFC 3339). Falls back to 5 minutes if parsing
+    // fails — Keycloak's default access-token TTL is 5 minutes
+    // anyway.
+    let access_ttl = parse_rfc3339_to_max_age(&resp.expires_at).unwrap_or(300);
+    // Refresh tokens last much longer (Keycloak default 30 min for
+    // refresh, but configurable up to days). Set Max-Age slightly
+    // shorter than the SSO session to be safe; 7 days is fine.
+    let refresh_ttl: i64 = 7 * 24 * 3600;
+
+    let access_cookie = format!(
+        "auth_token={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        resp.access_token, access_ttl, secure_attr,
+    );
+    let refresh_cookie = format!(
+        "auth_refresh_token={}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age={}{}",
+        resp.refresh_token, refresh_ttl, secure_attr,
+    );
+    if let Ok(v) = HeaderValue::from_str(&access_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&refresh_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
+    h
+}
+
+/// Build the `Set-Cookie` headers that clear the auth cookies. Used
+/// by logout. Same attributes as `set_auth_cookies` plus `Max-Age=0`.
+fn clear_auth_cookies() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    let secure = !is_truthy_env_flag(
+        &std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default(),
+    );
+    let secure_attr = if secure { "; Secure" } else { "" };
+    for (name, path) in [("auth_token", "/"), ("auth_refresh_token", "/api/auth")] {
+        let v = format!(
+            "{name}=; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",
+        );
+        if let Ok(value) = HeaderValue::from_str(&v) {
+            h.append(header::SET_COOKIE, value);
+        }
+    }
+    h
+}
+
+fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
+    let dt = DateTime::parse_from_rfc3339(s).ok()?;
+    let secs = dt.timestamp() - Utc::now().timestamp();
+    if secs <= 0 { None } else { Some(secs) }
 }
 
 fn has_cluster_access(store: &Store, cluster: &Cluster, auth: &AuthContext) -> bool {
@@ -14383,6 +14497,13 @@ async fn run_docker_exec_local(
     // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
+/// WebSocket / SSE auth: prefer the cookie + header path
+/// (`extract_bearer_token`), fall back to the legacy `?token=` query
+/// string for clients that haven't migrated. Once every consumer is
+/// on cookies (target: v1.11.22) the query path will be removed —
+/// it's the path the audit (TASK-039-D) flagged as HIGH because
+/// access tokens in URL query strings land in browser history,
+/// access logs, and referrer headers.
 fn extract_streaming_token<'a>(headers: &'a HeaderMap, query_token: &'a Option<String>) -> Option<&'a str> {
     if let Some(token) = extract_bearer_token(headers) {
         return Some(token);
