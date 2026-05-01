@@ -153,6 +153,35 @@ fn invalid_id_error(field: &str) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": format!("invalid {field}") })
 }
 
+/// True if `p` is acceptable under the operator's
+/// `integrity_allowed_paths` policy. Empty allowlist = legacy
+/// behaviour (any absolute dir). Non-empty = path must canonicalise
+/// underneath at least one allowed prefix.
+fn is_path_allowed_for_integrity(p: &Path) -> bool {
+    let allowed = match crate::config::AgentConfig::load_default() {
+        Ok(cfg) => cfg.integrity_allowed_paths,
+        Err(_) => Vec::new(),
+    };
+    if allowed.is_empty() {
+        return true;
+    }
+    // Canonicalise: resolves `..`, symlinks, and gives an absolute
+    // path we can reliably prefix-check. A path that fails to
+    // canonicalise (deleted, no permission to traverse) is rejected
+    // — better to deny than to fall back to lexical compare.
+    let target = match fs::canonicalize(p) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    allowed.iter().any(|prefix| {
+        let prefix = match fs::canonicalize(prefix) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        target.starts_with(&prefix)
+    })
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Public API
 // ──────────────────────────────────────────────────────────────────────
@@ -253,6 +282,15 @@ pub fn cmd_watch_set(
     }
     if !p.is_dir() {
         return serde_json::json!({ "ok": false, "error": "path is not a directory (or not readable)" });
+    }
+    // TASK-040-I — enforce operator-configured allowlist if set.
+    // Canonicalise to strip `..` / symlinks before the prefix check
+    // so neither obvious traversal nor symlink games defeat it.
+    if !is_path_allowed_for_integrity(&p) {
+        return serde_json::json!({
+            "ok": false,
+            "error": "path not permitted by agent integrity_allowed_paths policy",
+        });
     }
     let includes = parse_pattern_list(includes_csv, true);
     let excludes = parse_pattern_list(excludes_csv, false);

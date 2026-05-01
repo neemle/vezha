@@ -15,8 +15,18 @@
 - ✅ TASK-039-L (v1.11.16) — `/metrics` now requires
   `require_prometheus_auth` (OIDC bearer or `PROMETHEUS_BEARER_TOKEN`).
   Was unauthenticated; now matches the per-user Prometheus surface.
+- ✅ TASK-039-H (v1.11.17) — `verify_admin_role` decodes the JWT
+  locally with `jsonwebtoken`, validates against Keycloak's JWKS
+  (cached 1 h, refreshed lazily on kid miss), pins `alg=RS256`,
+  validates `iss` against both internal and external issuer URLs,
+  and reads roles only from the verified claims. Replaces the
+  unverified base64-decode pattern at all four call sites.
+- ✅ TASK-039-I (v1.11.17) — `/api/auth/register` now returns 403
+  unless `ALLOW_SELF_SERVE_REGISTRATION=1` is set. Default is
+  closed: anyone reachable could previously create Keycloak
+  accounts without verification or rate limit.
 
-Remaining: 9 sub-tasks per the table below.
+Remaining: 7 sub-tasks per the table below.
 
 ## Raw Request
 

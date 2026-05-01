@@ -4,7 +4,7 @@ use std::env;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.12";
+const LATEST_AGENT_VERSION: &str = "0.8.13";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -192,6 +192,16 @@ struct OidcConfig {
     external_issuer_url: String,
     token_url: String,
     userinfo_url: String,
+    /// Keycloak JWKS endpoint, used by `verify_admin_role` (TASK-039-H)
+    /// for defence-in-depth on the platform-admin claim. Without local
+    /// signature verification, role elevation only requires bypassing
+    /// the userinfo endpoint round-trip — anyone who could intercept or
+    /// cache that response could mint a fake "platform-admin" claim.
+    jwks_url: String,
+    /// Lazily populated, cached for `JWKS_CACHE_TTL`. RwLock so the
+    /// hot path (read for verify) doesn't serialise on the
+    /// once-per-hour refresh.
+    jwks_cache: Arc<tokio::sync::RwLock<JwksCacheInner>>,
     client_id: String,
     client_secret: Option<String>,
     scope: String,
@@ -204,6 +214,15 @@ struct OidcConfig {
     service_client_id: Option<String>,
     service_client_secret: Option<String>,
 }
+
+struct JwksCacheInner {
+    /// kid -> decoding key. Empty until first refresh.
+    keys: HashMap<String, jsonwebtoken::DecodingKey>,
+    /// Instant of last successful fetch. None means "never fetched".
+    fetched_at: Option<Instant>,
+}
+
+const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(60 * 60);
 
 #[derive(Default)]
 struct Store {
@@ -1762,6 +1781,8 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
         .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
     let userinfo_url = first_present_env(&["OIDC_USERINFO_URL"])
         .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
+    let jwks_url = first_present_env(&["OIDC_JWKS_URL"])
+        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
     let http_client = HttpClient::builder()
         .timeout(StdDuration::from_secs(10))
         .build()
@@ -1786,6 +1807,11 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
         external_issuer_url,
         token_url,
         userinfo_url,
+        jwks_url,
+        jwks_cache: Arc::new(tokio::sync::RwLock::new(JwksCacheInner {
+            keys: HashMap::new(),
+            fetched_at: None,
+        })),
         client_id,
         client_secret,
         scope,
@@ -3511,12 +3537,24 @@ async fn register(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    // TASK-039-I — self-serve registration is off by default. Set
+    // `ALLOW_SELF_SERVE_REGISTRATION=1` in the environment to enable.
+    // Without this, anyone reachable could create Keycloak accounts
+    // without email verification, captcha, or rate limit — every call
+    // also costs a Keycloak admin-token round-trip.
+    if !is_truthy_env_flag(&std::env::var("ALLOW_SELF_SERVE_REGISTRATION").unwrap_or_default()) {
+        return Err(ApiError::forbidden(
+            0x00010012,
+            "self-serve registration is disabled; ask an administrator to invite you",
+        ));
+    }
+
     let email = payload.email.trim().to_lowercase();
     let password = payload.password.trim();
     let name = payload.name.trim();
 
     if email.is_empty() || password.is_empty() || name.is_empty() {
-        return Err(ApiError::bad_request(0x00010011, 
+        return Err(ApiError::bad_request(0x00010011,
             "email, password and name are required",
         ));
     }
@@ -3728,7 +3766,7 @@ async fn ensure_oidc_user_for_access_token(
 
     let user = if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-        ensure_oidc_user_db(client, &profile, token).await?
+        ensure_oidc_user_db(client, oidc, &profile, token).await?
     } else {
         ensure_oidc_user_in_memory(state, &profile, token).await?
     };
@@ -3789,11 +3827,12 @@ async fn fetch_oidc_profile(
 
 async fn ensure_oidc_user_db(
     client: &tokio_postgres::Client,
+    oidc: &OidcConfig,
     profile: &OidcUserInfoResponse,
     token: &str,
 ) -> Result<User, ApiError> {
     if let Some(mut user) = load_user_by_email(client, &profile.email).await? {
-        let kc_admin = has_keycloak_admin_role(token);
+        let kc_admin = verify_admin_role(oidc, token).await;
         if user.is_admin != kc_admin {
             client
                 .execute(
@@ -3818,7 +3857,7 @@ async fn ensure_oidc_user_db(
             email: profile.email.clone(),
             password: format!("oidc:{}", profile.sub),
             name: oidc_display_name(profile),
-            is_admin: has_keycloak_admin_role(token),
+            is_admin: verify_admin_role(oidc, token).await,
             created_at: Utc::now(),
             license_level: "Total".to_string(),
             license_expires_at: None,
@@ -3888,10 +3927,10 @@ async fn ensure_oidc_user_in_memory(
     profile: &OidcUserInfoResponse,
     token: &str,
 ) -> Result<User, ApiError> {
+    let kc_admin = verify_admin_role(&state.oidc, token).await;
     let mut store = state.store.write().await;
     if let Some(user_id) = store.users_by_email.get(&profile.email).copied() {
         if let Some(user) = store.users.get_mut(&user_id) {
-            let kc_admin = has_keycloak_admin_role(token);
             if user.is_admin != kc_admin {
                 user.is_admin = kc_admin;
             }
@@ -3905,7 +3944,7 @@ async fn ensure_oidc_user_in_memory(
         email: profile.email.clone(),
         password: format!("oidc:{}", profile.sub),
         name: oidc_display_name(profile),
-        is_admin: has_keycloak_admin_role(token),
+        is_admin: kc_admin,
         created_at: Utc::now(),
         license_level: "Total".to_string(),
         license_expires_at: None,
@@ -3927,26 +3966,150 @@ fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
     profile.email.clone()
 }
 
-fn has_keycloak_admin_role(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() < 2 {
-        return false;
+/// Verify the token's signature against Keycloak's JWKS, then check
+/// for the `platform-admin` role inside `realm_access.roles`.
+/// (TASK-039-H — defence-in-depth.)
+///
+/// Failure modes — all return false (deny admin):
+///   * Token has no `kid` header.
+///   * No matching key in the JWKS cache, even after a refresh.
+///   * Signature verification fails (alg mismatch, tampered token,
+///     wrong key, expired).
+///   * `realm_access.roles` array missing or doesn't contain
+///     `platform-admin`.
+///
+/// Note on issuer validation: Keycloak token-bound issuers can be
+/// either the internal or external URL depending on deployment, so
+/// we accept either. `aud` is not validated — Keycloak's default
+/// audience policy doesn't include our backend's client_id. The exp
+/// check is automatic via jsonwebtoken's `validate_exp = true`.
+async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> bool {
+    let header = match jsonwebtoken::decode_header(token) {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    let Some(kid) = header.kid else { return false };
+
+    // Try the cache once; on miss, refresh and try again. We don't
+    // refresh on every call — only when the kid isn't in the cache or
+    // the cache is older than JWKS_CACHE_TTL.
+    let key = match get_jwks_key(oidc, &kid).await {
+        Some(k) => k,
+        None => return false,
+    };
+
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[oidc.issuer_url.as_str(), oidc.external_issuer_url.as_str()]);
+    // Don't enforce `aud` — Keycloak puts client_id there only for
+    // tokens issued for this client, but tokens issued for other
+    // realm clients (CLI, kcadm, service accounts) won't match.
+    validation.validate_aud = false;
+
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        #[serde(default)]
+        realm_access: Option<RealmAccess>,
     }
-    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let payload_bytes = match engine.decode(parts[1]) {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-    let value: serde_json::Value = match serde_json::from_slice(&payload_bytes) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    value
-        .get("realm_access")
-        .and_then(|ra| ra.get("roles"))
-        .and_then(|roles| roles.as_array())
-        .map(|arr| arr.iter().any(|r| r.as_str() == Some("platform-admin")))
-        .unwrap_or(false)
+    #[derive(serde::Deserialize)]
+    struct RealmAccess {
+        #[serde(default)]
+        roles: Vec<String>,
+    }
+
+    match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
+        Ok(data) => data
+            .claims
+            .realm_access
+            .map(|ra| ra.roles.iter().any(|r| r == "platform-admin"))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
+/// JWKS once and look again. Returns `None` if either the key isn't
+/// available or the JWKS endpoint is unreachable.
+async fn get_jwks_key(
+    oidc: &OidcConfig,
+    kid: &str,
+) -> Option<jsonwebtoken::DecodingKey> {
+    {
+        let cache = oidc.jwks_cache.read().await;
+        let fresh = cache
+            .fetched_at
+            .map(|t| t.elapsed() < JWKS_CACHE_TTL)
+            .unwrap_or(false);
+        if fresh {
+            if let Some(k) = cache.keys.get(kid) {
+                return Some(k.clone());
+            }
+            // Cache fresh but kid missing — Keycloak rotated keys.
+            // Fall through to refresh.
+        }
+    }
+
+    // Slow path: refresh under write lock. Other callers waiting on
+    // the same lock pick up our refreshed keys, so the JWKS endpoint
+    // sees at most one fetch per refresh window per process.
+    let mut cache = oidc.jwks_cache.write().await;
+    let now_fresh = cache
+        .fetched_at
+        .map(|t| t.elapsed() < JWKS_CACHE_TTL)
+        .unwrap_or(false);
+    if !now_fresh || !cache.keys.contains_key(kid) {
+        match refresh_jwks(&oidc.http_client, &oidc.jwks_url).await {
+            Ok(new_keys) => {
+                cache.keys = new_keys;
+                cache.fetched_at = Some(Instant::now());
+            }
+            Err(err) => {
+                error!(jwks_url = %oidc.jwks_url, %err, "JWKS refresh failed");
+                return None;
+            }
+        }
+    }
+    cache.keys.get(kid).cloned()
+}
+
+/// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are
+/// extracted; other types are ignored (Keycloak ships HS, ES, and EdDSA
+/// JWKs in its rotation set, but our token alg pin is RS256).
+async fn refresh_jwks(
+    http: &HttpClient,
+    url: &str,
+) -> Result<HashMap<String, jsonwebtoken::DecodingKey>, anyhow::Error> {
+    #[derive(serde::Deserialize)]
+    struct Jwks {
+        keys: Vec<JwkEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct JwkEntry {
+        kid: Option<String>,
+        kty: Option<String>,
+        // RSA modulus + exponent, base64url-encoded. Skipped for non-RSA.
+        n: Option<String>,
+        e: Option<String>,
+    }
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .context("fetch JWKS")?;
+    if !response.status().is_success() {
+        return Err(anyhow!("JWKS HTTP {}", response.status()));
+    }
+    let jwks: Jwks = response.json().await.context("parse JWKS body")?;
+    let mut out = HashMap::new();
+    for jwk in jwks.keys {
+        let (Some(kid), Some(kty)) = (jwk.kid, jwk.kty) else { continue };
+        if kty != "RSA" { continue; }
+        let (Some(n), Some(e)) = (jwk.n, jwk.e) else { continue };
+        if let Ok(key) = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e) {
+            out.insert(kid, key);
+        }
+    }
+    Ok(out)
 }
 
 async fn create_cluster(

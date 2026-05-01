@@ -26,8 +26,15 @@
   whose issuer URL isn't https:// (or http://localhost for dev) and
   carries no embedded credentials. Stale localStorage copy from older
   SPA versions is removed on first load.
+- ✅ TASK-040-I (v1.11.17) — `cmd_watch_set` now consults
+  `integrity_allowed_paths` in `agent.toml`. If non-empty, every
+  cloud-supplied watch path must canonicalise under one of the
+  allowlist prefixes. Empty allowlist preserves the old
+  "any-absolute-dir" behaviour for backward compat. Operators can
+  lock a host down so a compromised cloud can't baseline `/root/.ssh`
+  or other secrets.
 
-Remaining: 7 sub-tasks per the table below.
+Remaining: 6 sub-tasks per the table below.
 
 ## Raw Request
 

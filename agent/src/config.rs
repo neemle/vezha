@@ -13,6 +13,16 @@ pub struct AgentConfig {
     pub tls: TlsConfig,
     #[serde(default = "default_topn")]
     pub topn_size: usize,
+    /// TASK-040-I — operator-side allowlist for `DirWatchSet` paths.
+    /// If non-empty, every cloud-supplied watch path must lie under one
+    /// of these prefixes (after canonicalisation). Empty (the default)
+    /// preserves the old behaviour: any absolute directory the agent
+    /// can read is acceptable. Operators can lock the agent down to,
+    /// say, `["/var/www", "/etc/nginx"]` to prevent a compromised
+    /// cloud from baselining `/root/.ssh` and using the SHA-256 hashes
+    /// as an offline-cracking oracle.
+    #[serde(default)]
+    pub integrity_allowed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,6 +65,16 @@ impl AgentConfig {
         Ok(config)
     }
 
+    /// Load from the platform-default config path. Used by code that
+    /// needs to read operator policy (e.g. `integrity_allowed_paths`)
+    /// without plumbing the AgentConfig through every call site.
+    pub fn load_default() -> Result<Self, Box<dyn std::error::Error>> {
+        let path = Self::config_dir().join("agent.toml");
+        let content = std::fs::read_to_string(&path)?;
+        let config: AgentConfig = toml::from_str(&content)?;
+        Ok(config)
+    }
+
     pub fn new_for_join(endpoint: &str) -> Self {
         Self {
             server_id: String::new(),
@@ -63,6 +83,7 @@ impl AgentConfig {
             proxy: ProxyConfig::default(),
             tls: TlsConfig::default(),
             topn_size: default_topn(),
+            integrity_allowed_paths: Vec::new(),
         }
     }
 
