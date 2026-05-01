@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.24";
+const LATEST_AGENT_VERSION: &str = "0.8.25";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2552,6 +2552,7 @@ async fn run_business_api() -> Result<()> {
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/refresh", post(refresh))
+        .route("/api/auth/oidc-exchange", post(oidc_exchange))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/oidc-config", get(oidc_config))
@@ -3671,6 +3672,69 @@ async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResp
     let user = ensure_oidc_user_for_access_token(state, &token_response.access_token).await?;
     reject_if_blocked_or_deleted(state, &user.id).await?;
     Ok(oidc_token_to_auth_response(token_response))
+}
+
+/// TASK-040-K phase 2 — server-side OIDC code exchange.
+///
+/// The SPA used to talk directly to Keycloak's token endpoint to
+/// exchange the authorization code for tokens, then store the
+/// tokens in localStorage. That's the XSS-to-account-takeover
+/// vector the audit flagged.
+///
+/// In the new flow the SPA POSTs `{code, state, verifier}` here.
+/// The backend does the Keycloak round-trip itself, sets the
+/// access + refresh tokens as HttpOnly + SameSite=Strict cookies,
+/// and returns only minimal user info to the SPA. The browser
+/// holds the secrets; JS never sees them.
+#[derive(serde::Deserialize)]
+struct OidcExchangeRequest {
+    code: String,
+    code_verifier: String,
+    redirect_uri: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OidcExchangeResponse {
+    user: AuthMeResponse,
+}
+
+async fn oidc_exchange(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<OidcExchangeRequest>,
+) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
+    enforce_auth_rate_limit(&headers, "oidc-exchange")?;
+    if payload.code.trim().is_empty() || payload.code_verifier.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            0x00010025,
+            "code and code_verifier are required",
+        ));
+    }
+
+    let oidc = &state.oidc;
+    let mut form = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), payload.code.clone()),
+        ("code_verifier".to_string(), payload.code_verifier.clone()),
+        ("redirect_uri".to_string(), payload.redirect_uri.clone()),
+    ];
+    let token_response =
+        exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
+    let user =
+        ensure_oidc_user_for_access_token(&state, &token_response.access_token).await?;
+    reject_if_blocked_or_deleted(&state, &user.id).await?;
+
+    let auth_resp = oidc_token_to_auth_response(token_response);
+    let cookies = set_auth_cookies(&auth_resp);
+
+    let me = AuthMeResponse {
+        id: user.id.to_string(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        is_platform_admin: user.is_admin,
+    };
+    Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
 async fn refresh_oidc(

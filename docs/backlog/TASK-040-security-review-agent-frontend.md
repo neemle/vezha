@@ -50,16 +50,22 @@
   existing `effective_ip_for_*` fallback chain (X-Forwarded-For →
   gRPC peer address) takes over. Stops the agent's third-party
   egress and respects operator proxy configs.
-- 🟡 TASK-040-K (v1.11.20, partial) — Backend dual-mode auth foundation:
+- 🟡 TASK-040-K (v1.11.20, phase 1) — Backend dual-mode auth foundation:
   `/api/auth/login` and `/api/auth/refresh` now also set `auth_token`
   + `auth_refresh_token` httpOnly + SameSite=Strict + (Secure unless
   `INSECURE_DEV_COOKIES=1`) cookies; `extract_bearer_token` falls
   back to reading the cookie if no Authorization header is present.
   New `/api/auth/logout` endpoint clears the cookies (the SPA can't
-  clear httpOnly cookies itself). **Frontend still uses localStorage
-  in v1.11.20** — full migration (SPA → cookies, CSRF token, drop
-  `?token=` query strings, WS re-validation per TASK-039-E) ships in
-  v1.11.21.
+  clear httpOnly cookies itself).
+- 🟡 TASK-040-K (v1.11.29, phase 2 main flow) — OIDC code exchange
+  moved server-side. New `/api/auth/oidc-exchange` endpoint takes
+  `{code, code_verifier, redirect_uri}`, performs the Keycloak
+  round-trip, sets HttpOnly+SameSite=Strict cookies, returns only
+  minimal user info. SPA's `handleCallback` no longer touches
+  Keycloak directly — tokens never reach JS for new logins. XSS
+  exfil risk closed for the post-callback path. (Existing localStorage
+  sessions keep working until they expire or log out — silentRefresh
+  + restoreSession migration tracked as a follow-up.)
 - ⏸ TASK-040-C — **WON'T FIX (by design)**. Operators rely on the
   agent providing a root shell over the terminal feature; this is a
   product contract, not a bug. Other defenses reduce blast radius

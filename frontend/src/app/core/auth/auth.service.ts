@@ -96,7 +96,14 @@ export class AuthService implements OnDestroy {
     window.location.href = authUrl;
   }
 
-  /** Exchange the authorization code for tokens (called from callback component). */
+  /**
+   * Exchange the authorization code for tokens via the backend
+   * (TASK-040-K phase 2). The backend does the Keycloak round-
+   * trip itself, sets HttpOnly + SameSite=Strict + Secure cookies,
+   * and returns only minimal user info — JS never holds the access
+   * or refresh tokens. Replaces the previous direct-Keycloak token
+   * exchange that landed tokens in localStorage (XSS exfil risk).
+   */
   async handleCallback(code: string, state: string | null): Promise<boolean> {
     const savedState = sessionStorage.getItem(OIDC_STATE_KEY);
     if (state && savedState && state !== savedState) {
@@ -110,22 +117,19 @@ export class AuthService implements OnDestroy {
       return false;
     }
 
-    const config = await this.loadOidcConfig();
-    const tokenUrl = `${config.issuerUrl}/protocol/openid-connect/token`;
-
-    const body = new URLSearchParams({
-      grant_type: 'authorization_code',
-      client_id: config.clientId,
-      code,
-      redirect_uri: window.location.origin + '/auth/callback',
-      code_verifier: verifier,
-    });
-
     try {
-      const response = await fetch(tokenUrl, {
+      // `credentials: 'include'` so the Set-Cookie header from the
+      // backend response is honoured (cookies attach for future
+      // requests).
+      const response = await fetch('/api/auth/oidc-exchange', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString(),
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          code_verifier: verifier,
+          redirect_uri: window.location.origin + '/auth/callback',
+        }),
       });
 
       if (!response.ok) {
@@ -134,18 +138,24 @@ export class AuthService implements OnDestroy {
       }
 
       const data = (await response.json()) as {
-        access_token: string;
-        refresh_token: string;
-        id_token?: string;
-        expires_in: number;
+        user: AuthMeResponse;
       };
 
-      this.storeTokens(data.access_token, data.refresh_token);
-      if (data.id_token) {
-        localStorage.setItem(ID_TOKEN_KEY, data.id_token);
-      }
-      this.scheduleRefresh(data.expires_in);
-      this.fetchAndCacheProfile();
+      // The backend already set the auth cookies; the SPA just
+      // needs to know who the user is.
+      const cachedUser: User = {
+        id: data.user.id,
+        email: data.user.email,
+        name: data.user.name,
+        isPlatformAdmin: data.user.isPlatformAdmin,
+      };
+      this.currentUser.set(cachedUser);
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(data.user));
+      // Note: we deliberately don't call `storeTokens` or
+      // `scheduleRefresh` — the backend handles cookie rotation
+      // via `/api/auth/refresh` (cookie-only). When the access
+      // cookie expires the next API call returns 401 and the
+      // interceptor triggers a refresh.
 
       return true;
     } catch (err) {
