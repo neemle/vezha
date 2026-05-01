@@ -1,8 +1,14 @@
 # TASK-039 — Security review (backend / cloud control plane)
 
-**Status:** `OPEN`
+**Status:** `IN PROGRESS`
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
+
+**Progress:** TASK-039-F ✅ shipped in v1.11.14 (Keycloak response
+bodies removed from all `error!` logs across token-fetch, user
+create/lookup/update/delete, OIDC token-exchange, and OIDC userinfo
+paths in `rust-backend/crates/vezha-backend/src/main.rs`).
+Remaining: 11 sub-tasks per the table below.
 
 ## Raw Request
 

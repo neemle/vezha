@@ -1,8 +1,15 @@
 # TASK-040 — Security review (agent + frontend)
 
-**Status:** `OPEN`
+**Status:** `IN PROGRESS`
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
+
+**Progress:** TASK-040-A ✅ shipped in v1.11.14 (UUID + snapshot-ts
+validators in `agent/src/integrity.rs`, applied at every cmd_* handler
+that derives a path from a cloud-supplied id; tests at
+`integrity.rs` test mod). TASK-040-E ✅ shipped in v1.11.14
+(`SAFE_GRPC_TRAILERS` whitelist in `agent/src/grpc/client.rs`).
+Remaining: 12 sub-tasks per the table below.
 
 ## Raw Request
 

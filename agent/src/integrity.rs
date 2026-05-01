@@ -77,6 +77,83 @@ const HASH_READ_BUF: usize = 64 * 1024;
 const DIFF_CHUNK_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 // ──────────────────────────────────────────────────────────────────────
+// Identifier validation (TASK-040-A)
+// ──────────────────────────────────────────────────────────────────────
+//
+// Every cloud-supplied identifier that becomes part of a filesystem path
+// MUST pass through one of these gates. Without them, a value like
+// `watch_id = "../../../etc"` lets `Store::new` build
+// `/var/lib/vezha/integrity/../../../etc`, and `cmd_watch_delete` then
+// `fs::remove_dir_all`s the resolved target — host wipe by anyone who
+// can issue a command. We assume an untrusted control plane and
+// validate at the agent boundary (defence in depth — the cloud should
+// never send malformed IDs, but we don't trust it).
+
+/// True if `s` is a 36-char canonical UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`,
+/// lowercase hex, dash positions fixed). Anything else — slashes,
+/// dots, NULs, uppercase, wrong length — is rejected.
+fn is_safe_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    for (i, b) in s.as_bytes().iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if *b != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                let is_lower_hex = matches!(b, b'0'..=b'9' | b'a'..=b'f');
+                if !is_lower_hex {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True if `s` is the literal `"baseline"` or a snapshot timestamp in
+/// `YYYYMMDDTHHMMSSZ` shape (16 chars, all digits except the `T` at
+/// position 8 and `Z` at position 15). Anything else is rejected.
+fn is_safe_snapshot_ts(s: &str) -> bool {
+    if s == "baseline" {
+        return true;
+    }
+    if s.len() != 16 {
+        return false;
+    }
+    for (i, b) in s.as_bytes().iter().enumerate() {
+        match i {
+            8 => {
+                if *b != b'T' {
+                    return false;
+                }
+            }
+            15 => {
+                if *b != b'Z' {
+                    return false;
+                }
+            }
+            _ => {
+                if !b.is_ascii_digit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Standard error JSON for rejected IDs. Kept generic on purpose —
+/// "what we expected" is logged, "what we got" is not, so a malicious
+/// cloud doesn't get a confirmation oracle.
+fn invalid_id_error(field: &str) -> serde_json::Value {
+    serde_json::json!({ "ok": false, "error": format!("invalid {field}") })
+}
+
+// ──────────────────────────────────────────────────────────────────────
 // Public API
 // ──────────────────────────────────────────────────────────────────────
 
@@ -148,6 +225,9 @@ pub fn cmd_watch_list() -> serde_json::Value {
 }
 
 pub fn cmd_watch_get(watch_id: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     match load_watch(watch_id) {
         Ok(Some(w)) => watch_detail_json(&w),
         Ok(None) => serde_json::json!({ "error": "watch not found" }),
@@ -163,6 +243,10 @@ pub fn cmd_watch_set(
     includes_csv: &str,
     excludes_csv: &str,
 ) -> serde_json::Value {
+    // Empty watch_id means "create new"; otherwise it must be a clean UUID.
+    if !watch_id.is_empty() && !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     let p = PathBuf::from(path);
     if !p.is_absolute() {
         return serde_json::json!({ "ok": false, "error": "path must be absolute" });
@@ -248,6 +332,9 @@ fn spawn_targeted_cycle(watch: WatchConfig) {
 }
 
 pub fn cmd_watch_delete(watch_id: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     let store = Store::new(watch_id);
     if !store.root().exists() {
         return serde_json::json!({ "ok": true, "note": "watch did not exist" });
@@ -259,6 +346,9 @@ pub fn cmd_watch_delete(watch_id: &str) -> serde_json::Value {
 }
 
 pub fn cmd_watch_reset_baseline(watch_id: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     let Ok(Some(mut watch)) = load_watch(watch_id) else {
         return serde_json::json!({ "ok": false, "error": "watch not found" });
     };
@@ -275,6 +365,9 @@ pub fn cmd_watch_reset_baseline(watch_id: &str) -> serde_json::Value {
 }
 
 pub fn cmd_snapshot_list(watch_id: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     let store = Store::new(watch_id);
     if !store.root().exists() {
         return serde_json::json!({ "error": "watch not found" });
@@ -295,6 +388,9 @@ pub fn cmd_snapshot_list(watch_id: &str) -> serde_json::Value {
 
 /// Manual trigger — fire the scheduler cycle immediately for one watch.
 pub fn cmd_snapshot_run_now(watch_id: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
     if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return serde_json::json!({ "ok": true, "started": false, "busy": true });
     }
@@ -381,6 +477,15 @@ fn diff_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<Diff
 }
 
 pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json::Value {
+    if !is_safe_uuid(watch_id) {
+        return invalid_id_error("watch_id");
+    }
+    if !is_safe_snapshot_ts(from_ts) {
+        return invalid_id_error("from_ts");
+    }
+    if !is_safe_snapshot_ts(to_ts) {
+        return invalid_id_error("to_ts");
+    }
     let store = Store::new(watch_id);
     if !store.root().exists() {
         return serde_json::json!({ "error": "watch not found" });
@@ -1062,6 +1167,46 @@ mod tests {
 
     fn default_filter() -> PatternFilter {
         WatchConfig::build_filter(&default_includes(), &[]).unwrap()
+    }
+
+    #[test]
+    fn is_safe_uuid_accepts_canonical() {
+        assert!(is_safe_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_safe_uuid("00000000-0000-0000-0000-000000000000"));
+    }
+
+    #[test]
+    fn is_safe_uuid_rejects_path_traversal() {
+        // Worst-case host-wipe inputs from TASK-040-A.
+        assert!(!is_safe_uuid("../../../../etc"));
+        assert!(!is_safe_uuid(".."));
+        assert!(!is_safe_uuid("../"));
+        assert!(!is_safe_uuid("/etc/passwd"));
+        assert!(!is_safe_uuid("550e8400-e29b-41d4-a716-446655440000/.."));
+        assert!(!is_safe_uuid("550e8400-e29b-41d4-a716-446655440000\0"));
+        // Wrong length, wrong case, missing dashes.
+        assert!(!is_safe_uuid(""));
+        assert!(!is_safe_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_safe_uuid("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_safe_uuid("550e8400-e29b-41d4-a716-44665544000")); // 35 chars
+    }
+
+    #[test]
+    fn is_safe_snapshot_ts_accepts_baseline_and_canonical_ts() {
+        assert!(is_safe_snapshot_ts("baseline"));
+        assert!(is_safe_snapshot_ts("20260422T040000Z"));
+        assert!(is_safe_snapshot_ts("99991231T235959Z"));
+    }
+
+    #[test]
+    fn is_safe_snapshot_ts_rejects_traversal() {
+        assert!(!is_safe_snapshot_ts(""));
+        assert!(!is_safe_snapshot_ts("../baseline"));
+        assert!(!is_safe_snapshot_ts("..baseline"));
+        assert!(!is_safe_snapshot_ts("BASELINE"));
+        assert!(!is_safe_snapshot_ts("20260422T040000"));   // no Z
+        assert!(!is_safe_snapshot_ts("20260422t040000Z"));  // lowercase t
+        assert!(!is_safe_snapshot_ts("../2026/../22"));
     }
 
     #[test]

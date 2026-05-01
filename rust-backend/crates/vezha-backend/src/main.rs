@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.9";
+const LATEST_AGENT_VERSION: &str = "0.8.10";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -1444,8 +1444,12 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         })?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        error!(%status, %body, "Keycloak admin token request failed");
+        // Body intentionally NOT logged: Keycloak responses on auth-flow
+        // failure can echo client_secret hints, tokens, or stack traces
+        // depending on misconfiguration. We only need the status code
+        // for ops debugging; the rest is leak surface.
+        let _ = response.text().await;
+        error!(%status, "Keycloak admin token request failed");
         return Err(ApiError::internal(0x00010002, "failed to authenticate with identity provider admin"));
     }
     let body: serde_json::Value = response.json().await.map_err(|err| {
@@ -1503,8 +1507,9 @@ async fn create_keycloak_user(
         return Err(ApiError::conflict(0x00010006, "user with this email already exists"));
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        error!(status = %status.as_u16(), body = %body, "Keycloak user creation failed");
+        // See keycloak admin token error above — body kept out of logs.
+        let _ = response.text().await;
+        error!(status = %status.as_u16(), "Keycloak user creation failed");
         return Err(ApiError::internal(0x00010007, "failed to create user in identity provider"));
     }
 
@@ -1542,8 +1547,11 @@ async fn create_keycloak_user(
             ApiError::internal(0x00010009, "identity provider unavailable")
         })?;
     if !pwd_response.status().is_success() {
-        let body = pwd_response.text().await.unwrap_or_default();
-        error!(body = %body, "Keycloak password reset failed");
+        let status = pwd_response.status();
+        // Body kept out of logs — could contain the password we just sent
+        // back in an echoed error envelope on misconfigured Keycloak builds.
+        let _ = pwd_response.text().await;
+        error!(status = %status.as_u16(), "Keycloak password reset failed");
         return Err(ApiError::internal(0x0001000A, "failed to set password in identity provider"));
     }
 
@@ -1583,13 +1591,12 @@ async fn keycloak_set_user_enabled(
         return Ok(());
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let _ = response.text().await;
         error!(
             status = %status.as_u16(),
-            body = %body,
             "Keycloak set user enabled failed",
         );
-        return Err(ApiError::internal(0x0001000C, 
+        return Err(ApiError::internal(0x0001000C,
             "failed to update user in identity provider",
         ));
     }
@@ -1623,13 +1630,12 @@ async fn keycloak_delete_user(
         return Ok(());
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let _ = response.text().await;
         error!(
             status = %status.as_u16(),
-            body = %body,
             "Keycloak delete user failed",
         );
-        return Err(ApiError::internal(0x0001000E, 
+        return Err(ApiError::internal(0x0001000E,
             "failed to delete user in identity provider",
         ));
     }
@@ -1728,13 +1734,12 @@ async fn keycloak_user_exists(
         return Ok(false);
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let _ = response.text().await;
         error!(
             status = %status.as_u16(),
-            body = %body,
             "Keycloak user lookup failed",
         );
-        return Err(ApiError::internal(0x00010010, 
+        return Err(ApiError::internal(0x00010010,
             "failed to query user in identity provider",
         ));
     }
@@ -3669,13 +3674,12 @@ async fn exchange_oidc_token(
         return Err(ApiError::unauthorized(0x00010019, invalid_message));
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let _ = response.text().await;
         error!(
             status = %status.as_u16(),
-            body = %body,
             "OIDC token endpoint returned non-success"
         );
-        return Err(ApiError::internal(0x0001001A, 
+        return Err(ApiError::internal(0x0001001A,
             "identity provider token exchange failed",
         ));
     }
@@ -3748,10 +3752,9 @@ async fn fetch_oidc_profile(
         return Err(ApiError::unauthorized(0x0001001E, "invalid access token"));
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let _ = response.text().await;
         error!(
             status = %status.as_u16(),
-            body = %body,
             "OIDC userinfo endpoint returned non-success"
         );
         return Err(ApiError::unauthorized(0x0001001F, "invalid access token"));

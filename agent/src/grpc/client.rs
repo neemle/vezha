@@ -1,6 +1,44 @@
 use std::error::Error;
 use tonic::transport::Channel;
 
+/// Headers that are safe to log on a gRPC failure. Anything outside
+/// this list is dumped as `<redacted>` because trailers from a
+/// misconfigured (or hostile) server can echo OTPs, bootstrap tokens,
+/// or auth metadata back to the client. The list is intentionally
+/// minimal — gRPC ships its own status/message via the typed Status
+/// (already logged separately).
+const SAFE_GRPC_TRAILERS: &[&str] = &[
+    "grpc-status",
+    "grpc-message",
+    "content-type",
+    "x-request-id",
+    "request-id",
+];
+
+/// Log a gRPC failure without spilling sensitive trailer values.
+/// Replaces the previous "log every header" pattern that could leak
+/// echoed OTPs back into local journald.
+fn log_grpc_status_safely(prefix: &str, e: &tonic::Status) {
+    tracing::error!("{}: code={}, message={}", prefix, e.code(), e.message());
+    if let Some(source) = e.source() {
+        tracing::error!("  source: {source}");
+    }
+    for kv in e.metadata().iter() {
+        match kv {
+            tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
+                if SAFE_GRPC_TRAILERS.iter().any(|s| s.eq_ignore_ascii_case(k.as_str())) {
+                    tracing::error!("  header: {}={}", k, v.to_str().unwrap_or("?"));
+                } else {
+                    tracing::error!("  header: {}=<redacted>", k);
+                }
+            }
+            tonic::metadata::KeyAndValueRef::Binary(k, v) => {
+                tracing::error!("  header: {}=<binary {} bytes>", k, v.as_encoded_bytes().len());
+            }
+        }
+    }
+}
+
 use super::proto::{
     enrollment_client::EnrollmentClient,
     JoinWithOtpRequest, JoinWithOtpResponse,
@@ -31,20 +69,7 @@ pub async fn join_with_otp(
         })
         .await
         .map_err(|e| {
-            tracing::error!("JoinWithOtp RPC failed: code={}, message={}", e.code(), e.message());
-            if let Some(source) = e.source() {
-                tracing::error!("  source: {source}");
-            }
-            for kv in e.metadata().iter() {
-                match kv {
-                    tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
-                        tracing::error!("  header: {}={}", k, v.to_str().unwrap_or("?"));
-                    }
-                    tonic::metadata::KeyAndValueRef::Binary(k, v) => {
-                        tracing::error!("  header: {}=<binary {} bytes>", k, v.as_encoded_bytes().len());
-                    }
-                }
-            }
+            log_grpc_status_safely("JoinWithOtp RPC failed", &e);
             e
         })?;
 
