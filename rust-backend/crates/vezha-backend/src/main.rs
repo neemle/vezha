@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.17";
+const LATEST_AGENT_VERSION: &str = "0.8.18";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -12068,10 +12068,32 @@ async fn get_caller_cluster_role_db(
         )
         .await
         .map_err(|e| db_error("failed to load member role", e))?;
-    Ok(member_row.map(|r| {
-        let role: String = r.get("role");
-        cluster_role_rank(&role)
-    }))
+    if let Some(row) = member_row {
+        let role: String = row.get("role");
+        return Ok(Some(cluster_role_rank(&role)));
+    }
+    // TASK-039-J — grant-holders "act as owner" per product intent.
+    // Owner-equivalent rank lets them do everything an owner can:
+    // manage members, change cluster config, open terminals, etc.
+    // The one carve-out — "except removing the owner from cluster
+    // users" — is already enforced by the explicit
+    // `if user_id == owner_id` check in `remove_cluster_member`,
+    // which fires before any rank comparison and applies to every
+    // caller including platform admins.
+    let grant_row = client
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants \
+             WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster_id, &auth.user_id],
+        )
+        .await;
+    match grant_row {
+        Ok(Some(_)) => Ok(Some(cluster_role_rank("Owner"))),
+        Ok(None) => Ok(None),
+        // Older deployments without the grants table — treat as no access.
+        Err(err) if is_undefined_table(&err) => Ok(None),
+        Err(err) => Err(db_error("failed to load access grant", err)),
+    }
 }
 
 /// Returns the caller's cluster role rank from the in-memory store.
@@ -13714,7 +13736,8 @@ async fn ws_terminal(
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Remote control requires Admin/Owner per product policy.
+    verify_server_admin_access(&state, server_id, &auth).await?;
     let token_owned = token.to_string();
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
@@ -13789,7 +13812,8 @@ async fn ws_vnc(
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Remote control requires Admin/Owner per product policy.
+    verify_server_admin_access(&state, server_id, &auth).await?;
     let token_owned = token.to_string();
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
@@ -13813,7 +13837,8 @@ async fn ws_docker_exec(
     let token = extract_streaming_token(&headers, &query.token)
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Remote control requires Admin/Owner per product policy.
+    verify_server_admin_access(&state, server_id, &auth).await?;
     let token_owned = token.to_string();
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
@@ -14593,6 +14618,46 @@ async fn verify_server_access(
     Ok(cluster_id)
 }
 
+/// Stricter version of `verify_server_access` for "remote control"
+/// endpoints — terminal, VNC, docker-exec — where the user can drive
+/// arbitrary commands on the host. Requires the caller's effective
+/// cluster role to be Owner or Admin (rank ≤ 2). Viewer and Manager
+/// can still see metrics and audit logs but cannot start an
+/// interactive session.
+///
+/// Platform admins always pass. Owners always pass. Grant-holders
+/// pass because TASK-039-J makes their effective rank `Owner`.
+/// `cluster_members` rows with `Manager` or `Viewer` role get 403.
+async fn verify_server_admin_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let cluster_id = verify_server_access(state, server_id, auth).await?;
+    if auth.is_admin {
+        return Ok(cluster_id);
+    }
+    let admin_rank = cluster_role_rank("Admin");
+    let rank = if let Some(ref pool) = state.business_db {
+        let guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*guard;
+        get_caller_cluster_role_db(client, cluster_id, auth)
+            .await?
+            .unwrap_or(u8::MAX)
+    } else {
+        let store = state.store.read().await;
+        get_caller_cluster_role_mem(&store, cluster_id, auth).unwrap_or(u8::MAX)
+    };
+    if rank <= admin_rank {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(
+            0x000B0009,
+            "Admin or Owner role required for remote-control sessions",
+        ))
+    }
+}
+
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
     if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -14634,15 +14699,37 @@ async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthC
         if is_owner {
             return true;
         }
-        return client
+        // TASK-039-J — also accept `cluster_access_grants` rows.
+        // Per product intent ("if user is added to cluster they can act
+        // as owner"), grants are equivalent to full membership for
+        // every per-server endpoint (terminal, VNC, integrity,
+        // metrics, etc). Mirrors `has_cluster_access_db`.
+        let access = client
             .query_opt(
-                "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+                "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 \
+                 UNION ALL \
+                 SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2 \
+                 LIMIT 1",
                 &[&cluster_id, &auth.user_id],
             )
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+            .await;
+        return match access {
+            Ok(row) => row.is_some(),
+            // `cluster_access_grants` is optional in the schema (older
+            // deployments may not have run the grants migration yet).
+            // Fall back to the membership-only check so we don't
+            // 500 on a legit member.
+            Err(err) if is_undefined_table(&err) => client
+                .query_opt(
+                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+                    &[&cluster_id, &auth.user_id],
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            Err(_) => false,
+        };
     }
     let store = state.store.read().await;
     if let Some(c) = store.clusters.get(&cluster_id) {

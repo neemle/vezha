@@ -40,8 +40,18 @@
   to `ws_terminal`, `ws_vnc`, `ws_docker_exec`, and
   `stream_admin_dashboard`. Was: token validated only at upgrade,
   long-lived sockets ran indefinitely on stale credentials.
+- ✅ TASK-039-J (v1.11.22) — `cluster_access_grants` rows now
+  confer Owner-equivalent access (per product intent: "act as
+  owner, except removing the owner from cluster users"). Both
+  `has_cluster_membership` and `get_caller_cluster_role_db` honour
+  grants alongside `cluster_members`. Owner-removal protection at
+  `remove_cluster_member` already blocks the carve-out.
+  **Plus:** new `verify_server_admin_access` helper gates the three
+  remote-control surfaces (terminal / VNC / docker-exec) on
+  Admin/Owner role rank — Viewer and Manager get 403. Was: any
+  cluster member could open an interactive root shell.
 
-Remaining: 5 sub-tasks per the table below.
+Remaining: 4 sub-tasks per the table below.
 
 ## Raw Request
 
