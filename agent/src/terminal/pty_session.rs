@@ -39,6 +39,17 @@ pub struct PtySession {
     /// session shutdown), real benefit when many sessions tear down
     /// at once on a gRPC stream reconnect.
     alive_cv: Arc<(Mutex<()>, Condvar)>,
+    /// Captured at construction so kill() / Drop don't need to re-read
+    /// config. Drives the optional process-group kill (TASK-038-C):
+    /// when true, on shutdown we send SIGKILL to the negative PID,
+    /// killing every process in the PTY's foreground group instead
+    /// of just the shell.
+    kill_pgroup: bool,
+    /// Cached child PID for the pgroup kill. Captured at construction
+    /// because Child::process_id can return None after the child has
+    /// reaped; we want to remember it for as long as the session
+    /// handle lives.
+    child_pid: Option<u32>,
     _read_handle: std::thread::JoinHandle<()>,
 }
 
@@ -66,6 +77,7 @@ impl PtySession {
         }
 
         let child = pair.slave.spawn_command(cmd)?;
+        let child_pid = child.process_id();
         drop(pair.slave); // Close slave after spawning
 
         let writer = pair.master.take_writer()?;
@@ -177,6 +189,8 @@ impl PtySession {
             child: Arc::new(Mutex::new(child)),
             alive,
             alive_cv,
+            kill_pgroup: kill_pgroup_from_config(),
+            child_pid,
             _read_handle: read_handle,
         })
     }
@@ -186,6 +200,18 @@ impl PtySession {
         container_id: &str,
         tx: mpsc::Sender<AgentToServer>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // TASK-040-G — refuse exec into containers that would let the
+        // session trivially escape to the host (--privileged, host
+        // PID/network/IPC/UTS namespaces, host-mounted filesystem).
+        // Combined with the agent running as root, an exec into such a
+        // container is functionally equivalent to a root shell on the
+        // host; if the cloud is compromised, this is the cheapest pivot.
+        if container_runs_with_dangerous_privs(container_id) {
+            return Err(
+                "exec into privileged / host-namespace container refused by agent policy".into(),
+            );
+        }
+
         let pty_system = native_pty_system();
 
         let pair = pty_system.openpty(PtySize {
@@ -202,6 +228,7 @@ impl PtySession {
         cmd.args(["exec", "-it", container_id, "/bin/sh"]);
 
         let child = pair.slave.spawn_command(cmd)?;
+        let child_pid = child.process_id();
         drop(pair.slave);
 
         let writer = pair.master.take_writer()?;
@@ -273,6 +300,8 @@ impl PtySession {
             // no keepalive thread is spawned.
             alive: Arc::new(AtomicBool::new(true)),
             alive_cv: Arc::new((Mutex::new(()), Condvar::new())),
+            kill_pgroup: kill_pgroup_from_config(),
+            child_pid,
             _read_handle: read_handle,
         })
     }
@@ -302,10 +331,47 @@ impl PtySession {
         // before noticing alive=false.
         self.alive.store(false, Ordering::Relaxed);
         self.alive_cv.1.notify_all();
+        if self.kill_pgroup {
+            kill_process_group(self.child_pid);
+        }
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
     }
+}
+
+/// Read the operator config flag without bubbling errors. Best-effort:
+/// any I/O or parse failure is treated as "off" so the legacy
+/// behaviour is preserved on first install or during rollout.
+fn kill_pgroup_from_config() -> bool {
+    crate::config::AgentConfig::load_default()
+        .map(|c| c.kill_terminal_process_group)
+        .unwrap_or(false)
+}
+
+/// Send SIGKILL to the negative PID, killing every process in the
+/// PTY's foreground group. portable-pty makes the spawned shell a
+/// session leader by virtue of allocating a pty, so its PID is also
+/// the process-group ID. No-op on non-Unix targets and when
+/// `child_pid` is None (already reaped).
+#[cfg(unix)]
+fn kill_process_group(child_pid: Option<u32>) {
+    let Some(pid) = child_pid else { return };
+    let Ok(pid) = i32::try_from(pid) else { return };
+    let pgid = nix::unistd::Pid::from_raw(-pid);
+    if let Err(e) = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL) {
+        // ESRCH is expected: the group is already empty (children
+        // exited cleanly). Anything else is worth a debug log.
+        if e != nix::errno::Errno::ESRCH {
+            tracing::debug!(%pid, error=?e, "process-group kill failed");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_child_pid: Option<u32>) {
+    // Windows already handles tree teardown via the existing exit
+    // chain; we don't try to emulate the unix process-group concept.
 }
 
 impl Drop for PtySession {
@@ -329,10 +395,87 @@ impl Drop for PtySession {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.alive_cv.1.notify_all();
+        if self.kill_pgroup {
+            kill_process_group(self.child_pid);
+        }
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
     }
+}
+
+/// Returns true if the container is configured in a way that makes
+/// `docker exec` into it equivalent to a root shell on the host.
+/// Conservative — anything we can't inspect (docker daemon
+/// unreachable, container ID rejected, malformed JSON) is treated as
+/// dangerous and refused. Better to fail closed than to let the cloud
+/// pivot through a malformed query.
+///
+/// The check parses `docker inspect` output and looks at:
+///   * `HostConfig.Privileged` — full privilege escalation
+///   * `HostConfig.PidMode` == "host"
+///   * `HostConfig.NetworkMode` == "host"
+///   * `HostConfig.IpcMode` == "host"
+///   * `HostConfig.UTSMode` == "host"
+///   * `HostConfig.Binds` containing `/:` or `/etc:` style host-fs mounts
+///   * `HostConfig.CapAdd` containing CAP_SYS_ADMIN / CAP_SYS_PTRACE
+fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
+    // Use the same docker/podman selection as the exec spawn site so
+    // mixed-runtime hosts work consistently.
+    let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
+    let output = match std::process::Command::new(docker_cmd)
+        .args(["inspect", "--format", "{{json .HostConfig}}", container_id])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => {
+            tracing::warn!(
+                container_id,
+                "docker inspect failed; refusing exec (fail-closed)",
+            );
+            return true;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let host_config: serde_json::Value = match serde_json::from_str(stdout.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            tracing::warn!(container_id, "docker inspect output unparseable; refusing exec");
+            return true;
+        }
+    };
+
+    if host_config.get("Privileged").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    for k in ["PidMode", "NetworkMode", "IpcMode", "UTSMode"] {
+        if host_config.get(k).and_then(|v| v.as_str()) == Some("host") {
+            return true;
+        }
+    }
+    if let Some(arr) = host_config.get("Binds").and_then(|v| v.as_array()) {
+        for bind in arr {
+            let s = bind.as_str().unwrap_or("");
+            // Hard host-root or any system-critical mount.
+            if s.starts_with("/:") || s.starts_with("/etc:") || s.starts_with("/root:")
+                || s.starts_with("/var/run/docker.sock:")
+                || s.starts_with("/proc:")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(arr) = host_config.get("CapAdd").and_then(|v| v.as_array()) {
+        for cap in arr {
+            let s = cap.as_str().unwrap_or("").to_ascii_uppercase();
+            if s == "CAP_SYS_ADMIN" || s == "SYS_ADMIN" || s == "CAP_SYS_PTRACE"
+                || s == "SYS_PTRACE" || s == "ALL"
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn which_exists(name: &str) -> bool {

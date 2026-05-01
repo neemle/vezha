@@ -1,6 +1,6 @@
 [package]
 name = "vezha-agent"
-version = "0.8.13"
+version = "0.8.14"
 edition = "2021"
 description = "Vezha server monitoring agent"
 
@@ -49,7 +49,7 @@ base64 = "0.22"
 globset = "0.4"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", features = ["user", "fs"] }
+nix = { version = "0.28", features = ["user", "fs", "signal", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 scrap = "0.5"

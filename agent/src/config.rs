@@ -23,6 +23,15 @@ pub struct AgentConfig {
     /// as an offline-cracking oracle.
     #[serde(default)]
     pub integrity_allowed_paths: Vec<String>,
+    /// TASK-038-C — when true, the agent kills the *whole process group*
+    /// of a terminal/docker-exec session on shutdown rather than just
+    /// the shell parent. This stops backgrounded jobs (`nohup ... &`,
+    /// `disown`-ed processes) from outliving the session and becoming
+    /// init-orphans. Off by default because some workflows rely on
+    /// background jobs surviving SSH-style logout. Linux/macOS only;
+    /// Windows already cleans up via the existing exit path.
+    #[serde(default)]
+    pub kill_terminal_process_group: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +93,7 @@ impl AgentConfig {
             tls: TlsConfig::default(),
             topn_size: default_topn(),
             integrity_allowed_paths: Vec::new(),
+            kill_terminal_process_group: false,
         }
     }
 

@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.13";
+const LATEST_AGENT_VERSION: &str = "0.8.14";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -14455,6 +14455,7 @@ fn normalize_request_path(request_path: &str) -> Option<PathBuf> {
 async fn try_serve_file(path: &Path) -> Option<Response> {
     let bytes = tokio::fs::read(path).await.ok()?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let is_html = mime.essence_str() == "text/html";
 
     let mut response = bytes.into_response();
     if let Ok(content_type) = HeaderValue::from_str(mime.as_ref()) {
@@ -14463,7 +14464,67 @@ async fn try_serve_file(path: &Path) -> Option<Response> {
             .insert(header::CONTENT_TYPE, content_type);
     }
 
+    // TASK-040-L — apply security headers to every static asset.
+    // CSP is the headline defence against XSS-to-token-exfil; the
+    // others are cheap and catch related classes (clickjack, MIME
+    // sniffing, referer leak, opener-pivot).
+    apply_security_headers(&mut response, is_html);
+
     Some(response)
+}
+
+/// Stamp the response with our standard security header set. Called
+/// from any path that returns HTML or static assets to a browser.
+/// Mounted on `try_serve_file` so the SPA, its bundles, and the
+/// SPA fallback all get the same policy.
+fn apply_security_headers(response: &mut Response, is_html: bool) {
+    let h = response.headers_mut();
+    // No frame embedding — defends against clickjacking and the rare
+    // tabnabbing-style attacks.
+    if !h.contains_key("X-Frame-Options") {
+        h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    }
+    // No MIME-sniffing — Content-Type is authoritative, browsers
+    // shouldn't guess based on body bytes.
+    if !h.contains_key("X-Content-Type-Options") {
+        h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    }
+    // Don't leak full referers cross-origin.
+    if !h.contains_key("Referrer-Policy") {
+        h.insert("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
+    }
+    if is_html {
+        // Tight CSP for HTML responses.
+        // - default 'self' so unknown directive types fall back here
+        // - script-src 'self' only (no inline; the SPA bundle is
+        //   already external)
+        // - style-src includes cdn.jsdelivr.net + fonts.googleapis.com
+        //   because the index.html and ng-zorro pull stylesheets
+        //   from those CDNs today; pin to SRI in a follow-up
+        // - 'unsafe-inline' for styles is unfortunately required by
+        //   Angular's component style injection; revisit if/when the
+        //   SPA migrates to nonces
+        // - object-src 'none' kills Flash / plugin-based XSS
+        // - frame-ancestors 'none' is stricter than X-Frame-Options
+        // - base-uri 'self' prevents <base> hijack
+        if !h.contains_key("Content-Security-Policy") {
+            h.insert(
+                "Content-Security-Policy",
+                HeaderValue::from_static(
+                    "default-src 'self'; \
+                     script-src 'self'; \
+                     style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; \
+                     font-src 'self' data: https://fonts.gstatic.com; \
+                     img-src 'self' data: blob:; \
+                     connect-src 'self' wss: https:; \
+                     object-src 'none'; \
+                     frame-ancestors 'none'; \
+                     base-uri 'self'; \
+                     form-action 'self'",
+                ),
+            );
+        }
+    }
 }
 
 async fn shutdown_signal() {

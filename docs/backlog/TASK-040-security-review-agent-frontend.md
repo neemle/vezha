@@ -33,8 +33,20 @@
   "any-absolute-dir" behaviour for backward compat. Operators can
   lock a host down so a compromised cloud can't baseline `/root/.ssh`
   or other secrets.
+- ✅ TASK-040-G (v1.11.18) — `new_docker_exec` refuses to attach to
+  containers running with `--privileged`, host PID/network/IPC/UTS
+  namespaces, host-FS bind mounts (`/`, `/etc`, `/proc`, `/root`,
+  `/var/run/docker.sock`), or dangerous capabilities
+  (CAP_SYS_ADMIN, CAP_SYS_PTRACE, ALL). docker inspect failures
+  fail closed.
+- ✅ TASK-040-L (v1.11.18) — Backend now stamps Content-Security-
+  Policy + X-Frame-Options + X-Content-Type-Options + Referrer-
+  Policy on every static-asset response (including the SPA fallback).
+  CSP allows `'self'` for scripts (no inline), pinned style sources
+  for the cdn.jsdelivr / Google Fonts CSS the app already pulls,
+  `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'`.
 
-Remaining: 6 sub-tasks per the table below.
+Remaining: 4 sub-tasks per the table below.
 
 ## Raw Request
 

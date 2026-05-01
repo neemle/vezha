@@ -20,9 +20,14 @@
   flag set by `forensic_delete` and `sweep_forensic_jobs`; the scan
   checks it between files in both passes.
 
-Remaining: TASK-038-C (process-group kill — behaviour-flagged) and
-TASK-038-G (integrity scheduler clean shutdown — needs a caller; no
-shutdown signal infrastructure in the agent today).
+- ✅ TASK-038-C (v1.11.18) — Optional process-group kill on terminal
+  shutdown. Off by default (`kill_terminal_process_group = false`);
+  set to true in `agent.toml` to send SIGKILL to the negative PID,
+  reaping backgrounded jobs (`nohup ... &`, `disown`-ed processes)
+  that would otherwise survive logout. Linux/macOS only.
+
+Remaining: TASK-038-G (integrity scheduler clean shutdown — needs a
+caller; no shutdown signal infrastructure in the agent today).
 
 ## Raw Request
 
