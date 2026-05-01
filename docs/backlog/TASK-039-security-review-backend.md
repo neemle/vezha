@@ -32,8 +32,16 @@
   10 000-entry hard cap. Brute-force budget per IP drops from
   unbounded to 12 attempts/minute. Per-replica only — fine for
   Hetzner CX33; Redis-backed when we shard.
+- ✅ TASK-039-E (v1.11.21) — WebSocket periodic re-validation.
+  `run_ws_with_session_watchdog` wraps every WS upgrade and re-calls
+  `require_user_from_token` every 60 s; on any failure (token
+  expired, account blocked / deleted, role revoked) the session
+  future is cancelled and the socket closes from our side. Applied
+  to `ws_terminal`, `ws_vnc`, `ws_docker_exec`, and
+  `stream_admin_dashboard`. Was: token validated only at upgrade,
+  long-lived sockets ran indefinitely on stale credentials.
 
-Remaining: 6 sub-tasks per the table below.
+Remaining: 5 sub-tasks per the table below.
 
 ## Raw Request
 

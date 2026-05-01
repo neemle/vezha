@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.16";
+const LATEST_AGENT_VERSION: &str = "0.8.17";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -8137,9 +8137,15 @@ async fn stream_admin_dashboard(
         return Err(ApiError::forbidden(0x0008000B, "platform admin role is required"));
     }
 
+    let token_owned = token.to_string();
+    let watchdog_state = state.clone();
     let app_state = state.clone();
     Ok(ws
-        .on_upgrade(move |socket| stream_admin_dashboard_socket(socket, app_state))
+        .on_upgrade(move |socket| run_ws_with_session_watchdog(
+            watchdog_state,
+            token_owned,
+            stream_admin_dashboard_socket(socket, app_state),
+        ))
         .into_response())
 }
 
@@ -13709,13 +13715,15 @@ async fn ws_terminal(
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
+    let token_owned = token.to_string();
+    let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
     let cluster_uuid = parse_uuid(&cluster_id)?;
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(watchdog_state, token_owned, async move {
         // Resolve user email for audit metadata
         let user_email = if let Some(ref pool) = biz_pool {
             match pool.get().await {
@@ -13766,7 +13774,7 @@ async fn ws_terminal(
                 ).await;
             }
         }
-    }))
+    })))
 }
 
 // ───── WebSocket: VNC ─────
@@ -13782,11 +13790,15 @@ async fn ws_vnc(
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
+    let token_owned = token.to_string();
+    let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    Ok(ws.on_upgrade(move |socket| {
-        run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc")
-    }))
+    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
+        watchdog_state,
+        token_owned,
+        run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
+    )))
 }
 
 // ───── WebSocket: Docker Exec ─────
@@ -13802,11 +13814,15 @@ async fn ws_docker_exec(
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     verify_server_access(&state, server_id, &auth).await?;
+    let token_owned = token.to_string();
+    let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    Ok(ws.on_upgrade(move |socket| {
-        run_docker_exec_session(hub, nats, server_id, container_id, socket)
-    }))
+    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
+        watchdog_state,
+        token_owned,
+        run_docker_exec_session(hub, nats, server_id, container_id, socket),
+    )))
 }
 
 // ───── Terminal command audit ─────
@@ -14509,6 +14525,56 @@ fn extract_streaming_token<'a>(headers: &'a HeaderMap, query_token: &'a Option<S
         return Some(token);
     }
     query_token.as_deref().filter(|t| !t.trim().is_empty())
+}
+
+/// TASK-039-E — wrap a long-lived WebSocket session future with a
+/// periodic re-auth check. Without this, a token expired / user
+/// blocked / admin-role-revoked mid-session sees no effect: the
+/// socket keeps streaming until the user closes the tab.
+///
+/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so
+/// blocking a malicious user takes effect within a minute, without
+/// hammering Keycloak's userinfo endpoint). On any verification
+/// failure (token expired, account blocked / deleted, network
+/// error to Keycloak that lasts > the next call), it cancels the
+/// session future, which drops the WebSocket and closes the
+/// connection from our side.
+///
+/// Network errors that are transient currently *also* close the
+/// socket — fail-closed. Acceptable trade-off: false positives mean
+/// the user reconnects; false negatives would mean a blocked admin
+/// stays connected.
+const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
+
+async fn run_ws_with_session_watchdog<F>(
+    state: Arc<AppState>,
+    token: String,
+    session: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let watchdog = async move {
+        let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
+        interval.tick().await; // skip immediate first tick
+        loop {
+            interval.tick().await;
+            if let Err(err) = require_user_from_token(&state, &token).await {
+                tracing::info!(
+                    code = ?err.code,
+                    "ws session invalidated mid-flight; closing socket",
+                );
+                return;
+            }
+        }
+    };
+    tokio::pin!(session);
+    tokio::pin!(watchdog);
+    tokio::select! {
+        _ = &mut session => {}
+        _ = &mut watchdog => {
+            // session future drops here, dropping its socket → close.
+        }
+    }
 }
 
 async fn verify_server_access(
