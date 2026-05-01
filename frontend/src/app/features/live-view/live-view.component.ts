@@ -178,6 +178,10 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private connectSSE(): void {
+    // jsdom (used by ng test) doesn't define EventSource — guard so
+    // unit tests don't blow up when the component constructor fires
+    // SSE connection through setTimeout.
+    if (typeof EventSource === 'undefined') return;
     // TASK-039-D — token no longer in URL query. EventSource is
     // same-origin so the auth_token cookie attaches automatically;
     // backend reads it via extract_bearer_token's cookie fallback.

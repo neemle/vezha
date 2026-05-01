@@ -348,6 +348,7 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
+    if (typeof EventSource === 'undefined') return;
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
     const url = `${base}?includeProcesses=true`;
     this.eventSource = new EventSource(url, { withCredentials: true });

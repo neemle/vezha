@@ -118,9 +118,15 @@ describe('AuthService', () => {
   });
 
   describe('session restore', () => {
-    it('should restore user from valid token in localStorage on construction', () => {
-      localStorage.setItem('vezha_access_token', validToken);
+    // After v1.11.30 the SPA is cookie-only. restoreSession no
+    // longer decodes a JWT from localStorage; instead it asks the
+    // backend `/api/auth/me` whenever any indicator suggests a
+    // session might exist (cached profile, legacy access token, or
+    // a csrf_token cookie set by the backend). Without any indicator
+    // the constructor stays quiet — no /me request — so the login
+    // page doesn't burst 401s on every cold load.
 
+    function freshService(): { svc: AuthService; http: HttpTestingController } {
       TestBed.resetTestingModule();
       TestBed.configureTestingModule({
         providers: [
@@ -130,98 +136,54 @@ describe('AuthService', () => {
           provideRouter([]),
         ],
       });
+      const svc = TestBed.inject(AuthService);
+      const http = TestBed.inject(HttpTestingController);
+      return { svc, http };
+    }
 
-      const freshService = TestBed.inject(AuthService);
-      httpTesting = TestBed.inject(HttpTestingController);
-
-      expect(freshService.isAuthenticated()).toBe(true);
-      expect(freshService.currentUser()?.email).toBe('test@example.com');
-
-      // restoreSession calls fetchAndCacheProfile for valid tokens
-      const profileReq = httpTesting.match('/api/auth/me');
-      profileReq.forEach((r) => r.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: false }));
+    it('issues no /api/auth/me call when no session indicators exist', () => {
+      const { http } = freshService();
+      // Nothing in storage and no csrf cookie — restoreSession
+      // should short-circuit. httpTesting.verify() in afterEach
+      // would fail if a request had been issued.
+      http.expectNone('/api/auth/me');
     });
 
-    it('should clear session when stored token has invalid format', () => {
-      localStorage.setItem('vezha_access_token', 'not-a-jwt');
-
-      TestBed.resetTestingModule();
-      TestBed.configureTestingModule({
-        providers: [
-          provideZonelessChangeDetection(),
-          provideHttpClient(),
-          provideHttpClientTesting(),
-          provideRouter([]),
-        ],
-      });
-
-      const freshService = TestBed.inject(AuthService);
-      httpTesting = TestBed.inject(HttpTestingController);
-
-      expect(freshService.currentUser()).toBeNull();
-      expect(localStorage.getItem('vezha_access_token')).toBeNull();
-    });
-
-    it('should attempt silentRefresh when stored token is expired and clear on failure', async () => {
-      const expiredPayload = {
-        sub: 'user-123',
-        email: 'test@example.com',
-        is_platform_admin: 'False',
-        exp: Math.floor(Date.now() / 1000) - 3600,
-        iat: Math.floor(Date.now() / 1000) - 7200,
-        token_type: 'access',
-      };
-      localStorage.setItem('vezha_access_token', createValidJwt(expiredPayload));
-      // No refresh token — silentRefresh returns false immediately
-
-      TestBed.resetTestingModule();
-      TestBed.configureTestingModule({
-        providers: [
-          provideZonelessChangeDetection(),
-          provideHttpClient(),
-          provideHttpClientTesting(),
-          provideRouter([]),
-        ],
-      });
-
-      const freshService = TestBed.inject(AuthService);
-      httpTesting = TestBed.inject(HttpTestingController);
-
-      // silentRefresh is async — wait for microtask to settle
-      await vi.waitFor(() => {
-        expect(freshService.currentUser()).toBeNull();
-      });
-      expect(localStorage.getItem('vezha_access_token')).toBeNull();
-    });
-
-    it('should use cached profile during session restore', () => {
-      localStorage.setItem('vezha_access_token', validToken);
+    it('hydrates currentUser from cached profile and refreshes via /api/auth/me', () => {
       localStorage.setItem('vezha_user_profile', JSON.stringify({
         id: 'user-123',
         email: 'test@example.com',
         name: 'Test User',
         isPlatformAdmin: true,
       }));
+      const { svc, http } = freshService();
 
-      TestBed.resetTestingModule();
-      TestBed.configureTestingModule({
-        providers: [
-          provideZonelessChangeDetection(),
-          provideHttpClient(),
-          provideHttpClientTesting(),
-          provideRouter([]),
-        ],
+      // Optimistic hydration from cache should populate currentUser
+      // synchronously.
+      expect(svc.currentUser()?.name).toBe('Test User');
+      expect(svc.isPlatformAdmin()).toBe(true);
+
+      // Then the constructor fires /api/auth/me to refresh.
+      const req = http.expectOne('/api/auth/me');
+      req.flush({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User Updated',
+        isPlatformAdmin: true,
       });
+      expect(svc.currentUser()?.name).toBe('Test User Updated');
+    });
 
-      const freshService = TestBed.inject(AuthService);
-      httpTesting = TestBed.inject(HttpTestingController);
-
-      expect(freshService.currentUser()?.name).toBe('Test User');
-      expect(freshService.isPlatformAdmin()).toBe(true);
-
-      // restoreSession calls fetchAndCacheProfile for valid tokens
-      const profileReq = httpTesting.match('/api/auth/me');
-      profileReq.forEach((r) => r.flush({ id: 'user-123', email: 'test@example.com', name: 'Test User', isPlatformAdmin: true }));
+    it('issues /api/auth/me when a legacy access token is in localStorage', () => {
+      localStorage.setItem('vezha_access_token', validToken);
+      const { http } = freshService();
+      const req = http.expectOne('/api/auth/me');
+      req.flush({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isPlatformAdmin: false,
+      });
     });
   });
 

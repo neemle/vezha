@@ -303,6 +303,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
+    if (typeof EventSource === 'undefined') return;
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
     const url = `${base}?includeContainers=true`;
     this.eventSource = new EventSource(url, { withCredentials: true });

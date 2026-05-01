@@ -247,22 +247,28 @@ export class AuthService implements OnDestroy {
   // Internal helpers
   // ---------------------------------------------------------------------------
 
-  /** On startup, ask the backend who we are. The browser sends the
-   *  auth_token cookie automatically (same-origin); if it's still
-   *  valid the backend returns user info and we populate
-   *  currentUser. Otherwise we try silentRefresh; if that also
-   *  fails the user lands on the login page on first protected
-   *  navigation.
+  /** On startup, ask the backend who we are when there's any reason
+   *  to think we might be logged in. Indicators:
+   *   * a cached profile in localStorage (user was logged in last time)
+   *   * a legacy access token in localStorage
+   *   * a csrf_token cookie (the non-HttpOnly half of cookie auth —
+   *     when this exists, the auth_token cookie almost certainly
+   *     does too)
    *
-   *  Legacy localStorage residue is read once for instant UI hydration
-   *  (so the SPA doesn't flash unauthenticated content while the /me
-   *  call is in flight) but is otherwise ignored — the source of
-   *  truth is the cookie now.
+   *  Without any indicator we stay logged-out without round-tripping
+   *  the backend — keeps fresh load on the login page free of an
+   *  unauthenticated /api/auth/me 401 burst.
    */
   private restoreSession(): void {
-    // Optimistic hydration from cached profile so the UI doesn't
-    // flash logged-out during the /me round-trip.
     const cached = this.loadCachedProfile();
+    const hasLegacyToken = !!localStorage.getItem(TOKEN_KEY);
+    const hasCsrfCookie = document.cookie.includes('csrf_token=');
+    if (!cached && !hasLegacyToken && !hasCsrfCookie) {
+      return;
+    }
+
+    // Optimistic hydration so the UI doesn't flash logged-out during
+    // the /me round-trip.
     if (cached) {
       this.currentUser.set({
         id: cached.id,
@@ -272,7 +278,9 @@ export class AuthService implements OnDestroy {
       });
     }
 
-    // Source of truth: ask the backend. Cookies attach automatically.
+    // Source of truth: ask the backend. Cookies attach automatically
+    // for same-origin; legacy Bearer header is added by the
+    // interceptor.
     this.http
       .get<AuthMeResponse>('/api/auth/me', { withCredentials: true })
       .subscribe({
