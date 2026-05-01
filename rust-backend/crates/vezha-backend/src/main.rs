@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.11";
+const LATEST_AGENT_VERSION: &str = "0.8.12";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -3404,7 +3404,16 @@ async fn serve_agent_download(
 
 async fn serve_metrics(
     State(state): State<Arc<AppState>>,
-) -> (StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String) {
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String), ApiError>
+{
+    // TASK-039-L — gate /metrics behind the same auth as the per-user
+    // Prometheus endpoints. Previously unauthenticated; exposed total
+    // user/server/cluster counts and per-server gauges to anyone with
+    // network reach.  Static `PROMETHEUS_BEARER_TOKEN` env var lets
+    // the scraper authenticate without an OIDC round-trip.
+    let _ctx = require_prometheus_auth(&headers, &state).await?;
+
     // Update connected agents gauge from AgentHub
     let agent_count = state.agent_hub.connected_count().await;
     state.metrics.connected_agents.set(agent_count as i64);
@@ -3433,14 +3442,14 @@ async fn serve_metrics(
     }
 
     let body = state.metrics.encode();
-    (
+    Ok((
         StatusCode::OK,
         [(
             axum::http::header::CONTENT_TYPE,
             "application/openmetrics-text; version=1.0.0; charset=utf-8",
         )],
         body,
-    )
+    ))
 }
 
 async fn metrics_empty() -> (StatusCode, &'static str) {

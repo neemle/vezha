@@ -12,8 +12,11 @@
   hand-built `format!("{{\"email\":\"{}\"}}"...)` to
   `serde_json::json!({"email": email}).to_string()` for proper RFC-8259
   escaping.
+- ✅ TASK-039-L (v1.11.16) — `/metrics` now requires
+  `require_prometheus_auth` (OIDC bearer or `PROMETHEUS_BEARER_TOKEN`).
+  Was unauthenticated; now matches the per-user Prometheus surface.
 
-Remaining: 10 sub-tasks per the table below.
+Remaining: 9 sub-tasks per the table below.
 
 ## Raw Request
 

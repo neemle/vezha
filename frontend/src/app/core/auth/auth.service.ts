@@ -162,6 +162,16 @@ export class AuthService implements OnDestroy {
     const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
     if (!refreshToken) return false;
 
+    // TASK-040-M — short-circuit when the refresh token is itself
+    // expired. Previously we'd POST anyway, get 400 from Keycloak,
+    // and only then `clearSession()` — costing a network round-trip
+    // per stale tab and potentially leaking the dead token to access
+    // logs as a side effect.
+    if (this.isTokenExpired(refreshToken)) {
+      this.clearSession();
+      return false;
+    }
+
     let config: OidcConfigResponse;
     try {
       config = await this.loadOidcConfig();
@@ -378,16 +388,27 @@ export class AuthService implements OnDestroy {
   async loadOidcConfig(): Promise<OidcConfigResponse> {
     if (this.oidcConfig) return this.oidcConfig;
 
-    // Try localStorage cache first (avoids HTTP call with possibly-expired token)
-    const cached = localStorage.getItem(OIDC_CONFIG_KEY);
+    // TASK-040-N — moved from localStorage to sessionStorage. localStorage
+    // persists across tabs and survives XSS lifetime; an attacker who got
+    // a single XSS could swap `issuerUrl` to attacker-controlled, then on
+    // next `login()` the user (and their auth code) gets exfil'd.
+    // sessionStorage is per-tab + per-session, plus we validate the
+    // cached value here as a second line of defence.
+    const cached = sessionStorage.getItem(OIDC_CONFIG_KEY);
     if (cached) {
       try {
-        this.oidcConfig = JSON.parse(cached) as OidcConfigResponse;
-        return this.oidcConfig;
+        const parsed = JSON.parse(cached) as OidcConfigResponse;
+        if (this.isPlausibleOidcConfig(parsed)) {
+          this.oidcConfig = parsed;
+          return this.oidcConfig;
+        }
       } catch {
-        localStorage.removeItem(OIDC_CONFIG_KEY);
+        // fall through and re-fetch
       }
+      sessionStorage.removeItem(OIDC_CONFIG_KEY);
     }
+    // Drop any stale localStorage copy from older versions of the SPA.
+    localStorage.removeItem(OIDC_CONFIG_KEY);
 
     const config = await new Promise<OidcConfigResponse>((resolve, reject) => {
       this.http.get<OidcConfigResponse>('/api/auth/oidc-config').subscribe({
@@ -395,9 +416,38 @@ export class AuthService implements OnDestroy {
         error: (err) => reject(err),
       });
     });
+    if (!this.isPlausibleOidcConfig(config)) {
+      throw new Error('OIDC config rejected by client-side validation');
+    }
     this.oidcConfig = config;
-    localStorage.setItem(OIDC_CONFIG_KEY, JSON.stringify(config));
+    sessionStorage.setItem(OIDC_CONFIG_KEY, JSON.stringify(config));
     return config;
+  }
+
+  /**
+   * Sanity-check an OIDC config before trusting `issuerUrl` for redirects.
+   * Defends against the XSS-rewrites-cache attack: even if attacker writes
+   * arbitrary JSON to storage, the issuer must (a) parse as URL, (b) use
+   * https:// or http://localhost (dev only), (c) carry no userinfo embedded
+   * in the URL (`https://attacker@victim/...` style).
+   */
+  private isPlausibleOidcConfig(c: unknown): c is OidcConfigResponse {
+    if (!c || typeof c !== 'object') return false;
+    const cfg = c as Record<string, unknown>;
+    if (typeof cfg['issuerUrl'] !== 'string' || typeof cfg['clientId'] !== 'string') {
+      return false;
+    }
+    let url: URL;
+    try {
+      url = new URL(cfg['issuerUrl']);
+    } catch {
+      return false;
+    }
+    const isHttps = url.protocol === 'https:';
+    const isLocalDev = url.protocol === 'http:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname);
+    if (!isHttps && !isLocalDev) return false;
+    if (url.username || url.password) return false;
+    return true;
   }
 
   // ---------------------------------------------------------------------------

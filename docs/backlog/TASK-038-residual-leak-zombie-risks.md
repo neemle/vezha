@@ -4,9 +4,25 @@
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
 
-**Progress:** TASK-038-D (VncManager Drop) and TASK-038-F
-(SNAPSHOT_IN_FLIGHT RAII guard) shipped in v1.11.15. Remaining:
-A, B, C, E, G — all VERY LOW / LOW.
+**Progress:**
+- ✅ TASK-038-D (v1.11.15) — VncManager Drop cancels every active
+  session token.
+- ✅ TASK-038-F (v1.11.15) — SNAPSHOT_IN_FLIGHT replaced with
+  SnapshotGuard RAII type.
+- ✅ TASK-038-A (v1.11.16) — PtySession keepalive thread now uses a
+  Condvar; Drop wakes it via notify_all instead of leaving it asleep
+  for up to 15 s.
+- ✅ TASK-038-B (v1.11.16) — PtySession::Drop documents the kill
+  ordering (notify_all → child.kill) and the read thread's reliance
+  on the resulting EOF; the docker-exec path now also has the
+  alive_cv field for parity (unused but symmetric).
+- ✅ TASK-038-E (v1.11.16) — Forensic scan now has a `cancelled`
+  flag set by `forensic_delete` and `sweep_forensic_jobs`; the scan
+  checks it between files in both passes.
+
+Remaining: TASK-038-C (process-group kill — behaviour-flagged) and
+TASK-038-G (integrity scheduler clean shutdown — needs a caller; no
+shutdown signal infrastructure in the agent today).
 
 ## Raw Request
 

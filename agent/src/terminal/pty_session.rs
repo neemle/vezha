@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, MasterPty, Child};
 use tokio::sync::mpsc;
 
@@ -31,6 +31,14 @@ pub struct PtySession {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     alive: Arc<AtomicBool>,
+    /// Paired with `alive` for the keepalive thread's cancellable wait
+    /// (TASK-038-A). When `alive` flips false, anyone holding a clone
+    /// of this Condvar can wake the keepalive thread immediately
+    /// instead of waiting up to `KEEPALIVE_INTERVAL_SECS` for the
+    /// next sleep tick. Negligible CPU cost (one notify_all call on
+    /// session shutdown), real benefit when many sessions tear down
+    /// at once on a gRPC stream reconnect.
+    alive_cv: Arc<(Mutex<()>, Condvar)>,
     _read_handle: std::thread::JoinHandle<()>,
 }
 
@@ -124,6 +132,7 @@ impl PtySession {
 
         let writer = Arc::new(Mutex::new(writer));
         let alive = Arc::new(AtomicBool::new(true));
+        let alive_cv = Arc::new((Mutex::new(()), Condvar::new()));
 
         // Keepalive — see comment on KEEPALIVE_INTERVAL_SECS. We emit
         // empty `TerminalData` frames via the existing outbound tx
@@ -134,11 +143,20 @@ impl PtySession {
         let ka_tx = tx.clone();
         let ka_sid = session_id.to_string();
         let ka_alive = alive.clone();
+        let ka_alive_cv = alive_cv.clone();
         let ka_rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let interval = std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS);
             while ka_alive.load(Ordering::Relaxed) {
-                std::thread::sleep(interval);
+                // Cancellable wait — Drop signals notify_all to wake
+                // us immediately instead of waiting up to 15 s for the
+                // next sleep tick. wait_timeout returns when either
+                // the timeout elapses OR notify_all fires.
+                {
+                    let (lock, cvar) = &*ka_alive_cv;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cvar.wait_timeout(guard, interval).unwrap_or_else(|e| e.into_inner());
+                }
                 if !ka_alive.load(Ordering::Relaxed) { break; }
                 let heartbeat = AgentToServer {
                     payload: Some(agent_to_server::Payload::TerminalData(TerminalData {
@@ -158,6 +176,7 @@ impl PtySession {
             master: Arc::new(Mutex::new(pair.master)),
             child: Arc::new(Mutex::new(child)),
             alive,
+            alive_cv,
             _read_handle: read_handle,
         })
     }
@@ -253,6 +272,7 @@ impl PtySession {
             // container. Keep `alive` around for struct uniformity but
             // no keepalive thread is spawned.
             alive: Arc::new(AtomicBool::new(true)),
+            alive_cv: Arc::new((Mutex::new(()), Condvar::new())),
             _read_handle: read_handle,
         })
     }
@@ -277,8 +297,11 @@ impl PtySession {
 
     pub fn kill(self) {
         // Signal the keepalive thread to stop before we kill the
-        // child. The thread wakes on its next poll and exits.
+        // child. notify_all wakes the thread immediately so it
+        // doesn't spend up to KEEPALIVE_INTERVAL_SECS sleeping
+        // before noticing alive=false.
         self.alive.store(false, Ordering::Relaxed);
+        self.alive_cv.1.notify_all();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
@@ -294,8 +317,18 @@ impl Drop for PtySession {
     /// browser-side terminal that was open during a backend network
     /// drop would orphan one shell on the host until it exited
     /// naturally.
+    ///
+    /// Sequence:
+    /// 1. Flip `alive=false` and notify_all the keepalive condvar
+    ///    (TASK-038-A) — keepalive thread wakes immediately rather
+    ///    than waiting up to 15 s.
+    /// 2. Kill the child process (TASK-038-B) — the read thread
+    ///    blocks in `reader.read(&mut buf)`; killing the child
+    ///    causes the PTY master to see EOF and the read returns 0,
+    ///    letting the detached read thread exit cleanly.
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
+        self.alive_cv.1.notify_all();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }

@@ -18,8 +18,16 @@
   and forensic report temp files at create time.
 - ✅ TASK-040-J (v1.11.14) — covered by the 040-E whitelist; bootstrap
   tokens can no longer leak via the cert-mint trailer-spew path.
+- ✅ TASK-040-M (v1.11.16) — silentRefresh now short-circuits when the
+  refresh token itself is expired (no wasted POST + clearSession in
+  one place).
+- ✅ TASK-040-N (v1.11.16) — OIDC config moved from localStorage to
+  sessionStorage; client-side validation rejects any cached config
+  whose issuer URL isn't https:// (or http://localhost for dev) and
+  carries no embedded credentials. Stale localStorage copy from older
+  SPA versions is removed on first load.
 
-Remaining: 9 sub-tasks per the table below.
+Remaining: 7 sub-tasks per the table below.
 
 ## Raw Request
 

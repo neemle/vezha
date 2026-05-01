@@ -1133,6 +1133,13 @@ struct ForensicJob {
     temp_path: PathBuf,
     state: Mutex<ForensicState>,
     created_at: Instant,
+    /// TASK-038-E — flipped to true by `forensic_delete` (or by
+    /// `sweep_forensic_jobs` when evicting a still-Running entry).
+    /// `run_forensic_scan` checks this between files; on cancel it
+    /// stops scanning and the temp file is removed by the caller.
+    /// Without this, a multi-GB log scan would keep eating CPU + IO
+    /// long after the user navigated away.
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Global job registry. Jobs live only as long as the agent process — on
@@ -1160,6 +1167,8 @@ fn sweep_forensic_jobs(map: &mut HashMap<String, Arc<ForensicJob>>) {
     }
     for id in to_remove {
         if let Some(job) = map.remove(&id) {
+            // TASK-038-E — if still running, signal the scan thread.
+            job.cancelled.store(true, Ordering::Relaxed);
             let _ = std::fs::remove_file(&job.temp_path);
         }
     }
@@ -1171,6 +1180,7 @@ fn sweep_forensic_jobs(map: &mut HashMap<String, Arc<ForensicJob>>) {
         match oldest {
             Some(k) => {
                 if let Some(job) = map.remove(&k) {
+                    job.cancelled.store(true, Ordering::Relaxed);
                     let _ = std::fs::remove_file(&job.temp_path);
                 }
             }
@@ -1234,6 +1244,7 @@ pub fn start_forensic_scan(days: u32) -> serde_json::Value {
         temp_path: temp_path.clone(),
         state: Mutex::new(ForensicState::Running(ForensicProgress::new())),
         created_at: Instant::now(),
+        cancelled: Arc::new(AtomicBool::new(false)),
     });
     {
         let mut guard = forensic_jobs();
@@ -1356,6 +1367,10 @@ pub fn forensic_delete(report_id: &str) -> serde_json::Value {
     let mut guard = forensic_jobs();
     let map = guard.as_mut().expect("forensic_jobs init");
     if let Some(job) = map.remove(report_id) {
+        // TASK-038-E — signal the scan thread to stop. If still running,
+        // it'll bail at the next per-file check; if already done, this
+        // is a no-op.
+        job.cancelled.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(&job.temp_path);
         serde_json::json!({ "ok": true })
     } else {
@@ -1391,6 +1406,9 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
     let mut pass1_lines: u64 = 0;
     let mut pass1_errors: u64 = 0;
     for (idx, (path, gz)) in files.iter().enumerate() {
+        if job.cancelled.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let mut local_lines: u64 = 0;
         walk_log_file(path, *gz, &re, &mut |e| {
             local_lines += 1;
@@ -1453,6 +1471,9 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
     let mut pass2_lines: u64 = 0;
     let mut matched_lines: u64 = 0;
     for (idx, (path, gz)) in files.iter().enumerate() {
+        if job.cancelled.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let mut local_lines: u64 = 0;
         walk_log_file(path, *gz, &re, &mut |e| {
             local_lines += 1;
