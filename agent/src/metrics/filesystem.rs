@@ -1,10 +1,15 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::Disks;
 
 use crate::grpc::proto::MetricPoint;
 
-thread_local! {
-    static DISKS: std::cell::RefCell<Disks> = std::cell::RefCell::new(Disks::new_with_refreshed_list());
+// See cpu.rs for the rationale: process-global Mutex<Disks> instead
+// of `thread_local!` to avoid the Rust 1.80+ Windows abort on
+// thread_local destructors that touch the System allocator.
+fn disks_state() -> &'static Mutex<Disks> {
+    static DISKS: OnceLock<Mutex<Disks>> = OnceLock::new();
+    DISKS.get_or_init(|| Mutex::new(Disks::new_with_refreshed_list()))
 }
 
 /// Mount points and filesystem types to skip — these are virtual, tiny, or
@@ -37,8 +42,8 @@ fn should_skip(mount: &str, fs_type: &str) -> bool {
 pub fn collect_filesystem_metrics() -> Vec<MetricPoint> {
     let mut metrics = Vec::new();
 
-    DISKS.with(|disks| {
-        let mut disks = disks.borrow_mut();
+    {
+        let mut disks = disks_state().lock().unwrap_or_else(|e| e.into_inner());
         disks.refresh();
         for disk in disks.iter() {
             let mount = disk.mount_point().to_string_lossy().to_string();
@@ -73,7 +78,7 @@ pub fn collect_filesystem_metrics() -> Vec<MetricPoint> {
                 value: free_pct,
             });
         }
-    });
+    }
 
     metrics
 }

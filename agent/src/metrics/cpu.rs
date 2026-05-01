@@ -1,19 +1,33 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::{CpuRefreshKind, System};
 
 use crate::grpc::proto::MetricPoint;
 
-thread_local! {
-    // Use System::new() — we only need CPU data, not a full process snapshot.
-    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new());
+// Process-global persistent System (was thread_local before v1.11.24).
+//
+// Why this changed: Rust 1.80 tightened the System allocator on Windows
+// to abort if any `thread_local!` value's Drop touches the allocator —
+// and `sysinfo::System`'s internal cleanup does. The agent crashed on
+// startup with "fatal runtime error: the System allocator may not use
+// TLS with destructors". Moving the System to a static under a Mutex
+// drops the destructor onto the main thread / process exit, where the
+// allocator is still healthy.
+//
+// Trade-off: serialised access across all callers. Fine here — this
+// collector runs once per second and the lock is held only for the
+// refresh call (a few microseconds).
+fn cpu_system() -> &'static Mutex<System> {
+    static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
+    SYSTEM.get_or_init(|| Mutex::new(System::new()))
 }
 
 /// Collect CPU total average, per-core usage, and per-core iowait.
 pub fn collect_cpu_metrics() -> Vec<MetricPoint> {
     let mut metrics = Vec::new();
 
-    SYSTEM.with(|sys| {
-        let mut sys = sys.borrow_mut();
+    {
+        let mut sys = cpu_system().lock().unwrap_or_else(|e| e.into_inner());
         sys.refresh_cpu_specifics(CpuRefreshKind::new().with_cpu_usage());
 
         // CPU total (average across all cores)
@@ -33,7 +47,7 @@ pub fn collect_cpu_metrics() -> Vec<MetricPoint> {
                 value: cpu.cpu_usage() as f64,
             });
         }
-    });
+    }
 
     // CPU per-core iowait + aggregated average
     let per_core_iowait = read_per_core_iowait();

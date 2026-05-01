@@ -1,18 +1,23 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::Networks;
 
 use crate::grpc::proto::MetricPoint;
 
-thread_local! {
-    static NETWORKS: std::cell::RefCell<Networks> = std::cell::RefCell::new(Networks::new_with_refreshed_list());
+// See cpu.rs for the rationale: process-global Mutex<Networks> instead
+// of `thread_local!` to avoid the Rust 1.80+ Windows abort on
+// thread_local destructors that touch the System allocator.
+fn networks_state() -> &'static Mutex<Networks> {
+    static NETWORKS: OnceLock<Mutex<Networks>> = OnceLock::new();
+    NETWORKS.get_or_init(|| Mutex::new(Networks::new_with_refreshed_list()))
 }
 
 /// Collect per-interface network rx/tx in KiB/s.
 pub fn collect_network_metrics() -> Vec<MetricPoint> {
     let mut metrics = Vec::new();
 
-    NETWORKS.with(|nets| {
-        let mut nets = nets.borrow_mut();
+    {
+        let mut nets = networks_state().lock().unwrap_or_else(|e| e.into_inner());
         nets.refresh();
         for (iface, data) in nets.iter() {
             metrics.push(MetricPoint {
@@ -26,7 +31,7 @@ pub fn collect_network_metrics() -> Vec<MetricPoint> {
                 value: data.transmitted() as f64 / 1024.0,
             });
         }
-    });
+    }
 
     metrics
 }

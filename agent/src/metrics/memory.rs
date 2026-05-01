@@ -1,19 +1,23 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::System;
 
 use crate::grpc::proto::MetricPoint;
 
-thread_local! {
-    // Use System::new() — we only need memory data, not a full process snapshot.
-    static SYSTEM: std::cell::RefCell<System> = std::cell::RefCell::new(System::new());
+// See cpu.rs for the rationale: process-global Mutex<System> instead
+// of `thread_local!` to avoid the Rust 1.80+ Windows abort on
+// thread_local destructors that touch the System allocator.
+fn memory_system() -> &'static Mutex<System> {
+    static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
+    SYSTEM.get_or_init(|| Mutex::new(System::new()))
 }
 
 /// Collect RAM used and total in MiB.
 pub fn collect_memory_metrics() -> Vec<MetricPoint> {
     let mut metrics = Vec::new();
 
-    SYSTEM.with(|sys| {
-        let mut sys = sys.borrow_mut();
+    {
+        let mut sys = memory_system().lock().unwrap_or_else(|e| e.into_inner());
         sys.refresh_memory();
 
         let used_mib = sys.used_memory() as f64 / (1024.0 * 1024.0);
@@ -41,7 +45,7 @@ pub fn collect_memory_metrics() -> Vec<MetricPoint> {
             labels: HashMap::new(),
             value: free_pct,
         });
-    });
+    }
 
     metrics
 }
