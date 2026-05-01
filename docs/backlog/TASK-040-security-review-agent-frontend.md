@@ -4,12 +4,22 @@
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
 
-**Progress:** TASK-040-A ✅ shipped in v1.11.14 (UUID + snapshot-ts
-validators in `agent/src/integrity.rs`, applied at every cmd_* handler
-that derives a path from a cloud-supplied id; tests at
-`integrity.rs` test mod). TASK-040-E ✅ shipped in v1.11.14
-(`SAFE_GRPC_TRAILERS` whitelist in `agent/src/grpc/client.rs`).
-Remaining: 12 sub-tasks per the table below.
+**Progress:**
+- ✅ TASK-040-A (v1.11.14) — UUID + snapshot-ts validators in
+  `agent/src/integrity.rs`, applied at every `cmd_*` handler that
+  derives a path from a cloud-supplied id; 4 traversal-payload tests.
+- ✅ TASK-040-E (v1.11.14) — `SAFE_GRPC_TRAILERS` whitelist in
+  `agent/src/grpc/client.rs`. Anything outside the allowlist logs
+  as `<redacted>`.
+- ✅ TASK-040-F (v1.11.15) — chmod 0700 on `/etc/vezha` and
+  `/var/lib/vezha`; chmod 0600 on `agent.toml`, `client.crt`,
+  `client.key`, `ca.crt`, `cert_meta.json`.
+- ✅ TASK-040-H (v1.11.15) — chmod 0600 on integrity diff temp files
+  and forensic report temp files at create time.
+- ✅ TASK-040-J (v1.11.14) — covered by the 040-E whitelist; bootstrap
+  tokens can no longer leak via the cert-mint trailer-spew path.
+
+Remaining: 9 sub-tasks per the table below.
 
 ## Raw Request
 

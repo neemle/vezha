@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.10";
+const LATEST_AGENT_VERSION: &str = "0.8.11";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -6162,7 +6162,12 @@ async fn create_notification_channel(
             if !email.contains('@') || !email.contains('.') {
                 return Err(ApiError::bad_request(0x00060002, "invalid email address"));
             }
-            format!("{{\"email\":\"{}\"}}", email.replace('"', ""))
+            // TASK-039-K — use serde_json instead of hand-building the
+            // JSON. The previous `format!("{{\"email\":\"{}\"}}", ...)`
+            // only stripped `"` and would leave backslashes (or any
+            // future surrogate-pair input) breaking the parser when
+            // read back. serde_json escapes correctly per RFC 8259.
+            serde_json::json!({ "email": email }).to_string()
         } else if !payload.config_json.is_empty() {
             payload.config_json.clone()
         } else {

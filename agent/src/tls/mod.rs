@@ -14,6 +14,15 @@ pub fn store_credentials(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = AgentConfig::data_dir();
     std::fs::create_dir_all(&data_dir)?;
+    // Lock down the data dir itself — TASK-040-F. Default umask leaves
+    // /var/lib/vezha world-traversable; cert files inside are private,
+    // but the directory listing leaks server-id (file naming) and the
+    // existence of vezha at all. 0700 keeps everything tenant-private.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     std::fs::write(data_dir.join("client.crt"), &cert.client_cert_pem)?;
     std::fs::write(data_dir.join("client.key"), &cert.client_key_pem)?;
@@ -22,8 +31,15 @@ pub fn store_credentials(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let key_path = data_dir.join("client.key");
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        // The private key is the only true secret here, but we also
+        // chmod 0600 the cert + CA so that `ls /var/lib/vezha/` from
+        // a local non-root user reveals nothing useful even on a
+        // misconfigured host where the parent dir's 0700 didn't
+        // stick (containers, custom installs).
+        for name in ["client.key", "client.crt", "ca.crt"] {
+            let p = data_dir.join(name);
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     store_cert_meta(cert)?;
@@ -46,6 +62,11 @@ fn store_cert_meta(cert: &MintCertResponse) -> Result<(), Box<dyn std::error::Er
     };
     let path = AgentConfig::data_dir().join("cert_meta.json");
     std::fs::write(&path, serde_json::to_string(&meta)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 

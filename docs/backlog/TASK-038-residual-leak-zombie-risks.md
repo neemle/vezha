@@ -1,8 +1,12 @@
 # TASK-038 — Residual leak / zombie-thread risks (post v1.11.13)
 
-**Status:** `OPEN`
+**Status:** `IN PROGRESS`
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
+
+**Progress:** TASK-038-D (VncManager Drop) and TASK-038-F
+(SNAPSHOT_IN_FLIGHT RAII guard) shipped in v1.11.15. Remaining:
+A, B, C, E, G — all VERY LOW / LOW.
 
 ## Raw Request
 

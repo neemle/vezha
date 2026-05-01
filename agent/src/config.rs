@@ -69,9 +69,25 @@ impl AgentConfig {
     pub fn save_default(&self) -> Result<(), Box<dyn std::error::Error>> {
         let config_dir = Self::config_dir();
         std::fs::create_dir_all(&config_dir)?;
+        // TASK-040-F — chmod 0700 on the config dir so a local non-root
+        // user can't enumerate it. Best-effort; we ignore the error
+        // because non-Linux installs use $XDG_CONFIG_HOME/vezha which
+        // the user already owns.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = config_dir.join("agent.toml");
         let content = toml::to_string_pretty(self)?;
         std::fs::write(&path, content)?;
+        // Config holds server_id (long-lived agent identity bearer for
+        // the gRPC stream session). 0600 keeps it root-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         tracing::info!("Config saved to {:?}", path);
         Ok(())
     }

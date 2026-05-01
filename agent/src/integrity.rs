@@ -175,14 +175,14 @@ fn run_cycle_best_effort() {
     // Walk every configured watch; one failure doesn't stop the others.
     let Ok(watches) = list_watches() else { return };
     for watch in watches {
-        if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        let Some(_guard) = SnapshotGuard::try_acquire() else {
             tracing::info!("integrity: cycle skipped — snapshot already running");
             break;
-        }
+        };
         if let Err(e) = run_cycle(&watch) {
             tracing::warn!(watch = %watch.id, %e, "integrity: cycle failed");
         }
-        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+        // _guard drops here, releasing SNAPSHOT_IN_FLIGHT.
     }
 }
 
@@ -317,17 +317,17 @@ pub fn cmd_watch_set(
 /// scheduler will).
 fn spawn_targeted_cycle(watch: WatchConfig) {
     std::thread::spawn(move || {
-        if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        let Some(_guard) = SnapshotGuard::try_acquire() else {
             tracing::info!(
                 watch = %watch.id,
                 "integrity: targeted cycle skipped — snapshot already running",
             );
             return;
-        }
+        };
         if let Err(e) = run_cycle(&watch) {
             tracing::warn!(watch = %watch.id, %e, "integrity: targeted cycle failed");
         }
-        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+        // _guard drops at the end of the closure.
     });
 }
 
@@ -391,20 +391,53 @@ pub fn cmd_snapshot_run_now(watch_id: &str) -> serde_json::Value {
     if !is_safe_uuid(watch_id) {
         return invalid_id_error("watch_id");
     }
-    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+    let Some(guard) = SnapshotGuard::try_acquire() else {
         return serde_json::json!({ "ok": true, "started": false, "busy": true });
-    }
+    };
     let id = watch_id.to_string();
     std::thread::spawn(move || {
+        // Move the guard into the spawned thread so it drops there,
+        // not when this function returns.
+        let _guard = guard;
         if let Ok(Some(w)) = load_watch(&id) {
             let _ = run_cycle(&w);
         }
-        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
     });
     serde_json::json!({ "ok": true, "started": true })
 }
 
 static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard for `SNAPSHOT_IN_FLIGHT` (TASK-038-F).
+///
+/// `try_acquire` returns `Some(SnapshotGuard)` if no scan is currently
+/// running, else `None`. The guard's `Drop` clears the flag — so the
+/// scheduler can never get permanently wedged by an early return,
+/// panic, or future code path that forgets to reset.
+///
+/// Mirrors the `TunnelGuard` pattern introduced in v1.11.13 for
+/// `tunnel_senders`. Replaces the previous bare swap+store pattern
+/// where every code path had to remember to reset the flag manually.
+struct SnapshotGuard;
+
+impl SnapshotGuard {
+    fn try_acquire() -> Option<Self> {
+        // SeqCst kept for parity with the original swap so the
+        // ordering relative to other atomics in the file (none today,
+        // but defensive) is unchanged.
+        if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(SnapshotGuard)
+        }
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 // ── Diff report lifecycle (same shape as before; now keyed by watch_id too) ──
 
@@ -1135,6 +1168,16 @@ fn write_json(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
     let mut f = File::create(path).map_err(|e| format!("create: {e}"))?;
     f.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
     f.sync_all().ok();
+    // TASK-040-H — diff reports are written to /tmp on Linux, which is
+    // shared. The contents include full file paths + sha256 hashes
+    // for every file under a watched directory, so any local user
+    // could read them between scan completion and the cloud's DELETE
+    // call. Restrict to owner only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
     Ok(bytes.len() as u64)
 }
 

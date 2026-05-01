@@ -113,3 +113,24 @@ impl VncManager {
         }
     }
 }
+
+impl Drop for VncManager {
+    /// TASK-038-D — symmetric with the v1.11.12 `CollectorManager`
+    /// Drop fix. When the gRPC stream tears down, the manager is
+    /// dropped; without explicit cancellation here, capture tasks
+    /// only notice "the world has ended" on their next `tx.send`
+    /// which can be up to a frame interval later (≈100 ms at
+    /// 10 fps). Cancelling each token immediately closes the
+    /// `cancel.is_cancelled()` check at the top of `capture_loop`.
+    fn drop(&mut self) {
+        // Drop runs synchronously, so we use try_write — the lock is
+        // uncontested at tear-down. If somehow held (a stop_session
+        // call racing with the manager's own Drop), the loop will
+        // exit on its next tx.send anyway.
+        if let Ok(mut sessions) = self.sessions.try_write() {
+            for (_, cancel) in sessions.drain() {
+                cancel.cancel();
+            }
+        }
+    }
+}

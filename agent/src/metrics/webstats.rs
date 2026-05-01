@@ -1566,6 +1566,14 @@ fn write_report(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
     f.write_all(&bytes)
         .map_err(|e| format!("write report: {e}"))?;
     f.sync_all().ok();
+    // TASK-040-H — forensic reports contain raw web-log lines (request
+    // paths, IPs, user-agents). Written to /tmp which is world-readable
+    // by default; restrict to owner before any local user can read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(bytes.len() as u64)
 }
 
