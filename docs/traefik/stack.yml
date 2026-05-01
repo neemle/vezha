@@ -227,15 +227,46 @@ services:
         Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
+      # ── mTLS phase 1b (TASK-039-A) ──────────────────────────────
+      # When BOTH env vars are set the ingress runs a SECOND gRPC
+      # listener (parallel to the existing h2c one) that serves
+      # TLS+mTLS:
+      #   * server cert is signed by the CA stored in
+      #     `ca_credentials`, with CN/SAN = INGRESS_TLS_HOSTNAME
+      #   * agents present client certs minted by `mint_cert`; the
+      #     backend verifies them against the same CA and cross-
+      #     checks the SPIFFE SAN against `Hello.server_id`
+      # Old agents (no client cert) keep using the existing h2c
+      # path via Traefik. Phase 2 will drop the h2c path.
+      INGRESS_TLS_HOSTNAME: ${VEZHA_GRPC_HOST}
+      INGRESS_MTLS_BIND: 0.0.0.0:50443
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"
+      # ── Legacy h2c route (kept until phase 2 cutover) ───────────
+      # Old agents continue connecting via Traefik-terminated TLS +
+      # h2c forward. They get no client-cert verification. Will be
+      # removed once every fleet member has upgraded to a v1.11.25+
+      # agent that uses the mTLS route below.
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.rule=Host(`${VEZHA_GRPC_HOST}`) && PathPrefix(`/vezha.v1.AgentControl`)"
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.entrypoints=${TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.tls=true"
       - "traefik.http.routers.${VEZHA_SERVICE}-ingress.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.services.${VEZHA_SERVICE}-ingress.loadbalancer.server.port=8080"
       - "traefik.http.services.${VEZHA_SERVICE}-ingress.loadbalancer.server.scheme=h2c"
+      # ── mTLS TCP-passthrough route (phase 1b) ───────────────────
+      # Traefik forwards the raw TCP connection (TLS handshake and
+      # all) directly to the backend's mTLS port (50443). The
+      # backend terminates TLS and verifies the client cert.
+      #
+      # Requires a `mtls` entrypoint at Traefik's static config:
+      #     --entrypoints.mtls.address=:50443
+      # (Add to the Traefik command line / config file alongside
+      # the existing `web` and `websecure` entrypoints.)
+      - "traefik.tcp.routers.${VEZHA_SERVICE}-ingress-mtls.entrypoints=mtls"
+      - "traefik.tcp.routers.${VEZHA_SERVICE}-ingress-mtls.rule=HostSNI(`${VEZHA_GRPC_HOST}`)"
+      - "traefik.tcp.routers.${VEZHA_SERVICE}-ingress-mtls.tls.passthrough=true"
+      - "traefik.tcp.services.${VEZHA_SERVICE}-ingress-mtls.loadbalancer.server.port=50443"
     networks:
       - internal
       - traefik-net

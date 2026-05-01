@@ -29,7 +29,7 @@ tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "signal",
 tokio-postgres = { version = "0.7.15", features = ["with-chrono-0_4", "with-uuid-1"] }
 tokio-stream = "0.1.17"
 tokio-util = "0.7.15"
-tonic = { version = "0.12.3", features = ["transport"] }
+tonic = { version = "0.12.3", features = ["transport", "tls"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 uuid = { version = "1.18.1", features = ["v4", "serde"] }

@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.21";
+const LATEST_AGENT_VERSION: &str = "0.8.22";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2248,8 +2248,19 @@ CREATE TABLE IF NOT EXISTS ca_credentials (
     cert_pem TEXT NOT NULL,
     key_pem TEXT NOT NULL,
     serial_counter BIGINT NOT NULL DEFAULT 1,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Backend's mTLS server cert (signed by the same CA above) and
+    -- the FQDN it was issued for. Generated lazily on first need by
+    -- `ensure_server_cert`. Re-issued automatically when expired.
+    server_cert_pem TEXT NULL,
+    server_key_pem TEXT NULL,
+    server_cert_hostname TEXT NULL,
+    server_cert_not_after TIMESTAMPTZ NULL
 );
+ALTER TABLE ca_credentials ADD COLUMN IF NOT EXISTS server_cert_pem TEXT NULL;
+ALTER TABLE ca_credentials ADD COLUMN IF NOT EXISTS server_key_pem TEXT NULL;
+ALTER TABLE ca_credentials ADD COLUMN IF NOT EXISTS server_cert_hostname TEXT NULL;
+ALTER TABLE ca_credentials ADD COLUMN IF NOT EXISTS server_cert_not_after TIMESTAMPTZ NULL;
 "#;
 
 const METRICS_SCHEMA_SQL: &str = r#"

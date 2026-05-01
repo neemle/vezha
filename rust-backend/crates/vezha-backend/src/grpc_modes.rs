@@ -640,6 +640,25 @@ impl GrpcRuntimeState {
             .cloned()
     }
 
+    /// Issue (or load + auto-renew) the backend's mTLS server cert,
+    /// signed by the same internal CA agents trust. Called once at
+    /// ingress startup; not cached because the listener lifetime
+    /// covers the full validity window of a 1-year cert.
+    pub async fn server_cert(
+        &self,
+        hostname: &str,
+    ) -> anyhow::Result<crate::ca::ServerCertMaterial> {
+        let ca = self
+            .ca()
+            .await
+            .map_err(|s| anyhow::anyhow!("load CA: {}", s.message()))?;
+        let db = self
+            .db()
+            .await
+            .map_err(|s| anyhow::anyhow!("acquire db: {}", s.message()))?;
+        crate::ca::ensure_server_cert(&db, &ca, hostname).await
+    }
+
     /// Get a working DB client, reconnecting transparently if needed.
     async fn db(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Client>, Status> {
         self.business_db
@@ -699,16 +718,96 @@ pub async fn run_ingress_server<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let service = AgentControlGrpcService { state };
-    info!(%bind_addr, "ingress mode started");
+    info!(%bind_addr, "ingress mode started (h2c)");
 
-    tonic::transport::Server::builder()
+    // TASK-039-A phase 1b — dual-listener architecture during the
+    // mTLS rollout:
+    //   * primary h2c listener on `bind_addr` — old agents going
+    //     through Traefik (TLS termination → h2c forward) keep
+    //     working unchanged.
+    //   * optional mTLS listener on `INGRESS_MTLS_BIND` (e.g.
+    //     `0.0.0.0:50443`) — Traefik TCP-passthroughs to here.
+    //     Agents present client certs minted by `mint_cert`; the
+    //     `agent_stream` handler verifies SAN ≡ Hello.server_id.
+    //
+    // Phase 2 will drop the h2c path. Until then both run in
+    // parallel and share state via `Arc<GrpcRuntimeState>`.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_for_outer = cancel.clone();
+    tokio::spawn(async move {
+        shutdown.await;
+        cancel_for_outer.cancel();
+    });
+
+    let mtls_task = match build_mtls_listener(state.clone(), cancel.clone()).await? {
+        Some(fut) => Some(tokio::spawn(fut)),
+        None => None,
+    };
+
+    // Primary h2c listener — the existing path.
+    let h2c_service = AgentControlGrpcService { state: state.clone() };
+    let h2c_cancel = cancel.clone();
+    let h2c_result = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
-        .add_service(grpc::agent_control_server::AgentControlServer::new(service))
-        .serve_with_shutdown(bind_addr, shutdown)
+        .add_service(grpc::agent_control_server::AgentControlServer::new(h2c_service))
+        .serve_with_shutdown(bind_addr, async move { h2c_cancel.cancelled().await })
         .await
-        .context("ingress gRPC server terminated with error")
+        .context("ingress h2c server terminated with error");
+
+    // Stop the mTLS listener too (in case h2c failed independently).
+    cancel.cancel();
+    if let Some(task) = mtls_task {
+        if let Err(e) = task.await {
+            warn!(?e, "mTLS listener task join failed");
+        }
+    }
+    h2c_result
+}
+
+/// If `INGRESS_TLS_HOSTNAME` and `INGRESS_MTLS_BIND` are both set,
+/// build (but don't await) the mTLS server future. Returns `None`
+/// when mTLS is disabled — the caller skips the parallel listener.
+async fn build_mtls_listener(
+    state: Arc<GrpcRuntimeState>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<Option<impl Future<Output = ()>>> {
+    let Ok(hostname) = std::env::var("INGRESS_TLS_HOSTNAME") else { return Ok(None) };
+    let Ok(bind_str) = std::env::var("INGRESS_MTLS_BIND") else { return Ok(None) };
+    if hostname.is_empty() || bind_str.is_empty() {
+        return Ok(None);
+    }
+    let mtls_addr: SocketAddr = bind_str
+        .parse()
+        .with_context(|| format!("INGRESS_MTLS_BIND not a SocketAddr: {bind_str}"))?;
+
+    let server_cert = state.server_cert(&hostname).await?;
+    let identity = tonic::transport::Identity::from_pem(
+        server_cert.cert_pem.as_bytes(),
+        server_cert.key_pem.as_bytes(),
+    );
+    let ca_root = tonic::transport::Certificate::from_pem(server_cert.ca_chain_pem.as_bytes());
+    let tls = tonic::transport::ServerTlsConfig::new()
+        .identity(identity)
+        .client_ca_root(ca_root)
+        .client_auth_optional(true);
+
+    info!(hostname = %hostname, %mtls_addr, "ingress mTLS listener configured");
+
+    let service = AgentControlGrpcService { state };
+    Ok(Some(async move {
+        let result = tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+            .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+            .tls_config(tls)
+            .expect("ingress mTLS tls_config")
+            .add_service(grpc::agent_control_server::AgentControlServer::new(service))
+            .serve_with_shutdown(mtls_addr, async move { cancel.cancelled().await })
+            .await;
+        if let Err(e) = result {
+            error!(?e, "ingress mTLS listener terminated with error");
+        }
+    }))
 }
 
 #[derive(Clone)]
@@ -896,6 +995,21 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // metadata entry set by the ingress — first value in the
         // left-to-right chain is the original client.
         let forwarded_ip = extract_forwarded_ip(request.metadata());
+        // TASK-039-A phase 1b — if the connection presented a client
+        // cert (mTLS port via Traefik passthrough), pull the
+        // server_id encoded in its SAN. Hello.server_id MUST match.
+        // Connections without a client cert (legacy h2c via Traefik)
+        // skip this check until phase 2.
+        let cert_server_id: Option<Uuid> = match request.peer_certs() {
+            Some(certs) => match certs.first() {
+                Some(cert) => {
+                    let der: &[u8] = &cert[..];
+                    crate::ca::extract_server_id_from_cert(der)
+                }
+                None => None,
+            },
+            None => None,
+        };
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(8);
         let first = read_first_message(&mut inbound).await?;
@@ -903,6 +1017,19 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             return Ok(wrap_stream(rx));
         };
         let hello = extract_hello(first_message)?;
+        if let Some(cert_id) = cert_server_id {
+            if hello.server_id.is_empty()
+                || Uuid::parse_str(&hello.server_id).map(|u| u != cert_id).unwrap_or(true)
+            {
+                warn!(
+                    %cert_id, hello_server_id = %hello.server_id,
+                    "agent presented cert that does not match Hello.server_id; rejecting",
+                );
+                return Err(Status::permission_denied(
+                    "[0x000C0020] client cert does not match Hello.server_id",
+                ));
+            }
+        }
         let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
         let (server_id, admitted) = {
             let db = self.state.db().await?;
