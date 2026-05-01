@@ -1,18 +1,38 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Download the new agent binary, verify its SHA256, swap it in place of the
-/// currently running executable, and exit so the service manager restarts us.
+/// Build-time-embedded Ed25519 signing public key (hex-encoded, 64
+/// chars = 32 bytes). Generated once by the operator on a workstation
+/// (`openssl genpkey -algorithm Ed25519` → extract pubkey), committed
+/// here. The matching private key lives outside this repo entirely
+/// (1Password / hardware key) and is mirrored to a GitHub Actions
+/// secret used at release time to sign each agent binary's SHA256.
+///
+/// When this constant is empty (current default during rollout),
+/// the agent accepts unsigned updates — preserves the legacy flow
+/// for fleets that haven't completed the signing-key setup yet.
+/// When non-empty, every upgrade MUST carry a valid signature or
+/// the update is refused. This is the kill-switch path the audit
+/// (TASK-040-B, CRITICAL) wanted: a compromised cloud can no longer
+/// hand the agent any binary it likes by pairing it with a matching
+/// SHA256.
+pub const SIGNING_PUBKEY_HEX: &str = "";
+
+/// Download the new agent binary, verify its SHA256 + Ed25519
+/// signature, swap it in place of the currently running executable,
+/// and exit so the service manager restarts us.
 pub async fn perform_upgrade(
     url: &str,
     expected_sha256: &str,
     target_version: &str,
+    signature_b64: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!(
-        "Upgrade requested: {} (sha={}, url={})",
+        "Upgrade requested: {} (sha={}, url={}, signed={})",
         target_version,
         expected_sha256,
-        url
+        url,
+        !signature_b64.is_empty(),
     );
 
     if url.is_empty() {
@@ -20,6 +40,28 @@ pub async fn perform_upgrade(
     }
     if expected_sha256.is_empty() {
         return Err("empty expected_sha256".into());
+    }
+
+    // TASK-040-B — signature policy.
+    //   * pubkey set + sig set     → verify; refuse on mismatch.
+    //   * pubkey set + sig empty   → refuse (caller misconfigured).
+    //   * pubkey empty + sig empty → legacy mode, accept.
+    //   * pubkey empty + sig set   → refuse (operator hasn't deployed
+    //                                 the pubkey yet; would silently
+    //                                 succeed-without-verify otherwise).
+    if !SIGNING_PUBKEY_HEX.is_empty() && signature_b64.is_empty() {
+        return Err(
+            "signed updates required but cloud sent no signature; \
+             refusing to upgrade"
+                .into(),
+        );
+    }
+    if SIGNING_PUBKEY_HEX.is_empty() && !signature_b64.is_empty() {
+        return Err(
+            "agent has no embedded signing pubkey but cloud supplied a \
+             signature; refusing to upgrade until the pubkey is deployed"
+                .into(),
+        );
     }
 
     // 1. Find the install path (NOT current_exe, which is memfd for xsfx)
@@ -43,14 +85,23 @@ pub async fn perform_upgrade(
         .into());
     }
 
-    // 4. Make executable (unix)
+    // 4. Verify Ed25519 signature over the SHA256 bytes (when enforced).
+    if !SIGNING_PUBKEY_HEX.is_empty() {
+        if let Err(e) = verify_signature(&actual_sha, signature_b64) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("signature verification failed: {e}").into());
+        }
+        tracing::info!("agent binary signature verified");
+    }
+
+    // 5. Make executable (unix)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
     }
 
-    // 5. Platform-specific swap
+    // 6. Platform-specific swap
     swap_binary(&install_path, &tmp_path)?;
 
     tracing::info!("Binary swapped. Restarting service...");
@@ -60,6 +111,71 @@ pub async fn perform_upgrade(
     // If restart_service fails or returns (shouldn't), exit as fallback
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     std::process::exit(0);
+}
+
+/// Verify the Ed25519 signature over the binary's SHA256 (32 bytes)
+/// against the embedded `SIGNING_PUBKEY_HEX`. Returns Ok(()) on
+/// match, Err with a short reason otherwise.
+///
+/// Signing scheme (must match the release CI):
+///   message  = sha256_bytes  (the binary's hash, raw 32 bytes —
+///                              NOT the hex string)
+///   pubkey   = SIGNING_PUBKEY_HEX as bytes (32 bytes Ed25519)
+///   sig      = ed25519::Signature, base64-encoded for transport
+fn verify_signature(sha_hex: &str, sig_b64: &str) -> Result<(), String> {
+    use base64::Engine;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    // The Hello/UpgradeAgent params carry hex strings; convert back to
+    // raw bytes for the signature check.
+    let sha_bytes = hex_decode(sha_hex.trim())
+        .ok_or_else(|| "invalid sha256 hex".to_string())?;
+    if sha_bytes.len() != 32 {
+        return Err(format!("sha256 must be 32 bytes, got {}", sha_bytes.len()));
+    }
+
+    let pub_bytes = hex_decode(SIGNING_PUBKEY_HEX)
+        .ok_or_else(|| "embedded SIGNING_PUBKEY_HEX is malformed".to_string())?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "pubkey must be 32 bytes")?;
+    let verifying_key =
+        VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("pubkey: {e}"))?;
+
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|e| format!("signature base64: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "signature must be 64 bytes")?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    verifying_key
+        .verify(&sha_bytes, &signature)
+        .map_err(|e| format!("verify: {e}"))
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 /// Restart the agent service via the platform's service manager.

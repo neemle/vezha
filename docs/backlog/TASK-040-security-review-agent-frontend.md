@@ -76,6 +76,23 @@
   `extract_streaming_token` no longer accepts the query fallback.
   Browser attaches the auth cookie to same-origin upgrades
   automatically.
+- 🟡 TASK-040-B (v1.11.31, framework shipped) — Agent's
+  `perform_upgrade` now verifies Ed25519 signatures against an
+  embedded `SIGNING_PUBKEY_HEX` constant. Backend reads sidecar
+  `.sig` files from `/app/downloads/` and forwards via the
+  `signature_b64` command param. Policy:
+    * pubkey set + sig set     → verify; refuse on mismatch
+    * pubkey set + sig empty   → refuse
+    * pubkey empty + sig empty → legacy mode (during rollout)
+    * pubkey empty + sig set   → refuse
+  **Operator activation** (still needed): generate an Ed25519
+  keypair on a workstation (`openssl genpkey -algorithm Ed25519`),
+  put the 32-byte pubkey hex in `agent/src/upgrade.rs`'s
+  `SIGNING_PUBKEY_HEX` const, store the private key in 1Password +
+  GitHub Actions secret `VEZHA_AGENT_SIGNING_KEY`. Add a CI step
+  to sign each agent binary's SHA256 with the private key and
+  publish `${filename}.sig` next to it. Until that lands the agent
+  runs in legacy unsigned mode (current behaviour).
 - ⏸ TASK-040-C — **WON'T FIX (by design)**. Operators rely on the
   agent providing a root shell over the terminal feature; this is a
   product contract, not a bug. Other defenses reduce blast radius

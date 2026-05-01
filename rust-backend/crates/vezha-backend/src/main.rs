@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.26";
+const LATEST_AGENT_VERSION: &str = "0.8.27";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -13788,6 +13788,21 @@ async fn upgrade_agent(
     params.insert("download_url".to_string(), download_url.clone());
     params.insert("expected_sha256".to_string(), sha.clone());
     params.insert("target_version".to_string(), LATEST_AGENT_VERSION.to_string());
+
+    // TASK-040-B — sidecar Ed25519 signature over the SHA256 bytes.
+    // The release pipeline (or the operator manually) signs each
+    // agent binary's hash with the private key matching the agent's
+    // embedded SIGNING_PUBKEY_HEX, and stores the base64 signature
+    // at `${filename}.sig` next to the binary in /app/downloads/.
+    // If the .sig file is absent we send an empty string and let
+    // the agent's policy decide (it'll refuse the upgrade if its
+    // pubkey is set, or proceed legacy-mode if it isn't).
+    let sig_path = format!("/app/downloads/{filename}.sig");
+    let signature_b64 = match std::fs::read_to_string(&sig_path) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => String::new(),
+    };
+    params.insert("signature_b64".to_string(), signature_b64);
 
     // Fire the command — don't wait for a result. After the upgrade, the
     // agent will exit and reconnect with the new version.
