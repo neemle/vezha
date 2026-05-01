@@ -860,6 +860,32 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             Status::internal("[0x000C0011] cert minting failed")
         })?;
 
+        // TASK-039-A residual — generate and persist a fresh 32-byte
+        // HMAC secret. Returned to the agent in the response so it
+        // can sign every Hello with it. Rotated on every mint_cert.
+        let identity_secret: [u8; 32] = {
+            use rand::RngCore;
+            let mut buf = [0u8; 32];
+            rand::rng().fill_bytes(&mut buf);
+            buf
+        };
+        {
+            let db = self.state.db().await?;
+            db.execute(
+                "UPDATE servers SET identity_secret = $2 WHERE id = $1",
+                &[&server_id, &(&identity_secret[..])],
+            )
+            .await
+            .map_err(|err| {
+                error!(%server_id, ?err, "persist identity secret");
+                Status::internal("[0x000C0012] persist identity secret")
+            })?;
+        }
+        let identity_secret_hex = identity_secret
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
         let response = grpc::MintCertResponse {
             client_cert_pem: minted.cert_pem.into_bytes(),
             client_key_pem: minted.key_pem.into_bytes(),
@@ -873,6 +899,7 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
                 nanos: minted.not_after.nanosecond() as i32,
             }),
             serial: minted.serial_hex,
+            identity_secret_hex,
         };
         Ok(Response::new(response))
     }
@@ -1045,6 +1072,17 @@ async fn resolve_admission(
     };
     if !server_exists(db, server_id).await? {
         return Ok((None, rejected_welcome("Server not found")));
+    }
+
+    // TASK-039-A residual — verify the agent's HMAC over the Hello
+    // payload. If the server has a secret recorded (it ran
+    // mint_cert at least once on a v0.8.24+ agent), the HMAC is
+    // mandatory. Otherwise (legacy agent, no secret stored yet),
+    // we accept the Hello unverified for backward compat — the
+    // agent will get a secret on its next cert renewal.
+    if !verify_hello_identity(db, server_id, hello).await? {
+        warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
+        return Ok((None, rejected_welcome("Identity proof required")));
     }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
@@ -2020,6 +2058,72 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
     Ok(row.is_some())
 }
 
+/// TASK-039-A residual — verify the Hello's HMAC against the
+/// server's stored identity secret.
+///
+/// Returns `Ok(true)` to accept the Hello, `Ok(false)` to reject:
+///   * No secret stored yet → legacy agent, accept (transitional).
+///   * Secret stored, no HMAC fields on the Hello → reject.
+///   * Secret stored, HMAC mismatches → reject.
+///   * Secret stored, timestamp outside ±120 s of now → reject.
+///   * All present and matching → accept.
+///
+/// Bubbles `Err(Status)` only on DB-access failures.
+async fn verify_hello_identity(
+    db: &Client,
+    server_id: Uuid,
+    hello: &grpc::Hello,
+) -> Result<bool, Status> {
+    let row = db
+        .query_opt(
+            "SELECT identity_secret FROM servers WHERE id = $1",
+            &[&server_id],
+        )
+        .await
+        .map_err(db_status)?;
+    let secret: Option<Vec<u8>> = row.and_then(|r| r.get("identity_secret"));
+    let Some(secret) = secret else {
+        // Legacy path — no secret yet; accept until the agent mints
+        // its next cert. Phase 2 will flip this to "reject if older
+        // than the rollout grace window".
+        return Ok(true);
+    };
+
+    if hello.identity_hmac_hex.is_empty()
+        || hello.identity_nonce_hex.is_empty()
+        || hello.identity_timestamp == 0
+    {
+        return Ok(false);
+    }
+
+    // Replay window: ±120 s. Agent and backend should be NTP-synced;
+    // 2 minutes is generous for clock skew without giving attackers
+    // a useful window for capture-and-replay.
+    let now_unix = chrono::Utc::now().timestamp();
+    if (now_unix - hello.identity_timestamp).abs() > 120 {
+        return Ok(false);
+    }
+
+    let payload = format!(
+        "identity_v1|{server_id}|{}|{}|{}",
+        hello.session_id,
+        hello.identity_nonce_hex,
+        hello.identity_timestamp,
+    );
+
+    use hmac::{Hmac, Mac};
+    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
+    };
+    mac.update(payload.as_bytes());
+
+    let Ok(provided) = hex::decode(&hello.identity_hmac_hex) else {
+        return Ok(false);
+    };
+    Ok(mac.verify_slice(&provided).is_ok())
+}
+
 fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(value).map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
 }
@@ -2091,6 +2195,9 @@ mod ip_resolution_tests {
             local_ips: Vec::new(),
             session_id: String::new(),
             has_gui: false,
+            identity_hmac_hex: String::new(),
+            identity_nonce_hex: String::new(),
+            identity_timestamp: 0,
         }
     }
 

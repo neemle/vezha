@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.23";
+const LATEST_AGENT_VERSION: &str = "0.8.24";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2033,6 +2033,10 @@ CREATE TABLE IF NOT EXISTS servers (
     name TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- TASK-039-A residual — per-agent HMAC secret used to prove
+-- Hello.server_id at admission time. Rotated on every mint_cert.
+-- NULL until the agent first runs v0.8.24+ and renews its cert.
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS identity_secret BYTEA NULL;
 
 CREATE TABLE IF NOT EXISTS cluster_join_otps (
     cluster_id UUID PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,

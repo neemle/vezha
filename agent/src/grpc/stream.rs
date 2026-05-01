@@ -120,6 +120,13 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     let agent_public_ip = String::new();
     let has_gui = detect_gui_available();
 
+    // TASK-039-A residual — sign the Hello with the per-agent
+    // secret if we have one. Older agents / backends with no secret
+    // leave these fields empty and the backend's admission falls
+    // through to the legacy unproven path.
+    let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) =
+        sign_hello_identity(&config.server_id, &session_id);
+
     tx.send(AgentToServer {
         payload: Some(agent_to_server::Payload::Hello(Hello {
             server_id: config.server_id.clone(),
@@ -136,6 +143,9 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
             local_ips,
             session_id: session_id.clone(),
             has_gui,
+            identity_hmac_hex,
+            identity_nonce_hex,
+            identity_timestamp,
         })),
     })
     .await?;
@@ -764,6 +774,47 @@ fn get_local_ips() -> Vec<String> {
 // `effective_ip_for_record`). Removing the egress also stops a
 // proxy-bypass surprise where `.no_proxy()` defeated the operator's
 // configured proxy.
+
+/// TASK-039-A residual — compute HMAC-SHA256 over a canonical Hello
+/// payload using the agent's persisted identity secret. Returns
+/// (hmac_hex, nonce_hex, unix_seconds) or empty strings + 0 when no
+/// secret is stored (the agent runs in legacy unsigned mode).
+///
+/// Payload format:
+///   identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}
+///
+/// Backend mirrors this exactly in `verify_hello_identity`.
+fn sign_hello_identity(server_id: &str, session_id: &str) -> (String, String, i64) {
+    let Some(secret) = crate::tls::load_identity_secret() else {
+        return (String::new(), String::new(), 0);
+    };
+    let timestamp = chrono::Utc::now().timestamp();
+    // 16 random bytes per Hello — prevents trivial replay even
+    // within the ±120 s window if someone captures a single Hello
+    // and reissues it from a different session_id.
+    let mut nonce_bytes = [0u8; 16];
+    use rand::RngCore;
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_hex = nonce_bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let payload =
+        format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
+    use hmac::{Hmac, Mac};
+    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
+        Ok(m) => m,
+        Err(_) => return (String::new(), nonce_hex, timestamp),
+    };
+    mac.update(payload.as_bytes());
+    let hmac_hex = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    (hmac_hex, nonce_hex, timestamp)
+}
 
 /// Does this host have a running graphical session?
 ///

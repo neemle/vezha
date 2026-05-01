@@ -28,6 +28,14 @@ pub fn store_credentials(
     std::fs::write(data_dir.join("client.key"), &cert.client_key_pem)?;
     std::fs::write(data_dir.join("ca.crt"), &cert.ca_chain_pem)?;
 
+    // TASK-039-A residual — persist the per-agent HMAC secret if the
+    // backend issued one. Older backends (pre-v1.11.28) leave this
+    // empty; the agent simply won't sign Hello messages and the
+    // backend's admission will fall through to the legacy path.
+    if !cert.identity_secret_hex.is_empty() {
+        std::fs::write(data_dir.join("identity.secret"), &cert.identity_secret_hex)?;
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -36,9 +44,12 @@ pub fn store_credentials(
         // a local non-root user reveals nothing useful even on a
         // misconfigured host where the parent dir's 0700 didn't
         // stick (containers, custom installs).
-        for name in ["client.key", "client.crt", "ca.crt"] {
+        for name in ["client.key", "client.crt", "ca.crt", "identity.secret"] {
             let p = data_dir.join(name);
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            // identity.secret may not exist on older backends.
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 
@@ -85,6 +96,45 @@ pub fn load_credentials() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Box<dyn std::er
     let ca = std::fs::read(data_dir.join("ca.crt"))?;
 
     Ok((cert, key, ca))
+}
+
+/// Load the per-agent HMAC secret persisted at `mint_cert` time
+/// (TASK-039-A residual). Returns `None` if no secret was ever
+/// stored — the agent operates in legacy mode against backends
+/// that don't yet require identity proof.
+///
+/// The file holds the hex-encoded 32-byte secret, the same string
+/// returned by the backend in `MintCertResponse.identity_secret_hex`.
+pub fn load_identity_secret() -> Option<Vec<u8>> {
+    let path = AgentConfig::data_dir().join("identity.secret");
+    let hex_str = std::fs::read_to_string(&path).ok()?;
+    let hex_str = hex_str.trim();
+    if hex_str.is_empty() {
+        return None;
+    }
+    decode_hex(hex_str)
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 pub fn needs_renewal(not_after: &prost_types::Timestamp) -> bool {

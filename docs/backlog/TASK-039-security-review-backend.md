@@ -70,19 +70,24 @@
 - ⏸ TASK-039-A (v1.11.26 → reverted in v1.11.27) — Dual-port
   Traefik-bypass mTLS architecture rolled back per operator
   preference: keep h2c between Traefik and backend, no Traefik
-  static-config changes, no separate mTLS port. v1.11.25's
-  CA-in-DB + real cert minting remains shipped and useful (no
-  more hardcoded private keys; agents now have real
-  per-server certs they could use elsewhere).
-  Residual TASK-039-A intent ("prove `Hello.server_id` matches
-  what we issued the cert to") needs an application-layer
-  identity proof — e.g. agent signs the Hello payload with its
-  cert's private key, backend verifies against the cert it
-  minted. Tracked as future work.
+  static-config changes, no separate mTLS port.
+- ✅ TASK-039-A (v1.11.28, residual closed) — Application-layer
+  HMAC identity proof on every Hello. `mint_cert` now also issues
+  a per-agent 32-byte secret (rotated on every cert renewal),
+  persisted to `servers.identity_secret` and returned in
+  `MintCertResponse.identity_secret_hex`. Agent stores it at
+  `/var/lib/vezha/identity.secret` (chmod 0600) and signs every
+  Hello with `HMAC-SHA256(secret, "identity_v1|{server_id}|
+  {session_id}|{nonce_hex}|{timestamp}")`. Backend admission
+  rejects mismatches when a secret exists for the server_id;
+  legacy agents (no secret yet) keep working until their next
+  cert renewal (graceful migration). ±120 s replay window.
+  Closes the audit's "agent self-asserts server_id with no proof"
+  concern without requiring Traefik changes, TLS-at-backend, or
+  any new ports.
 
-Remaining: 2 sub-tasks per the table below — TASK-039-A
-(application-layer identity proof) and TASK-039-D (couples with
-the SPA cookie cutover).
+Remaining: 1 sub-task per the table below — TASK-039-D (couples
+with the SPA cookie cutover).
 
 ## Raw Request
 

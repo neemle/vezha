@@ -54,4 +54,13 @@ message MintCertResponse {
   google.protobuf.Timestamp not_before = 4;
   google.protobuf.Timestamp not_after = 5;
   string serial = 6;
+  // TASK-039-A residual — application-layer identity proof.
+  // 32-byte secret hex-encoded (64 chars). Issued fresh on every
+  // mint_cert call (so cert renewal rotates the secret too). The
+  // agent persists it locally and signs every Hello with it
+  // (HMAC-SHA256 over a canonical message). Backend verifies on
+  // admission. This closes the "agent self-asserts server_id with
+  // no proof" gap without requiring TLS termination at the backend
+  // or Traefik passthrough.
+  string identity_secret_hex = 7;
 }
