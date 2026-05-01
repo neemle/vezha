@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vezha-backend"]
+members = ["crates/vezha-backend", "crates/mock-agent"]
 resolver = "2"
 
 [workspace.package]

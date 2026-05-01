@@ -1,0 +1,30 @@
+[package]
+name = "mock-agent"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+# A minimal headless gRPC client that pretends to be an enrolled
+# agent — used by the E2E suite (Playwright) to populate a test
+# cluster with synthetic telemetry. Not shipped to customers.
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = "3.1.0"
+tonic-build = "0.12.3"

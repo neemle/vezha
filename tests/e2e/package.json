@@ -1,0 +1,17 @@
+{
+  "name": "vezha-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "End-to-end Playwright tests against a running stack populated by mock-agent.",
+  "scripts": {
+    "test": "playwright test",
+    "test:ui": "playwright test --ui",
+    "test:phone": "playwright test --project='phone-iphone13' --project='phone-pixel5'",
+    "test:desktop": "playwright test --project='desktop-1920' --project='laptop-1440'",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "@types/node": "^22"
+  }
+}

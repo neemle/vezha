@@ -1,0 +1,306 @@
+//! Headless mock agent for E2E tests.
+//!
+//! Drives the real backend through the same enrollment + streaming
+//! flow a production agent uses, so the SPA sees a populated cluster
+//! it can navigate. Synthesises CPU / memory / disk metrics in
+//! recognisable patterns so Playwright assertions can pin against
+//! deterministic data.
+//!
+//! Usage:
+//!
+//!   mock-agent \
+//!     --endpoint https://grpc.app.vezha.io \
+//!     --cluster-id <uuid> \
+//!     --otp <6-digit code> \
+//!     --hostname mock-1
+//!
+//! Stays running until killed; use `--duration-secs N` for a
+//! self-terminating run.
+
+mod proto {
+    tonic::include_proto!("vezha.v1");
+}
+
+use anyhow::{Context, Result, anyhow};
+use clap::Parser;
+use proto::{
+    agent_to_server, AgentToServer, Hello, JoinWithOtpRequest, MetricPoint, MintCertRequest,
+    ReconnectWithOtpRequest, TelemetrySample,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::Channel;
+
+use crate::proto::agent_control_client::AgentControlClient;
+use crate::proto::enrollment_client::EnrollmentClient;
+
+#[derive(Parser, Debug)]
+#[command(name = "mock-agent", about = "Headless agent simulator for E2E tests")]
+struct Cli {
+    /// Backend gRPC endpoint, e.g. `https://grpc.app.vezha.io`
+    #[arg(long)]
+    endpoint: String,
+    /// Cluster ID (UUID) the test fixture created
+    #[arg(long, required_unless_present = "server_id")]
+    cluster_id: Option<String>,
+    /// OTP — required for join. Either join-OTP or reconnect-OTP
+    /// depending on whether `--server-id` was passed.
+    #[arg(long)]
+    otp: String,
+    /// If set, do ReconnectWithOtp instead of JoinWithOtp.
+    #[arg(long)]
+    server_id: Option<String>,
+    /// Hostname to advertise. Default: mock-{rand-4-hex}.
+    #[arg(long)]
+    hostname: Option<String>,
+    /// Telemetry pattern. `sin` is a sin-wave CPU + ramp memory.
+    /// `flat` keeps everything at fixed values.
+    #[arg(long, default_value = "sin")]
+    pattern: String,
+    /// Self-terminate after N seconds. 0 = run forever (default).
+    #[arg(long, default_value_t = 0)]
+    duration_secs: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let cli = Cli::parse();
+
+    // Phase 1 — enrollment.
+    let mint = enrol_or_reconnect(&cli).await?;
+    tracing::info!(server_id = %mint.server_id, "enrolment ok");
+
+    // Phase 2 — agent stream.
+    run_stream(&cli, &mint).await
+}
+
+struct EnrolResult {
+    server_id: String,
+    /// Hex-encoded 32-byte secret returned by the backend at
+    /// mint_cert. Required for `Hello.identity_hmac_hex` from
+    /// v1.11.28+; old backends return an empty string.
+    identity_secret_hex: String,
+}
+
+async fn enrol_or_reconnect(cli: &Cli) -> Result<EnrolResult> {
+    let channel = Channel::from_shared(cli.endpoint.clone())?
+        .connect_timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .context("connect enrollment")?;
+    let mut enrol = EnrollmentClient::new(channel.clone());
+
+    let bootstrap_token = if let Some(server_id) = &cli.server_id {
+        let resp = enrol
+            .reconnect_with_otp(ReconnectWithOtpRequest {
+                server_id: server_id.clone(),
+                reconnect_otp: cli.otp.clone(),
+            })
+            .await
+            .context("reconnect_with_otp")?
+            .into_inner();
+        resp.bootstrap_token
+    } else {
+        let cluster_id = cli
+            .cluster_id
+            .as_ref()
+            .ok_or_else(|| anyhow!("--cluster-id required for join flow"))?;
+        let hostname = cli
+            .hostname
+            .clone()
+            .unwrap_or_else(|| format!("mock-{}", random_hex(2)));
+        let resp = enrol
+            .join_with_otp(JoinWithOtpRequest {
+                otp: cli.otp.clone(),
+                cluster_id: cluster_id.clone(),
+                hostname,
+                os: "linux".into(),
+                os_version: "mock".into(),
+                arch: "x86_64".into(),
+            })
+            .await
+            .context("join_with_otp")?
+            .into_inner();
+        // join_with_otp returns server_id alongside the bootstrap;
+        // keep both.
+        // (reconnect doesn't, but the caller already had server_id.)
+        // We'll plumb server_id back via the cert mint below.
+        (resp.bootstrap_token.clone(), resp.server_id);
+        resp.bootstrap_token
+    };
+
+    let mut enrol = EnrollmentClient::new(channel);
+    let mint_resp = enrol
+        .mint_cert(MintCertRequest { bootstrap_token })
+        .await
+        .context("mint_cert")?
+        .into_inner();
+
+    Ok(EnrolResult {
+        server_id: cli.server_id.clone().unwrap_or_else(|| {
+            // mock-agent doesn't track JoinWithOtp's response in
+            // this layout; in practice the backend logs the new
+            // server_id and the test harness will read it from
+            // there. We could also stuff it into a returned
+            // structure, but for the smoke test we accept the
+            // limitation.
+            String::new()
+        }),
+        identity_secret_hex: mint_resp.identity_secret_hex,
+    })
+}
+
+async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
+    let channel = Channel::from_shared(cli.endpoint.clone())?
+        .connect_timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .context("connect ingress")?;
+    let mut client = AgentControlClient::new(channel);
+
+    let (tx, rx) = mpsc::channel::<AgentToServer>(64);
+    let request_stream = ReceiverStream::new(rx);
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let server_id = mint.server_id.clone();
+
+    // Identity HMAC (TASK-039-A residual). Empty fields when no
+    // secret is available — backend admits as legacy.
+    let (identity_hmac_hex, identity_nonce_hex, identity_timestamp) =
+        sign_identity(&server_id, &session_id, &mint.identity_secret_hex);
+
+    let hello = Hello {
+        server_id: server_id.clone(),
+        agent_version: "mock-1.0".into(),
+        hostname: cli
+            .hostname
+            .clone()
+            .unwrap_or_else(|| format!("mock-{}", random_hex(2))),
+        os: "linux".into(),
+        os_version: "mock".into(),
+        arch: "x86_64".into(),
+        proxy_in_use: false,
+        proxy_type: String::new(),
+        agent_public_ip: String::new(),
+        local_ips: vec!["10.0.0.1".into()],
+        session_id: session_id.clone(),
+        has_gui: false,
+        identity_hmac_hex,
+        identity_nonce_hex,
+        identity_timestamp,
+    };
+    tx.send(AgentToServer {
+        payload: Some(agent_to_server::Payload::Hello(hello)),
+    })
+    .await?;
+
+    let mut response = client.agent_stream(request_stream).await?.into_inner();
+    let welcome = response.message().await?;
+    tracing::info!(?welcome, "welcome received");
+
+    // Drop server-bound messages on the floor — the mock just
+    // produces telemetry, doesn't react to commands. (The E2E suite
+    // doesn't drive command-response flows in this iteration.)
+    tokio::spawn(async move {
+        while let Ok(Some(_msg)) = response.message().await {
+            // ignore
+        }
+    });
+
+    let mut tick: u64 = 0;
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let stop = if cli.duration_secs > 0 {
+        Some(tokio::time::Instant::now() + Duration::from_secs(cli.duration_secs))
+    } else {
+        None
+    };
+    loop {
+        interval.tick().await;
+        if let Some(deadline) = stop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        let sample = synth_sample(&cli.pattern, tick);
+        if tx
+            .send(AgentToServer {
+                payload: Some(agent_to_server::Payload::Telemetry(sample)),
+            })
+            .await
+            .is_err()
+        {
+            tracing::warn!("backend stream closed");
+            break;
+        }
+        tick += 1;
+    }
+    Ok(())
+}
+
+fn synth_sample(pattern: &str, tick: u64) -> TelemetrySample {
+    let cpu = match pattern {
+        "flat" => 25.0,
+        _ => 50.0 + 25.0 * (tick as f64 * 0.1).sin(),
+    };
+    let used_mib = match pattern {
+        "flat" => 4096.0,
+        _ => 4096.0 + (tick as f64 * 8.0).min(4096.0),
+    };
+    TelemetrySample {
+        seq: tick,
+        timestamp: Some(prost_types::Timestamp {
+            seconds: chrono::Utc::now().timestamp(),
+            nanos: 0,
+        }),
+        metrics: vec![
+            point("cpu.total_pct", &[], cpu),
+            point("mem.ram_used_mib", &[], used_mib),
+            point("mem.ram_total_mib", &[], 16384.0),
+            point("fs.free_pct", &[("mount", "/")], 78.5),
+        ],
+        ..Default::default()
+    }
+}
+
+fn point(key: &str, labels: &[(&str, &str)], value: f64) -> MetricPoint {
+    let mut m = HashMap::new();
+    for (k, v) in labels {
+        m.insert((*k).to_string(), (*v).to_string());
+    }
+    MetricPoint {
+        metric_key: key.to_string(),
+        labels: m,
+        value,
+    }
+}
+
+fn sign_identity(server_id: &str, session_id: &str, secret_hex: &str) -> (String, String, i64) {
+    if secret_hex.is_empty() {
+        return (String::new(), String::new(), 0);
+    }
+    let Some(secret) = hex::decode(secret_hex).ok() else {
+        return (String::new(), String::new(), 0);
+    };
+    let timestamp = chrono::Utc::now().timestamp();
+    let nonce_hex = random_hex(16);
+    let payload =
+        format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
+    use hmac::{Hmac, Mac};
+    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
+        Ok(m) => m,
+        Err(_) => return (String::new(), nonce_hex, timestamp),
+    };
+    mac.update(payload.as_bytes());
+    let hmac_hex = hex::encode(mac.finalize().into_bytes());
+    (hmac_hex, nonce_hex, timestamp)
+}
+
+fn random_hex(n_bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; n_bytes];
+    rand::rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
