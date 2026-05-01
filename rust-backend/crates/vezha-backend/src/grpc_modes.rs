@@ -589,6 +589,12 @@ pub struct GrpcRuntimeState {
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     redis_conn: Option<redis::aio::ConnectionManager>,
     nats_client: Option<async_nats::Client>,
+    /// Lazily-loaded internal CA. Populated on first `mint_cert` call
+    /// (the enrollment server is the only place that needs it).
+    /// Wrapped in OnceCell+Mutex so we serialise the first lookup
+    /// across concurrent enrollers without taking a global lock on
+    /// the steady-state path.
+    ca: Arc<tokio::sync::OnceCell<Arc<crate::ca::CaMaterial>>>,
 }
 
 #[derive(Clone)]
@@ -612,7 +618,26 @@ impl GrpcRuntimeState {
             geoip_reader,
             redis_conn,
             nats_client,
+            ca: Arc::new(tokio::sync::OnceCell::new()),
         }
+    }
+
+    /// Get (or initialise on first call) the cached internal CA.
+    /// Backs the `mint_cert` enrollment RPC (TASK-039-A).
+    async fn ca(&self) -> Result<Arc<crate::ca::CaMaterial>, Status> {
+        self.ca
+            .get_or_try_init(|| async {
+                let db = self.db().await?;
+                crate::ca::ensure_ca_credentials(&db)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| {
+                        error!(?e, "ensure_ca_credentials failed");
+                        Status::internal("[0x000C0010] CA initialisation failed")
+                    })
+            })
+            .await
+            .cloned()
     }
 
     /// Get a working DB client, reconnecting transparently if needed.
@@ -813,17 +838,37 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             return Err(Status::unauthenticated("[0x000C0004] Invalid bootstrap token"));
         };
 
-        let db = self.state.db().await?;
-        ensure_server_exists(&db, server_id).await?;
-        let now = Utc::now();
-        let not_after = now + Duration::days(3650);
+        // Confirm the server still exists (the bootstrap window may
+        // outlive an admin-side delete). Holding the DB guard across
+        // the CA path is fine — `ensure_ca_credentials` uses its own
+        // connection.
+        {
+            let db = self.state.db().await?;
+            ensure_server_exists(&db, server_id).await?;
+        }
+
+        // TASK-039-A — sign with the internal CA stored in DB,
+        // replacing the previous DEV constants. `ca()` is cached
+        // process-wide; first call seeds the row.
+        let ca = self.state.ca().await?;
+        let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
+            error!(%server_id, ?e, "agent cert mint failed");
+            Status::internal("[0x000C0011] cert minting failed")
+        })?;
+
         let response = grpc::MintCertResponse {
-            client_cert_pem: DEV_CLIENT_CERT_PEM.as_bytes().to_vec(),
-            client_key_pem: DEV_CLIENT_KEY_PEM.as_bytes().to_vec(),
-            ca_chain_pem: DEV_CA_CERT_PEM.as_bytes().to_vec(),
-            not_before: Some(to_prost_timestamp(now)),
-            not_after: Some(to_prost_timestamp(not_after)),
-            serial: Uuid::new_v4().to_string(),
+            client_cert_pem: minted.cert_pem.into_bytes(),
+            client_key_pem: minted.key_pem.into_bytes(),
+            ca_chain_pem: ca.cert_pem.clone().into_bytes(),
+            not_before: Some(prost_types::Timestamp {
+                seconds: minted.not_before.unix_timestamp(),
+                nanos: minted.not_before.nanosecond() as i32,
+            }),
+            not_after: Some(prost_types::Timestamp {
+                seconds: minted.not_after.unix_timestamp(),
+                nanos: minted.not_after.nanosecond() as i32,
+            }),
+            serial: minted.serial_hex,
         };
         Ok(Response::new(response))
     }
@@ -2017,58 +2062,12 @@ fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
         .unwrap_or(false)
 }
 
-const DEV_CLIENT_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
-MIIDFTCCAf2gAwIBAgIULNC41J849z+hh+SNG85QUJB1mmwwDQYJKoZIhvcNAQEL
-BQAwGjEYMBYGA1UEAwwPdmV6aGEtZGV2LWFnZW50MB4XDTI2MDIyNTEwMDMwNVoX
-DTM2MDIyMzEwMDMwNVowGjEYMBYGA1UEAwwPdmV6aGEtZGV2LWFnZW50MIIBIjAN
-BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxQEDxiehqtCgnTSDdS5uI3Wt9knu
-YimWeOsSiCHTu1xafShARXChxFW1tOlxy7YCgDqBAGw64AtR6Nl4GCifUHpaiYMy
-NrxJ5yT5A6bPLNO+NdSJq4RqNN19bP6Yk+0q3eo7nPGtyG3jus0Gx4Yf89Jux9pZ
-fQVHwBBTHtVnEi72FV9rHAlwHCGoLYh3GUVzb/Ptr1hEmtmCNxrsL5bY4QN8kBjc
-nn1w9KN1X3oH3omzo0s5Mka97PxXTR2n0ygtJec2s7/SyDJgCQsOUStMrqMEIPnw
-TXYMdWUtd2F9nd9IiefBCBhwXzb5Xk0Pou5iFz9+dHYl9GEyClJ5jVsdDwIDAQAB
-o1MwUTAdBgNVHQ4EFgQUeeatvTEgFEk4PopVBaSgS2ZOo+wwHwYDVR0jBBgwFoAU
-eeatvTEgFEk4PopVBaSgS2ZOo+wwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
-AQsFAAOCAQEAo051ZSi/6oBLENLzQ8Kao8hnhaEmbSKKGheACZ+Y0i2ym2eOX1ZA
-59Ar2vtV57N2ctSLF/zgVfv1RkkJhRs/qjYMDgHx2li5Krxra0NzfjJv3X/vuEUL
-iGW4A8iTFOpkoiPzakQjqCLkuv4kifEaU4/GiQ62vq4bFwld2YNzTWWeCc+45G1h
-lkwXIZ8FnGiDaPMSI4ifuq78cQnCdryB4ew13Aap8Sryrauf5QfUs0UoyZOuwNDj
-I74sWDBZ6fJ1AXZVgYyLKjj1rGOmIYxwOHpShi167zeq4fgFThJYW6JCfpBVUmgh
-vdWuqx4zRy/EmfUI/TwUgwKcJ4OiC0tktw==
------END CERTIFICATE-----
-"#;
-
-const DEV_CLIENT_KEY_PEM: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDFAQPGJ6Gq0KCd
-NIN1Lm4jda32Se5iKZZ46xKIIdO7XFp9KEBFcKHEVbW06XHLtgKAOoEAbDrgC1Ho
-2XgYKJ9QelqJgzI2vEnnJPkDps8s07411ImrhGo03X1s/piT7Srd6juc8a3IbeO6
-zQbHhh/z0m7H2ll9BUfAEFMe1WcSLvYVX2scCXAcIagtiHcZRXNv8+2vWESa2YI3
-GuwvltjhA3yQGNyefXD0o3VfegfeibOjSzkyRr3s/FdNHafTKC0l5zazv9LIMmAJ
-Cw5RK0yuowQg+fBNdgx1ZS13YX2d30iJ58EIGHBfNvleTQ+i7mIXP350diX0YTIK
-UnmNWx0PAgMBAAECggEAMnYvFEvEgm+MJJh178cj2RtkowiO8j/61iBIj+wyQvTG
-DPcJd4ABP7xAngWJ64dEnrndn1EZx5e+tGk39OA65q9gj4a2jwSt3XJAAqpwuOfH
-+hvl47Q4TDBL12ZjiMigSVWdTXcub3+ObKPlz6fQeXD2hWSttXNrzIuh7uz0yNgh
-gSpjbprFx9oXn60WQFGbpe4DeIQ2rDpXxkTpXEyif8L1s7X4FNoLD+orN5hPgh7X
-W75SrBUVIwHkN57mjunysZ48QU/sUKYk3u9rFT11TYfEX9eFoHXixOdYV6qLCPdT
-/1N+14EtMH52rrt6MhSnEoi8ON6AqtGSztuTyJ+okQKBgQDnW0tUb69GjyKV2FUH
-IHoptpZWkrQYVmOesa3gvfuWHx3YfJoGm82glyo8yF1xVw5tY5iuYQvS55zAkQFm
-RigUfQmy7PQS65Z1ahsnM3Xw5AsqxCkovu0vVbNkYG6hfT+mLzQYBcmDUn83vc4w
-Vof5DtnAiLs4lERbyH8awCz9yQKBgQDZ/Ps8xIFB1ZZ7BuHCkwifokB8xGkEBCbF
-ssTIcqDYZgo35f6p7P/gj6hLpBi2hFWw/Tpd4orimgdpFYTKltQuv4MxCZpcWPMf
-ai7uKq2G7vp003IxSNmbxBYr/Cvt9kjJXmpOPdvew/sof+9D3Oz1MRZLK+AdEnys
-SGhh7LXQFwKBgHkorVWFu6PW98TDaxv1XSSVMzwZTelk7HzCDg4hUCz5FLc34a3O
-UCxmnb8BKzZc4fhVbTL9LaUAmG2cQsBdw0WficHDJ7r013Gb5KZt47kIo/R8kBV/
-j1T3q5/IhIdbwUZ1d/GQrkxwmqEFbIKR/llm9pBGys1BkF8Eq9PFiopJAoGBAKNV
-E6Zfkn4SnJMIAAZ7hv2dY/ZYcFtLBQYiwaFziiM6qbNiiGMoKj1HRpGOndm75D0e
-MCqCgQ/y21SYhAwL4WY5pwIKMPe6ykgilpFrtuOgklcQy8Iz1KEK1pYUd5HwdG81
-aC/B18ndTIX2/f76PS4mno6qjF0cKgAorNWauEv3AoGAOy6BQc7JSyrz7r9xX0VS
-w45qUCb6b5+YknL1ITpUMZeboPoPB+Hd+BFwhFF3afTlasYDaJe/ATO0j9lbY2ww
-NV/4SOwExxyyEUwbxJwM845+SkWem5O9YcsZXLidFnh6tHFKGb1LRTWkA4cJqqQB
-Gc0sh0gKKasw9RGmd/YSH8Q=
------END PRIVATE KEY-----
-"#;
-
-const DEV_CA_CERT_PEM: &str = DEV_CLIENT_CERT_PEM;
+// (TASK-039-A) The hardcoded DEV_CLIENT_CERT_PEM / DEV_CLIENT_KEY_PEM
+// / DEV_CA_CERT_PEM constants were removed in v1.11.25. Agent client
+// certificates are now signed by an internal CA persisted in the
+// `ca_credentials` table — see `crate::ca`. The CA private key never
+// leaves the backend's DB; per-agent certs are minted on demand
+// inside the `mint_cert` enrollment RPC.
 
 #[cfg(test)]
 mod ip_resolution_tests {

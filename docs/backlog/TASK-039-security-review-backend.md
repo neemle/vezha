@@ -58,8 +58,20 @@
   or guessed another server's random-UUIDv4 command_id / session_id
   could poison its result or inject keystroke output into the real
   user's terminal session.
+- 🟡 TASK-039-A (v1.11.25, phase 1a) — Internal CA in DB. New
+  `ca_credentials` table (singleton row, generated lazily on first
+  backend startup, race-safe via ON CONFLICT DO NOTHING). New
+  `crate::ca` module with `ensure_ca_credentials` + `mint_agent_cert`.
+  `mint_cert` enrollment RPC replaced: agents now receive real
+  CA-signed 30-day client certs with `CN={server_id}` and a
+  SPIFFE-style URI SAN. Hardcoded `DEV_CLIENT_CERT_PEM` /
+  `DEV_CLIENT_KEY_PEM` / `DEV_CA_CERT_PEM` constants removed
+  (~50 lines of source-tree-resident private key gone).
+  Phase 1b (next release): backend gRPC server adds optional
+  client-cert TLS, `Hello` admission verifies cert SAN matches
+  `server_id`, Traefik gets configured for TCP passthrough.
 
-Remaining: 3 sub-tasks per the table below.
+Remaining: 2 sub-tasks per the table below.
 
 ## Raw Request
 

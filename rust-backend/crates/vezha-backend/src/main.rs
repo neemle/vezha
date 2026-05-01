@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 mod alert_eval;
+mod ca;
 mod grpc_modes;
 mod metrics;
 mod notify;
@@ -37,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.20";
+const LATEST_AGENT_VERSION: &str = "0.8.21";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2235,6 +2236,20 @@ CREATE INDEX IF NOT EXISTS idx_incident_metric_snapshots_incident
     ON incident_metric_snapshots (incident_id, recorded_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incident_metric_snapshots_unique
     ON incident_metric_snapshots (incident_id, metric_key, COALESCE(labels_json, ''), recorded_at);
+
+-- TASK-039-A — singleton row holding the internal CA used to sign
+-- per-agent client certificates. Populated lazily on first backend
+-- startup; subsequent starts read the existing row. Storing in DB
+-- (vs file) keeps replicas in sync, ties CA lifecycle to DB backups,
+-- and makes rotation a row update. The id column is locked to 1 so
+-- accidental second-row inserts trip the PRIMARY KEY check.
+CREATE TABLE IF NOT EXISTS ca_credentials (
+    id INT PRIMARY KEY CHECK (id = 1),
+    cert_pem TEXT NOT NULL,
+    key_pem TEXT NOT NULL,
+    serial_counter BIGINT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 "#;
 
 const METRICS_SCHEMA_SQL: &str = r#"
