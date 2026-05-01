@@ -19,7 +19,6 @@ import { DecimalPipe } from '@angular/common';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { AuthService } from '../../core/auth/auth.service';
 import { Server } from '../../core/models/server.model';
 
 interface OffenderIp {
@@ -67,7 +66,6 @@ interface StreamWebEntry {
 })
 export class StreamWebComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
-  private readonly authService = inject(AuthService);
   private readonly zone = inject(NgZone);
 
   readonly clusterId = input.required<string>();
@@ -138,12 +136,9 @@ export class StreamWebComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
-    const token = this.authService.getAccessToken();
-    if (!token) return;
-
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
-    const url = `${base}?includeStreamWeb=true&token=${encodeURIComponent(token)}`;
-    this.eventSource = new EventSource(url);
+    const url = `${base}?includeStreamWeb=true`;
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onopen = () => {
       this.zone.run(() => this.connected.set(true));

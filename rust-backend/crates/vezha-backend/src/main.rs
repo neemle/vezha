@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.25";
+const LATEST_AGENT_VERSION: &str = "0.8.26";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -2552,6 +2552,7 @@ async fn run_business_api() -> Result<()> {
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
         .route("/api/auth/refresh", post(refresh))
+        .route("/api/auth/refresh-cookie", post(refresh_cookie))
         .route("/api/auth/oidc-exchange", post(oidc_exchange))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(auth_me))
@@ -2903,7 +2904,11 @@ async fn run_business_api() -> Result<()> {
             .route("/swagger/v1/swagger.json", get(swagger_spec));
     }
 
-    let app = app.with_state(state);
+    // CSRF guard layered globally — it self-bypasses on safe methods,
+    // bearer-auth requests, and the auth-flow exempt list.
+    let app = app
+        .layer(axum::middleware::from_fn(csrf_guard))
+        .with_state(state);
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -3617,6 +3622,33 @@ async fn refresh(
     enforce_auth_rate_limit(&headers, "refresh")?;
     let response = refresh_oidc(&state, &payload).await?;
     Ok((set_auth_cookies(&response), Json(response)))
+}
+
+/// TASK-040-K cookie-cutover finale — refresh using only the
+/// refresh cookie, no body. Used by the SPA's silentRefresh after
+/// the v1.11.29 oidc-exchange flow stopped putting tokens in
+/// localStorage. Rotates both cookies, returns minimal user info.
+async fn refresh_cookie(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
+    enforce_auth_rate_limit(&headers, "refresh-cookie")?;
+    let refresh_token = extract_cookie_token(&headers, "auth_refresh_token")
+        .ok_or_else(|| ApiError::unauthorized(0x00010026, "missing refresh cookie"))?;
+    let payload = RefreshRequest {
+        refresh_token: refresh_token.to_string(),
+    };
+    let auth_resp = refresh_oidc(&state, &payload).await?;
+    // Pull user info for the response body.
+    let user = ensure_oidc_user_for_access_token(&state, &auth_resp.access_token).await?;
+    let me = AuthMeResponse {
+        id: user.id.to_string(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        is_platform_admin: user.is_admin,
+    };
+    let cookies = set_auth_cookies(&auth_resp);
+    Ok((cookies, Json(OidcExchangeResponse { user: me })))
 }
 
 /// TASK-040-K — clear the httpOnly auth cookies. Must be called
@@ -11994,10 +12026,20 @@ fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option
 /// jar abstraction to avoid pulling in a fresh dep — Set-Cookie
 /// values are simple enough to format inline.
 ///
-/// Two cookies, both `HttpOnly` + `SameSite=Strict` + `Secure`:
-///   * `auth_token`     — short-lived access JWT, scoped to `/`
-///   * `auth_refresh_token` — long-lived refresh JWT, scoped to
-///     `/api/auth` so it isn't sent on the bulk of API traffic
+/// Three cookies:
+///   * `auth_token`     — HttpOnly + SameSite=Strict + Secure;
+///                        short-lived access JWT, scoped to `/`
+///   * `auth_refresh_token` — HttpOnly + SameSite=Strict + Secure;
+///                        long-lived refresh JWT, scoped to
+///                        `/api/auth` so it isn't sent on the bulk
+///                        of API traffic
+///   * `csrf_token`     — *non-*HttpOnly + SameSite=Strict + Secure;
+///                        synchronizer token the SPA reads via JS
+///                        and echoes in the `X-CSRF-Token` header on
+///                        every state-changing request. Defends
+///                        cookie-mode auth against forged-form
+///                        attacks even if a future CSP / SameSite
+///                        regression slips through.
 ///
 /// `Secure` matters in production; on localhost dev we still want
 /// the cookies to flow over plain HTTP, so we omit `Secure` when
@@ -12027,13 +12069,36 @@ fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
         "auth_refresh_token={}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age={}{}",
         resp.refresh_token, refresh_ttl, secure_attr,
     );
+    // CSRF synchronizer. Random 32 bytes, URL-safe-base64, scoped
+    // same as auth_token so it's sent on every API call. NOT
+    // HttpOnly — JS needs to read it to mirror in the X-CSRF-Token
+    // header.
+    let csrf_value = generate_csrf_token();
+    let csrf_cookie = format!(
+        "csrf_token={csrf_value}; SameSite=Strict; Path=/; Max-Age={access_ttl}{secure_attr}",
+    );
     if let Ok(v) = HeaderValue::from_str(&access_cookie) {
         h.append(header::SET_COOKIE, v);
     }
     if let Ok(v) = HeaderValue::from_str(&refresh_cookie) {
         h.append(header::SET_COOKIE, v);
     }
+    if let Ok(v) = HeaderValue::from_str(&csrf_cookie) {
+        h.append(header::SET_COOKIE, v);
+    }
     h
+}
+
+/// Random URL-safe-base64-encoded 32-byte token used as the CSRF
+/// synchronizer value. Uniqueness comes from `rand::rng`; we don't
+/// need cryptographic strength — synchroniser tokens just need to
+/// be unguessable by a cross-origin script and stable across a
+/// session.
+fn generate_csrf_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Build the `Set-Cookie` headers that clear the auth cookies. Used
@@ -12044,15 +12109,100 @@ fn clear_auth_cookies() -> HeaderMap {
         &std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default(),
     );
     let secure_attr = if secure { "; Secure" } else { "" };
-    for (name, path) in [("auth_token", "/"), ("auth_refresh_token", "/api/auth")] {
+    for (name, path, http_only) in [
+        ("auth_token", "/", "HttpOnly; "),
+        ("auth_refresh_token", "/api/auth", "HttpOnly; "),
+        ("csrf_token", "/", ""),
+    ] {
         let v = format!(
-            "{name}=; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",
+            "{name}=; {http_only}SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",
         );
         if let Ok(value) = HeaderValue::from_str(&v) {
             h.append(header::SET_COOKIE, value);
         }
     }
     h
+}
+
+/// CSRF synchronizer enforcement (TASK-040-K cookie-cutover finale).
+///
+/// When the request authenticates via the `auth_token` cookie *and*
+/// uses an unsafe HTTP method (POST/PUT/PATCH/DELETE), require
+/// `X-CSRF-Token` to match the `csrf_token` cookie. Bearer-token
+/// auth requests bypass this — they're API consumers (CLI / curl)
+/// that aren't subject to CSRF.
+///
+/// Routes that are inherently safe (login / oidc-exchange /
+/// refresh-cookie / oidc-config) bypass this check because no
+/// auth_token cookie is in play yet on those calls; the legacy
+/// rate limiter is the only protection there.
+async fn csrf_guard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let unsafe_method = matches!(
+        method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE,
+    );
+    if !unsafe_method || !path.starts_with("/api") || is_csrf_exempt_path(&path) {
+        return next.run(request).await;
+    }
+    let headers = request.headers();
+    // Only enforce CSRF when the request is using cookie auth.
+    // A request with a Bearer Authorization header is a programmatic
+    // API consumer (CLI / curl / CI) that isn't subject to CSRF.
+    let using_cookie = headers.get(header::AUTHORIZATION).is_none()
+        && headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("auth_token="));
+    if !using_cookie {
+        return next.run(request).await;
+    }
+
+    let header_token = headers.get("X-CSRF-Token").and_then(|v| v.to_str().ok());
+    let cookie_token = extract_cookie_token(headers, "csrf_token");
+    let ok = match (header_token, cookie_token) {
+        (Some(h), Some(c)) => !h.is_empty() && constant_time_eq(h.as_bytes(), c.as_bytes()),
+        _ => false,
+    };
+    if !ok {
+        let body = serde_json::json!({
+            "error": "missing or invalid X-CSRF-Token header",
+            "code": "0x00010027",
+        });
+        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+    }
+    next.run(request).await
+}
+
+fn is_csrf_exempt_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/auth/login"
+            | "/api/auth/register"
+            | "/api/auth/refresh"
+            | "/api/auth/refresh-cookie"
+            | "/api/auth/oidc-exchange"
+            | "/api/auth/oidc-config"
+            | "/api/auth/logout"
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
@@ -14621,18 +14771,18 @@ async fn run_docker_exec_local(
     // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
-/// WebSocket / SSE auth: prefer the cookie + header path
-/// (`extract_bearer_token`), fall back to the legacy `?token=` query
-/// string for clients that haven't migrated. Once every consumer is
-/// on cookies (target: v1.11.22) the query path will be removed —
-/// it's the path the audit (TASK-039-D) flagged as HIGH because
-/// access tokens in URL query strings land in browser history,
-/// access logs, and referrer headers.
-fn extract_streaming_token<'a>(headers: &'a HeaderMap, query_token: &'a Option<String>) -> Option<&'a str> {
-    if let Some(token) = extract_bearer_token(headers) {
-        return Some(token);
-    }
-    query_token.as_deref().filter(|t| !t.trim().is_empty())
+/// WebSocket / SSE auth — cookie + Authorization header only
+/// (TASK-039-D, closed in v1.11.30). The legacy `?token=` query
+/// string fallback was removed because access tokens in URL query
+/// strings land in browser history, access logs, and referrer
+/// headers. The `query_token` argument is still threaded so the
+/// route signatures don't need to change, but it's intentionally
+/// ignored.
+fn extract_streaming_token<'a>(
+    headers: &'a HeaderMap,
+    _query_token: &'a Option<String>,
+) -> Option<&'a str> {
+    extract_bearer_token(headers)
 }
 
 /// TASK-039-E — wrap a long-lived WebSocket session future with a

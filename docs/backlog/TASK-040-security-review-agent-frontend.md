@@ -62,10 +62,20 @@
   `{code, code_verifier, redirect_uri}`, performs the Keycloak
   round-trip, sets HttpOnly+SameSite=Strict cookies, returns only
   minimal user info. SPA's `handleCallback` no longer touches
-  Keycloak directly — tokens never reach JS for new logins. XSS
-  exfil risk closed for the post-callback path. (Existing localStorage
-  sessions keep working until they expire or log out — silentRefresh
-  + restoreSession migration tracked as a follow-up.)
+  Keycloak directly — tokens never reach JS for new logins.
+- ✅ TASK-040-K + TASK-039-D (v1.11.30, cookie-cutover finale) —
+  silentRefresh + restoreSession migrated to cookie path
+  (`/api/auth/refresh-cookie` + `/api/auth/me`). Tokens no longer
+  written to localStorage anywhere on the new path. CSRF
+  synchronizer cookie (non-HttpOnly `csrf_token`) issued on every
+  cookie-setting endpoint; backend `csrf_guard` middleware
+  enforces matching `X-CSRF-Token` header on state-changing
+  requests when the request is using cookie auth (Bearer-auth
+  bypasses, since CLI / API consumers aren't subject to CSRF).
+  All `?token=` query strings dropped from WebSocket and SSE URLs;
+  `extract_streaming_token` no longer accepts the query fallback.
+  Browser attaches the auth cookie to same-origin upgrades
+  automatically.
 - ⏸ TASK-040-C — **WON'T FIX (by design)**. Operators rely on the
   agent providing a root shell over the terminal feature; this is a
   product contract, not a bug. Other defenses reduce blast radius

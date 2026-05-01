@@ -22,7 +22,6 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
-import { AuthService } from '../../core/auth/auth.service';
 import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
 import { ChartGroupDef, resolveChartGroups } from '../../core/models/chart-groups';
@@ -77,7 +76,6 @@ interface SslCertEntry {
 export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
-  private readonly authService = inject(AuthService);
   private readonly themeService = inject(ThemeService);
   private readonly zone = inject(NgZone);
 
@@ -180,11 +178,11 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private connectSSE(): void {
-    const token = this.authService.getAccessToken();
-    if (!token) return;
-
-    const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry?token=${encodeURIComponent(token)}`;
-    this.eventSource = new EventSource(url);
+    // TASK-039-D — token no longer in URL query. EventSource is
+    // same-origin so the auth_token cookie attaches automatically;
+    // backend reads it via extract_bearer_token's cookie fallback.
+    const url = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onopen = () => {
       this.zone.run(() => this.connected.set(true));

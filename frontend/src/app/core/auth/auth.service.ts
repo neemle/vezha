@@ -4,7 +4,6 @@ import {
   User,
   OidcConfigResponse,
 } from '../models/auth.model';
-import { parseJwtPayload } from '../utils/type-guards';
 
 interface AuthMeResponse {
   id: string;
@@ -167,59 +166,36 @@ export class AuthService implements OnDestroy {
     }
   }
 
-  /** Refresh the access token using the stored refresh_token. */
+  /** Rotate the access cookie using the refresh cookie.
+   *
+   * (Cookie-cutover finale, v1.11.30.) Previously this read the
+   * refresh token from localStorage and POSTed straight to Keycloak,
+   * landing the new tokens back in localStorage. After the cutover,
+   * tokens live exclusively in HttpOnly cookies — JS calls
+   * `/api/auth/refresh-cookie`, the backend reads the refresh
+   * cookie, mints fresh ones, and returns only minimal user info.
+   */
   async silentRefresh(): Promise<boolean> {
-    const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
-    if (!refreshToken) return false;
-
-    // TASK-040-M — short-circuit when the refresh token is itself
-    // expired. Previously we'd POST anyway, get 400 from Keycloak,
-    // and only then `clearSession()` — costing a network round-trip
-    // per stale tab and potentially leaking the dead token to access
-    // logs as a side effect.
-    if (this.isTokenExpired(refreshToken)) {
-      this.clearSession();
-      return false;
-    }
-
-    let config: OidcConfigResponse;
     try {
-      config = await this.loadOidcConfig();
-    } catch {
-      return false;
-    }
-    const tokenUrl = `${config.issuerUrl}/protocol/openid-connect/token`;
-
-    const body = new URLSearchParams({
-      grant_type: 'refresh_token',
-      client_id: config.clientId,
-      refresh_token: refreshToken,
-    });
-
-    try {
-      const response = await fetch(tokenUrl, {
+      const response = await fetch('/api/auth/refresh-cookie', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString(),
+        credentials: 'include',
       });
-
       if (!response.ok) {
+        // Treat 401 / 403 / 500 alike: session is gone, clear local
+        // state. The backend's clear_auth_cookies isn't called on
+        // every failure, so we wipe localStorage residue here too.
         this.clearSession();
         return false;
       }
-
-      const data = (await response.json()) as {
-        access_token: string;
-        refresh_token: string;
-        id_token?: string;
-        expires_in: number;
-      };
-
-      this.storeTokens(data.access_token, data.refresh_token);
-      if (data.id_token) {
-        localStorage.setItem(ID_TOKEN_KEY, data.id_token);
-      }
-      this.scheduleRefresh(data.expires_in);
+      const data = (await response.json()) as { user: AuthMeResponse };
+      this.currentUser.set({
+        id: data.user.id,
+        email: data.user.email,
+        name: data.user.name,
+        isPlatformAdmin: data.user.isPlatformAdmin,
+      });
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(data.user));
       return true;
     } catch {
       this.clearSession();
@@ -227,11 +203,22 @@ export class AuthService implements OnDestroy {
     }
   }
 
-  /** Log out: clear tokens and redirect to Keycloak end-session endpoint. */
+  /** Log out: ask the backend to clear HttpOnly cookies, wipe local
+   *  state, then redirect to Keycloak's end-session endpoint. */
   async logout(): Promise<void> {
     const config = this.oidcConfig ?? await this.loadOidcConfig().catch(() => null);
-    // Grab id_token BEFORE clearing session
     const idToken = localStorage.getItem(ID_TOKEN_KEY);
+    // Backend clears the HttpOnly auth_token + auth_refresh_token
+    // cookies (we can't from JS). Best-effort — still redirect to
+    // Keycloak even if this fails.
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } catch {
+      /* ignore */
+    }
     this.clearSession();
 
     if (config) {
@@ -239,7 +226,6 @@ export class AuthService implements OnDestroy {
         client_id: config.clientId,
         post_logout_redirect_uri: window.location.origin + '/auth/login',
       });
-      // id_token_hint ensures Keycloak kills the SSO session without confirmation
       if (idToken) {
         params.set('id_token_hint', idToken);
       }
@@ -261,89 +247,52 @@ export class AuthService implements OnDestroy {
   // Internal helpers
   // ---------------------------------------------------------------------------
 
-  private storeTokens(accessToken: string, refreshToken: string): void {
-    localStorage.setItem(TOKEN_KEY, accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-    const user = this.decodeToken(accessToken);
-    if (user) {
-      this.currentUser.set(user);
-    }
-  }
-
-  private scheduleRefresh(expiresInSeconds: number): void {
-    if (this.refreshTimerId !== null) {
-      clearTimeout(this.refreshTimerId);
-    }
-    // Refresh 30 seconds before expiry (or half-life if very short)
-    const delayMs = Math.max((expiresInSeconds - 30) * 1000, expiresInSeconds * 500);
-    this.refreshTimerId = setTimeout(() => {
-      void this.silentRefresh();
-    }, delayMs);
-  }
-
+  /** On startup, ask the backend who we are. The browser sends the
+   *  auth_token cookie automatically (same-origin); if it's still
+   *  valid the backend returns user info and we populate
+   *  currentUser. Otherwise we try silentRefresh; if that also
+   *  fails the user lands on the login page on first protected
+   *  navigation.
+   *
+   *  Legacy localStorage residue is read once for instant UI hydration
+   *  (so the SPA doesn't flash unauthenticated content while the /me
+   *  call is in flight) but is otherwise ignored — the source of
+   *  truth is the cookie now.
+   */
   private restoreSession(): void {
-    const token = localStorage.getItem(TOKEN_KEY);
-    if (!token) return;
-
-    const user = this.decodeToken(token);
-    if (!user) {
-      this.clearSession();
-      return;
-    }
-
-    // Enrich from cached profile (has id, name, isPlatformAdmin from /api/auth/me)
+    // Optimistic hydration from cached profile so the UI doesn't
+    // flash logged-out during the /me round-trip.
     const cached = this.loadCachedProfile();
-    if (cached && cached.email === user.email) {
-      user.id = cached.id;
-      user.isPlatformAdmin = cached.isPlatformAdmin;
-      user.name = cached.name;
-    }
-
-    if (this.isTokenExpired(token)) {
-      // Token expired — try silent refresh using refresh_token
-      // Don't set currentUser yet to avoid showing stale UI
-      void this.silentRefresh().then((ok) => {
-        if (!ok) {
-          this.clearSession();
-        }
-        // silentRefresh calls storeTokens which sets currentUser
+    if (cached) {
+      this.currentUser.set({
+        id: cached.id,
+        email: cached.email,
+        name: cached.name,
+        isPlatformAdmin: cached.isPlatformAdmin,
       });
-      return;
     }
 
-    // Token still valid — restore session
-    this.currentUser.set(user);
-    const parts = token.split('.');
-    if (parts.length === 3) {
-      const payload = parseJwtPayload(parts[1]);
-      if (payload?.exp) {
-        const remainingSec = payload.exp - Math.floor(Date.now() / 1000);
-        this.scheduleRefresh(remainingSec);
-      }
-    }
-    // Refresh profile from backend (in background)
-    this.fetchAndCacheProfile();
-  }
-
-  private fetchAndCacheProfile(): void {
-    this.http.get<AuthMeResponse>('/api/auth/me').subscribe({
-      next: (profile) => {
-        localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
-        this.currentUser.update((u) =>
-          u
-            ? {
-                ...u,
-                id: profile.id,
-                name: profile.name,
-                isPlatformAdmin: profile.isPlatformAdmin,
-              }
-            : u,
-        );
-      },
-      error: () => {
-        /* keep current user from JWT + cache */
-      },
-    });
+    // Source of truth: ask the backend. Cookies attach automatically.
+    this.http
+      .get<AuthMeResponse>('/api/auth/me', { withCredentials: true })
+      .subscribe({
+        next: (profile) => {
+          localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+          this.currentUser.set({
+            id: profile.id,
+            email: profile.email,
+            name: profile.name,
+            isPlatformAdmin: profile.isPlatformAdmin,
+          });
+        },
+        error: () => {
+          // 401 → access cookie expired. Try refresh; if that also
+          // fails, the user is logged out.
+          void this.silentRefresh().then((ok) => {
+            if (!ok) this.clearSession();
+          });
+        },
+      });
   }
 
   private loadCachedProfile(): AuthMeResponse | null {
@@ -366,29 +315,6 @@ export class AuthService implements OnDestroy {
     localStorage.removeItem(ID_TOKEN_KEY);
     localStorage.removeItem(PROFILE_KEY);
     this.currentUser.set(null);
-  }
-
-  /** Decode JWT payload into User. Does NOT check expiry — caller decides. */
-  private decodeToken(token: string): User | null {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const payload = parseJwtPayload(parts[1]);
-    if (!payload?.sub || !payload?.email) return null;
-    return {
-      id: payload.sub,
-      email: payload.email,
-      name: payload.name ?? payload.email,
-      isPlatformAdmin: false,
-    };
-  }
-
-  /** Check if a JWT is expired (with optional grace seconds). */
-  private isTokenExpired(token: string, graceSeconds = 0): boolean {
-    const parts = token.split('.');
-    if (parts.length !== 3) return true;
-    const payload = parseJwtPayload(parts[1]);
-    if (!payload?.exp) return true;
-    return payload.exp - graceSeconds <= Math.floor(Date.now() / 1000);
   }
 
   // ---------------------------------------------------------------------------

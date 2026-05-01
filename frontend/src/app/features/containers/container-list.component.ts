@@ -28,7 +28,6 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { AuthService } from '../../core/auth/auth.service';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
 
@@ -60,7 +59,6 @@ interface ContainerGroup {
 })
 export class ContainerListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
-  private readonly authService = inject(AuthService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly router = inject(Router);
@@ -305,12 +303,9 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
-    const token = this.authService.getAccessToken();
-    if (!token) return;
-
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
-    const url = `${base}?includeContainers=true&token=${encodeURIComponent(token)}`;
-    this.eventSource = new EventSource(url);
+    const url = `${base}?includeContainers=true`;
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onopen = () => {
       this.zone.run(() => this.connected.set(true));

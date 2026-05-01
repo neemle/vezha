@@ -24,7 +24,6 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { AuthService } from '../../core/auth/auth.service';
 import { Server } from '../../core/models/server.model';
 import { ServiceInfo } from '../../core/models/service.model';
 
@@ -48,7 +47,6 @@ import { ServiceInfo } from '../../core/models/service.model';
 })
 export class ServiceListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
-  private readonly authService = inject(AuthService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly zone = inject(NgZone);
@@ -199,12 +197,9 @@ export class ServiceListComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
-    const token = this.authService.getAccessToken();
-    if (!token) return;
-
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
-    const url = `${base}?includeServices=true&token=${encodeURIComponent(token)}`;
-    this.eventSource = new EventSource(url);
+    const url = `${base}?includeServices=true`;
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onopen = () => {
       this.zone.run(() => this.connected.set(true));

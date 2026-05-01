@@ -27,7 +27,6 @@ import { TranslateModule } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
-import { AuthService } from '../../core/auth/auth.service';
 import { ProcessFavoriteService } from '../../core/api/process-favorite.service';
 import { ProcessFavorite } from '../../core/models/alert-rule.model';
 import { Server } from '../../core/models/server.model';
@@ -85,7 +84,6 @@ interface SparklineHistory {
 })
 export class ProcessListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
-  private readonly authService = inject(AuthService);
   private readonly favService = inject(ProcessFavoriteService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
@@ -350,12 +348,9 @@ export class ProcessListComponent implements OnInit, OnDestroy {
   }
 
   private connectSSE(): void {
-    const token = this.authService.getAccessToken();
-    if (!token) return;
-
     const base = `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/live-telemetry`;
-    const url = `${base}?includeProcesses=true&token=${encodeURIComponent(token)}`;
-    this.eventSource = new EventSource(url);
+    const url = `${base}?includeProcesses=true`;
+    this.eventSource = new EventSource(url, { withCredentials: true });
 
     this.eventSource.onopen = () => {
       this.zone.run(() => this.connected.set(true));

@@ -1,5 +1,4 @@
-import { Injectable, inject } from '@angular/core';
-import { AuthService } from '../auth/auth.service';
+import { Injectable } from '@angular/core';
 
 /**
  * Raw one-shot WebSocket connection — exposed for callers that need
@@ -77,13 +76,17 @@ export interface ReconnectingConnection {
 
 @Injectable({ providedIn: 'root' })
 export class WebSocketService {
-  private readonly authService = inject(AuthService);
 
+  /** TASK-039-D, closed in v1.11.30. WebSocket URLs no longer carry
+   *  the access token in a `?token=` query string (browser history,
+   *  proxy access logs, and Referer headers were leaking it).
+   *  Same-origin upgrades attach the auth_token cookie automatically;
+   *  the backend reads it via the existing extract_bearer_token
+   *  cookie fallback. */
   private buildUrl(path: string): string {
-    const token = this.authService.getAccessToken();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host;
-    return `${protocol}//${host}${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token ?? '')}`;
+    return `${protocol}//${host}${path}`;
   }
 
   /**
