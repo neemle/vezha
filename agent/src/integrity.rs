@@ -315,6 +315,10 @@ static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 struct DiffJob {
     temp_path: PathBuf,
     state: Mutex<DiffState>,
+    /// When this job was registered. Used to evict abandoned jobs whose
+    /// cmd_diff_delete was never received — without this the map (and
+    /// /tmp) would grow unboundedly across an agent's lifetime.
+    created_at: Instant,
 }
 
 enum DiffState {
@@ -324,6 +328,49 @@ enum DiffState {
 }
 
 static DIFF_JOBS: Mutex<Option<HashMap<String, Arc<DiffJob>>>> = Mutex::new(None);
+
+/// Hard cap on concurrently tracked diff jobs. The UI rarely keeps more than
+/// a handful open; once a server has been online for weeks an attacker (or a
+/// buggy client that forgets to call DELETE) could otherwise keep filling
+/// the map.
+const DIFF_JOB_MAX: usize = 100;
+/// Drop jobs older than this on the next register call. Six hours is well
+/// past any realistic UI session and gives the user time to download the
+/// report before it's swept.
+const DIFF_JOB_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Evict entries older than `DIFF_JOB_TTL`, deleting their temp files.
+/// Called from `cmd_diff_start` before inserting a fresh job so the map
+/// can't grow without bound across the agent's lifetime.
+fn sweep_diff_jobs(map: &mut HashMap<String, Arc<DiffJob>>) {
+    let now = Instant::now();
+    let mut to_remove: Vec<String> = Vec::new();
+    for (id, job) in map.iter() {
+        if now.duration_since(job.created_at) > DIFF_JOB_TTL {
+            to_remove.push(id.clone());
+        }
+    }
+    for id in to_remove {
+        if let Some(job) = map.remove(&id) {
+            let _ = fs::remove_file(&job.temp_path);
+        }
+    }
+    // Hard cap as a last line of defence — evict the oldest first.
+    while map.len() >= DIFF_JOB_MAX {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, j)| j.created_at)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                if let Some(job) = map.remove(&k) {
+                    let _ = fs::remove_file(&job.temp_path);
+                }
+            }
+            None => break,
+        }
+    }
+}
 
 fn diff_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<DiffJob>>>> {
     let mut g = DIFF_JOBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -352,10 +399,14 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
     let job = Arc::new(DiffJob {
         temp_path: temp_path.clone(),
         state: Mutex::new(DiffState::Running),
+        created_at: Instant::now(),
     });
     {
         let mut g = diff_jobs();
         let map = g.as_mut().unwrap();
+        // Sweep stale jobs before inserting so abandoned reports (UI tab
+        // closed before DELETE) can't pile up forever.
+        sweep_diff_jobs(map);
         map.insert(report_id.clone(), job.clone());
     }
 

@@ -286,10 +286,19 @@ impl PtySession {
 }
 
 impl Drop for PtySession {
-    /// Best-effort stop of the keepalive thread when the session is
-    /// dropped without an explicit `kill()` (e.g. on agent shutdown).
+    /// Best-effort stop of the keepalive thread AND the child process
+    /// when the session is dropped without an explicit `kill()` —
+    /// happens whenever the parent `TerminalManager` is dropped (gRPC
+    /// stream tore down) or the sessions map otherwise removes the
+    /// entry. Without this the shell child process leaked: every
+    /// browser-side terminal that was open during a backend network
+    /// drop would orphan one shell on the host until it exited
+    /// naturally.
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
     }
 }
 

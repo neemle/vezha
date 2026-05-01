@@ -2,22 +2,83 @@ mod pty_session;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, RwLock};
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
 use pty_session::PtySession;
 
+/// A session entry tracks the PtySession plus the last time the server
+/// sent input. An idle-eviction loop reaps entries that have seen no
+/// input for `IDLE_EVICT_AFTER`. Without this, a backend network drop
+/// (WebSocket → business-api → gRPC path broken between stop_session
+/// being intended and being delivered) would leak the entry forever:
+/// the keepalive thread breaks once `tx.send` errors, but nothing
+/// removes the session from the map or kills its child shell.
+struct SessionEntry {
+    session: PtySession,
+    last_input_at: Instant,
+}
+
+/// A terminal session is considered "abandoned" if the server hasn't
+/// sent any input for this long. 30 minutes is comfortably longer
+/// than any realistic backend reconnect window (we typically recover
+/// in seconds) but short enough that an orphaned shell can't run
+/// forever billing CPU.
+const IDLE_EVICT_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How often the eviction sweeper runs.
+const IDLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub struct TerminalManager {
-    sessions: Arc<RwLock<HashMap<String, PtySession>>>,
+    sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
     tx: mpsc::Sender<AgentToServer>,
 }
 
 impl TerminalManager {
     pub fn new(tx: mpsc::Sender<AgentToServer>) -> Self {
-        Self {
+        let mgr = Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             tx,
-        }
+        };
+        mgr.spawn_idle_sweeper();
+        mgr
+    }
+
+    /// Spawn a background task that periodically reaps sessions whose
+    /// last server-side input is older than `IDLE_EVICT_AFTER`. The
+    /// task exits when `tx` closes (i.e. when this manager's gRPC
+    /// stream tears down), so we don't leak tasks across reconnects.
+    fn spawn_idle_sweeper(&self) {
+        let sessions = self.sessions.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            loop {
+                ticker.tick().await;
+                if tx.is_closed() { break; }
+                let now = Instant::now();
+                let mut to_evict: Vec<String> = Vec::new();
+                {
+                    let s = sessions.read().await;
+                    for (id, entry) in s.iter() {
+                        if now.duration_since(entry.last_input_at) > IDLE_EVICT_AFTER {
+                            to_evict.push(id.clone());
+                        }
+                    }
+                }
+                if to_evict.is_empty() { continue; }
+                let mut s = sessions.write().await;
+                for id in to_evict {
+                    if let Some(entry) = s.remove(&id) {
+                        entry.session.kill();
+                        tracing::info!(
+                            "Terminal session reaped (idle > {}m): {}",
+                            IDLE_EVICT_AFTER.as_secs() / 60, id,
+                        );
+                    }
+                }
+            }
+        });
     }
 
     pub async fn start_session(&self, session_id: &str) {
@@ -26,7 +87,10 @@ impl TerminalManager {
 
         match PtySession::new(&sid, tx) {
             Ok(session) => {
-                self.sessions.write().await.insert(sid.clone(), session);
+                self.sessions.write().await.insert(sid.clone(), SessionEntry {
+                    session,
+                    last_input_at: Instant::now(),
+                });
                 tracing::info!("Terminal session started: {}", sid);
             }
             Err(e) => {
@@ -43,18 +107,22 @@ impl TerminalManager {
     }
 
     pub async fn write_input(&self, session_id: &str, data: &[u8]) {
-        let sessions = self.sessions.read().await;
-        if let Some(session) = sessions.get(session_id) {
-            if let Err(e) = session.write(data) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.last_input_at = Instant::now();
+            if let Err(e) = entry.session.write(data) {
                 tracing::error!("Failed to write to terminal {}: {}", session_id, e);
             }
         }
     }
 
     pub async fn resize(&self, session_id: &str, rows: u16, cols: u16) {
-        let sessions = self.sessions.read().await;
-        if let Some(session) = sessions.get(session_id) {
-            if let Err(e) = session.resize(rows, cols) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(entry) = sessions.get_mut(session_id) {
+            // Resize counts as activity for idle-eviction purposes —
+            // a user actively framing the terminal isn't abandoned.
+            entry.last_input_at = Instant::now();
+            if let Err(e) = entry.session.resize(rows, cols) {
                 tracing::error!("Failed to resize terminal {}: {}", session_id, e);
             }
         }
@@ -66,7 +134,10 @@ impl TerminalManager {
 
         match PtySession::new_docker_exec(&sid, container_id, tx) {
             Ok(session) => {
-                self.sessions.write().await.insert(sid.clone(), session);
+                self.sessions.write().await.insert(sid.clone(), SessionEntry {
+                    session,
+                    last_input_at: Instant::now(),
+                });
                 tracing::info!("Docker exec session started: {} container={}", sid, container_id);
             }
             Err(e) => {
@@ -83,16 +154,16 @@ impl TerminalManager {
     }
 
     pub async fn stop_session(&self, session_id: &str) {
-        if let Some(session) = self.sessions.write().await.remove(session_id) {
-            session.kill();
+        if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            entry.session.kill();
             tracing::info!("Terminal session stopped: {}", session_id);
         }
     }
 
     pub async fn stop_all(&self) {
         let mut sessions = self.sessions.write().await;
-        for (id, session) in sessions.drain() {
-            session.kill();
+        for (id, entry) in sessions.drain() {
+            entry.session.kill();
             tracing::info!("Terminal session stopped (cleanup): {}", id);
         }
     }

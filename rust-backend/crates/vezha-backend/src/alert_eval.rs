@@ -165,7 +165,15 @@ pub async fn run(
 
     let mut sub = sub;
     let mut rule_cache: Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)> = None;
+    // Cluster lookup cache. Capped + cleared periodically so it can't
+    // grow unbounded under server churn. The bound is generous (10k
+    // entries fits roughly 10k *distinct* servers seen since the last
+    // sweep) and the periodic full-flush is cheap because the cache
+    // refills from telemetry within seconds.
     let mut server_cluster_cache: HashMap<Uuid, Uuid> = HashMap::new();
+    const SERVER_CACHE_MAX: usize = 10_000;
+    let mut last_cache_sweep = std::time::Instant::now();
+    let cache_sweep_interval = std::time::Duration::from_secs(3600);
 
     // Outer loop: if the subscription stream ends for any reason,
     // re-subscribe and keep going. Without this, a NATS server
@@ -205,6 +213,20 @@ pub async fn run(
                 resolve_server_cluster(&business_db, telemetry.server_id).await
             };
             if let Some(cid) = cid {
+                // Bound the cache so churning servers (autoscaling,
+                // re-enrollments) can't slowly OOM the evaluator.
+                // Hourly sweep also prunes entries for servers that
+                // no longer report telemetry.
+                if last_cache_sweep.elapsed() > cache_sweep_interval {
+                    server_cluster_cache.clear();
+                    last_cache_sweep = std::time::Instant::now();
+                }
+                if server_cluster_cache.len() >= SERVER_CACHE_MAX {
+                    // Drop a single arbitrary entry to make room.
+                    if let Some(k) = server_cluster_cache.keys().next().copied() {
+                        server_cluster_cache.remove(&k);
+                    }
+                }
                 server_cluster_cache.insert(telemetry.server_id, cid);
                 telemetry.cluster_id = Some(cid);
             } else {

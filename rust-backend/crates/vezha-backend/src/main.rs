@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.8";
+const LATEST_AGENT_VERSION: &str = "0.8.9";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -13548,7 +13548,10 @@ async fn run_terminal_local_with_audit(
 ) {
     let session_id = Uuid::new_v4().to_string();
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
-    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    // RAII guard: clears tunnel_senders on drop (normal return OR panic
+    // unwind). Replaces the explicit deregister_tunnel call below so a
+    // panic in the relay loop can't leak the session entry.
+    let _tunnel_guard = hub.register_tunnel_guarded(session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     if hub.fire_command(server_id, 8, params).await.is_err() {
         let _ = socket.close().await;
@@ -13611,7 +13614,7 @@ async fn run_terminal_local_with_audit(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, 9, stop_params).await;
-    hub.deregister_tunnel(&session_id).await;
+    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 async fn run_terminal_nats_with_audit(
@@ -13652,26 +13655,37 @@ async fn run_terminal_nats_with_audit(
     refresh_interval.tick().await;
     let mut last_rx_at = std::time::Instant::now();
     let silence_threshold = std::time::Duration::from_secs(25);
+    // Exponential backoff for consecutive resubscribe attempts. Resets
+    // to 0 whenever we successfully receive a message. Without this a
+    // wedged NATS connection where each new subscription fires None on
+    // its first poll would tight-loop us into ~100% CPU.
+    let mut resub_attempts: u32 = 0;
+    const RESUB_MAX_ATTEMPTS: u32 = 6;
     loop {
         tokio::select! {
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
                         last_rx_at = std::time::Instant::now();
+                        resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
                             break;
                         }
                     }
                     None => {
                         // Subscription stream ended — client shutdown or
-                        // explicit unsubscribe. Try once to re-establish
-                        // it; if that fails too, give up.
+                        // explicit unsubscribe. Try to re-establish with
+                        // exponential backoff; give up after a few hops.
+                        if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
+                        let delay = resub_backoff(resub_attempts);
+                        resub_attempts += 1;
+                        tokio::time::sleep(delay).await;
                         match nats.subscribe(out_subject.clone()).await {
                             Ok(new_sub) => {
                                 sub = new_sub;
                                 last_rx_at = std::time::Instant::now();
                             }
-                            Err(_) => break,
+                            Err(_) => continue,
                         }
                     }
                 }
@@ -13718,7 +13732,11 @@ async fn run_terminal_nats_with_audit(
                     // the sub probably missed messages across a NATS
                     // reconnect. Drop and re-subscribe; any in-flight
                     // agent heartbeat will land on the new sub.
+                    if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
                     let _ = sub.unsubscribe().await;
+                    let delay = resub_backoff(resub_attempts);
+                    resub_attempts += 1;
+                    tokio::time::sleep(delay).await;
                     match nats.subscribe(out_subject.clone()).await {
                         Ok(new_sub) => {
                             sub = new_sub;
@@ -13785,7 +13803,8 @@ async fn run_tunnel_local(
 ) {
     let session_id = Uuid::new_v4().to_string();
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
-    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    // RAII guard: see run_terminal_local_with_audit for rationale.
+    let _tunnel_guard = hub.register_tunnel_guarded(session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     if hub.fire_command(server_id, start_cmd, params).await.is_err() {
         let _ = socket.close().await;
@@ -13794,7 +13813,7 @@ async fn run_tunnel_local(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
-    hub.deregister_tunnel(&session_id).await;
+    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 async fn relay_local_loop(
@@ -13931,23 +13950,31 @@ async fn relay_nats_loop(
     refresh_interval.tick().await;
     let mut last_rx_at = std::time::Instant::now();
     let silence_threshold = std::time::Duration::from_secs(25);
+    // See run_terminal_nats_with_audit for the rationale on backoff.
+    let mut resub_attempts: u32 = 0;
+    const RESUB_MAX_ATTEMPTS: u32 = 6;
     loop {
         tokio::select! {
             msg = sub.next() => {
                 match msg {
                     Some(msg) => {
                         last_rx_at = std::time::Instant::now();
+                        resub_attempts = 0;
                         if socket.send(Message::Binary(msg.payload.to_vec().into())).await.is_err() {
                             break;
                         }
                     }
                     None => {
+                        if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
+                        let delay = resub_backoff(resub_attempts);
+                        resub_attempts += 1;
+                        tokio::time::sleep(delay).await;
                         match nats.subscribe(out_subject.clone()).await {
                             Ok(new_sub) => {
                                 sub = new_sub;
                                 last_rx_at = std::time::Instant::now();
                             }
-                            Err(_) => break,
+                            Err(_) => continue,
                         }
                     }
                 }
@@ -13960,7 +13987,11 @@ async fn relay_nats_loop(
             }
             _ = refresh_interval.tick() => {
                 if last_rx_at.elapsed() > silence_threshold {
+                    if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
                     let _ = sub.unsubscribe().await;
+                    let delay = resub_backoff(resub_attempts);
+                    resub_attempts += 1;
+                    tokio::time::sleep(delay).await;
                     match nats.subscribe(out_subject.clone()).await {
                         Ok(new_sub) => {
                             sub = new_sub;
@@ -13981,6 +14012,19 @@ async fn relay_nats_loop(
         }
     }
     Some(sub)
+}
+
+/// Exponential backoff for NATS sub.next()→None resubscribe attempts.
+/// 0 → 0s (first attempt is immediate), then 250 ms doubling to a 5 s cap.
+/// Total wait through 6 attempts ≈ 0+0.25+0.5+1+2+4 = ~7.75 s, which is
+/// long enough to bridge a typical NATS reconnect without spinning the
+/// CPU when the connection is genuinely down.
+fn resub_backoff(attempt: u32) -> std::time::Duration {
+    if attempt == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let ms = 250u64.saturating_mul(1u64 << (attempt - 1).min(5));
+    std::time::Duration::from_millis(ms.min(5_000))
 }
 
 async fn handle_ws_to_nats(
@@ -14058,7 +14102,8 @@ async fn run_docker_exec_local(
 ) {
     let session_id = Uuid::new_v4().to_string();
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
-    hub.register_tunnel(session_id.clone(), tunnel_tx).await;
+    // RAII guard: see run_terminal_local_with_audit for rationale.
+    let _tunnel_guard = hub.register_tunnel_guarded(session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([
         ("session_id".to_string(), session_id.clone()),
         ("container_id".to_string(), container_id),
@@ -14070,7 +14115,7 @@ async fn run_docker_exec_local(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, 17, stop_params).await;
-    hub.deregister_tunnel(&session_id).await;
+    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 fn extract_streaming_token<'a>(headers: &'a HeaderMap, query_token: &'a Option<String>) -> Option<&'a str> {

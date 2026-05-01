@@ -42,7 +42,13 @@ pub struct AgentHub {
     connections: RwLock<HashMap<Uuid, AgentTx>>,
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
     command_waiters: RwLock<HashMap<String, oneshot::Sender<grpc::CommandResult>>>,
-    tunnel_senders: RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>,
+    /// Wrapped in `Arc` so a `TunnelGuard` can hold an independent
+    /// reference and clear its session entry on Drop, even if the parent
+    /// task panicked before the explicit `deregister_tunnel` line ran.
+    /// Without RAII, every panic in a streaming handler would leak the
+    /// session_id → mpsc::Sender pair forever (the agent would still be
+    /// online, but the in-memory map would grow once per crash).
+    tunnel_senders: Arc<RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
@@ -73,7 +79,7 @@ impl AgentHub {
             connections: RwLock::new(HashMap::new()),
             latest_telemetry: RwLock::new(HashMap::new()),
             command_waiters: RwLock::new(HashMap::new()),
-            tunnel_senders: RwLock::new(HashMap::new()),
+            tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_relays: RwLock::new(HashMap::new()),
             license_days: RwLock::new(HashMap::new()),
             viewer_counts: RwLock::new(HashMap::new()),
@@ -415,12 +421,21 @@ impl AgentHub {
         self.send_payload(server_id, payload).await
     }
 
-    pub async fn register_tunnel(&self, session_id: String, tx: mpsc::Sender<Vec<u8>>) {
-        self.tunnel_senders.write().await.insert(session_id, tx);
-    }
-
-    pub async fn deregister_tunnel(&self, session_id: &str) {
-        self.tunnel_senders.write().await.remove(session_id);
+    /// Insert `tx` and hand back an RAII guard. Drop the guard (normally,
+    /// or via panic unwind) and the session entry is removed without any
+    /// explicit `deregister_tunnel` call. This is the preferred entry
+    /// point for new code paths — it prevents a panic in the middle of a
+    /// terminal/VNC/exec relay loop from leaking the entry forever.
+    pub async fn register_tunnel_guarded(
+        &self,
+        session_id: String,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> TunnelGuard {
+        self.tunnel_senders.write().await.insert(session_id.clone(), tx);
+        TunnelGuard {
+            senders: self.tunnel_senders.clone(),
+            session_id,
+        }
     }
 
     async fn send_payload(
@@ -459,6 +474,46 @@ impl AgentHub {
         let tunnels = self.tunnel_senders.read().await;
         if let Some(tx) = tunnels.get(session_id) {
             let _ = tx.send(data).await;
+        }
+    }
+}
+
+/// RAII handle returned by `AgentHub::register_tunnel_guarded`. Dropping
+/// the guard removes the session entry from `tunnel_senders` regardless
+/// of whether the surrounding task ended cleanly or unwound from a
+/// panic.
+///
+/// We try `try_write` first because the lock is uncontested ~always at
+/// session-end (only the relay's own task holds it briefly to read).
+/// If it is contested we fall back to `tokio::spawn` — but only when a
+/// runtime handle is available; if Drop runs without one (e.g. shutdown
+/// teardown) we accept the rare leak rather than panic.
+pub struct TunnelGuard {
+    senders: Arc<RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
+    session_id: String,
+}
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        // Fast path: synchronous `try_write` succeeds when nothing else
+        // is holding the lock, which is the common case at session end.
+        if let Ok(mut g) = self.senders.try_write() {
+            g.remove(&self.session_id);
+            return;
+        }
+        // Slow path: lock is held; schedule a removal task. Only safe
+        // if a tokio runtime is reachable from this thread.
+        let senders = self.senders.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                senders.write().await.remove(&session_id);
+            });
+        } else {
+            warn!(
+                session_id = %session_id,
+                "TunnelGuard dropped outside a tokio runtime; entry not removed",
+            );
         }
     }
 }

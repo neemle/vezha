@@ -1132,13 +1132,52 @@ enum ForensicState {
 struct ForensicJob {
     temp_path: PathBuf,
     state: Mutex<ForensicState>,
-    #[allow(dead_code)] // reserved for idle-job reaping
     created_at: Instant,
 }
 
 /// Global job registry. Jobs live only as long as the agent process — on
 /// restart we sweep the temp dir for stale files (see `cleanup_stale_forensic_files`).
 static FORENSIC_JOBS: Mutex<Option<HashMap<String, Arc<ForensicJob>>>> = Mutex::new(None);
+
+/// Hard cap on tracked forensic jobs. Without it a misbehaving client (or
+/// browser tab that never calls DELETE) could keep the map growing for as
+/// long as the agent runs.
+const FORENSIC_JOB_MAX: usize = 100;
+/// Sweep entries older than this on every START call. The temp file is
+/// already reaped by `cleanup_stale_forensic_files` on the same cadence,
+/// so this just keeps the in-memory handle in sync.
+const FORENSIC_JOB_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Drop jobs that have outlived `FORENSIC_JOB_TTL`, then enforce the cap by
+/// evicting oldest-first. Called from `start_forensic_scan` before insert.
+fn sweep_forensic_jobs(map: &mut HashMap<String, Arc<ForensicJob>>) {
+    let now = Instant::now();
+    let mut to_remove: Vec<String> = Vec::new();
+    for (id, job) in map.iter() {
+        if now.duration_since(job.created_at) > FORENSIC_JOB_TTL {
+            to_remove.push(id.clone());
+        }
+    }
+    for id in to_remove {
+        if let Some(job) = map.remove(&id) {
+            let _ = std::fs::remove_file(&job.temp_path);
+        }
+    }
+    while map.len() >= FORENSIC_JOB_MAX {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, j)| j.created_at)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                if let Some(job) = map.remove(&k) {
+                    let _ = std::fs::remove_file(&job.temp_path);
+                }
+            }
+            None => break,
+        }
+    }
+}
 
 fn forensic_jobs() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<ForensicJob>>>> {
     let mut guard = FORENSIC_JOBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1199,6 +1238,9 @@ pub fn start_forensic_scan(days: u32) -> serde_json::Value {
     {
         let mut guard = forensic_jobs();
         let map = guard.as_mut().expect("forensic_jobs init");
+        // Sweep stale entries before inserting so abandoned reports
+        // can't accumulate over the agent's lifetime.
+        sweep_forensic_jobs(map);
         map.insert(report_id.clone(), job.clone());
     }
 
