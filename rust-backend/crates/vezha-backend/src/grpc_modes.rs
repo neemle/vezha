@@ -41,14 +41,18 @@ impl ViewerCounts {
 pub struct AgentHub {
     connections: RwLock<HashMap<Uuid, AgentTx>>,
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
-    command_waiters: RwLock<HashMap<String, oneshot::Sender<grpc::CommandResult>>>,
-    /// Wrapped in `Arc` so a `TunnelGuard` can hold an independent
-    /// reference and clear its session entry on Drop, even if the parent
-    /// task panicked before the explicit `deregister_tunnel` line ran.
-    /// Without RAII, every panic in a streaming handler would leak the
-    /// session_id → mpsc::Sender pair forever (the agent would still be
-    /// online, but the in-memory map would grow once per crash).
-    tunnel_senders: Arc<RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
+    /// command_id → (server_id_the_command_was_sent_to, oneshot::Sender)
+    /// (TASK-039-B). The server_id is captured at send time and verified
+    /// when a CommandResult comes back: deliver only if the inbound
+    /// agent's authenticated server_id matches. Without scope-keying,
+    /// any agent that observed or guessed another server's
+    /// (random-UUIDv4) command_id could poison its result.
+    command_waiters: RwLock<HashMap<String, (Uuid, oneshot::Sender<grpc::CommandResult>)>>,
+    /// session_id → (server_id_the_session_was_opened_for, mpsc::Sender).
+    /// Same scope-key rationale as `command_waiters`. Wrapped in `Arc`
+    /// so a `TunnelGuard` can clear the entry on Drop even if the
+    /// streaming handler panicked.
+    tunnel_senders: Arc<RwLock<HashMap<String, (Uuid, mpsc::Sender<Vec<u8>>)>>>,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
@@ -362,7 +366,13 @@ impl AgentHub {
     ) -> Result<grpc::CommandResult, String> {
         let command_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.command_waiters.write().await.insert(command_id.clone(), tx);
+        // Scope-key: bind the waiter to the server_id we're sending the
+        // command to. `deliver_command_result` rejects results whose
+        // inbound agent doesn't match.
+        self.command_waiters
+            .write()
+            .await
+            .insert(command_id.clone(), (server_id, tx));
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: command_id.clone(),
             command_type: cmd_type,
@@ -426,12 +436,20 @@ impl AgentHub {
     /// explicit `deregister_tunnel` call. This is the preferred entry
     /// point for new code paths — it prevents a panic in the middle of a
     /// terminal/VNC/exec relay loop from leaking the entry forever.
+    ///
+    /// `server_id` binds the session to the agent it was opened for
+    /// (TASK-039-B). `deliver_tunnel_data` drops bytes from any other
+    /// agent.
     pub async fn register_tunnel_guarded(
         &self,
+        server_id: Uuid,
         session_id: String,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> TunnelGuard {
-        self.tunnel_senders.write().await.insert(session_id.clone(), tx);
+        self.tunnel_senders
+            .write()
+            .await
+            .insert(session_id.clone(), (server_id, tx));
         TunnelGuard {
             senders: self.tunnel_senders.clone(),
             session_id,
@@ -464,16 +482,61 @@ impl AgentHub {
         }
     }
 
-    async fn deliver_command_result(&self, command_id: &str, result: grpc::CommandResult) {
-        if let Some(tx) = self.command_waiters.write().await.remove(command_id) {
-            let _ = tx.send(result);
+    /// Deliver a CommandResult back to the waiter — but only if the
+    /// inbound agent (`from_server_id`) is the same one we sent the
+    /// command to. Mismatch is logged and dropped; without this check
+    /// any agent could poison another server's command result by
+    /// echoing back a guessed/observed command_id. The waiter's
+    /// `await_result` then times out, which is the right outcome —
+    /// the legitimate target agent will deliver later, or the call
+    /// times out cleanly.
+    async fn deliver_command_result(
+        &self,
+        command_id: &str,
+        result: grpc::CommandResult,
+        from_server_id: Uuid,
+    ) {
+        let mut waiters = self.command_waiters.write().await;
+        match waiters.get(command_id) {
+            Some((expected, _)) if *expected == from_server_id => {
+                if let Some((_, tx)) = waiters.remove(command_id) {
+                    let _ = tx.send(result);
+                }
+            }
+            Some((expected, _)) => {
+                warn!(
+                    %command_id, %from_server_id, expected = %expected,
+                    "command_result from wrong server_id; dropping",
+                );
+            }
+            None => {
+                // Either timed out / cancelled, or never registered — silent drop.
+            }
         }
     }
 
-    async fn deliver_tunnel_data(&self, session_id: &str, data: Vec<u8>) {
+    /// Deliver tunnel bytes — same scope check as command results.
+    /// A docker-exec or terminal session_id learned by another agent
+    /// can't be used to inject keystroke output into the legitimate
+    /// session.
+    async fn deliver_tunnel_data(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        from_server_id: Uuid,
+    ) {
         let tunnels = self.tunnel_senders.read().await;
-        if let Some(tx) = tunnels.get(session_id) {
-            let _ = tx.send(data).await;
+        match tunnels.get(session_id) {
+            Some((expected, tx)) if *expected == from_server_id => {
+                let _ = tx.send(data).await;
+            }
+            Some((expected, _)) => {
+                warn!(
+                    %session_id, %from_server_id, expected = %expected,
+                    "tunnel_data from wrong server_id; dropping",
+                );
+            }
+            None => {}
         }
     }
 }
@@ -489,7 +552,7 @@ impl AgentHub {
 /// runtime handle is available; if Drop runs without one (e.g. shutdown
 /// teardown) we accept the rare leak rather than panic.
 pub struct TunnelGuard {
-    senders: Arc<RwLock<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
+    senders: Arc<RwLock<HashMap<String, (Uuid, mpsc::Sender<Vec<u8>>)>>>,
     session_id: String,
 }
 
@@ -1073,15 +1136,18 @@ async fn handle_agent_message(
         }
         grpc::agent_to_server::Payload::CommandResult(result) => {
             let cid = result.command_id.clone();
-            hub.deliver_command_result(&cid, result).await;
+            // server_id is the authenticated identity of the inbound
+            // agent stream — passed through so the hub can verify the
+            // result is coming from the agent the command was sent to.
+            hub.deliver_command_result(&cid, result, server_id).await;
         }
         grpc::agent_to_server::Payload::TerminalData(td) => {
             relay_tunnel_to_nats(nats, &td.session_id, "terminal", &td.data).await;
-            hub.deliver_tunnel_data(&td.session_id, td.data).await;
+            hub.deliver_tunnel_data(&td.session_id, td.data, server_id).await;
         }
         grpc::agent_to_server::Payload::VncData(vd) => {
             relay_tunnel_to_nats(nats, &vd.session_id, "vnc", &vd.data).await;
-            hub.deliver_tunnel_data(&vd.session_id, vd.data).await;
+            hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id).await;
         }
         _ => {}
     }

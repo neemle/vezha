@@ -50,8 +50,16 @@
   remote-control surfaces (terminal / VNC / docker-exec) on
   Admin/Owner role rank — Viewer and Manager get 403. Was: any
   cluster member could open an interactive root shell.
+- ✅ TASK-039-B (v1.11.23) — Scope-keyed routing: `command_waiters`
+  and `tunnel_senders` now record `(server_id, sender)` tuples.
+  `deliver_command_result` and `deliver_tunnel_data` accept the
+  inbound agent's `server_id` and reject mismatches (logged at
+  `warn!`, dropped silently). Without this, an agent that observed
+  or guessed another server's random-UUIDv4 command_id / session_id
+  could poison its result or inject keystroke output into the real
+  user's terminal session.
 
-Remaining: 4 sub-tasks per the table below.
+Remaining: 3 sub-tasks per the table below.
 
 ## Raw Request
 
