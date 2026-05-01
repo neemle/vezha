@@ -37,7 +37,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.14";
+const LATEST_AGENT_VERSION: &str = "0.8.15";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -3535,8 +3535,10 @@ async fn swagger_spec() -> Response {
 
 async fn register(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    enforce_auth_rate_limit(&headers, "register")?;
     // TASK-039-I — self-serve registration is off by default. Set
     // `ALLOW_SELF_SERVE_REGISTRATION=1` in the environment to enable.
     // Without this, anyone reachable could create Keycloak accounts
@@ -3578,16 +3580,20 @@ async fn register(
 
 async fn login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    enforce_auth_rate_limit(&headers, "login")?;
     let response = login_oidc(&state, &payload).await?;
     Ok(Json(response))
 }
 
 async fn refresh(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<RefreshRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    enforce_auth_rate_limit(&headers, "refresh")?;
     let response = refresh_oidc(&state, &payload).await?;
     Ok(Json(response))
 }
@@ -11307,6 +11313,85 @@ fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+// ─────────────────────────────────────────────────────────────────
+// TASK-039-G — per-IP rate limit on unauthenticated auth endpoints.
+//
+// Pure in-process state; sufficient for a single-replica deployment
+// (Hetzner CX33). Behind a load balancer with multiple replicas this
+// would become per-replica, doubling/quadrupling the effective rate
+// — fine for a 5-second window since attacker request budget stays
+// modest, but worth migrating to Redis if we ever shard.
+// ─────────────────────────────────────────────────────────────────
+
+const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(5);
+/// Hard cap on tracked (route, client) buckets. Capped to stop a
+/// rotating-IP attacker from bloating memory; oldest entries are
+/// evicted past this point. 10k is well above realistic legitimate
+/// concurrent unique-IP login traffic.
+const AUTH_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
+
+static AUTH_RATE_LIMIT: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(&'static str, String), Instant>>,
+> = std::sync::OnceLock::new();
+
+fn auth_rate_limit_map()
+    -> &'static std::sync::Mutex<HashMap<(&'static str, String), Instant>>
+{
+    AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Enforce 1-request-per-AUTH_RATE_LIMIT_WINDOW per (route, client_ip).
+/// `route` is a static label (`"login"`, `"register"`, `"refresh"`)
+/// for keying the bucket by endpoint so a login retry doesn't lock
+/// out a parallel register attempt from the same IP.
+///
+/// Falls open if the IP can't be extracted (no x-forwarded-for, no
+/// x-real-ip, no peer info) — defensive: better to let a request
+/// through than to hard-block all unauthenticated traffic when the
+/// reverse-proxy header config is wrong on a fresh install.
+fn enforce_auth_rate_limit(
+    headers: &HeaderMap,
+    route: &'static str,
+) -> Result<(), ApiError> {
+    let Some(ip) = extract_client_ip(headers) else {
+        return Ok(());
+    };
+    let mut map = match auth_rate_limit_map().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let now = Instant::now();
+    // Periodic sweep: every 100th call drops anything older than 2×window.
+    // Keeps the map bounded without paying eviction cost on every call.
+    if map.len() % 100 == 0 {
+        let stale = AUTH_RATE_LIMIT_WINDOW * 2;
+        map.retain(|_, t| now.duration_since(*t) < stale);
+        // Hard cap as a backstop against an attacker rotating IPs to
+        // skip eviction. Drop oldest first.
+        while map.len() >= AUTH_RATE_LIMIT_MAX_ENTRIES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => { map.remove(&k); }
+                None => break,
+            }
+        }
+    }
+    let key = (route, ip);
+    if let Some(last) = map.get(&key) {
+        if now.duration_since(*last) < AUTH_RATE_LIMIT_WINDOW {
+            return Err(ApiError::too_many_requests(
+                0x00010013,
+                "rate limit: try again in a few seconds",
+            ));
+        }
+    }
+    map.insert(key, now);
+    Ok(())
+}
+
 async fn write_audit_log(
     db: &tokio_postgres::Client,
     cluster_id: Uuid,
@@ -14645,6 +14730,14 @@ impl ApiError {
     fn conflict(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn too_many_requests(code: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
             code,
             message: message.into(),
         }

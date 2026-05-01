@@ -1,6 +1,6 @@
 # TASK-038 — Residual leak / zombie-thread risks (post v1.11.13)
 
-**Status:** `IN PROGRESS`
+**Status:** `DONE`
 **Created:** 2026-05-01
 **Updated:** 2026-05-01
 
@@ -25,9 +25,14 @@
   set to true in `agent.toml` to send SIGKILL to the negative PID,
   reaping backgrounded jobs (`nohup ... &`, `disown`-ed processes)
   that would otherwise survive logout. Linux/macOS only.
+- ✅ TASK-038-G (v1.11.19) — `request_shutdown()` flag polled every
+  2 s by the scheduler's sleep loop. Wired to `tokio::signal::ctrl_c`
+  + SIGTERM in `agent/src/main.rs`; SIGINT/SIGTERM now stop the
+  integrity scheduler cleanly instead of leaving it mid-sleep when
+  the process exits.
 
-Remaining: TASK-038-G (integrity scheduler clean shutdown — needs a
-caller; no shutdown signal infrastructure in the agent today).
+**TASK-038 is fully closed.** All 7 sub-tasks shipped between
+v1.11.13 and v1.11.19.
 
 ## Raw Request
 

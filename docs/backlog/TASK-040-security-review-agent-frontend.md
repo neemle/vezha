@@ -45,8 +45,26 @@
   CSP allows `'self'` for scripts (no inline), pinned style sources
   for the cdn.jsdelivr / Google Fonts CSS the app already pulls,
   `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'`.
+- ✅ TASK-040-D (v1.11.19) — `discover_public_ip` (api.ipify.org
+  call) removed; agent sends `agent_public_ip = ""` and the cloud's
+  existing `effective_ip_for_*` fallback chain (X-Forwarded-For →
+  gRPC peer address) takes over. Stops the agent's third-party
+  egress and respects operator proxy configs.
+- ⏸ TASK-040-C — **WON'T FIX (by design)**. Operators rely on the
+  agent providing a root shell over the terminal feature; this is a
+  product contract, not a bug. Other defenses reduce blast radius
+  without breaking that contract:
+    * mTLS rollout (TASK-039-A/B/C) makes agent identity tamper-proof
+    * signed updates (TASK-040-B) prevent malicious binary swap
+    * docker-exec privileged-container refusal (TASK-040-G shipped
+      v1.11.18) closes the cheapest pivot
+    * path traversal validation (TASK-040-A shipped v1.11.14) closes
+      the host-wipe vector even if cloud is compromised
+  Per-session user-issued authorisation tokens are the right
+  follow-up if root is ever revisited; for now, this is operator-
+  visible behaviour we won't change.
 
-Remaining: 4 sub-tasks per the table below.
+Remaining: 3 sub-tasks per the table below.
 
 ## Raw Request
 

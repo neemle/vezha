@@ -109,7 +109,15 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
 
     // Send Hello as first message
     let local_ips = get_local_ips();
-    let agent_public_ip = discover_public_ip().await.unwrap_or_default();
+    // TASK-040-D — public IP is no longer self-discovered. The cloud
+    // derives it from `x-forwarded-for` (Traefik / any reverse proxy)
+    // with a fallback to the gRPC peer address (`effective_ip_for_*`
+    // in grpc_modes.rs). Sending empty string here lets the existing
+    // backend fallback chain take over. Stops the agent leaking its
+    // public IP to a third-party SaaS (api.ipify.org) and respects
+    // operator proxy configs that don't want any direct egress to
+    // unrelated origins.
+    let agent_public_ip = String::new();
     let has_gui = detect_gui_available();
 
     tx.send(AgentToServer {
@@ -748,18 +756,14 @@ fn get_local_ips() -> Vec<String> {
     ips
 }
 
-async fn discover_public_ip() -> Option<String> {
-    // Use a direct (non-proxy) client for accurate IP discovery
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .ok()?;
-    match client.get("https://api.ipify.org").send().await {
-        Ok(resp) => resp.text().await.ok(),
-        Err(_) => None,
-    }
-}
+// TASK-040-D — `discover_public_ip` (the api.ipify.org call) was
+// removed in v1.11.19. The cloud derives the agent's public IP from
+// the gRPC peer address / x-forwarded-for header instead, and that
+// has been the actual source of truth for ages anyway (the ipify
+// value loses to the forwarded-for header in
+// `effective_ip_for_record`). Removing the egress also stops a
+// proxy-bypass surprise where `.no_proxy()` defeated the operator's
+// configured proxy.
 
 /// Does this host have a running graphical session?
 ///

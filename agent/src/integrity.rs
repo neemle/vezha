@@ -186,15 +186,49 @@ fn is_path_allowed_for_integrity(p: &Path) -> bool {
 // Public API
 // ──────────────────────────────────────────────────────────────────────
 
+/// Process-wide shutdown signal for the integrity scheduler
+/// (TASK-038-G). Wired to the agent's tokio shutdown handler — see
+/// `crate::main::shutdown_signal_loop` (or wherever the agent's
+/// graceful-stop path lives) which calls `request_shutdown` on
+/// SIGTERM / SIGINT. Polled inside the scheduler's sleep loop with a
+/// granularity of `SHUTDOWN_POLL_INTERVAL` so a 4 h cadence sleep
+/// can still react to a stop request in seconds.
+static INTEGRITY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Signal the integrity scheduler to exit at the next poll. Idempotent;
+/// safe to call multiple times. Called from the agent's signal handler.
+pub fn request_shutdown() {
+    INTEGRITY_SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
 pub fn spawn_scheduler() {
     std::thread::spawn(move || {
         // Migrate on first run after upgrade (no-op on fresh installs).
         if let Err(e) = migrate_legacy_layout() {
             tracing::warn!(%e, "integrity: legacy migration failed (continuing)");
         }
+        if INTEGRITY_SHUTDOWN.load(Ordering::Relaxed) {
+            return;
+        }
         run_cycle_best_effort();
         loop {
-            std::thread::sleep(Duration::from_secs(SNAPSHOT_CADENCE_SECS));
+            // Sleep in `SHUTDOWN_POLL_INTERVAL` chunks so a stop request
+            // doesn't block waiting for the 4 h cadence to elapse.
+            let mut remaining = Duration::from_secs(SNAPSHOT_CADENCE_SECS);
+            while remaining > Duration::ZERO {
+                if INTEGRITY_SHUTDOWN.load(Ordering::Relaxed) {
+                    tracing::info!("integrity: scheduler stopping on shutdown signal");
+                    return;
+                }
+                let chunk = remaining.min(SHUTDOWN_POLL_INTERVAL);
+                std::thread::sleep(chunk);
+                remaining = remaining.saturating_sub(chunk);
+            }
+            if INTEGRITY_SHUTDOWN.load(Ordering::Relaxed) {
+                return;
+            }
             run_cycle_best_effort();
         }
     });

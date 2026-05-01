@@ -25,8 +25,15 @@
   unless `ALLOW_SELF_SERVE_REGISTRATION=1` is set. Default is
   closed: anyone reachable could previously create Keycloak
   accounts without verification or rate limit.
+- ✅ TASK-039-G (v1.11.19) — Per-IP rate limit on `/api/auth/login`,
+  `/api/auth/register`, and `/api/auth/refresh` at 1 req / 5 s.
+  In-process `Mutex<HashMap>` keyed by `(route, client_ip)`; sweep
+  on every 100th call drops anything older than 2× window plus a
+  10 000-entry hard cap. Brute-force budget per IP drops from
+  unbounded to 12 attempts/minute. Per-replica only — fine for
+  Hetzner CX33; Redis-backed when we shard.
 
-Remaining: 7 sub-tasks per the table below.
+Remaining: 6 sub-tasks per the table below.
 
 ## Raw Request
 

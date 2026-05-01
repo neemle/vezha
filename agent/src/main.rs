@@ -139,6 +139,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             //   even when no viewer has ever clicked them (otherwise the
             //   on-demand collectors never get a chance to start).
             integrity::spawn_scheduler();
+            // TASK-038-G — when the agent receives SIGTERM (systemd
+            // stop) or SIGINT (Ctrl-C in foreground), tell the
+            // integrity scheduler to exit instead of letting it die
+            // mid-sleep when the process is force-killed. The
+            // scheduler polls the flag every 2 s, so worst-case
+            // shutdown lag is 2 s on top of whatever cycle is in
+            // flight.
+            tokio::spawn(async {
+                #[cfg(unix)]
+                {
+                    let mut term = match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    };
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                integrity::request_shutdown();
+            });
             metrics::streamweb::spawn_discovery_loop();
             grpc::stream::run_agent_loop(cfg).await?;
         }
