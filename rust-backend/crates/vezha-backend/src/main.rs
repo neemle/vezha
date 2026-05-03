@@ -3632,7 +3632,13 @@ async fn refresh_cookie(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    enforce_auth_rate_limit(&headers, "refresh-cookie")?;
+    // Deliberately not rate-limited (TASK-039-G originally applied a 1
+    // request / 5s / route / IP throttle here). The auth_refresh_token
+    // cookie is HttpOnly + SameSite=Strict and signed by Keycloak,
+    // so an attacker without it can't drive this endpoint, and rate
+    // limiting failed legitimate flows: silent refresh from multiple
+    // open tabs hitting the endpoint within a 5-second window would
+    // permanently 429 every tab but one until reload.
     let refresh_token = extract_cookie_token(&headers, "auth_refresh_token")
         .ok_or_else(|| ApiError::unauthorized(0x00010026, "missing refresh cookie"))?;
     let payload = RefreshRequest {
@@ -3733,10 +3739,18 @@ struct OidcExchangeResponse {
 
 async fn oidc_exchange(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     Json(payload): Json<OidcExchangeRequest>,
 ) -> Result<(HeaderMap, Json<OidcExchangeResponse>), ApiError> {
-    enforce_auth_rate_limit(&headers, "oidc-exchange")?;
+    // Deliberately not rate-limited. The `code` is a single-use,
+    // short-lived Keycloak-signed token: brute-forcing it is
+    // pointless (signature won't validate, and it expires in
+    // seconds). The previous 1-request-per-5-seconds throttle
+    // permanently broke legitimate flows: a redirect loop, a
+    // back-button retry, or two tabs racing to log in would all
+    // burn through the window in <5s and then 429 forever, since
+    // every loop iteration sits within the rate-limit interval of
+    // the previous one.
     if payload.code.trim().is_empty() || payload.code_verifier.trim().is_empty() {
         return Err(ApiError::bad_request(
             0x00010025,
