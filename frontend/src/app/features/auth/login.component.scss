@@ -34,3 +34,34 @@
 .toggle-pw {
   cursor: pointer;
 }
+
+.loop-error {
+  max-width: 480px;
+  padding: 24px 32px;
+  border: 1px solid var(--vzh-border, rgba(255, 77, 79, 0.4));
+  border-radius: 8px;
+  background-color: var(--vzh-bg-component, #fff);
+  text-align: center;
+
+  .warn-icon {
+    font-size: 32px;
+    color: #ff8c00;
+    margin-bottom: 8px;
+  }
+
+  h2 {
+    margin-top: 8px;
+    font-size: 18px;
+  }
+
+  p {
+    color: var(--vzh-text-secondary, #595959);
+    line-height: 1.5;
+  }
+
+  .hint {
+    font-size: 13px;
+    margin-top: 12px;
+    margin-bottom: 20px;
+  }
+}

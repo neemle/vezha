@@ -9,11 +9,16 @@ import { AuthService } from '../../core/auth/auth.service';
 describe('LoginComponent', () => {
   let component: LoginComponent;
   let fixture: ComponentFixture<LoginComponent>;
-  let authServiceSpy: { login: ReturnType<typeof vi.fn> };
+  let authServiceSpy: {
+    login: ReturnType<typeof vi.fn>;
+    isAuthenticated: () => boolean;
+  };
 
   beforeEach(async () => {
+    sessionStorage.clear();
     authServiceSpy = {
       login: vi.fn().mockResolvedValue(undefined),
+      isAuthenticated: () => false,
     };
 
     await TestBed.configureTestingModule({
@@ -22,7 +27,7 @@ describe('LoginComponent', () => {
         provideZonelessChangeDetection(),
         provideAnimationsAsync(),
         provideHttpClient(),
-        provideRouter([]),
+        provideRouter([{ path: 'dashboard', children: [] }]),
         { provide: AuthService, useValue: authServiceSpy },
       ],
     }).compileComponents();
@@ -35,8 +40,53 @@ describe('LoginComponent', () => {
     expect(component).toBeTruthy();
   });
 
-  it('should call authService.login on init', () => {
+  it('should call authService.login on init when not authenticated and no recent attempts', () => {
     component.ngOnInit();
     expect(authServiceSpy.login).toHaveBeenCalled();
+    expect(component.loopBroken()).toBe(false);
+  });
+
+  it('should NOT call login if isAuthenticated returns true', () => {
+    authServiceSpy.isAuthenticated = () => true;
+    component.ngOnInit();
+    expect(authServiceSpy.login).not.toHaveBeenCalled();
+  });
+
+  it('breaks the loop after 3 attempts in 30s', () => {
+    const now = Date.now();
+    sessionStorage.setItem(
+      'vezha_login_attempts',
+      JSON.stringify([now - 100, now - 200, now - 300]),
+    );
+    component.ngOnInit();
+    expect(authServiceSpy.login).not.toHaveBeenCalled();
+    expect(component.loopBroken()).toBe(true);
+    expect(component.attempts()).toBe(3);
+  });
+
+  it('retry() clears the counter and re-fires login', () => {
+    const now = Date.now();
+    sessionStorage.setItem(
+      'vezha_login_attempts',
+      JSON.stringify([now - 100, now - 200, now - 300]),
+    );
+    component.ngOnInit();
+    expect(component.loopBroken()).toBe(true);
+    component.retry();
+    expect(component.loopBroken()).toBe(false);
+    expect(authServiceSpy.login).toHaveBeenCalled();
+    expect(sessionStorage.getItem('vezha_login_attempts')).toBeNull();
+  });
+
+  it('counts only attempts within the 30s window', () => {
+    const now = Date.now();
+    sessionStorage.setItem(
+      'vezha_login_attempts',
+      // older than 30s — should not count
+      JSON.stringify([now - 31_000, now - 40_000, now - 50_000]),
+    );
+    component.ngOnInit();
+    expect(authServiceSpy.login).toHaveBeenCalled();
+    expect(component.loopBroken()).toBe(false);
   });
 });
