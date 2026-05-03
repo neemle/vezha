@@ -137,9 +137,15 @@ WORKDIR /build/agent
 # Cargo.toml; proto/ is required because agent/build.rs runs at cook
 # time (tonic_build compiles .proto files into Rust). All three change
 # infrequently; ~95% of releases hit this layer cleanly.
+#
+# `--features enigo` matches the final build below; without it cook
+# skips compiling enigo and friends, so the final build (which DOES
+# enable enigo) has to compile them on top of the cooked target dir
+# — defeating the cache for the largest input-injection deps.
 COPY proto/ /build/proto/
 COPY --from=planner /tmp/recipe.json /build/agent/recipe.json
 RUN cargo chef cook --release \
+    --features enigo \
     --target "$(cat /tmp/rust-target)" \
     --recipe-path recipe.json
 
@@ -151,7 +157,7 @@ FROM deps AS build
 COPY agent/ /build/agent/
 
 RUN cd /build/agent && \
-    cargo build --release --target "$(cat /tmp/rust-target)" && \
+    cargo build --release --features enigo --target "$(cat /tmp/rust-target)" && \
     cp "target/$(cat /tmp/rust-target)/release/vezha-agent" /out-binary
 
 # ── 5. output: extract binary only ────────────────────────────────

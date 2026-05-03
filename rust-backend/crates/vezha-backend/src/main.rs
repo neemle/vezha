@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.28";
+const LATEST_AGENT_VERSION: &str = "0.8.29";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -8252,13 +8252,13 @@ async fn stream_admin_dashboard(
         return Err(ApiError::forbidden(0x0008000B, "platform admin role is required"));
     }
 
-    let token_owned = token.to_string();
+    let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let app_state = state.clone();
     Ok(ws
         .on_upgrade(move |socket| run_ws_with_session_watchdog(
             watchdog_state,
-            token_owned,
+            user_id,
             stream_admin_dashboard_socket(socket, app_state),
         ))
         .into_response())
@@ -13986,7 +13986,6 @@ async fn ws_terminal(
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
     verify_server_admin_access(&state, server_id, &auth).await?;
-    let token_owned = token.to_string();
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
@@ -13994,7 +13993,7 @@ async fn ws_terminal(
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();
-    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(watchdog_state, token_owned, async move {
+    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(watchdog_state, user_id, async move {
         // Resolve user email for audit metadata
         let user_email = if let Some(ref pool) = biz_pool {
             match pool.get().await {
@@ -14062,13 +14061,13 @@ async fn ws_vnc(
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
     verify_server_admin_access(&state, server_id, &auth).await?;
-    let token_owned = token.to_string();
+    let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
     Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
         watchdog_state,
-        token_owned,
+        user_id,
         run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
     )))
 }
@@ -14087,13 +14086,13 @@ async fn ws_docker_exec(
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
     verify_server_admin_access(&state, server_id, &auth).await?;
-    let token_owned = token.to_string();
+    let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
     Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
         watchdog_state,
-        token_owned,
+        user_id,
         run_docker_exec_session(hub, nats, server_id, container_id, socket),
     )))
 }
@@ -14801,27 +14800,33 @@ fn extract_streaming_token<'a>(
 }
 
 /// TASK-039-E — wrap a long-lived WebSocket session future with a
-/// periodic re-auth check. Without this, a token expired / user
-/// blocked / admin-role-revoked mid-session sees no effect: the
-/// socket keeps streaming until the user closes the tab.
+/// periodic re-auth check. Without this, a user blocked or deleted
+/// mid-session sees no effect: the socket keeps streaming until the
+/// user closes the tab.
 ///
 /// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so
-/// blocking a malicious user takes effect within a minute, without
-/// hammering Keycloak's userinfo endpoint). On any verification
-/// failure (token expired, account blocked / deleted, network
-/// error to Keycloak that lasts > the next call), it cancels the
-/// session future, which drops the WebSocket and closes the
-/// connection from our side.
+/// blocking a malicious user takes effect within a minute) and only
+/// checks our own DB for blocked/deleted state on the captured
+/// user_id. It deliberately does NOT round-trip Keycloak's userinfo
+/// endpoint with the streaming-token snapshot from WS upgrade time:
+/// the access cookie has a 5-min TTL but WSes routinely run for
+/// hours, and the SPA's silent refresh rotates the cookie without
+/// updating the snapshot — so the snapshot was guaranteed to fail
+/// userinfo within a few minutes, killing terminals / VNC / docker
+/// exec for no security benefit. The token-validity check at
+/// upgrade time is sufficient; the watchdog's job is just to react
+/// to admin block / delete actions on our side.
 ///
-/// Network errors that are transient currently *also* close the
-/// socket — fail-closed. Acceptable trade-off: false positives mean
-/// the user reconnects; false negatives would mean a blocked admin
-/// stays connected.
+/// Trade-off vs the original implementation: a Keycloak-side role
+/// change (e.g., demoting an admin) takes effect on the next
+/// upgrade rather than within 60s on existing sockets. Acceptable
+/// since role changes are rare and the user is already authorized
+/// for the resources they had access to at upgrade time.
 const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
 async fn run_ws_with_session_watchdog<F>(
     state: Arc<AppState>,
-    token: String,
+    user_id: Uuid,
     session: F,
 ) where
     F: std::future::Future<Output = ()>,
@@ -14831,10 +14836,11 @@ async fn run_ws_with_session_watchdog<F>(
         interval.tick().await; // skip immediate first tick
         loop {
             interval.tick().await;
-            if let Err(err) = require_user_from_token(&state, &token).await {
+            if let Err(err) = reject_if_blocked_or_deleted(&state, &user_id).await {
                 tracing::info!(
                     code = ?err.code,
-                    "ws session invalidated mid-flight; closing socket",
+                    user_id = %user_id,
+                    "ws session invalidated mid-flight (user blocked/deleted); closing socket",
                 );
                 return;
             }

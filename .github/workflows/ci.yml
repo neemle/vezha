@@ -159,7 +159,7 @@ jobs:
 
       - name: Build agent
         working-directory: agent
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features enigo --target ${{ matrix.target }}
 
       - name: Verify binary
         run: |
@@ -195,7 +195,7 @@ jobs:
 
       - name: Build agent
         working-directory: agent
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --features enigo --target x86_64-pc-windows-msvc
 
       - name: Verify binary
         shell: bash
