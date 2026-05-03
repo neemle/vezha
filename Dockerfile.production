@@ -1,5 +1,15 @@
 # syntax=docker/dockerfile:1.7
+#
+# Production image for vezha-backend (Rust) + Angular frontend.
+# Backend stage uses cargo-chef so dependency compilation lands in a
+# Docker layer (reliably cached via cache-to=type=gha,mode=max),
+# rather than a `--mount=type=cache` whose export is unreliable.
+# Same pattern as docker/Dockerfile.agent-linux; see that file for the
+# longer rationale.
 
+ARG RUST_VERSION=1.93
+
+# ── Frontend (Angular, single stage) ──────────────────────────────
 FROM node:24-alpine AS frontend-build
 
 WORKDIR /src/frontend
@@ -17,10 +27,26 @@ COPY frontend/ ./
 RUN npm run build
 
 
-FROM rust:1.93-alpine AS backend-build
+# ── Backend chef: install cargo-chef on rust-alpine ───────────────
+FROM rust:${RUST_VERSION}-alpine AS chef
+RUN apk add --no-cache musl-dev
+RUN cargo install cargo-chef --locked --version 0.1.77
+WORKDIR /src
 
+# ── Backend planner: derive recipe.json from manifests ────────────
+FROM chef AS planner
+COPY rust-backend/ /src/rust-backend/
+COPY proto/ /src/proto/
+RUN cd /src/rust-backend && cargo chef prepare --recipe-path /tmp/recipe.json
+
+# ── Backend deps: full build env + cook all dependencies ──────────
+#
+# Layer cache key = (this stage's parent layers) + recipe.json + proto/.
+# recipe.json derives from rust-backend/Cargo.{toml,lock}; proto/ is
+# required because both backend crates' build.rs invokes tonic_build
+# at compile time. Stable across most releases → ~95% cache hit.
+FROM rust:${RUST_VERSION}-alpine AS backend-deps
 ARG TARGETARCH
-
 WORKDIR /src
 
 # Inject custom CA cert for corporate proxy (if present in .docker-certs/)
@@ -31,35 +57,48 @@ RUN if [ -f /tmp/certs/custom-ca.crt ]; then \
 
 RUN apk add --no-cache musl-dev pkgconf binutils
 
-ENV CARGO_HTTP_CHECK_REVOKE=false
+ENV CARGO_HTTP_CHECK_REVOKE=false \
+    CARGO_PROFILE_RELEASE_LTO=true \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    RUSTFLAGS="-C strip=symbols"
 
-COPY rust-backend/ ./rust-backend/
-COPY proto/ ./proto/
-
-# BuildKit cache mounts persist the cargo registry + per-target target/
-# across CI runs via GHA buildx cache (docker/build-push-action with
-# cache-to: type=gha,mode=max). Saves ~400 dependency crate recompiles
-# per build.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/rust-backend/target,id=backend-target-${TARGETARCH} \
-    set -eux; \
-    case "${TARGETARCH}" in \
+RUN case "${TARGETARCH}" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
       arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    rustup target add "${RUST_TARGET}"; \
-    CARGO_PROFILE_RELEASE_LTO=true \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-    RUSTFLAGS="-C strip=symbols" \
+    esac && \
+    echo "$RUST_TARGET" > /tmp/rust-target && \
+    rustup target add "$RUST_TARGET"
+
+# Bring cargo-chef binary over from the chef stage to skip the ~3min
+# `cargo install` cost.
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+
+# Cook ONLY the deps needed for the vezha-backend binary. -p limits
+# the workspace cook to that crate; mock-agent's tonic-client deps
+# don't get compiled into this image.
+COPY proto/ /src/proto/
+COPY --from=planner /tmp/recipe.json /src/rust-backend/recipe.json
+
+WORKDIR /src/rust-backend
+RUN cargo chef cook --release \
+    -p vezha-backend \
+    --target "$(cat /tmp/rust-target)" \
+    --recipe-path recipe.json
+
+# ── Backend build: compile only the application crate ─────────────
+FROM backend-deps AS backend-build
+COPY rust-backend/ /src/rust-backend/
+
+WORKDIR /src/rust-backend
+RUN set -eux; \
+    RUST_TARGET="$(cat /tmp/rust-target)"; \
     cargo build \
-      --manifest-path rust-backend/Cargo.toml \
       -p vezha-backend \
       --target "${RUST_TARGET}" \
       --release; \
     mkdir -p /out; \
-    cp "rust-backend/target/${RUST_TARGET}/release/vezha-backend" /out/vezha-backend; \
+    cp "target/${RUST_TARGET}/release/vezha-backend" /out/vezha-backend; \
     strip /out/vezha-backend || true
 
 
