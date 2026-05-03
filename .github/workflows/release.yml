@@ -13,6 +13,12 @@ name: Release
 # check-branch + checkout steps work unchanged — no other edits needed.
 on:
   workflow_dispatch:
+    inputs:
+      force-rebuild-all:
+        description: "Force rebuild all artifacts (skip change detection)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,6 +45,92 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME is not on main branch. Aborting release."
             exit 1
           fi
+
+  # ── Detect which components actually changed since the last tag ────
+  #
+  # Computes a content-hash per component (server / frontend / agent)
+  # from the source tree, then compares against the same hash at the
+  # previous v* tag. Components whose hash matches don't need to be
+  # rebuilt — downstream jobs either restore from `actions/cache` (for
+  # ubuntu artifacts) or `gh release download` the previous artifact
+  # (for the expensive macOS/Windows agent runners).
+  #
+  # `inputs.force-rebuild-all` overrides everything to true, useful when
+  # the toolchain or workflow itself changes in a way that source hashes
+  # don't capture (e.g., xsfx version bump, Rust compiler version).
+  detect-changes:
+    name: Detect changed components
+    needs: [check-branch]
+    runs-on: ubuntu-latest
+    outputs:
+      server-hash:      ${{ steps.hashes.outputs.server-hash }}
+      frontend-hash:    ${{ steps.hashes.outputs.frontend-hash }}
+      agent-hash:       ${{ steps.hashes.outputs.agent-hash }}
+      server-changed:   ${{ steps.compare.outputs.server-changed }}
+      frontend-changed: ${{ steps.compare.outputs.frontend-changed }}
+      agent-changed:    ${{ steps.compare.outputs.agent-changed }}
+      prev-tag:         ${{ steps.compare.outputs.prev-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute source-tree hashes for HEAD
+        id: hashes
+        run: |
+          server=$(git ls-tree -r HEAD -- rust-backend/ proto/ Dockerfile.production | sha256sum | head -c 16)
+          frontend=$(git ls-tree -r HEAD -- frontend/ | sha256sum | head -c 16)
+          agent=$(git ls-tree -r HEAD -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
+          echo "server-hash=$server"     >> "$GITHUB_OUTPUT"
+          echo "frontend-hash=$frontend" >> "$GITHUB_OUTPUT"
+          echo "agent-hash=$agent"       >> "$GITHUB_OUTPUT"
+          echo "HEAD hashes: server=$server frontend=$frontend agent=$agent"
+
+      - name: Compare with previous tag
+        id: compare
+        run: |
+          if ${{ inputs.force-rebuild-all }}; then
+            echo "force-rebuild-all=true → marking all components as changed"
+            echo "server-changed=true"   >> "$GITHUB_OUTPUT"
+            echo "frontend-changed=true" >> "$GITHUB_OUTPUT"
+            echo "agent-changed=true"    >> "$GITHUB_OUTPUT"
+            echo "prev-tag="             >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PREV=$(git tag --sort=-v:refname \
+                  | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                  | grep -v "^${GITHUB_REF_NAME}$" \
+                  | head -1 || true)
+          if [[ -z "$PREV" ]]; then
+            echo "no previous v* tag found → fresh release, all components changed"
+            echo "server-changed=true"   >> "$GITHUB_OUTPUT"
+            echo "frontend-changed=true" >> "$GITHUB_OUTPUT"
+            echo "agent-changed=true"    >> "$GITHUB_OUTPUT"
+            echo "prev-tag="             >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "comparing against previous tag: $PREV"
+
+          prev_server=$(git ls-tree -r "$PREV" -- rust-backend/ proto/ Dockerfile.production | sha256sum | head -c 16)
+          prev_frontend=$(git ls-tree -r "$PREV" -- frontend/ | sha256sum | head -c 16)
+          prev_agent=$(git ls-tree -r "$PREV" -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
+
+          [[ "$prev_server"   == "${{ steps.hashes.outputs.server-hash }}"   ]] && server=false   || server=true
+          [[ "$prev_frontend" == "${{ steps.hashes.outputs.frontend-hash }}" ]] && frontend=false || frontend=true
+          [[ "$prev_agent"    == "${{ steps.hashes.outputs.agent-hash }}"    ]] && agent=false    || agent=true
+
+          {
+            echo "server-changed=$server"
+            echo "frontend-changed=$frontend"
+            echo "agent-changed=$agent"
+            echo "prev-tag=$PREV"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Component change summary (vs $PREV):"
+          echo "  server:   $server  (was $prev_server, now ${{ steps.hashes.outputs.server-hash }})"
+          echo "  frontend: $frontend (was $prev_frontend, now ${{ steps.hashes.outputs.frontend-hash }})"
+          echo "  agent:    $agent  (was $prev_agent, now ${{ steps.hashes.outputs.agent-hash }})"
 
   # ── Tests (parallel) ────────────────────────────────────────────────
   test-backend:
@@ -79,15 +171,30 @@ jobs:
   # ── Build artifacts (all parallel after tests) ──────────────────────
 
   # Server binary (Rust, Linux musl x86_64)
+  #
+  # Cached by source-tree hash from detect-changes. Cache hit skips the
+  # docker build entirely; the artifact upload still runs so downstream
+  # docker / release jobs see the binary regardless of build path.
   build-server:
     name: Build server binary
-    needs: [test-backend]
+    needs: [test-backend, detect-changes]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir -p .docker-certs
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+
+      - name: Restore cached server binary
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: out/vezha-backend
+          key: server-binary-${{ needs.detect-changes.outputs.server-hash }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: mkdir -p .docker-certs
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.production
@@ -96,43 +203,75 @@ jobs:
           outputs: type=local,dest=./out
           cache-from: type=gha,scope=server-binary
           cache-to: type=gha,mode=max,scope=server-binary
+
       - uses: actions/upload-artifact@v4
         with:
           name: server-binary
           path: out/vezha-backend
 
   # Frontend dist (Angular)
+  #
+  # Cached by source-tree hash. Path is relative to the repo root, NOT
+  # the working-directory (actions/cache always operates from the repo
+  # root).
   build-frontend:
     name: Build frontend
-    needs: [test-frontend]
+    needs: [test-frontend, detect-changes]
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+
+      - name: Restore cached frontend dist
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: frontend/dist/vezha/browser
+          key: frontend-dist-${{ needs.detect-changes.outputs.frontend-hash }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npx ng build --configuration production
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: npm ci
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: npx ng build --configuration production
+
       - uses: actions/upload-artifact@v4
         with:
           name: frontend-dist
           path: frontend/dist/vezha/browser/
 
   # Agent: Linux musl x86_64
+  #
+  # Cached by source-tree hash. Cache hit skips both the docker build
+  # AND the xsfx compression step — they're deterministic for a given
+  # source tree, so we cache the post-xsfx binary directly.
   build-agent-linux:
     name: Agent linux-musl-x86_64
-    needs: [test-backend]
+    needs: [test-backend, detect-changes]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir -p .docker-certs
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+
+      - name: Restore cached agent binary
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: vezha-agent-linux-musl-x86_64
+          key: agent-linux-musl-x86_64-${{ needs.detect-changes.outputs.agent-hash }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: mkdir -p .docker-certs
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile.agent-linux
@@ -141,8 +280,10 @@ jobs:
           outputs: type=local,dest=./out
           cache-from: type=gha,scope=agent-linux-musl-x86_64
           cache-to: type=gha,mode=max,scope=agent-linux-musl-x86_64
-      - run: mv out/vezha-agent vezha-agent-linux-musl-x86_64 && chmod +x vezha-agent-linux-musl-x86_64
-      - name: Compress with xsfx
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: mv out/vezha-agent vezha-agent-linux-musl-x86_64 && chmod +x vezha-agent-linux-musl-x86_64
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Compress with xsfx
         run: |
           gh release download v0.2.0 --repo ratushnyi-labs/xsfx \
             --pattern "xsfx-x86_64-unknown-linux-musl.tar.gz" --output xsfx.tar.gz
@@ -152,15 +293,23 @@ jobs:
           chmod +x vezha-agent-linux-musl-x86_64
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: vezha-agent-linux-musl-x86_64
           path: vezha-agent-linux-musl-x86_64
 
   # Agent: macOS (x86_64 + aarch64)
+  #
+  # macOS runners count 10× against the Actions quota — we ONLY rebuild
+  # when the agent source actually changed. If unchanged,
+  # carry-forward-agent-macos downloads the previous release's binary
+  # on a (cheap) ubuntu runner and re-uploads it as the artifact
+  # downstream jobs expect.
   build-agent-macos:
     name: Agent macOS ${{ matrix.suffix }}
-    needs: [test-backend]
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-changed == 'true'
     runs-on: macos-14
     strategy:
       fail-fast: false
@@ -205,9 +354,14 @@ jobs:
           path: vezha-agent-macos-${{ matrix.suffix }}
 
   # Agent: Windows x86_64
+  #
+  # Same gating as macOS: rebuild only when agent source changed,
+  # otherwise carry-forward-agent-windows fetches from the prior
+  # release. Windows runners count 2× against quota.
   build-agent-windows:
     name: Agent Windows x86_64
-    needs: [test-backend]
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-changed == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -241,10 +395,82 @@ jobs:
           name: vezha-agent-windows-x86_64
           path: vezha-agent-windows-x86_64.exe
 
+  # ── Carry-forward agent binaries when source unchanged ─────────────
+  #
+  # When detect-changes says the agent source is identical to the prior
+  # tag, we don't rebuild — we re-publish the prior tag's binaries as
+  # this release's artifacts. This runs on a single ubuntu runner per
+  # platform (1× quota) instead of macOS (10×) or Windows (2×).
+  #
+  # Triggers exactly when build-agent-{macos,windows} is gated off, and
+  # is mutually exclusive with the build job (one or the other will
+  # produce the artifact downstream jobs need).
+  carry-forward-agent-macos:
+    name: Carry forward agent macOS ${{ matrix.suffix }}
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-changed != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suffix: [x86_64, aarch64]
+    steps:
+      - name: Download from previous release
+        run: |
+          gh release download "${{ needs.detect-changes.outputs.prev-tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "vezha-agent-macos-${{ matrix.suffix }}" \
+            --output vezha-agent-macos-${{ matrix.suffix }}
+          chmod +x vezha-agent-macos-${{ matrix.suffix }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-macos-${{ matrix.suffix }}
+          path: vezha-agent-macos-${{ matrix.suffix }}
+
+  carry-forward-agent-windows:
+    name: Carry forward agent Windows x86_64
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-changed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download from previous release
+        run: |
+          gh release download "${{ needs.detect-changes.outputs.prev-tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "vezha-agent-windows-x86_64.exe" \
+            --output vezha-agent-windows-x86_64.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-windows-x86_64
+          path: vezha-agent-windows-x86_64.exe
+
   # ── Assemble Docker image from pre-built artifacts ─────────────────
+  #
+  # `needs` lists both build and carry-forward providers; `if` accepts
+  # whichever ran successfully. The other will report `skipped`. Without
+  # `always()`, the entire downstream chain is cancelled when any
+  # `needs` job is skipped — so we evaluate per-pair instead.
   docker:
     name: Assemble & push Docker image
-    needs: [build-server, build-frontend, build-agent-linux, build-agent-macos, build-agent-windows]
+    needs:
+      - build-server
+      - build-frontend
+      - build-agent-linux
+      - build-agent-macos
+      - build-agent-windows
+      - carry-forward-agent-macos
+      - carry-forward-agent-windows
+    if: >-
+      always()
+      && needs.build-server.result == 'success'
+      && needs.build-frontend.result == 'success'
+      && needs.build-agent-linux.result == 'success'
+      && (needs.build-agent-macos.result == 'success' || needs.carry-forward-agent-macos.result == 'success')
+      && (needs.build-agent-windows.result == 'success' || needs.carry-forward-agent-windows.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -305,17 +531,23 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   # ── GitHub Release ──────────────────────────────────────────────────
+  #
+  # Accepts agent artifacts from either the build or the carry-forward
+  # path — same dual-provider pattern as the docker job above.
   release:
     name: Create GitHub Release
     if: >-
-      ${{ !cancelled()
-          && needs.build-agent-linux.result == 'success'
-          && needs.build-agent-macos.result == 'success'
-          && needs.build-agent-windows.result == 'success' }}
+      always()
+      && needs.build-agent-linux.result == 'success'
+      && (needs.build-agent-macos.result == 'success' || needs.carry-forward-agent-macos.result == 'success')
+      && (needs.build-agent-windows.result == 'success' || needs.carry-forward-agent-windows.result == 'success')
+      && needs.docker.result == 'success'
     needs:
       - build-agent-linux
       - build-agent-macos
       - build-agent-windows
+      - carry-forward-agent-macos
+      - carry-forward-agent-windows
       - docker
     runs-on: ubuntu-latest
     steps:
