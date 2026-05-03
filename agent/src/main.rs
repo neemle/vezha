@@ -10,6 +10,19 @@ mod terminal;
 mod tls;
 mod upgrade;
 
+// On Windows, replace the System allocator with mimalloc to avoid the
+// "fatal runtime error: the System allocator may not use TLS with
+// destructors" abort. The Rust std Windows allocator's drop path uses
+// TLS itself, so any thread_local with a Drop that allocates triggers
+// a recursive-TLS check at runtime. We removed our own thread_locals
+// in v1.11.24, but a tokio runtime thread_local (likely the
+// per-worker context state) continues to trip the check after the
+// stable Rust toolchain advanced past 1.80. mimalloc bypasses the
+// std allocator path entirely.
+#[cfg(windows)]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 

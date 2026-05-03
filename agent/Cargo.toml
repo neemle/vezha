@@ -61,6 +61,15 @@ scrap = "0.5"
 windows-service = "0.6"
 winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi", "wingdi", "winuser", "windef"] }
 wmi = "0.13"
+# Replace the System allocator on Windows. The default Windows
+# allocator's drop path uses TLS, which causes a fatal runtime abort
+# when a transitive dep's `thread_local!` Drop touches the allocator
+# ("the System allocator may not use TLS with destructors"). We
+# already removed our own thread_locals in v1.11.24 (see metrics/),
+# but tokio runtime internals continue to trip the check after the
+# Rust 1.93 toolchain was picked up by GH Actions stable. mimalloc
+# bypasses the Windows std-allocator path entirely.
+mimalloc = { version = "0.1.50", default-features = false }
 
 [build-dependencies]
 tonic-build = "0.11"
