@@ -60,7 +60,24 @@ RUN apk add --no-cache musl-dev pkgconf binutils
 ENV CARGO_HTTP_CHECK_REVOKE=false \
     CARGO_PROFILE_RELEASE_LTO=true \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-    RUSTFLAGS="-C strip=symbols"
+    RUSTFLAGS="-C strip=symbols" \
+    # `rust-backend/.cargo/config.toml` sets the musl linker to
+    # `x86_64-linux-musl-gcc`, which exists on developer laptops with a
+    # cross-compiler installed but NOT inside this musl-native Alpine
+    # container where `cc` IS the musl gcc. The old Dockerfile ran cargo
+    # from /src with --manifest-path so cargo's CWD-rooted config search
+    # silently bypassed that file. cargo-chef cd's into the package
+    # root so the config is actually applied — override here to match
+    # the alpine reality.
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc \
+    # cc-rs (used by ring/openssl-sys/etc. build.rs) doesn't read
+    # CARGO_TARGET_*_LINKER — it has its own env var pattern keyed by
+    # the target triple. Without these the build.rs scripts fall back
+    # to deriving a compiler name from the target triple and look for
+    # `x86_64-linux-musl-gcc` (which Alpine ships as `gcc` / `cc`).
+    CC_x86_64_unknown_linux_musl=cc \
+    CC_aarch64_unknown_linux_musl=cc
 
 RUN case "${TARGETARCH}" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
