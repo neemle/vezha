@@ -444,17 +444,15 @@ jobs:
         shell: bash
         run: |
           cp agent/target/x86_64-pc-windows-msvc/release/vezha-agent.exe vezha-agent-windows-x86_64.exe
-      - if: steps.cache.outputs.cache-hit != 'true'
-        name: Compress with xsfx
-        shell: bash
-        run: |
-          gh release download v0.2.0 --repo ratushnyi-labs/xsfx \
-            --pattern "xsfx-x86_64-pc-windows-msvc.zip" --output xsfx.zip
-          unzip -o xsfx.zip && mv xsfx-*.exe xsfx.exe
-          ./xsfx.exe vezha-agent-windows-x86_64.exe vezha-agent-windows-x86_64.exe.sfx --target x86_64-pc-windows-msvc
-          mv vezha-agent-windows-x86_64.exe.sfx vezha-agent-windows-x86_64.exe
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # We deliberately do NOT xsfx-compress the Windows binary. Windows
+      # Defender heuristics flag self-extracting executables as malware
+      # (the runtime-unpack-and-exec pattern matches crypter/packer
+      # signatures), and even after the user manually unblocks the
+      # outer .exe, the temp-extracted inner binary gets quarantined
+      # silently — yielding a "runs but produces no output" failure
+      # mode with no error message. Linux and macOS keep xsfx; their
+      # AV stacks don't react this way. Trade-off: ~3.5 MB → ~12 MB
+      # asset on Windows. Worth it for one-click usability.
 
       - uses: actions/upload-artifact@v4
         with:
