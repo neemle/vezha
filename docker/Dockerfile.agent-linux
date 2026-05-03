@@ -8,15 +8,42 @@
 #     -f docker/Dockerfile.agent-linux --target output \
 #     --output type=local,dest=./dist .
 #
-# Incremental build cache: the two `cargo build` invocations below mount
-# BuildKit caches for the cargo registry, the cargo git index, and the
-# per-target `target/` directory. In CI these are persisted across runs
-# via `docker/build-push-action@v6` with `cache-to: type=gha,mode=max`,
-# so subsequent CI runs reuse the ~400+ already-compiled dependency
-# crates instead of rebuilding them from scratch.
+# Layered with cargo-chef so the ~9-minute "compile 400+ deps" step
+# becomes a Docker LAYER cached on Cargo.lock + proto contents,
+# instead of a `--mount=type=cache` whose export through the GHA
+# buildx backend is unreliable.
+#
+# Pipeline:
+#   1. chef     — install cargo-chef once (cached forever).
+#   2. planner  — `cargo chef prepare` → recipe.json.
+#   3. deps     — full musl + X11 build env, then `cargo chef cook`.
+#                 This is THE big layer; its cache key is recipe.json
+#                 + proto/ (build.rs reads .proto files at cook time).
+#   4. build    — copy real source, `cargo build` reuses cooked deps,
+#                 only the agent crate recompiles (~30-60s).
+#   5. output   — scratch stage, just the final binary.
+#
+# When `agent/Cargo.lock` and `proto/` are unchanged across runs the
+# entire `deps` layer hits cache and total build is ~1-2 min instead of
+# 9-10 min. Cargo.lock churn (one in N releases) pays the full cook
+# cost; that result is then layer-cached for the next.
 
-FROM rust:1.93-alpine AS build
+ARG RUST_VERSION=1.93
 
+# ── 1. chef: install cargo-chef on the rust-alpine base ───────────
+FROM rust:${RUST_VERSION}-alpine AS chef
+RUN apk add --no-cache musl-dev
+RUN cargo install cargo-chef --locked --version 0.1.77
+WORKDIR /build
+
+# ── 2. planner: derive recipe.json from manifests + lockfile ──────
+FROM chef AS planner
+COPY proto/ /build/proto/
+COPY agent/ /build/agent/
+RUN cd /build/agent && cargo chef prepare --recipe-path /tmp/recipe.json
+
+# ── 3. deps: full build environment + cook all dependencies ───────
+FROM rust:${RUST_VERSION}-alpine AS deps
 ARG TARGETARCH
 
 # Inject custom CA cert for corporate proxy (if present in .docker-certs/)
@@ -99,20 +126,34 @@ ENV OPENSSL_STATIC=1 \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc
 
+# Bring the cargo-chef binary over from the chef stage so we don't pay
+# the ~30s `cargo install` cost a second time.
+COPY --from=chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+
+WORKDIR /build/agent
+
+# Cook all dependencies. Layer cache key = (this stage's parent layers)
+# + recipe.json + proto/. recipe.json is derived from Cargo.lock +
+# Cargo.toml; proto/ is required because agent/build.rs runs at cook
+# time (tonic_build compiles .proto files into Rust). All three change
+# infrequently; ~95% of releases hit this layer cleanly.
 COPY proto/ /build/proto/
+COPY --from=planner /tmp/recipe.json /build/agent/recipe.json
+RUN cargo chef cook --release \
+    --target "$(cat /tmp/rust-target)" \
+    --recipe-path recipe.json
+
+# ── 4. build: compile only application code ───────────────────────
+FROM deps AS build
+# proto/ already present from deps stage; just bring in real agent
+# sources. Cooked deps in target/ are preserved (agent/target is
+# .dockerignored so the COPY can't clobber them).
 COPY agent/ /build/agent/
 
-# Single-build-step: BuildKit cache mounts make the historical two-step
-# "dummy-source first, real source second" trick redundant. The cargo
-# registry index + downloaded crates + target/ directory all persist
-# across CI runs via the GHA buildx cache.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/agent/target,id=agent-target-${TARGETARCH:-amd64} \
-    cd /build/agent && \
+RUN cd /build/agent && \
     cargo build --release --target "$(cat /tmp/rust-target)" && \
     cp "target/$(cat /tmp/rust-target)/release/vezha-agent" /out-binary
 
-# Minimal output stage — extract binary only
+# ── 5. output: extract binary only ────────────────────────────────
 FROM scratch AS output
 COPY --from=build /out-binary /vezha-agent
