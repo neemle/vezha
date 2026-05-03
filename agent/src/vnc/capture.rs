@@ -7,6 +7,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
 
+/// Maximum interval between sent frames even when the screen hasn't
+/// changed. The browser doesn't strictly need a refresh — it keeps
+/// rendering the last received JPEG — but we send a periodic
+/// keep-frame so the client knows the pipeline is alive and so the
+/// per-stream NATS / h2 hops don't go idle long enough for
+/// middleboxes to evict them.
+const KEEPALIVE_FRAME_INTERVAL: Duration = Duration::from_secs(5);
+
 pub async fn capture_loop(
     session_id: &str,
     tx: mpsc::Sender<AgentToServer>,
@@ -26,6 +34,26 @@ pub async fn capture_loop(
 
         // Pre-allocate reusable buffers
         let mut rgb = vec![0u8; width * height * 3];
+
+        // Frame-deduplication state. `last_frame_hash` is the FxHash of
+        // the BGRA buffer of the last frame we actually sent. If the
+        // current frame hashes to the same value AND it's been less
+        // than KEEPALIVE_FRAME_INTERVAL since that send, we skip the
+        // JPEG encode + transmit entirely. Skipping is a *huge* win:
+        // an idle desktop frames out at ~10 fps × ~80 KB = ~800 KB/s
+        // even when nothing is changing on screen, and that
+        // bandwidth eats into the agent's single h2 stream that's
+        // also carrying telemetry, terminal data, and command
+        // results. Heavy VNC bandwidth was triggering h2 flow-control
+        // stalls and stream resets, which manifested to the user as
+        // both VNC AND terminal freezing during the 5s reconnect.
+        //
+        // We use BGRA as the hash input rather than the encoded JPEG:
+        // the screen is almost always pixel-identical when idle, but
+        // JPEG output can vary subtly between encodes (encoder state
+        // / DCT rounding) → encoded-byte hash would fail to dedupe.
+        let mut last_frame_hash: u64 = 0;
+        let mut last_send_at = Instant::now() - KEEPALIVE_FRAME_INTERVAL;
 
         loop {
             if cancel.is_cancelled() {
@@ -50,6 +78,20 @@ pub async fn capture_loop(
             let bgra = grabber.bgra();
             let w = grabber.width();
             let h = grabber.height();
+
+            // Frame dedup: hash the BGRA buffer. If the screen is
+            // unchanged AND we've sent something recently enough,
+            // skip the whole encode+send.
+            let frame_hash = fast_hash(bgra);
+            if frame_hash == last_frame_hash
+                && last_send_at.elapsed() < KEEPALIVE_FRAME_INTERVAL
+            {
+                let elapsed = frame_start.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
+                continue;
+            }
 
             // Resize RGB buffer if dimensions changed
             let rgb_len = w * h * 3;
@@ -98,6 +140,9 @@ pub async fn capture_loop(
                 break;
             }
 
+            last_frame_hash = frame_hash;
+            last_send_at = Instant::now();
+
             let elapsed = frame_start.elapsed();
             if elapsed < frame_interval {
                 std::thread::sleep(frame_interval - elapsed);
@@ -110,6 +155,30 @@ pub async fn capture_loop(
 
     handle.await??;
     Ok(())
+}
+
+/// Fast 64-bit non-crypto hash for frame deduplication. FNV-1a over
+/// strided sample bytes — we don't need a strong hash here, just a
+/// stable fingerprint of "is this BGRA buffer pixel-identical to the
+/// previous one." Sampling every 31st byte keeps the cost under
+/// 1 ms for a 4K frame while still catching any change a human
+/// would notice. (For a static-pixel collision an attacker would
+/// need to surgically alter pixels at exactly the gaps between
+/// samples — at which point they're already on the host.)
+fn fast_hash(buf: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h: u64 = FNV_OFFSET;
+    let mut i = 0;
+    while i < buf.len() {
+        h ^= buf[i] as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+        i += 31;
+    }
+    // Mix in the length so a buffer-size change forces a miss even
+    // if the sampled bytes happen to align.
+    h ^= buf.len() as u64;
+    h.wrapping_mul(FNV_PRIME)
 }
 
 enum GrabStatus {

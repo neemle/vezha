@@ -706,9 +706,19 @@ where
     // Single h2c listener — Traefik handles TLS termination and
     // forwards plain h2c to us. Application-layer identity proof
     // (TASK-039-A's residual concern) is tracked separately.
+    //
+    // h2 flow-control windows. Defaults (64 KiB) starve the agent's
+    // bidirectional stream when VNC frames (50-150 KB JPEG each)
+    // exceed the per-stream window: the agent waits for our
+    // WINDOW_UPDATE before sending more, the stream stalls, and we
+    // eventually RST_STREAM with a generic "h2 protocol error". The
+    // agent applies matching client-side bumps in build_channel().
+    // Without both sides, only one direction benefits.
     tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
         .add_service(grpc::agent_control_server::AgentControlServer::new(service))
         .serve_with_shutdown(bind_addr, shutdown)
         .await

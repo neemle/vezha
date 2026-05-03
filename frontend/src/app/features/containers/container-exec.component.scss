@@ -1,11 +1,19 @@
 .terminal-card {
   padding: 0;
   overflow: hidden;
+  background: var(--vzh-bg-component);
+
+  // See terminal.component.scss for the rationale: padding lives on
+  // the card body, NOT on .terminal-container, so the box FitAddon
+  // measures matches the box xterm renders into. Without this, the
+  // last row spills past the padding cutoff.
+  ::ng-deep .ant-card-body {
+    padding: 4px;
+  }
 }
 
 .terminal-container {
-  height: calc(100vh - 200px);
+  height: calc(100vh - 210px);
   min-height: 400px;
-  background: var(--vzh-bg-component);
-  padding: 4px;
+  box-sizing: border-box;
 }

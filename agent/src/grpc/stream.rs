@@ -62,7 +62,22 @@ async fn build_channel(
     config: &AgentConfig,
     url: &str,
 ) -> Result<Channel, Box<dyn std::error::Error>> {
-    let mut endpoint = Channel::from_shared(url.to_string())?;
+    let mut endpoint = Channel::from_shared(url.to_string())?
+        // h2 flow-control windows. Defaults (64 KiB) cause stalls on
+        // the agent's bidirectional stream because VNC frames
+        // (50-150 KB JPEG each) exceed the per-stream window before
+        // a WINDOW_UPDATE arrives → backpressure → stream stalls →
+        // server eventually RST_STREAMs with "h2 protocol error:
+        // unexpected internal error". Bumping to MiB-scale absorbs
+        // bursts and keeps frames flowing.
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
+        // Detect dead connections quickly so the agent reconnects
+        // instead of burning bytes into a half-closed pipe.
+        .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(30))
+        .keep_alive_timeout(std::time::Duration::from_secs(10))
+        .keep_alive_while_idle(true);
 
     // Load mTLS credentials if available
     if let Ok((cert, key, ca)) = crate::tls::load_credentials() {

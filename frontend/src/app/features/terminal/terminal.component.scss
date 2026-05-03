@@ -1,11 +1,26 @@
 .terminal-card {
   padding: 0;
   overflow: hidden;
+  background: var(--vzh-bg-component);
+
+  // Visual breathing room moved here from .terminal-container so the
+  // child the FitAddon measures is its own un-padded box. With
+  // padding inside .terminal-container, fit() computed rows from
+  // the outer area, then the canvas/render layers spilled past the
+  // padding cutoff — the bottom 1-2 rows rendered below the visible
+  // area, which on Windows manifested as "cursor reaches last row,
+  // next line invisible". Padding outside the measured element keeps
+  // xterm's available rows == visible rows.
+  ::ng-deep .ant-card-body {
+    padding: 4px;
+  }
 }
 
 .terminal-container {
-  height: calc(100vh - 200px);
+  height: calc(100vh - 210px);
   min-height: 400px;
-  background: var(--vzh-bg-component);
-  padding: 4px;
+  // The border-box explicit value matters even with no padding here:
+  // it prevents future tweaks (border, etc.) from accidentally
+  // inflating the area FitAddon measures vs. what xterm renders.
+  box-sizing: border-box;
 }
