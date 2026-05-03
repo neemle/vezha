@@ -260,6 +260,23 @@ export class AuthService implements OnDestroy {
    *  unauthenticated /api/auth/me 401 burst.
    */
   private restoreSession(): void {
+    // Hard skip while we're on the OIDC callback route. AuthService is
+    // constructed when the route loads, and so is AuthCallbackComponent
+    // — its ngOnInit POSTs /api/auth/oidc-exchange to mint cookies
+    // from the freshly-issued auth code. If restoreSession races and
+    // GET /api/auth/me before the exchange lands, /me returns 401 (no
+    // valid auth_token yet), the interceptor silentRefreshes (fails,
+    // since the prior session's refresh cookie is what triggered the
+    // login flow in the first place), then calls login() — which
+    // window.location.hrefs back to Keycloak BEFORE the in-flight
+    // exchange completes. Keycloak still has SSO so it redirects
+    // straight back, and we loop forever between Keycloak and the
+    // callback. The callback handler is the source of truth here;
+    // this method should not fire competing requests.
+    if (window.location.pathname.startsWith('/auth/')) {
+      return;
+    }
+
     const cached = this.loadCachedProfile();
     const hasLegacyToken = !!localStorage.getItem(TOKEN_KEY);
     const hasCsrfCookie = document.cookie.includes('csrf_token=');

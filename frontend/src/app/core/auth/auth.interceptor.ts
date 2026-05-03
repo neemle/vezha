@@ -75,6 +75,16 @@ export const authInterceptor: HttpInterceptorFn = (
         error.status === 401 &&
         !isRefreshing
       ) {
+        // While the SPA is on /auth/* (login redirect target,
+        // OIDC callback, etc.) we let those components own the auth
+        // flow. Triggering login() from here can race with the
+        // in-flight oidc-exchange POST and yank the page to Keycloak
+        // before the exchange lands → infinite redirect loop.
+        const onAuthRoute = window.location.pathname.startsWith('/auth/');
+        if (onAuthRoute) {
+          return throwError(() => error);
+        }
+
         isRefreshing = true;
         return from(authService.silentRefresh()).pipe(
           switchMap((success) => {

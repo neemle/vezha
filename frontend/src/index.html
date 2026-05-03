@@ -9,17 +9,11 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.2.3/css/flag-icons.min.css">
   <link id="theme-light" rel="stylesheet" href="themes/ng-zorro-antd.min.css">
   <link id="theme-dark" rel="stylesheet" href="themes/ng-zorro-antd.dark.min.css">
-  <script>
-    (function() {
-      var c = localStorage.getItem('vezha_theme') || 'system';
-      var d = c === 'system'
-        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-        : c;
-      document.documentElement.setAttribute('data-theme', d);
-      var off = d === 'dark' ? 'light' : 'dark';
-      document.getElementById('theme-' + off).disabled = true;
-    })();
-  </script>
+  <!-- Anti-flicker theme detection. External script (not inline) so
+       the strict CSP `script-src 'self'` doesn't block it. Must load
+       synchronously before <body> renders; defer/async would cause
+       the same flash this script exists to prevent. -->
+  <script src="theme-init.js"></script>
 </head>
 <body>
   <app-root></app-root>
