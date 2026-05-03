@@ -60,8 +60,12 @@ jobs:
         run: npm run test:ci
 
   # ── Build verification (services image: server + UI) ────────────────
+  # PR-only: release.yml builds + pushes the actual image on tag.
+  # Per-push Docker rebuild was burning ~5 minutes of ubuntu quota
+  # for nothing — same Dockerfile, same cache, no artifact retained.
   build:
     name: Build (services image)
+    if: github.event_name == 'pull_request'
     needs: [test-backend, test-frontend]
     runs-on: ubuntu-latest
     steps:
@@ -114,8 +118,15 @@ jobs:
           file dist/vezha-agent
 
   # ── Build agent: macOS (x86_64 + aarch64) ──────────────────────────
+  #
+  # Gated to PRs only: macOS runners count 10× against the GH Actions
+  # quota and `release.yml` rebuilds these on every tag anyway. Two
+  # macOS jobs × ~2 min × 10× = 40 effective minutes saved per push to
+  # main. Re-enable per-push if a non-tag verification surface is
+  # genuinely needed.
   build-agent-macos:
     name: Agent macOS ${{ matrix.suffix }}
+    if: github.event_name == 'pull_request'
     needs: [test-backend]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -156,8 +167,12 @@ jobs:
           file agent/target/${{ matrix.target }}/release/vezha-agent
 
   # ── Build agent: Windows x86_64 ────────────────────────────────────
+  #
+  # Same gating rationale as build-agent-macos. Windows runners count
+  # 2× against the quota; `release.yml` builds the artifact on tag.
   build-agent-windows:
     name: Agent Windows x86_64
+    if: github.event_name == 'pull_request'
     needs: [test-backend]
     runs-on: windows-latest
     steps:

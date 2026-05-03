@@ -1,8 +1,18 @@
 name: Release
 
+# Manual dispatch only. Pushing a tag no longer auto-fires this
+# workflow — each release rebuilds Linux + macOS×2 + Windows + Docker
+# image push (~80 effective minutes against the GH Actions quota,
+# largely from the 10× macOS multiplier). Auto-on-tag plus frequent
+# tagging exhausts the monthly budget in a day.
+#
+# To ship a tag:   gh workflow run Release --ref v1.12.0
+# Or via the GitHub UI: Actions → Release → Run workflow → pick tag.
+#
+# `$GITHUB_REF_NAME` resolves to the dispatch ref, so the existing
+# check-branch + checkout steps work unchanged — no other edits needed.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
