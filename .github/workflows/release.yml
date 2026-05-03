@@ -193,12 +193,19 @@ jobs:
 
   # Server binary (Rust, Linux musl x86_64)
   #
-  # Cached by source-tree hash from detect-changes. Cache hit skips the
-  # docker build entirely; the artifact upload still runs so downstream
-  # docker / release jobs see the binary regardless of build path.
+  # Two-tier caching:
+  #   1. Outer actions/cache@v4 by source hash — only useful on
+  #      workflow_dispatch retries against the same tag (different
+  #      tags have different cache scopes due to GHA's per-ref scoping).
+  #   2. Cross-tag carry-forward via gh release download (see the
+  #      sibling carry-forward-server job).
+  # When server source is unchanged across releases, build-server is
+  # skipped and carry-forward-server downloads vezha-backend from the
+  # prior tag's release assets.
   build-server:
     name: Build server binary
     needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.server-changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -270,12 +277,13 @@ jobs:
 
   # Agent: Linux musl x86_64
   #
-  # Cached by source-tree hash. Cache hit skips both the docker build
-  # AND the xsfx compression step — they're deterministic for a given
-  # source tree, so we cache the post-xsfx binary directly.
+  # Same dual-cache shape as build-server (see comment there).
+  # Skipped entirely when agent source is unchanged across releases —
+  # carry-forward-agent-linux downloads from the prior tag instead.
   build-agent-linux:
     name: Agent linux-musl-x86_64
     needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-linux-changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -453,16 +461,66 @@ jobs:
           name: vezha-agent-windows-x86_64
           path: vezha-agent-windows-x86_64.exe
 
-  # ── Carry-forward agent binaries when source unchanged ─────────────
+  # ── Carry-forward jobs: re-publish prior release's binaries ────────
   #
-  # When detect-changes says the agent source is identical to the prior
-  # tag, we don't rebuild — we re-publish the prior tag's binaries as
-  # this release's artifacts. This runs on a single ubuntu runner per
-  # platform (1× quota) instead of macOS (10×) or Windows (2×).
+  # When detect-changes says a component's source is identical to the
+  # prior tag, we don't rebuild — we re-publish the prior tag's binary
+  # as this release's artifact. Each carry-forward runs on a single
+  # ubuntu runner (1× quota) instead of paying for macOS (10×),
+  # Windows (2×), or a multi-minute docker compile.
   #
-  # Triggers exactly when build-agent-{macos,windows} is gated off, and
-  # is mutually exclusive with the build job (one or the other will
-  # produce the artifact downstream jobs need).
+  # GHA cache scoping makes BuildKit/actions cache hits unreliable
+  # across tags (each workflow_dispatch on a tag gets its own scope),
+  # but `gh release download` works reliably from any prior release —
+  # so the carry-forward path is the cross-tag mechanism that actually
+  # works. Each carry-forward is mutually exclusive with its sibling
+  # build job (opposite `if:` conditions), so exactly one produces the
+  # artifact downstream jobs need.
+  #
+  # Bootstrap caveat: a carry-forward job will fail if the previous
+  # release's assets don't include the file it expects (e.g., when
+  # we add a new release asset for the first time). Handle by passing
+  # force-rebuild-all=true on the first dispatch after the addition.
+  carry-forward-server:
+    name: Carry forward server binary
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.server-changed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download from previous release
+        run: |
+          gh release download "${{ needs.detect-changes.outputs.prev-tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "vezha-backend" \
+            --output vezha-backend
+          chmod +x vezha-backend
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-binary
+          path: vezha-backend
+
+  carry-forward-agent-linux:
+    name: Carry forward agent linux-musl-x86_64
+    needs: [test-backend, detect-changes]
+    if: needs.detect-changes.outputs.agent-linux-changed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download from previous release
+        run: |
+          gh release download "${{ needs.detect-changes.outputs.prev-tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "vezha-agent-linux-musl-x86_64" \
+            --output vezha-agent-linux-musl-x86_64
+          chmod +x vezha-agent-linux-musl-x86_64
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vezha-agent-linux-musl-x86_64
+          path: vezha-agent-linux-musl-x86_64
+
   carry-forward-agent-macos:
     name: Carry forward agent macOS ${{ matrix.suffix }}
     needs: [test-backend, detect-changes]
@@ -516,17 +574,19 @@ jobs:
     name: Assemble & push Docker image
     needs:
       - build-server
+      - carry-forward-server
       - build-frontend
       - build-agent-linux
+      - carry-forward-agent-linux
       - build-agent-macos
       - build-agent-windows
       - carry-forward-agent-macos
       - carry-forward-agent-windows
     if: >-
       always()
-      && needs.build-server.result == 'success'
+      && (needs.build-server.result == 'success' || needs.carry-forward-server.result == 'success')
       && needs.build-frontend.result == 'success'
-      && needs.build-agent-linux.result == 'success'
+      && (needs.build-agent-linux.result == 'success' || needs.carry-forward-agent-linux.result == 'success')
       && (needs.build-agent-macos.result == 'success' || needs.carry-forward-agent-macos.result == 'success')
       && (needs.build-agent-windows.result == 'success' || needs.carry-forward-agent-windows.result == 'success')
     runs-on: ubuntu-latest
@@ -596,12 +656,16 @@ jobs:
     name: Create GitHub Release
     if: >-
       always()
-      && needs.build-agent-linux.result == 'success'
+      && (needs.build-server.result == 'success' || needs.carry-forward-server.result == 'success')
+      && (needs.build-agent-linux.result == 'success' || needs.carry-forward-agent-linux.result == 'success')
       && (needs.build-agent-macos.result == 'success' || needs.carry-forward-agent-macos.result == 'success')
       && (needs.build-agent-windows.result == 'success' || needs.carry-forward-agent-windows.result == 'success')
       && needs.docker.result == 'success'
     needs:
+      - build-server
+      - carry-forward-server
       - build-agent-linux
+      - carry-forward-agent-linux
       - build-agent-macos
       - build-agent-windows
       - carry-forward-agent-macos
@@ -611,11 +675,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download agent binaries
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
           pattern: vezha-agent-*
           merge-multiple: true
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: server-binary
+          path: artifacts/
 
       - name: List release assets
         run: ls -lhR artifacts/
@@ -625,6 +696,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            artifacts/vezha-backend
             artifacts/vezha-agent-linux-musl-x86_64
             artifacts/vezha-agent-macos-x86_64
             artifacts/vezha-agent-macos-aarch64
