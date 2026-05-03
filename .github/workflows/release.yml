@@ -432,8 +432,15 @@ jobs:
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # Swatinem's cache save (post-step) flakes on Windows when MSVC's
+      # vctip.exe telemetry process holds target/ files open while tar
+      # archives them — fails the whole job even though the build
+      # already succeeded and uploaded the artifact. continue-on-error
+      # keeps a failed cache save from cascading; worst case the next
+      # run does a cold cargo build (~7 min) instead of using the cache.
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
+        continue-on-error: true
         with:
           workspaces: agent
           key: windows-x86_64
