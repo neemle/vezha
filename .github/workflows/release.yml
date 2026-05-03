@@ -63,13 +63,15 @@ jobs:
     needs: [check-branch]
     runs-on: ubuntu-latest
     outputs:
-      server-hash:      ${{ steps.hashes.outputs.server-hash }}
-      frontend-hash:    ${{ steps.hashes.outputs.frontend-hash }}
-      agent-hash:       ${{ steps.hashes.outputs.agent-hash }}
-      server-changed:   ${{ steps.compare.outputs.server-changed }}
-      frontend-changed: ${{ steps.compare.outputs.frontend-changed }}
-      agent-changed:    ${{ steps.compare.outputs.agent-changed }}
-      prev-tag:         ${{ steps.compare.outputs.prev-tag }}
+      server-hash:             ${{ steps.hashes.outputs.server-hash }}
+      frontend-hash:           ${{ steps.hashes.outputs.frontend-hash }}
+      agent-native-hash:       ${{ steps.hashes.outputs.agent-native-hash }}
+      agent-linux-hash:        ${{ steps.hashes.outputs.agent-linux-hash }}
+      server-changed:          ${{ steps.compare.outputs.server-changed }}
+      frontend-changed:        ${{ steps.compare.outputs.frontend-changed }}
+      agent-native-changed:    ${{ steps.compare.outputs.agent-native-changed }}
+      agent-linux-changed:     ${{ steps.compare.outputs.agent-linux-changed }}
+      prev-tag:                ${{ steps.compare.outputs.prev-tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,23 +80,35 @@ jobs:
       - name: Compute source-tree hashes for HEAD
         id: hashes
         run: |
+          # Two agent hashes:
+          #   agent-native: agent/ + proto/. Used by the macOS / Windows
+          #     native cargo builds and their carry-forward gates. The
+          #     linux Dockerfile is irrelevant to these targets.
+          #   agent-linux:  agent-native + docker/Dockerfile.agent-linux.
+          #     Used by the linux docker build's actions/cache key, since
+          #     a Dockerfile edit can change the produced binary.
           server=$(git ls-tree -r HEAD -- rust-backend/ proto/ Dockerfile.production | sha256sum | head -c 16)
           frontend=$(git ls-tree -r HEAD -- frontend/ | sha256sum | head -c 16)
-          agent=$(git ls-tree -r HEAD -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
-          echo "server-hash=$server"     >> "$GITHUB_OUTPUT"
-          echo "frontend-hash=$frontend" >> "$GITHUB_OUTPUT"
-          echo "agent-hash=$agent"       >> "$GITHUB_OUTPUT"
-          echo "HEAD hashes: server=$server frontend=$frontend agent=$agent"
+          agent_native=$(git ls-tree -r HEAD -- agent/ proto/ | sha256sum | head -c 16)
+          agent_linux=$(git ls-tree -r HEAD -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
+          echo "server-hash=$server"               >> "$GITHUB_OUTPUT"
+          echo "frontend-hash=$frontend"           >> "$GITHUB_OUTPUT"
+          echo "agent-native-hash=$agent_native"   >> "$GITHUB_OUTPUT"
+          echo "agent-linux-hash=$agent_linux"     >> "$GITHUB_OUTPUT"
+          echo "HEAD hashes: server=$server frontend=$frontend agent-native=$agent_native agent-linux=$agent_linux"
 
       - name: Compare with previous tag
         id: compare
         run: |
           if ${{ inputs.force-rebuild-all }}; then
             echo "force-rebuild-all=true → marking all components as changed"
-            echo "server-changed=true"   >> "$GITHUB_OUTPUT"
-            echo "frontend-changed=true" >> "$GITHUB_OUTPUT"
-            echo "agent-changed=true"    >> "$GITHUB_OUTPUT"
-            echo "prev-tag="             >> "$GITHUB_OUTPUT"
+            {
+              echo "server-changed=true"
+              echo "frontend-changed=true"
+              echo "agent-native-changed=true"
+              echo "agent-linux-changed=true"
+              echo "prev-tag="
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -104,33 +118,40 @@ jobs:
                   | head -1 || true)
           if [[ -z "$PREV" ]]; then
             echo "no previous v* tag found → fresh release, all components changed"
-            echo "server-changed=true"   >> "$GITHUB_OUTPUT"
-            echo "frontend-changed=true" >> "$GITHUB_OUTPUT"
-            echo "agent-changed=true"    >> "$GITHUB_OUTPUT"
-            echo "prev-tag="             >> "$GITHUB_OUTPUT"
+            {
+              echo "server-changed=true"
+              echo "frontend-changed=true"
+              echo "agent-native-changed=true"
+              echo "agent-linux-changed=true"
+              echo "prev-tag="
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "comparing against previous tag: $PREV"
 
           prev_server=$(git ls-tree -r "$PREV" -- rust-backend/ proto/ Dockerfile.production | sha256sum | head -c 16)
           prev_frontend=$(git ls-tree -r "$PREV" -- frontend/ | sha256sum | head -c 16)
-          prev_agent=$(git ls-tree -r "$PREV" -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
+          prev_agent_native=$(git ls-tree -r "$PREV" -- agent/ proto/ | sha256sum | head -c 16)
+          prev_agent_linux=$(git ls-tree -r "$PREV" -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
 
-          [[ "$prev_server"   == "${{ steps.hashes.outputs.server-hash }}"   ]] && server=false   || server=true
-          [[ "$prev_frontend" == "${{ steps.hashes.outputs.frontend-hash }}" ]] && frontend=false || frontend=true
-          [[ "$prev_agent"    == "${{ steps.hashes.outputs.agent-hash }}"    ]] && agent=false    || agent=true
+          [[ "$prev_server"       == "${{ steps.hashes.outputs.server-hash }}"       ]] && server=false       || server=true
+          [[ "$prev_frontend"     == "${{ steps.hashes.outputs.frontend-hash }}"     ]] && frontend=false     || frontend=true
+          [[ "$prev_agent_native" == "${{ steps.hashes.outputs.agent-native-hash }}" ]] && agent_native=false || agent_native=true
+          [[ "$prev_agent_linux"  == "${{ steps.hashes.outputs.agent-linux-hash }}"  ]] && agent_linux=false  || agent_linux=true
 
           {
             echo "server-changed=$server"
             echo "frontend-changed=$frontend"
-            echo "agent-changed=$agent"
+            echo "agent-native-changed=$agent_native"
+            echo "agent-linux-changed=$agent_linux"
             echo "prev-tag=$PREV"
           } >> "$GITHUB_OUTPUT"
 
           echo "Component change summary (vs $PREV):"
-          echo "  server:   $server  (was $prev_server, now ${{ steps.hashes.outputs.server-hash }})"
-          echo "  frontend: $frontend (was $prev_frontend, now ${{ steps.hashes.outputs.frontend-hash }})"
-          echo "  agent:    $agent  (was $prev_agent, now ${{ steps.hashes.outputs.agent-hash }})"
+          echo "  server:       $server       (was $prev_server, now ${{ steps.hashes.outputs.server-hash }})"
+          echo "  frontend:     $frontend     (was $prev_frontend, now ${{ steps.hashes.outputs.frontend-hash }})"
+          echo "  agent-native: $agent_native (was $prev_agent_native, now ${{ steps.hashes.outputs.agent-native-hash }})"
+          echo "  agent-linux:  $agent_linux  (was $prev_agent_linux, now ${{ steps.hashes.outputs.agent-linux-hash }})"
 
   # ── Tests (parallel) ────────────────────────────────────────────────
   test-backend:
@@ -264,7 +285,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vezha-agent-linux-musl-x86_64
-          key: agent-linux-musl-x86_64-${{ needs.detect-changes.outputs.agent-hash }}
+          key: agent-linux-musl-x86_64-${{ needs.detect-changes.outputs.agent-linux-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
         run: mkdir -p .docker-certs
@@ -309,7 +330,7 @@ jobs:
   build-agent-macos:
     name: Agent macOS ${{ matrix.suffix }}
     needs: [test-backend, detect-changes]
-    if: needs.detect-changes.outputs.agent-changed == 'true'
+    if: needs.detect-changes.outputs.agent-native-changed == 'true'
     runs-on: macos-14
     strategy:
       fail-fast: false
@@ -332,7 +353,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vezha-agent-macos-${{ matrix.suffix }}
-          key: agent-macos-${{ matrix.suffix }}-${{ needs.detect-changes.outputs.agent-hash }}
+          key: agent-macos-${{ matrix.suffix }}-${{ needs.detect-changes.outputs.agent-native-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -382,7 +403,7 @@ jobs:
   build-agent-windows:
     name: Agent Windows x86_64
     needs: [test-backend, detect-changes]
-    if: needs.detect-changes.outputs.agent-changed == 'true'
+    if: needs.detect-changes.outputs.agent-native-changed == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -393,7 +414,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vezha-agent-windows-x86_64.exe
-          key: agent-windows-x86_64-${{ needs.detect-changes.outputs.agent-hash }}
+          key: agent-windows-x86_64-${{ needs.detect-changes.outputs.agent-native-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -445,7 +466,7 @@ jobs:
   carry-forward-agent-macos:
     name: Carry forward agent macOS ${{ matrix.suffix }}
     needs: [test-backend, detect-changes]
-    if: needs.detect-changes.outputs.agent-changed != 'true'
+    if: needs.detect-changes.outputs.agent-native-changed != 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -469,7 +490,7 @@ jobs:
   carry-forward-agent-windows:
     name: Carry forward agent Windows x86_64
     needs: [test-backend, detect-changes]
-    if: needs.detect-changes.outputs.agent-changed != 'true'
+    if: needs.detect-changes.outputs.agent-native-changed != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download from previous release
