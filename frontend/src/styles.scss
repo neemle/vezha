@@ -86,3 +86,26 @@ a {
 .clickable-row {
   cursor: pointer;
 }
+
+// xterm.js v5 introduced a new wrapper element
+// `.xterm-width-cache-measure-container` that holds char-measure
+// spans for cell-width caching. The package's own xterm.css only
+// hides `.xterm .xterm-char-measure-element` (i.e. when the span is
+// directly inside the .xterm root), so the wrapper-container variant
+// is left visible. We see it as literal "########" / "ppppppp"
+// strings rendered into the page right above the actual terminal
+// — whatever character set xterm is currently measuring with.
+//
+// Hide BOTH the wrapper container and the bare measure element
+// globally, regardless of where they're attached. Equivalent to
+// xterm's own intent.
+.xterm-width-cache-measure-container,
+.xterm-char-measure-element {
+  display: inline-block !important;
+  visibility: hidden !important;
+  position: absolute !important;
+  top: 0 !important;
+  left: -9999em !important;
+  line-height: normal !important;
+  pointer-events: none !important;
+}

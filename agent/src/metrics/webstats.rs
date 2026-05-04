@@ -365,15 +365,26 @@ impl LogTailer {
 }
 
 fn build_access_log_regex() -> Regex {
-    // Match the mandatory CLF prefix only:
-    //   IP - - [time] "METHOD path PROTO" status bytes
-    // Trailing fields ("referrer" "user-agent" %T %D etc) are
-    // accepted but not required, so logs in the simpler "common"
-    // format also parse instead of being silently dropped.
+    // Match the *core* CLF tokens — `[time] "method path proto" status
+    // bytes` — ANYWHERE on the line, not just at the start. We don't
+    // require leading IP / ident / authuser tokens because real-world
+    // LogFormat directives commonly prefix or rearrange them:
     //
-    // Groups: 1=ip, 2=time, 3=method, 4=path, 5=status, 6=bytes
+    //   - Bitrix-VM and other reverse-proxy setups put X-Real-IP /
+    //     X-Forwarded-For BEFORE the standard fields:
+    //       %{X-Real-IP}i %{X-Forwarded-For}i %h %l %u %t \"%r\" ...
+    //   - Apache `combined-vhost` prefixes the virtualhost name:
+    //       %V %h %l %u %t \"%r\" ...
+    //   - Nginx with a custom log_format frequently adds upstream timing
+    //     fields between the standard ones.
+    //
+    // We don't actually use the IP for any aggregation (LogEntry has no
+    // ip field), so dropping the strict prefix gains broad compatibility
+    // at zero analytical cost.
+    //
+    // Groups: 1=time, 2=method, 3=path, 4=status, 5=bytes
     Regex::new(
-        r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d{3}) (\d+|-)"#
+        r#"\[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d{3}) (\d+|-)"#
     ).expect("Invalid access log regex")
 }
 
@@ -404,8 +415,8 @@ fn parse_access_log_line(re: &Regex, line: &str) -> Option<LogEntry> {
             return None;
         }
     };
-    let status: u16 = caps.get(5)?.as_str().parse().ok()?;
-    let bytes_str = caps.get(6)?.as_str();
+    let status: u16 = caps.get(4)?.as_str().parse().ok()?;
+    let bytes_str = caps.get(5)?.as_str();
     let bytes: u64 = if bytes_str == "-" {
         0
     } else {
@@ -428,7 +439,7 @@ fn parse_access_log_line(re: &Regex, line: &str) -> Option<LogEntry> {
         })
         .unwrap_or(0.0);
 
-    let path = caps.get(4)?.as_str().to_string();
+    let path = caps.get(3)?.as_str().to_string();
     // Normalize query strings away for aggregation
     let path = path.split('?').next().unwrap_or(&path).to_string();
 
