@@ -15100,6 +15100,38 @@ async fn try_serve_file(path: &Path) -> Option<Response> {
             .insert(header::CONTENT_TYPE, content_type);
     }
 
+    // Cache-Control. Without an explicit value Chrome / Firefox fall
+    // back to "heuristic caching" — they invent a TTL based on
+    // Date - Last-Modified (we send neither), often choosing several
+    // hours. The result is users serving stale index.html long after
+    // a deploy: even hard-reload sometimes returns the cached copy
+    // because there's no validator (ETag / Last-Modified) for the
+    // browser to revalidate against. The user's "old CSS bundle is
+    // still loaded after deploy" report traced back here.
+    //
+    // Two cache classes:
+    //
+    //   - HASHED ASSETS (Angular emits filenames like main-3BWOMYVS.js,
+    //     styles-5N6SC7YP.css, chunk-XYRI4HA2.js — name + dash + a
+    //     run of UPPERCASE alphanumerics + extension). The filename
+    //     IS the validator: any content change yields a different
+    //     hash. Safe to cache forever and mark immutable so even a
+    //     manual reload doesn't re-fetch.
+    //
+    //   - HTML and everything else: must revalidate every load so a
+    //     deploy reaches users immediately.
+    let cache_value = if is_html {
+        "no-cache, must-revalidate"
+    } else if is_hashed_asset(path) {
+        "public, max-age=31536000, immutable"
+    } else {
+        // Fonts, images, json — revalidate at least daily.
+        "public, max-age=86400, must-revalidate"
+    };
+    if let Ok(v) = HeaderValue::from_str(cache_value) {
+        response.headers_mut().insert(header::CACHE_CONTROL, v);
+    }
+
     // TASK-040-L — apply security headers to every static asset.
     // CSP is the headline defence against XSS-to-token-exfil; the
     // others are cheap and catch related classes (clickjack, MIME
@@ -15107,6 +15139,32 @@ async fn try_serve_file(path: &Path) -> Option<Response> {
     apply_security_headers(&mut response, is_html);
 
     Some(response)
+}
+
+/// True if the file's basename matches Angular's hashed-output
+/// pattern (e.g. `main-3BWOMYVS.js`, `styles-5N6SC7YP.css`,
+/// `chunk-XYRI4HA2.js`). Conservative: requires the dash + 6+
+/// uppercase-alnum char run + a JS / CSS extension. Other emit
+/// pipelines may need extending.
+fn is_hashed_asset(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let ext_ok = lower.ends_with(".js") || lower.ends_with(".css");
+    if !ext_ok {
+        return false;
+    }
+    let stem = match name.rfind('.') {
+        Some(i) => &name[..i],
+        None => return false,
+    };
+    let Some(dash) = stem.rfind('-') else { return false };
+    let hash = &stem[dash + 1..];
+    hash.len() >= 6
+        && hash
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() && (c.is_ascii_digit() || c.is_ascii_uppercase()))
 }
 
 /// Stamp the response with our standard security header set. Called
