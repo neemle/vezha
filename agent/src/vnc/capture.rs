@@ -70,8 +70,24 @@ pub async fn capture_loop(
                     continue;
                 }
                 GrabStatus::Error(e) => {
-                    tracing::error!("Capture error: {}", e);
-                    break;
+                    // Don't break the capture loop on a single grab
+                    // failure — it strands the session forever even
+                    // after the underlying cause is gone. Most often
+                    // this fires when:
+                    //   - the host PC is sleeping (BitBlt fails until
+                    //     the desktop session is resumed)
+                    //   - the active session changed (UAC prompt,
+                    //     fast-user-switch, lock screen)
+                    //   - GPU driver hiccup
+                    // Each of these recovers within seconds. Log,
+                    // back off briefly, and retry — the user gets a
+                    // black screen for the duration of the issue but
+                    // VNC resumes the moment grab() succeeds again.
+                    tracing::warn!(
+                        "VNC capture error (retrying in 1s): {}", e,
+                    );
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
                 }
             }
 

@@ -18,6 +18,10 @@ use pty_session::PtySession;
 struct SessionEntry {
     session: PtySession,
     last_input_at: Instant,
+    /// Held for the lifetime of this entry. Drop releases the
+    /// process-wide wake-lock count by 1; the system can sleep again
+    /// once all guards are dropped.
+    _wake: crate::wake_lock::Guard,
 }
 
 /// A terminal session is considered "abandoned" if the server hasn't
@@ -90,6 +94,7 @@ impl TerminalManager {
                 self.sessions.write().await.insert(sid.clone(), SessionEntry {
                     session,
                     last_input_at: Instant::now(),
+                    _wake: crate::wake_lock::Guard::new(),
                 });
                 tracing::info!("Terminal session started: {}", sid);
             }
@@ -137,6 +142,7 @@ impl TerminalManager {
                 self.sessions.write().await.insert(sid.clone(), SessionEntry {
                     session,
                     last_input_at: Instant::now(),
+                    _wake: crate::wake_lock::Guard::new(),
                 });
                 tracing::info!("Docker exec session started: {} container={}", sid, container_id);
             }

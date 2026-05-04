@@ -124,13 +124,28 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
       {
         onOpen: ({ reconnect }) => {
           this.connected.set(true);
+          // Wipe the xterm buffer + scrollback before the new PTY
+          // starts emitting. The WS reconnect tears the old PTY
+          // down server-side (cmd.exe, Far Manager, vim — all gone),
+          // so there's nothing to preserve, only stale rows to clear.
+          //
+          // Without this, ConPTY's init bytes from the new session
+          // get appended below the dead PTY's last frame. Far Manager
+          // and any TUI that doesn't enter the alt-screen buffer
+          // draws on top, but its origin is shifted down by the
+          // leftover rows — and mouse clicks land on the wrong cell
+          // for the difference.
+          //
+          // This is purely a client-side display reset; no PTY,
+          // shell, or running process is affected.
+          this.terminal?.reset();
           // Resend viewport dimensions so the new PTY matches the
           // xterm size, especially after a reconnect where the
           // browser window may have been resized during the outage.
           this.sendResize();
           if (reconnect) {
             this.terminal?.write(
-              '\r\n\x1b[32m[reconnected]\x1b[0m\r\n',
+              '\x1b[32m[reconnected]\x1b[0m\r\n',
             );
           }
         },

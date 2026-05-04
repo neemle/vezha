@@ -117,9 +117,15 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
     this.wsConn = this.wsService.connectReconnecting(wsPath, {
       onOpen: ({ reconnect }) => {
         this.connected.set(true);
+        // Reset xterm before the new exec session emits — see
+        // terminal.component.ts for rationale (reconnect destroys
+        // the prior PTY anyway, so we have nothing to preserve and
+        // appending fresh init bytes on top of the dead buffer
+        // shifts mouse coordinates in TUIs like Far / vim / nano).
+        this.terminal?.reset();
         this.sendResize();
         if (reconnect) {
-          this.terminal?.write('\r\n\x1b[32m[reconnected]\x1b[0m\r\n');
+          this.terminal?.write('\x1b[32m[reconnected]\x1b[0m\r\n');
         }
       },
       onMessage: (ev) => {

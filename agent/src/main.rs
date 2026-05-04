@@ -9,6 +9,7 @@ mod vnc;
 mod terminal;
 mod tls;
 mod upgrade;
+mod wake_lock;
 
 // On Windows, replace the System allocator with mimalloc to avoid the
 // "fatal runtime error: the System allocator may not use TLS with

@@ -30,8 +30,17 @@ use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
 /// Because the VNC data travels inside the gRPC tunnel (mTLS-authenticated),
 /// no additional network port is required and the OS-level VNC server
 /// (port 5900) remains disabled.
+/// One row per active VNC session. The `_wake` guard holds a
+/// process-wide wake-lock count so the host doesn't sleep while a
+/// VNC stream is in flight; it releases on Drop when the session is
+/// removed from the map.
+struct VncSessionEntry {
+    cancel: CancellationToken,
+    _wake: crate::wake_lock::Guard,
+}
+
 pub struct VncManager {
-    sessions: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    sessions: Arc<RwLock<HashMap<String, VncSessionEntry>>>,
     tx: mpsc::Sender<AgentToServer>,
 }
 
@@ -45,7 +54,13 @@ impl VncManager {
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
         let cancel = CancellationToken::new();
-        self.sessions.write().await.insert(session_id.to_string(), cancel.clone());
+        self.sessions.write().await.insert(
+            session_id.to_string(),
+            VncSessionEntry {
+                cancel: cancel.clone(),
+                _wake: crate::wake_lock::Guard::new(),
+            },
+        );
 
         let tx = self.tx.clone();
         let sid = session_id.to_string();
@@ -91,8 +106,9 @@ impl VncManager {
     }
 
     pub async fn stop_session(&self, session_id: &str) {
-        if let Some(cancel) = self.sessions.write().await.remove(session_id) {
-            cancel.cancel();
+        if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            entry.cancel.cancel();
+            // entry.\_wake released on drop
             tracing::info!("VNC session stopped: {}", session_id);
 
             let _ = self.tx.send(AgentToServer {
@@ -107,8 +123,8 @@ impl VncManager {
 
     pub async fn stop_all(&self) {
         let mut sessions = self.sessions.write().await;
-        for (id, cancel) in sessions.drain() {
-            cancel.cancel();
+        for (id, entry) in sessions.drain() {
+            entry.cancel.cancel();
             tracing::info!("VNC session stopped (cleanup): {}", id);
         }
     }
@@ -128,8 +144,8 @@ impl Drop for VncManager {
         // call racing with the manager's own Drop), the loop will
         // exit on its next tx.send anyway.
         if let Ok(mut sessions) = self.sessions.try_write() {
-            for (_, cancel) in sessions.drain() {
-                cancel.cancel();
+            for (_, entry) in sessions.drain() {
+                entry.cancel.cancel();
             }
         }
     }
