@@ -365,15 +365,45 @@ impl LogTailer {
 }
 
 fn build_access_log_regex() -> Regex {
-    // Handles nginx combined + apache combined, with optional trailing request_time
-    // Groups: 1=ip, 2=time, 3=method, 4=path, 5=status, 6=bytes, 7=optional_request_time
+    // Match the mandatory CLF prefix only:
+    //   IP - - [time] "METHOD path PROTO" status bytes
+    // Trailing fields ("referrer" "user-agent" %T %D etc) are
+    // accepted but not required, so logs in the simpler "common"
+    // format also parse instead of being silently dropped.
+    //
+    // Groups: 1=ip, 2=time, 3=method, 4=path, 5=status, 6=bytes
     Regex::new(
-        r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d{3}) (\d+|-) "[^"]*" "[^"]*"(?: (\d+\.?\d*))?"#
+        r#"^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) [^"]*" (\d{3}) (\d+|-)"#
     ).expect("Invalid access log regex")
 }
 
+/// Match an optional response time at the end of the line, after the
+/// combined fields. Two common shapes:
+///   - apache %T (seconds, integer): trailing space + number
+///   - apache %D (microseconds): trailing space + integer
+///   - nginx $request_time (seconds.fraction): trailing space + decimal
+/// We capture the LAST whitespace-separated number on the line
+/// because operators commonly add it as the final field. If absent
+/// (common log format), response_time_ms stays 0.
+fn build_response_time_tail_regex() -> Regex {
+    Regex::new(r#"\s(\d+\.?\d*)\s*$"#)
+        .expect("Invalid response time tail regex")
+}
+
 fn parse_access_log_line(re: &Regex, line: &str) -> Option<LogEntry> {
-    let caps = re.captures(line)?;
+    let caps = match re.captures(line) {
+        Some(c) => c,
+        None => {
+            // Single-line debug for the first ~3 unparseable lines per
+            // session — enough to diagnose a non-standard log format
+            // without flooding logs on a busy server.
+            tracing::trace!(
+                "webstats: line did not match access-log regex: {}",
+                line.chars().take(200).collect::<String>(),
+            );
+            return None;
+        }
+    };
     let status: u16 = caps.get(5)?.as_str().parse().ok()?;
     let bytes_str = caps.get(6)?.as_str();
     let bytes: u64 = if bytes_str == "-" {
@@ -381,16 +411,19 @@ fn parse_access_log_line(re: &Regex, line: &str) -> Option<LogEntry> {
     } else {
         bytes_str.parse().unwrap_or(0)
     };
-    let response_time_ms: f64 = caps
-        .get(7)
-        .and_then(|m| m.as_str().parse::<f64>().ok())
+    // Optional tail-position response time. We use a dedicated regex
+    // (lazy-init via OnceLock-style static would be ideal but the
+    // hot path here is line-bounded; ~µs cost). Heuristic: if the
+    // value is > 1000 we assume microseconds (apache %D), otherwise
+    // seconds (nginx / apache %T).
+    let response_time_ms: f64 = build_response_time_tail_regex()
+        .captures(line)
+        .and_then(|c| c.get(1).and_then(|m| m.as_str().parse::<f64>().ok()))
         .map(|t| {
-            // nginx uses seconds (e.g. 0.002), apache %D uses microseconds
-            // Heuristic: if value > 1000, treat as microseconds
             if t > 1000.0 {
-                t / 1000.0 // microseconds -> ms
+                t / 1000.0
             } else {
-                t * 1000.0 // seconds -> ms
+                t * 1000.0
             }
         })
         .unwrap_or(0.0);

@@ -38,7 +38,7 @@ mod proto;
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
 /// Kept in sync with `agent/Cargo.toml` manually.
-const LATEST_AGENT_VERSION: &str = "0.8.32";
+const LATEST_AGENT_VERSION: &str = "0.8.33";
 
 /// Filename list of agent binaries that may exist in the downloads directory.
 /// Used both by the download route and by the startup checksum pre-compute.
@@ -14228,7 +14228,14 @@ async fn run_terminal_local_with_audit(
     audit: &mut TerminalAuditCtx,
 ) {
     let session_id = Uuid::new_v4().to_string();
-    let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    // 16 was too small under sustained high-throughput agent →
+    // browser traffic (e.g. `tail -f` on a busy access log emitting
+    // many KB/s). Each agent send is up to ~4 KiB, the channel
+    // filled in ~1 second, agent's send blocked, PTY blocked, the
+    // user's command appeared to "freeze" while still showing
+    // Connected. Bump to 256 (~1 MB worst-case headroom) to absorb
+    // bursts without changing the steady-state memory footprint.
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<Vec<u8>>(256);
     // RAII guard: clears tunnel_senders on drop (normal return OR panic
     // unwind). Replaces the explicit deregister_tunnel call below so a
     // panic in the relay loop can't leak the session entry.
@@ -14483,7 +14490,8 @@ async fn run_tunnel_local(
     kind: &str,
 ) {
     let session_id = Uuid::new_v4().to_string();
-    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    // See run_terminal_local_with_audit for buffer-size rationale.
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(256);
     // RAII guard: see run_terminal_local_with_audit for rationale.
     let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
@@ -14782,7 +14790,8 @@ async fn run_docker_exec_local(
     socket: &mut WebSocket,
 ) {
     let session_id = Uuid::new_v4().to_string();
-    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(16);
+    // See run_terminal_local_with_audit for buffer-size rationale.
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(256);
     // RAII guard: see run_terminal_local_with_audit for rationale.
     let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([

@@ -92,12 +92,41 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
     this.terminal = new Terminal({
       cursorBlink: true,
       fontSize: 14,
-      fontFamily: "'Courier New', monospace",
+      // Courier New ships everywhere but renders box-drawing and CJK
+      // glyphs poorly. Stack a couple of better fixed-width fonts in
+      // front; if none are present the user sees the original Courier
+      // fallback exactly like before.
+      fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Mono', 'Consolas', 'Menlo', 'Courier New', monospace",
       theme: {
+        // VS Code dark+ palette. The previous theme set only
+        // foreground/background/cursor and relied on xterm.js's
+        // built-in ANSI defaults, which are quite muted — bash's
+        // colored prompt (`[root@host ~]#` is normally ANSI 32 / 31)
+        // came out almost unreadable on the dark background. Setting
+        // the full 16-color palette explicitly fixes the prompt and
+        // anything else that uses ANSI color escapes (ls --color, htop
+        // headers, mc, etc.).
         background: '#1e1e1e',
         foreground: '#d4d4d4',
         cursor: '#d4d4d4',
+        cursorAccent: '#1e1e1e',
         selectionBackground: '#264f78',
+        black: '#000000',
+        red: '#cd3131',
+        green: '#0dbc79',
+        yellow: '#e5e510',
+        blue: '#2472c8',
+        magenta: '#bc3fbc',
+        cyan: '#11a8cd',
+        white: '#e5e5e5',
+        brightBlack: '#666666',
+        brightRed: '#f14c4c',
+        brightGreen: '#23d18b',
+        brightYellow: '#f5f543',
+        brightBlue: '#3b8eea',
+        brightMagenta: '#d670d6',
+        brightCyan: '#29b8db',
+        brightWhite: '#ffffff',
       },
     });
 
@@ -138,6 +167,14 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
           //
           // This is purely a client-side display reset; no PTY,
           // shell, or running process is affected.
+          //
+          // \x1bc is the VT-100 RIS (Reset to Initial State) escape
+          // — fully resets character attributes, scroll regions,
+          // alternate buffer, and any decorations xterm.js was
+          // tracking. xterm.reset() alone doesn't always wipe
+          // accumulated decorations on its own; the explicit RIS is
+          // belt-and-suspenders.
+          this.terminal?.write('\x1bc');
           this.terminal?.reset();
           // Resend viewport dimensions so the new PTY matches the
           // xterm size, especially after a reconnect where the

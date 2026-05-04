@@ -89,12 +89,31 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
     this.terminal = new Terminal({
       cursorBlink: true,
       fontSize: 14,
-      fontFamily: "'Courier New', monospace",
+      // See terminal.component.ts for rationale on the font stack
+      // and the full ANSI palette.
+      fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Mono', 'Consolas', 'Menlo', 'Courier New', monospace",
       theme: {
         background: '#1e1e1e',
         foreground: '#d4d4d4',
         cursor: '#d4d4d4',
+        cursorAccent: '#1e1e1e',
         selectionBackground: '#264f78',
+        black: '#000000',
+        red: '#cd3131',
+        green: '#0dbc79',
+        yellow: '#e5e510',
+        blue: '#2472c8',
+        magenta: '#bc3fbc',
+        cyan: '#11a8cd',
+        white: '#e5e5e5',
+        brightBlack: '#666666',
+        brightRed: '#f14c4c',
+        brightGreen: '#23d18b',
+        brightYellow: '#f5f543',
+        brightBlue: '#3b8eea',
+        brightMagenta: '#d670d6',
+        brightCyan: '#29b8db',
+        brightWhite: '#ffffff',
       },
     });
 
@@ -122,6 +141,8 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
         // the prior PTY anyway, so we have nothing to preserve and
         // appending fresh init bytes on top of the dead buffer
         // shifts mouse coordinates in TUIs like Far / vim / nano).
+        // \x1bc (RIS) plus reset() — belt-and-suspenders.
+        this.terminal?.write('\x1bc');
         this.terminal?.reset();
         this.sendResize();
         if (reconnect) {
