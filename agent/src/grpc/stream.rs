@@ -119,7 +119,16 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
     let mut client = AgentControlClient::new(channel);
     let session_id = Uuid::new_v4().to_string();
 
-    let (tx, rx) = mpsc::channel::<AgentToServer>(256);
+    // Outbound channel for everything the agent sends to the backend —
+    // telemetry samples, terminal/exec/VNC data, command results,
+    // event watches. 256 was too small for sustained high-throughput
+    // PTY output (tail -f on a busy log): the channel filled, PTY
+    // reader blocked, the user saw the terminal "freeze" at ~30 s
+    // even though the WS itself was still healthy. 2048 holds ~2000
+    // typical messages of a couple hundred bytes each (~500 KiB
+    // headroom) and absorbs bursts without changing steady-state
+    // memory.
+    let (tx, rx) = mpsc::channel::<AgentToServer>(2048);
     let request_stream = ReceiverStream::new(rx);
 
     // Send Hello as first message
