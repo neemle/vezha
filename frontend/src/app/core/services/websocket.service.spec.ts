@@ -13,7 +13,7 @@ class MockWebSocket {
 describe('WebSocketService', () => {
   let service: WebSocketService;
   let authServiceSpy: {
-    getAccessToken: ReturnType<typeof vi.fn>;
+    silentRefresh: ReturnType<typeof vi.fn>;
   };
   let originalWebSocket: typeof WebSocket;
 
@@ -22,7 +22,10 @@ describe('WebSocketService', () => {
     (window as unknown as Record<string, unknown>)['WebSocket'] = MockWebSocket;
 
     authServiceSpy = {
-      getAccessToken: vi.fn().mockReturnValue('test-jwt-token-123'),
+      // Used by `connectReconnecting`'s pre-reconnect cookie refresh.
+      // Not exercised by the simple `connect()` tests below, but the
+      // injector still asks for AuthService so we provide a stub.
+      silentRefresh: vi.fn().mockResolvedValue(true),
     };
 
     TestBed.configureTestingModule({

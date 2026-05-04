@@ -1,4 +1,5 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
+import { AuthService } from '../auth/auth.service';
 
 /**
  * Raw one-shot WebSocket connection — exposed for callers that need
@@ -76,6 +77,7 @@ export interface ReconnectingConnection {
 
 @Injectable({ providedIn: 'root' })
 export class WebSocketService {
+  private readonly auth = inject(AuthService);
 
   /** TASK-039-D, closed in v1.11.30. WebSocket URLs no longer carry
    *  the access token in a `?token=` query string (browser history,
@@ -221,6 +223,39 @@ export class WebSocketService {
       }, watchdogPollMs);
     };
 
+    /**
+     * Refresh the auth_token cookie before reconnects.
+     *
+     * The backend mints `auth_token` with `Max-Age` equal to the
+     * Keycloak access-token lifespan — Keycloak's default is 5
+     * minutes. After ~5 min idle the browser drops the cookie. The
+     * next WebSocket upgrade then arrives with no `auth_token` cookie
+     * and the backend rejects with 401, which the browser surfaces
+     * to JS as a generic close (code 1006) — there's no way for the
+     * WS path to trigger Angular's HttpInterceptor refresh.
+     *
+     * Without intervention, every reconnect after the 5-minute mark
+     * fails the same way and the FE shows "[disconnected,
+     * reconnecting in Ns…]" forever. The user sees a terminal /
+     * VNC / live-view session that never recovers.
+     *
+     * Fix: hit `/api/auth/refresh-cookie` before each reconnect so
+     * the cookie is fresh when the upgrade hits the backend. We
+     * skip the very first connect (cookies are still warm; we'd
+     * just add a request to the open path). Refresh failures are
+     * non-fatal — the open() below still runs; if the cookie really
+     * is gone the user will land on the login page via the normal
+     * 401 path on the next HTTP request.
+     */
+    const refreshCookieIfReconnect = async (): Promise<void> => {
+      if (!hadFirstOpen) return;
+      try {
+        await this.auth.silentRefresh();
+      } catch {
+        /* ignore — open() proceeds; cookie may still be valid */
+      }
+    };
+
     const open = () => {
       if (disposed) return;
       // Replace any existing socket.
@@ -236,6 +271,17 @@ export class WebSocketService {
         } catch { /* ignore */ }
       }
 
+      // Refresh cookie BEFORE creating the new WebSocket. Async
+      // wrapper because `open()` itself stays sync — we kick the
+      // socket creation into a microtask so callers (scheduleReconnect
+      // setTimeout, etc.) don't have to await us.
+      void refreshCookieIfReconnect().then(() => {
+        if (disposed) return;
+        openSocketNow();
+      });
+    };
+
+    const openSocketNow = () => {
       const sock = new WebSocket(this.buildUrl(path));
       sock.binaryType = 'arraybuffer';
       ws = sock;
