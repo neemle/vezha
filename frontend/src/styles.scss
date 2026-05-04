@@ -87,19 +87,38 @@ a {
   cursor: pointer;
 }
 
-// xterm.js v5 introduced a new wrapper element
-// `.xterm-width-cache-measure-container` that holds char-measure
-// spans for cell-width caching. The package's own xterm.css only
-// hides `.xterm .xterm-char-measure-element` (i.e. when the span is
-// directly inside the .xterm root), so the wrapper-container variant
-// is left visible. We see it as literal "########" / "ppppppp"
-// strings rendered into the page right above the actual terminal
-// — whatever character set xterm is currently measuring with.
+// xterm.js v6 introduced `xterm-width-cache-measure-container` —
+// a div that wraps the char-measure spans. xterm.js creates the
+// container imperatively with `createElement('div')` and sets only
+// `whiteSpace: 'pre'` and `fontKerning: 'none'` inline (verified in
+// node_modules/@xterm/xterm/lib/xterm.js); it doesn't hide the
+// container at all. xterm.css only hides
+// `.xterm-char-measure-element` (the children, no container rule).
+// The result on the page: the SPAN children render absolutely-
+// positioned offscreen, BUT only if their CSS rule gets applied.
+// Without explicit hide rules on the parent CONTAINER, the
+// container itself sits in normal flow and renders the children's
+// text content (the WIDTH-MEASURE characters: "###", "ppp", "WW",
+// dots — whatever xterm is currently measuring).
 //
-// Hide BOTH the wrapper container and the bare measure element
-// globally, regardless of where they're attached. Equivalent to
-// xterm's own intent.
-.xterm-width-cache-measure-container,
+// Hide BOTH selectors. Split into TWO rules deliberately — a single
+// comma-separated rule was observed in the wild to apply some
+// properties but skip others (Chromium cascade quirk, possibly
+// related to source-map mapping). Two rules sidesteps it.
+.xterm-width-cache-measure-container {
+  display: inline-block !important;
+  visibility: hidden !important;
+  position: absolute !important;
+  top: 0 !important;
+  left: -9999em !important;
+  pointer-events: none !important;
+  user-select: none !important;
+  // xterm.js MEASURES children's bounding box for cell sizing —
+  // don't zero the container's dimensions, just move it off-screen
+  // and hide it. visibility:hidden inherits to children so they
+  // never render visibly, but layout still happens so widths are
+  // computable.
+}
 .xterm-char-measure-element {
   display: inline-block !important;
   visibility: hidden !important;
@@ -108,4 +127,5 @@ a {
   left: -9999em !important;
   line-height: normal !important;
   pointer-events: none !important;
+  user-select: none !important;
 }
