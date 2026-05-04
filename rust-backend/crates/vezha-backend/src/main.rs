@@ -14208,7 +14208,13 @@ async fn run_terminal_session_with_audit(
     mut socket: WebSocket,
     mut audit: TerminalAuditCtx,
 ) {
-    if hub.is_online(server_id).await {
+    let online = hub.is_online(server_id).await;
+    let nats_available = nats.is_some();
+    tracing::info!(
+        %server_id, online, nats_available,
+        "ws_terminal: dispatching session",
+    );
+    if online {
         run_terminal_local_with_audit(
             &hub, server_id, &mut socket, &mut audit,
         ).await;
@@ -14217,6 +14223,14 @@ async fn run_terminal_session_with_audit(
             &nats, server_id, &mut socket, &mut audit,
         ).await;
     } else {
+        // No live agent and no NATS fallback. The FE will see this as a
+        // very-fast WS close. Log so we can correlate user reports of
+        // the "[disconnected, reconnecting in Ns…]" loop with backend
+        // hub state.
+        tracing::warn!(
+            %server_id,
+            "ws_terminal: closing socket — agent offline, no NATS fallback",
+        );
         let _ = socket.close().await;
     }
 }
@@ -14248,9 +14262,20 @@ async fn run_terminal_local_with_audit(
     // panic in the relay loop can't leak the session entry.
     let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    if hub.fire_command(server_id, 8, params).await.is_err() {
+    let fire_result = hub.fire_command(server_id, 8, params).await;
+    if let Err(ref err) = fire_result {
+        tracing::warn!(
+            %server_id, %session_id, error = %err,
+            "ws_terminal: closing socket — fire_command(StartTerminal) failed",
+        );
+    }
+    if fire_result.is_err() {
         let _ = socket.close().await;
     } else {
+        tracing::debug!(
+            %server_id, %session_id,
+            "ws_terminal: StartTerminal dispatched, entering relay loop",
+        );
         // 10 s keeps us comfortably under the 60 s idle-timeout that
         // many L7 ingresses default to. Browsers auto-Pong these, so
         // it doesn't surface to the user — it just resets the
@@ -14259,14 +14284,34 @@ async fn run_terminal_local_with_audit(
             tokio::time::Duration::from_secs(10),
         );
         ping_interval.tick().await;
+        // Reason that broke us out of the relay loop. Set right before
+        // each `break` and logged once at loop exit. Avoids 5+ separate
+        // log sites and gives a single, greppable cause line.
+        // Reason that broke us out of the relay loop. We always assign
+        // before each `break`, but the compiler can't prove that
+        // statically — initialise to a placeholder so the warning stays
+        // off and any future code path that breaks without setting one
+        // is still greppable as "(unset)".
+        #[allow(unused_assignments)]
+        let mut break_reason: &'static str = "(unset)";
         loop {
             tokio::select! {
                 data = tunnel_rx.recv() => {
                     match data {
                         Some(bytes) => {
-                            if socket.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                            if let Err(e) = socket.send(Message::Binary(bytes.into())).await {
+                                tracing::debug!(
+                                    %server_id, %session_id, error = %e,
+                                    "ws_terminal: socket.send to client failed",
+                                );
+                                break_reason = "socket.send-failed";
+                                break;
+                            }
                         }
-                        None => break,
+                        None => {
+                            break_reason = "tunnel_rx-closed";
+                            break;
+                        }
                     }
                 }
                 msg = socket.next() => {
@@ -14281,9 +14326,14 @@ async fn run_terminal_local_with_audit(
                                 if TerminalAuditCtx::has_enter(&data) {
                                     audit.flush_command();
                                 }
-                                if !hub.send_terminal_data(
+                                if let Err(e) = hub.send_terminal_data(
                                     server_id, &session_id, data.to_vec(), 1,
-                                ).await.is_ok() {
+                                ).await {
+                                    tracing::debug!(
+                                        %server_id, %session_id, error = %e,
+                                        "ws_terminal: send_terminal_data to agent failed",
+                                    );
+                                    break_reason = "send_terminal_data-failed";
                                     break;
                                 }
                             }
@@ -14298,14 +14348,44 @@ async fn run_terminal_local_with_audit(
                             }
                         }
                         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(Message::Close(c))) => {
+                            tracing::debug!(
+                                %server_id, %session_id, close_frame = ?c,
+                                "ws_terminal: client sent Close frame",
+                            );
+                            break_reason = "client-close";
+                            break;
+                        }
+                        None => {
+                            break_reason = "client-stream-end";
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            tracing::debug!(
+                                %server_id, %session_id, error = %e,
+                                "ws_terminal: socket.next yielded error",
+                            );
+                            break_reason = "socket-next-error";
+                            break;
+                        }
                     }
                 }
                 _ = ping_interval.tick() => {
-                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                    if let Err(e) = socket.send(Message::Ping(Vec::new().into())).await {
+                        tracing::debug!(
+                            %server_id, %session_id, error = %e,
+                            "ws_terminal: ping send failed",
+                        );
+                        break_reason = "ping-send-failed";
+                        break;
+                    }
                 }
             }
         }
+        tracing::info!(
+            %server_id, %session_id, reason = break_reason,
+            "ws_terminal: relay loop exited",
+        );
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, 9, stop_params).await;

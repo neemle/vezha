@@ -938,7 +938,30 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // left-to-right chain is the original client.
         let forwarded_ip = extract_forwarded_ip(request.metadata());
         let mut inbound = request.into_inner();
-        let (tx, rx) = mpsc::channel(8);
+        // Outbound channel: server → agent. Carries EVERYTHING the backend
+        // sends to a given agent — Commands (Start/StopTerminal,
+        // Start/StopVnc, container actions), TerminalData (every
+        // keystroke), VncData (every mouse/keyboard event), ConfigUpdate,
+        // PolicyUpdate, and the periodic NATS-relay ferry traffic.
+        //
+        // The original size was 8. Any user activity pushed it close to
+        // saturation, and once full, `send_payload`'s
+        // `tx.send(Ok(msg)).await` blocks the calling task. The blocked
+        // task is often the same one servicing h2 PINGs from this stream
+        // (tonic multiplexes on a tokio runtime); a stalled task means
+        // PINGs aren't ack'd within the agent's `keep_alive_timeout(10s)`,
+        // which kills the gRPC stream from the agent side and forces a
+        // reconnect.
+        //
+        // Symptom on the user side: a working terminal/VNC session
+        // suddenly disconnects, and subsequent reconnect attempts hit
+        // `is_online() == false` (agent isn't fully re-registered yet),
+        // so the WS socket closes immediately and the FE shows
+        // "[disconnected, reconnecting in Ns…]" repeatedly. This is the
+        // recurring ~30-60 s terminal-disconnect issue tracked since
+        // v1.11.x — the fix matches the buffer ladder used elsewhere
+        // (agent outbound mpsc 2048, backend tunnel 2048).
+        let (tx, rx) = mpsc::channel(2048);
         let first = read_first_message(&mut inbound).await?;
         let Some(first_message) = first else {
             return Ok(wrap_stream(rx));
