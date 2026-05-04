@@ -473,11 +473,60 @@ fn find_apache_access_log() -> Option<PathBuf> {
         "/var/log/httpd/access_log",
         "/var/log/apache2/other_vhosts_access.log",
         "/usr/local/var/log/httpd/access_log",
+        // Bitrix VM and a few other distros drop the trailing 'd' from
+        // the directory name. /var/log/http/access_log was reported in
+        // the wild and isn't covered by the standard list above.
+        "/var/log/http/access_log",
+        "/var/log/http/access.log",
+        // CentOS/RHEL with the SCL httpd24 collection.
+        "/opt/rh/httpd24/root/var/log/httpd/access_log",
     ];
     for c in &candidates {
         let p = PathBuf::from(c);
         if p.exists() {
             return Some(p);
+        }
+    }
+    // Last-resort glob: scan /var/log/ for *any* directory whose name
+    // contains "http" or "apache", and pick the first plausible
+    // access-log file inside. Catches custom installs that don't fit
+    // the candidate list. Agent runs as a service, so /var/log/* is
+    // typically readable; a single ~5ms readdir per startup.
+    if let Some(p) = scan_var_log_for_apache_access_log() {
+        return Some(p);
+    }
+    None
+}
+
+fn scan_var_log_for_apache_access_log() -> Option<PathBuf> {
+    let var_log = Path::new("/var/log");
+    if !var_log.exists() {
+        return None;
+    }
+    let entries = std::fs::read_dir(var_log).ok()?;
+    for entry in entries.flatten() {
+        let dir_name = entry.file_name().to_string_lossy().to_lowercase();
+        if !(dir_name.contains("http") || dir_name.contains("apache")) {
+            continue;
+        }
+        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        // Look for any file in this dir whose name matches the
+        // access-log heuristic.
+        let inner = std::fs::read_dir(entry.path()).ok()?;
+        for file in inner.flatten() {
+            let p = file.path();
+            if !p.is_file() {
+                continue;
+            }
+            if is_plausible_access_log(&p) {
+                tracing::info!(
+                    ?p,
+                    "Found apache-style access log via /var/log scan",
+                );
+                return Some(p);
+            }
         }
     }
     None
