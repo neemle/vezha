@@ -60,3 +60,18 @@ Tests (mock-only, no behaviour change):
 ## Risks
 
 - If any cluster-customer hits a non-vezha.io deployment with older agent or older backend version that returned `'Level720'`, the fix would invert the bug (Total works, 720 hidden again). Probability low — backend serialization is in tree at this version. If observed in the wild, add an OR for both forms transiently.
+
+## Bundled BUG-003 follow-on
+
+Per user direction on 2026-05-15, BUG-003 (`expired licence row renders as "active"`) ships as a separate commit on the same branch.
+
+- `assignmentStatus()` gets an `'expired'` branch when `endDate < today (UTC)`.
+- `statusColor()` returns a non-green colour for expired.
+- `hasActiveAssignment()` also excludes expired rows.
+
+Acceptance:
+- AC-7: Row with `endDate` strictly less than today, no `deactivatedAt`, not pending → status `'expired'` and chip not green.
+- AC-8: `hasActiveAssignment()` returns false when only expired/cancelled/pending rows exist.
+- AC-9: Existing "active" / "cancelled" / "pending" branches unchanged.
+
+Tests appended to `admin-server-licenses.component.spec.ts`.

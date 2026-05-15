@@ -105,4 +105,39 @@ describe('AdminServerLicensesComponent (BUG-001 — license reassignment applies
     component.assignments.set([]);
     expect(component.hasActiveAssignment()).toBe(false);
   });
+
+  describe('BUG-003 — expired status', () => {
+    const yesterday = (() => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - 1);
+      return d.toISOString().split('T')[0];
+    })();
+
+    const expiredAssignment: ServerLicenseAssignment = {
+      ...activeAssignment,
+      id: 'a-expired',
+      endDate: yesterday,
+    };
+
+    it('AC-7: row whose endDate is before today is labelled expired with non-green colour', () => {
+      expect(component.assignmentStatus(expiredAssignment)).toBe('expired');
+      expect(component.statusColor(expiredAssignment)).not.toBe('green');
+    });
+
+    it('AC-8: hasActiveAssignment returns false when only expired rows are present', () => {
+      component.assignments.set([expiredAssignment]);
+      expect(component.hasActiveAssignment()).toBe(false);
+    });
+
+    it('AC-8: hasActiveAssignment stays true when a non-expired active row coexists with an expired one', () => {
+      component.assignments.set([expiredAssignment, activeAssignment]);
+      expect(component.hasActiveAssignment()).toBe(true);
+    });
+
+    it('AC-9: pre-existing branches unchanged (cancelled / pending / active)', () => {
+      expect(component.assignmentStatus({ ...activeAssignment, deactivatedAt: yesterday })).toBe('cancelled');
+      expect(component.assignmentStatus({ ...activeAssignment, isPending: true })).toBe('pending');
+      expect(component.assignmentStatus(activeAssignment)).toBe('active');
+    });
+  });
 });

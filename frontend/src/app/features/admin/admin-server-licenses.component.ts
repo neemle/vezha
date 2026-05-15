@@ -69,9 +69,12 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
   readonly issueDuration = signal(1);
   readonly issueLoading = signal(false);
 
-  readonly hasActiveAssignment = computed(() =>
-    this.assignments().some((a) => !a.deactivatedAt && !a.isPending),
-  );
+  readonly hasActiveAssignment = computed(() => {
+    const today = this.todayUTC();
+    return this.assignments().some(
+      (a) => !a.deactivatedAt && !a.isPending && a.endDate >= today,
+    );
+  });
 
   // Cancel license form
   readonly showCancelModal = signal(false);
@@ -165,6 +168,7 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
   assignmentStatus(a: ServerLicenseAssignment): string {
     if (a.deactivatedAt) return 'cancelled';
     if (a.isPending) return 'pending';
+    if (a.endDate < this.todayUTC()) return 'expired';
     return 'active';
   }
 
@@ -172,6 +176,7 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
     const s = this.assignmentStatus(a);
     if (s === 'active') return 'green';
     if (s === 'pending') return 'orange';
+    if (s === 'expired') return 'default';
     return 'red';
   }
 
