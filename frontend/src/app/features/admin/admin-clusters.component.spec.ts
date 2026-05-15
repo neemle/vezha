@@ -31,7 +31,7 @@ describe('AdminClustersComponent', () => {
           hostname: 'srv-1.test',
           os: 'Linux',
           lastSeenAt: '2024-01-15T00:00:00Z',
-          activeLicenseLevel: 'Level720',
+          activeLicenseLevel: '720',
           activeLicenseId: 'lic-1',
         },
       ],

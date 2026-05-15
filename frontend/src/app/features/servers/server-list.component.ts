@@ -99,7 +99,7 @@ export class ServerListComponent implements OnInit {
   }
 
   hasLicense720(server: Server): boolean {
-    return server.effectiveLicenseLevel === 'Level720'
+    return server.effectiveLicenseLevel === '720'
       || server.effectiveLicenseLevel === 'Total';
   }
 

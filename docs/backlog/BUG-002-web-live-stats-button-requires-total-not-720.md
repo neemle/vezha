@@ -3,9 +3,9 @@
 **Type:** BUG
 **Entry Mode:** CODE_FIRST
 **User Mode:** EXPERT
-**Guided Flow Stage:** CLARIFICATION
-**Status:** CLARIFICATION
-**Complexity:** TBD
+**Guided Flow Stage:** VERIFY
+**Status:** IN PROGRESS
+**Complexity:** EASY
 **Audit Type:** N/A
 **Scan Depth:** N/A
 **Audit Scope:** N/A
@@ -31,61 +31,74 @@ Spec evidence:
 
 Conclusion: existing spec already supports the user's expectation. The frontend (and/or a backend gate) is currently requiring Total for the web-stats button — that is the defect.
 
-Verified state of the code (2026-05-15):
+Verified state (2026-05-15, including live production check on vezha.io):
 
-- `frontend/src/app/features/servers/server-detail.component.ts:113-114` — `showWebStatsLink()` returns `hasLicense720() && server.webNativeDetected === true`. The licence portion of the gate is **already correct** (`hasLicense720()` at line 82-87 returns true for both `'Level720'` and `'Total'`).
-- `frontend/src/app/features/web-stats/web-stats.component.ts:93-95` — Inside the web-stats page itself, `hasTotalLicense` is computed for the PDF report button only (template `web-stats.component.html:24`). This is correct per BR-004.
-- Backend `rust-backend/.../main.rs:12524 enrich_web_discovery` populates `webNativeDetected` from the most recent telemetry sample's `web_discovery.native_detected`. When no recent sample contains web_discovery, the field stays `None` → JSON `null` → strict `=== true` check in the FE returns false → button hidden.
+The licence portion of the gate has a string-contract bug between FE and BE that hides the menu for all 720-licensed servers.
 
-Likely real root cause: the user's 720-test server has `webNativeDetected !== true` (either `false` or absent), even though a web server is running on it. This is most likely a **collection-side bug** — `web_discovery` either isn't being reported by the agent, isn't being persisted into the telemetry sample, or is reported but with `native_detected=false`. The licence-tier comparison itself is innocent.
+- `frontend/src/app/features/servers/server-detail.component.ts:85-86` — `hasLicense720()` returns true only when `effectiveLicenseLevel === 'Level720'` or `=== 'Total'`. Same comparison in `server-list.component.ts:102-103`.
+- Production API actually serializes `effectiveLicenseLevel` as the bare DB string from `licenses.level` — `"720"` / `"Total"` / `"360"` (verified by hitting `GET /api/clusters/{id}/servers/{id}` against vezha.io). Spec at `docs/spec.md:1280` documents the canonical strings as `360 / 720 / TOTAL` (LicenseLevel enum) and BR-004 uses bare numbers too.
+- Result: `"720" === 'Level720'` is false → `hasLicense720()` is false for every 720-licensed server in production → the entire Web/Access dropdown is hidden, the "Web Stats" item never gets a chance to render, regardless of `webNativeDetected`.
+- Total servers escape the bug because the DB literal `'Total'` happens to match the FE literal `'Total'`.
 
-Pending confirmation with the user:
-1. On the same test server, does a Total-licensed user see the button? If yes → it's definitely not a licence-tier code issue but a `webNativeDetected` propagation bug specific to 720-license servers (e.g. agent skips web discovery when on-demand WEB_STATS isn't activated, and WEB_STATS activation might be gated to 720+ — but the gate that activates the collector might check a wrong feature, or check Total when it should check 720+).
-2. Or the user's test server genuinely has `webNativeDetected=false` and the user expects the button regardless, i.e. wants the button visible for 720+ users even without web-server detection (different design decision).
+Independent finding (DB users.license_level uses different naming):
 
-PDF report (mentioned in raw request): the user says PDF report SHOULD be the only Total-gated feature. Code confirms PDF report is already Total-gated at `web-stats.component.html:24`. So PDF gating is correct; the BR-004 spec text needs to mention PDF report as a Total-tier feature (documentation recovery).
+- `licenses.level` (server-side licence) stores bare `'720' / '360' / 'Total'`.
+- `app_users.license_level` (user-side licence) uses prefixed `'Level720' / 'Level360' / 'Total' / 'Free'` per backend validator `is_valid_license_level` at `rust-backend/.../main.rs:12389`.
+- `admin-dashboard.serversByLicense` map keys come from `users.license_level`, so its keys are prefixed.
+- So the FE must use bare strings against server-licence fields (`effectiveLicenseLevel`, `activeLicenseLevel`, `ServerLicenseAssignment.level`) but prefixed strings for user-licence fields. Two coexisting naming schemes are an architectural smell but out of scope for this BUG fix.
+
+Test mocks are silently lying about the contract:
+
+- `server-detail.component.spec.ts`, `server-list.component.spec.ts`, `live-view.component.spec.ts`, `admin-clusters.component.spec.ts`, `prometheus-config.component.spec.ts`, `server.service.spec.ts`, `platform-admin.service.spec.ts:24` all mock `effectiveLicenseLevel` (or `activeLicenseLevel`, or `assignment.level`) as `'Level720'`/`'Level360'`. Unit tests pass against these mocks, so the broken contract slipped through.
+- `platform-admin.service.spec.ts:18` mocks `licenseLevel` on a user object — that one is correct (prefixed) and stays.
+
+PDF report: out of scope here. PDF button is already Total-gated correctly at `web-stats.component.html:24`. BR-004 spec text could be amended later to mention PDF; tracked separately if needed.
+
+Production data note: on the live vezha.io instance, the `bitrix` server's licence state was repaired directly in the DB to undo the BUG-001 fallout (un-cancel the 720 active period, soft-delete the two 2027 future licences created by the buggy `computedStartDate`). After the FE fix lands, `effectiveLicenseLevel = "720"` on bitrix will satisfy `hasLicense720()` and the Web/Access dropdown will render.
 
 ## Refined Description
-**Scope:** Restore "web live stats" button visibility (and any related route guard) for users with effective license `720` or higher. Add an explicit entry for PDF report (Total-only) if/where it is gated, and reconcile spec.md (BR-004) to mention the PDF report feature.
-**Non-goals:** Changing what data the live web-stats collector reports; redesigning the licence model; back-end overall licence resolver behaviour (out of scope unless it is also wrongly requiring Total).
-**Impacted UCs:** UC-005 (View Live Telemetry) and whichever UC introduces web-stats (UC needs identification during clarification).
-**Impacted BR/WF:** BR-004 (License Level Feature Gating). Documentation recovery required to also list PDF report under Total.
-**Architecture Decision:** N/A
-**Architecture Alternatives Considered:** N/A
+**Scope:** Align the FE licence-tier string comparisons (server-detail.component.ts and server-list.component.ts) with what the production API actually serializes for server licences: bare `'360' / '720' / 'Total'`. Also update existing mocks in the affected spec files to use the same canonical strings, so the unit-test contract reflects reality. User mode (`platform-admin.service.spec.ts:18 licenseLevel: 'Level360'`) stays untouched — that field is for the user object whose canonical values are prefixed.
+**Non-goals:** Backend changes; collapsing the two licence-naming schemes (server vs user); adding a typed LicenseLevel enum across the codebase; PDF report gating; spec rewrites beyond BR-004 / UC-005.
+**Impacted UCs:** UC-005 (Live Telemetry), UC-024 (License Management). No new UC required.
+**Impacted BR/WF:** BR-004 (License Level Feature Gating). No rule change — fix is contract alignment.
+**Architecture Decision:** N/A (single-layer FE fix; no topology change)
+**Architecture Alternatives Considered:** Backend remap to prefixed forms (rejected — breaks spec canonical strings, larger blast radius); shared typed enum (rejected — separate TASK).
 **Load / Request Profile:** N/A
-**Dependencies:** none (independent from BUG-001; both touch licence behaviour but in different layers)
+**Dependencies:** independent of BUG-001 in code, but its symptom on `bitrix` was masking this. With BUG-001 fixed and bitrix licence repaired, this fix completes the chain.
 **Risks / Open Questions:**
-- If the gate is duplicated in SPA + backend, a one-sided fix would leave the button visible but the endpoint still 403. Fix MUST cover both layers.
-- Need to confirm with user whether PDF report exists today or is planned; that determines whether this BUG also creates a new entry in BR-004 or just keeps existing mappings.
+- Existing test mocks were the only thing keeping the broken contract from breaking unit-test runs. Updating mocks is a §6.1-approved change (user authorised 2026-05-15).
+- The user-side `Level720/Level360` strings remain a smell. Captured as a future TASK if needed, not handled here.
 **Expected Code Change:** YES
-**Documentation Recovery Required:** YES (BR-004 / UC list — add PDF report as Total-only)
+**Documentation Recovery Required:** NO (spec already states canonical values at line 1280)
 
 ## Lifecycle Coverage Map
 
 | Stage | Status | Notes |
 |---|---|---|
-| CLARIFICATION | IN_PROGRESS | Locating frontend gate + any backend gate |
-| ESTIMATION | PENDING | After gate location known |
-| DECOMPOSITION | PENDING | Likely N/A — small change |
-| DESIGN | PENDING | Decide single source of truth for tier→feature map |
-| FRONTEND | PENDING | Primary fix surface |
-| BACKEND | PENDING | Verify no stale Total-gate exists for web-stats endpoints |
-| TESTING | PENDING | UI test [UC-###]: 720 user sees button; 360 user does not; Total user still does |
+| CLARIFICATION | DONE | Real root cause confirmed via live production API: `effectiveLicenseLevel = "720"` vs FE expecting `'Level720'` |
+| ESTIMATION | DONE | EASY — two FE source files, ten test mocks |
+| DECOMPOSITION | N/A | Single-area change |
+| DESIGN | DONE | Match spec canonical strings ('360' / '720' / 'Total'); user-licence field stays prefixed |
+| FRONTEND | IN_PROGRESS | Editing server-detail.component.ts + server-list.component.ts + 8 spec files |
+| BACKEND | N/A | No backend change |
+| TESTING | PENDING | Existing tests updated to true contract; container-run after edits |
 | POST_AUDIT | PENDING | |
 
 ## Guided Flow Machine
 
-**Current Guided Stage:** CLARIFICATION
-**Next Guided Stage:** SPEC_READY
-**Current Blockers:** Locating the gate code + confirming PDF report status with user
+**Current Guided Stage:** PLAN_READY
+**Next Guided Stage:** BUILD
+**Current Blockers:** none — user authorised modifying existing test mocks (§6.1)
 
 | From | To | Date | Evidence / Note |
 |---|---|---|---|
 | IDEA | CLARIFICATION | 2026-05-15 | backlog intake created from user bug report |
+| CLARIFICATION | SPEC_READY | 2026-05-15 | Live production API call against vezha.io confirmed `effectiveLicenseLevel` returns bare `"720"`, not `"Level720"`; cross-checked with DB column `licenses.level` |
+| SPEC_READY | PLAN_READY | 2026-05-15 | Spec already canonical (docs/spec.md:1280); user chose FE-side fix matching spec |
 
 ## Estimation
-**Complexity:** TBD
-**Justification:** Pending gate-location.
+**Complexity:** EASY
+**Justification:** Two string-literal edits in production code paths (`server-detail.component.ts`, `server-list.component.ts`) plus mechanical mock updates in eight existing spec files. No backend change, no schema change, no migration. Documentation already canonical.
 
 ## Speck Reference
 docs/specks/SDD-BUG-002-web-live-stats-button-requires-total-not-720.md (to be created when REFINED)

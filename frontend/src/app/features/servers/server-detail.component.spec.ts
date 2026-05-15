@@ -33,7 +33,7 @@ describe('ServerDetailComponent', () => {
     platformPaused: false,
     ingestMode: 'Active',
     createdAt: '2024-01-01T00:00:00Z',
-    effectiveLicenseLevel: 'Level360',
+    effectiveLicenseLevel: '360',
     alias: null,
     agentVersion: '0.2.0',
     latestAgentVersion: '0.2.0',
@@ -49,7 +49,7 @@ describe('ServerDetailComponent', () => {
       activatesAt: '2024-01-01',
       deactivatedAt: null,
       isPending: false,
-      level: 'Level720',
+      level: '720',
       durationMonths: 12,
       endDate: '2025-01-01',
     },
@@ -167,7 +167,7 @@ describe('ServerDetailComponent', () => {
     component.ngOnInit();
     expect(serverServiceSpy['getLicenseAssignments']).toHaveBeenCalledWith('cluster-1', 'server-1');
     expect(component.assignments().length).toBe(1);
-    expect(component.assignments()[0].level).toBe('Level720');
+    expect(component.assignments()[0].level).toBe('720');
     expect(component.assignments()[0].durationMonths).toBe(12);
     expect(component.assignments()[0].endDate).toBe('2025-01-01');
   });

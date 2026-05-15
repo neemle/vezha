@@ -21,7 +21,7 @@ describe('PlatformAdminService', () => {
     ipMismatchPolicy: 'Reject',
     createdAt: '2024-01-01T00:00:00Z',
     isInGracePeriod: false,
-    effectiveLicenseLevel: 'Level360',
+    effectiveLicenseLevel: '360',
   };
 
   const mockGeoBlock: GeoBlock = {

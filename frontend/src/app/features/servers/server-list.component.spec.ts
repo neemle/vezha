@@ -32,7 +32,7 @@ describe('ServerListComponent', () => {
       platformPaused: false,
       ingestMode: 'Active',
       createdAt: '2024-01-01T00:00:00Z',
-      effectiveLicenseLevel: 'Level360',
+      effectiveLicenseLevel: '360',
       alias: null,
       agentVersion: '0.2.0',
       latestAgentVersion: '0.2.0',
@@ -175,7 +175,7 @@ describe('ServerListComponent', () => {
 
   it('should navigate for gated action when license is 720+', () => {
     vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
-    const server = { ...mockServers[0], effectiveLicenseLevel: 'Level720' };
+    const server = { ...mockServers[0], effectiveLicenseLevel: '720' };
     component.onGatedAction(server, 'processes');
     expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'servers', 'server-1', 'processes']);
   });
@@ -185,7 +185,7 @@ describe('ServerListComponent', () => {
     expect(component.hasLicense720(server)).toBe(true);
   });
 
-  it('should return false for hasLicense720 with Level360 license', () => {
+  it('should return false for hasLicense720 with 360 license', () => {
     expect(component.hasLicense720(mockServers[0])).toBe(false);
   });
 

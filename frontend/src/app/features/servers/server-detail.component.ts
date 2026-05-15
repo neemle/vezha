@@ -82,7 +82,7 @@ export class ServerDetailComponent implements OnInit {
   hasLicense720(): boolean {
     const s = this.server();
     if (!s) return false;
-    return s.effectiveLicenseLevel === 'Level720'
+    return s.effectiveLicenseLevel === '720'
       || s.effectiveLicenseLevel === 'Total';
   }
 

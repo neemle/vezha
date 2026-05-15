@@ -51,7 +51,7 @@ describe('PrometheusConfigComponent', () => {
     };
     serverServiceSpy = {
       getByCluster: vi.fn().mockReturnValue(of([
-        { id: 's1', clusterId: 'c1', name: 'web-01', hostname: 'web-01.test', os: 'Linux', pinnedIp: null, platformPaused: false, ingestMode: 'Active', createdAt: '', effectiveLicenseLevel: 'Level360', alias: null, agentVersion: '0.2.0', latestAgentVersion: '0.2.0', arch: 'x86_64', lastIp: null },
+        { id: 's1', clusterId: 'c1', name: 'web-01', hostname: 'web-01.test', os: 'Linux', pinnedIp: null, platformPaused: false, ingestMode: 'Active', createdAt: '', effectiveLicenseLevel: '360', alias: null, agentVersion: '0.2.0', latestAgentVersion: '0.2.0', arch: 'x86_64', lastIp: null },
       ])),
     };
     messageSpy = { success: vi.fn(), error: vi.fn() };
