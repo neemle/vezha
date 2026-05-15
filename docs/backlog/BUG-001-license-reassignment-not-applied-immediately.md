@@ -3,8 +3,8 @@
 **Type:** BUG
 **Entry Mode:** CODE_FIRST
 **User Mode:** EXPERT
-**Guided Flow Stage:** VERIFY
-**Status:** IN PROGRESS
+**Guided Flow Stage:** POST_AUDIT
+**Status:** MERGED
 **Complexity:** EASY
 **Audit Type:** N/A
 **Scan Depth:** N/A
@@ -87,9 +87,9 @@ NOT a cause: there is NO server-side overlap-rejection error message ("wait unti
 docs/specks/SDD-BUG-001-license-reassignment-not-applied-immediately.md (to be created when REFINED)
 
 ## Git Flow
-**Branch:** bug/BUG-001-license-reassignment-not-applied-immediately (planned)
-**Commits:** (planned)
-**Merged:** NO
+**Branch:** bug/BUG-001-license-reassignment-not-applied-immediately (deleted post-merge)
+**Commits:** 16787b6f (fix), dd227f84 (BUG-002 intake — incidental)
+**Merged:** YES (fast-forward into main, local only — no remote push yet)
 
 ## Audit
 **Audit Summary:** N/A
