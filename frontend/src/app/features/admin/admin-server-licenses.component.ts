@@ -3,7 +3,7 @@ import {
 } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
-import { Subject, takeUntil, forkJoin } from 'rxjs';
+import { Subject, takeUntil } from 'rxjs';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
 import { NzTableModule } from 'ng-zorro-antd/table';
@@ -69,18 +69,6 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
   readonly issueDuration = signal(1);
   readonly issueLoading = signal(false);
 
-  readonly computedStartDate = computed(() => {
-    const active = this.assignments().filter((a) => !a.deactivatedAt);
-    if (active.length === 0) return null;
-    const latestEnd = active
-      .map((a) => a.endDate)
-      .sort()
-      .pop()!;
-    const d = new Date(latestEnd + 'T00:00:00Z');
-    d.setUTCDate(d.getUTCDate() + 1);
-    return d;
-  });
-
   readonly hasActiveAssignment = computed(() =>
     this.assignments().some((a) => !a.deactivatedAt && !a.isPending),
   );
@@ -113,73 +101,34 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
   }
 
   formatStartDate(): string {
-    const d = this.computedStartDate();
-    if (d) return d.toISOString().split('T')[0];
-    return this.tomorrowUTC();
+    return this.todayUTC();
   }
 
   submitIssueLicense(): void {
     this.issueLoading.set(true);
 
-    const hasActive = this.hasActiveAssignment();
     const level = this.issueLevel();
     const months = this.issueDuration();
-
     const startDate = this.formatStartDate();
     const endDate = this.addMonths(startDate, months);
 
-    const mainDto: IssueLicenseToServerDto = {
-      level,
-      startDate,
-      endDate,
-    };
+    const dto: IssueLicenseToServerDto = { level, startDate, endDate };
 
-    if (!hasActive) {
-      // Issue a 1-day license for today to allow immediate ingestion
-      const today = this.todayUTC();
-      const todayDto: IssueLicenseToServerDto = {
-        level,
-        startDate: today,
-        endDate: today,
-      };
-
-      forkJoin([
-        this.adminService.issueLicenseToServer(this.serverId(), todayDto),
-        this.adminService.issueLicenseToServer(this.serverId(), mainDto),
-      ]).subscribe({
-        next: () => {
-          this.issueLoading.set(false);
-          this.showIssueModal.set(false);
-          this.loadAssignments();
-        },
-        error: (err: unknown) => {
-          this.issueLoading.set(false);
-          if (err instanceof HttpErrorResponse) {
-            this.errorMessage.set(
-              `Failed to issue license: ${err.error?.message || err.statusText}`,
-            );
-          }
-        },
-      });
-    } else {
-      this.adminService
-        .issueLicenseToServer(this.serverId(), mainDto)
-        .subscribe({
-          next: () => {
-            this.issueLoading.set(false);
-            this.showIssueModal.set(false);
-            this.loadAssignments();
-          },
-          error: (err: unknown) => {
-            this.issueLoading.set(false);
-            if (err instanceof HttpErrorResponse) {
-              this.errorMessage.set(
-                `Failed to issue license: ${err.error?.message || err.statusText}`,
-              );
-            }
-          },
-        });
-    }
+    this.adminService.issueLicenseToServer(this.serverId(), dto).subscribe({
+      next: () => {
+        this.issueLoading.set(false);
+        this.showIssueModal.set(false);
+        this.loadAssignments();
+      },
+      error: (err: unknown) => {
+        this.issueLoading.set(false);
+        if (err instanceof HttpErrorResponse) {
+          this.errorMessage.set(
+            `Failed to issue license: ${err.error?.message || err.statusText}`,
+          );
+        }
+      },
+    });
   }
 
   openCancelModal(assignment: ServerLicenseAssignment): void {
@@ -228,12 +177,6 @@ export class AdminServerLicensesComponent implements OnInit, OnDestroy {
 
   private todayUTC(): string {
     return new Date().toISOString().split('T')[0];
-  }
-
-  private tomorrowUTC(): string {
-    const d = new Date();
-    d.setUTCDate(d.getUTCDate() + 1);
-    return d.toISOString().split('T')[0];
   }
 
   private addMonths(dateStr: string, months: number): string {

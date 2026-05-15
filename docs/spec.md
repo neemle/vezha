@@ -982,6 +982,8 @@ sequenceDiagram
     BA-->>SPA: Paused
 ```
 
+**Mid-period tier change (upgrade / downgrade):** When the admin issues a new license for a server that already has an active assignment, the new license's `startDate` is the current day (UTC). The admin then cancels the previously-active license separately. The server's effective license tier reflects the new license starting that same day — there is no waiting for the old license's original `endDate`. The effective-license resolver returns the newest non-deactivated assignment whose linked license has `is_active = true` and a date range covering today.
+
 ### UC-025 -- Process Favorites
 
 **Summary:** User saves command-line patterns as process favorites for persistent monitoring in telemetry.
@@ -1099,6 +1101,8 @@ Cluster data (servers, members, alert rules, incidents, audit) is visible only t
 | Total | + management operations, SSH key management |
 
 On-demand features (processes, containers, services, web stats) are only collected when the corresponding `CollectionFeature` is active.
+
+Tier changes are immediate: see UC-024 "Mid-period tier change". A newly-issued license activates on its `startDate` (today, by SPA convention), and a cancelled license is excluded from the effective-license resolver via `is_active = false` regardless of its original `endDate`.
 
 ### BR-005 -- Alert Cooldown Prevents Duplicate Incidents
 

@@ -1,0 +1,108 @@
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideZonelessChangeDetection } from '@angular/core';
+import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
+import { provideHttpClient } from '@angular/common/http';
+import { provideRouter, ActivatedRoute } from '@angular/router';
+import { of } from 'rxjs';
+import { TranslateModule } from '@ngx-translate/core';
+import { AdminServerLicensesComponent } from './admin-server-licenses.component';
+import { PlatformAdminService } from '../../core/api/platform-admin.service';
+import {
+  ServerLicenseAssignment,
+  IssueLicenseToServerDto,
+} from '../../core/models/platform-admin.model';
+
+describe('AdminServerLicensesComponent (BUG-001 — license reassignment applies immediately)', () => {
+  let component: AdminServerLicensesComponent;
+  let fixture: ComponentFixture<AdminServerLicensesComponent>;
+  let adminServiceSpy: Record<string, ReturnType<typeof vi.fn>>;
+
+  const today = new Date().toISOString().split('T')[0];
+
+  const activeAssignment: ServerLicenseAssignment = {
+    id: 'a1',
+    serverId: 's1',
+    licenseId: 'l1',
+    activatesAt: '2026-01-01',
+    deactivatedAt: null,
+    isPending: false,
+    level: '360',
+    durationMonths: 12,
+    endDate: '2026-12-31',
+  };
+
+  beforeEach(async () => {
+    adminServiceSpy = {
+      getServerLicenseAssignments: vi.fn().mockReturnValue(of([])),
+      issueLicenseToServer: vi.fn().mockReturnValue(of({ id: 'new-lic' })),
+      cancelLicense: vi.fn().mockReturnValue(of({})),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [AdminServerLicensesComponent, TranslateModule.forRoot()],
+      providers: [
+        provideZonelessChangeDetection(),
+        provideAnimationsAsync(),
+        provideHttpClient(),
+        provideRouter([]),
+        { provide: PlatformAdminService, useValue: adminServiceSpy },
+        { provide: ActivatedRoute, useValue: { params: of({ serverId: 's1' }) } },
+      ],
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(AdminServerLicensesComponent);
+    component = fixture.componentInstance;
+    component.serverId.set('s1');
+  });
+
+  it('AC-1: formatStartDate returns today when an active assignment exists', () => {
+    component.assignments.set([activeAssignment]);
+    expect(component.formatStartDate()).toBe(today);
+  });
+
+  it('AC-2: formatStartDate returns today when no active assignment exists', () => {
+    component.assignments.set([]);
+    expect(component.formatStartDate()).toBe(today);
+  });
+
+  it('AC-3: submitIssueLicense fires exactly one POST with startDate=today and endDate=today+N months, even with an active assignment present', () => {
+    component.assignments.set([activeAssignment]);
+    component.issueLevel.set('Total');
+    component.issueDuration.set(3);
+
+    component.submitIssueLicense();
+
+    expect(adminServiceSpy['issueLicenseToServer']).toHaveBeenCalledTimes(1);
+    const [serverId, dto] = adminServiceSpy['issueLicenseToServer'].mock.calls[0] as [string, IssueLicenseToServerDto];
+    expect(serverId).toBe('s1');
+    expect(dto.level).toBe('Total');
+    expect(dto.startDate).toBe(today);
+
+    const expectedEnd = new Date(today + 'T00:00:00Z');
+    expectedEnd.setUTCMonth(expectedEnd.getUTCMonth() + 3);
+    expect(dto.endDate).toBe(expectedEnd.toISOString().split('T')[0]);
+  });
+
+  it('AC-3 (no active assignment): submitIssueLicense still fires exactly one POST (no two-license filler), starting today', () => {
+    component.assignments.set([]);
+    component.issueLevel.set('720');
+    component.issueDuration.set(1);
+
+    component.submitIssueLicense();
+
+    expect(adminServiceSpy['issueLicenseToServer']).toHaveBeenCalledTimes(1);
+    const [, dto] = adminServiceSpy['issueLicenseToServer'].mock.calls[0] as [string, IssueLicenseToServerDto];
+    expect(dto.startDate).toBe(today);
+  });
+
+  it('AC-6: hasActiveAssignment signal preserved — true with active row, false otherwise', () => {
+    component.assignments.set([activeAssignment]);
+    expect(component.hasActiveAssignment()).toBe(true);
+
+    component.assignments.set([{ ...activeAssignment, deactivatedAt: '2026-05-01' }]);
+    expect(component.hasActiveAssignment()).toBe(false);
+
+    component.assignments.set([]);
+    expect(component.hasActiveAssignment()).toBe(false);
+  });
+});
