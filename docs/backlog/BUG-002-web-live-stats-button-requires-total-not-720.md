@@ -3,8 +3,8 @@
 **Type:** BUG
 **Entry Mode:** CODE_FIRST
 **User Mode:** EXPERT
-**Guided Flow Stage:** VERIFY
-**Status:** IN PROGRESS
+**Guided Flow Stage:** POST_AUDIT
+**Status:** MERGED
 **Complexity:** EASY
 **Audit Type:** N/A
 **Scan Depth:** N/A
@@ -104,9 +104,9 @@ Production data note: on the live vezha.io instance, the `bitrix` server's licen
 docs/specks/SDD-BUG-002-web-live-stats-button-requires-total-not-720.md (to be created when REFINED)
 
 ## Git Flow
-**Branch:** bug/BUG-002-web-live-stats-button-requires-total-not-720 (planned)
-**Commits:** (planned)
-**Merged:** NO
+**Branch:** bug/BUG-002-fe-license-tier-string-mismatch (deleted post-merge)
+**Commits:** 49a4e42e (BUG-002 fix), b6324ff3 (BUG-003 follow-on)
+**Merged:** YES (fast-forward into local main — not pushed to origin yet)
 
 ## Audit
 **Audit Summary:** N/A

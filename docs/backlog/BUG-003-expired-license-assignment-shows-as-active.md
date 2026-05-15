@@ -3,8 +3,8 @@
 **Type:** BUG
 **Entry Mode:** CODE_FIRST
 **User Mode:** EXPERT
-**Guided Flow Stage:** BUILD
-**Status:** IN PROGRESS
+**Guided Flow Stage:** POST_AUDIT
+**Status:** MERGED
 **Complexity:** EASY
 **Audit Type:** N/A
 **Scan Depth:** N/A
@@ -59,9 +59,9 @@ Root cause: `assignmentStatus()` in `frontend/src/app/features/admin/admin-serve
 Bundled with SDD-BUG-002 — no separate speck created. See section "Bundled BUG-003 follow-on" inside `docs/specks/SDD-BUG-002-fe-license-tier-string-mismatch.md` (added now).
 
 ## Git Flow
-**Branch:** bug/BUG-002-fe-license-tier-string-mismatch (shared with BUG-002 per user direction)
-**Commits:** (planned)
-**Merged:** NO
+**Branch:** bug/BUG-002-fe-license-tier-string-mismatch (shared with BUG-002, deleted post-merge)
+**Commits:** b6324ff3
+**Merged:** YES (fast-forward into local main — not pushed to origin yet)
 
 ## Audit
 **Audit Summary:** N/A
