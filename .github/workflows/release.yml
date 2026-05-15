@@ -94,7 +94,7 @@ jobs:
       - name: Compare with previous tag
         id: compare
         run: |
-          if ${{ inputs.force-rebuild-all }}; then
+          if [[ "${{ inputs.force-rebuild-all }}" == "true" ]]; then
             echo "force-rebuild-all=true → marking all components as changed"
             {
               echo "server-changed=true"
