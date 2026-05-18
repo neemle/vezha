@@ -1,0 +1,65 @@
+name: Cleanup GHCR images
+
+# Keeps the last 5 tagged versions of each container package owned by
+# the neemle org, and removes every untagged version. Runs weekly on
+# Sundays at 03:00 UTC; can also be triggered manually.
+#
+# Why not GitHub's built-in retention UI? GHCR doesn't offer "keep N
+# tagged + prune untagged" — only blanket "delete after N days", which
+# would drop in-use images. This workflow does the right thing.
+#
+# `GITHUB_TOKEN` works for packages linked to this repo (`vezha`). The
+# sibling `vezha-landing/vezha-api` package is owned by a different
+# repo and needs the same workflow there; the matrix below tries to
+# clean both, and the vezha-landing leg will fail until either the
+# package is relinked, a `GHCR_CLEANUP_PAT` secret with org
+# `delete:packages` scope is added, or the workflow is mirrored into
+# the vezha-landing repo.
+
+on:
+  schedule:
+    # Sunday 03:00 UTC — quiet for both EU and US peak hours.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "Dry run (log only, no deletes)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: Prune ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - vezha
+          - vezha-landing/vezha-api
+    steps:
+      - name: Delete all untagged versions of ${{ matrix.package }}
+        uses: actions/delete-package-versions@v5
+        with:
+          owner: neemle
+          package-name: ${{ matrix.package }}
+          package-type: container
+          delete-only-untagged-versions: "true"
+          min-versions-to-keep: 0
+          token: ${{ secrets.GHCR_CLEANUP_PAT || secrets.GITHUB_TOKEN }}
+          dry-run: ${{ inputs.dry-run || 'false' }}
+
+      - name: Keep only last 5 tagged versions of ${{ matrix.package }}
+        uses: actions/delete-package-versions@v5
+        with:
+          owner: neemle
+          package-name: ${{ matrix.package }}
+          package-type: container
+          min-versions-to-keep: 5
+          ignore-versions: '^latest$'
+          token: ${{ secrets.GHCR_CLEANUP_PAT || secrets.GITHUB_TOKEN }}
+          dry-run: ${{ inputs.dry-run || 'false' }}
