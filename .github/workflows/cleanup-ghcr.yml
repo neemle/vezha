@@ -21,12 +21,6 @@ on:
     # Sunday 03:00 UTC — quiet for both EU and US peak hours.
     - cron: "0 3 * * 0"
   workflow_dispatch:
-    inputs:
-      dry-run:
-        description: "Dry run (log only, no deletes)"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   packages: write
@@ -40,6 +34,11 @@ jobs:
       matrix:
         package:
           - vezha
+          # NOTE: vezha-landing/vezha-api lives under a different repo's
+          # GITHUB_TOKEN scope. To clean it from here, set a
+          # `GHCR_CLEANUP_PAT` secret in this repo with org-level
+          # `delete:packages` scope; otherwise mirror this workflow
+          # into the vezha-landing repo.
           - vezha-landing/vezha-api
     steps:
       - name: Delete all untagged versions of ${{ matrix.package }}
@@ -51,7 +50,6 @@ jobs:
           delete-only-untagged-versions: "true"
           min-versions-to-keep: 0
           token: ${{ secrets.GHCR_CLEANUP_PAT || secrets.GITHUB_TOKEN }}
-          dry-run: ${{ inputs.dry-run || 'false' }}
 
       - name: Keep only last 5 tagged versions of ${{ matrix.package }}
         uses: actions/delete-package-versions@v5
@@ -62,4 +60,3 @@ jobs:
           min-versions-to-keep: 5
           ignore-versions: '^latest$'
           token: ${{ secrets.GHCR_CLEANUP_PAT || secrets.GITHUB_TOKEN }}
-          dry-run: ${{ inputs.dry-run || 'false' }}
