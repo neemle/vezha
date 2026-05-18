@@ -3,8 +3,8 @@
 **Type:** TASK
 **Entry Mode:** CODE_FIRST
 **User Mode:** EXPERT
-**Guided Flow Stage:** PLAN_READY
-**Status:** READY
+**Guided Flow Stage:** VERIFY
+**Status:** IN PROGRESS
 **Complexity:** ABOVE_EASY
 **Parent:** TASK-042
 **Created:** 2026-05-15  **Updated:** 2026-05-15

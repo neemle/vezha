@@ -99,12 +99,11 @@ pub async fn run(
 ) {
     info!("AlertEvaluator worker starting");
 
-    // Spawn retention cleanup task
-    let retention_days: i64 = std::env::var("VEZHA_TIMESCALE_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-    info!(retention_days, "metrics retention configured");
+    // Retention is handled by TimescaleDB's native chunk-drop policy
+    // configured in METRICS_SCHEMA_SQL (`add_retention_policy`). A
+    // previous row-by-row DELETE here failed every hour with
+    // "error serializing parameter 0" (String → INTERVAL coercion)
+    // and was redundant with the policy anyway — removed in TASK-042-E.
 
     // Subscribe in a retry loop. async-nats auto-reconnects the
     // underlying client and replays subscribes on reconnect, so
@@ -131,37 +130,6 @@ pub async fn run(
         Some(s) => s,
         None => return,
     };
-
-    // Run retention cleanup every hour
-    {
-        let retention_pool = metrics_pool.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-            loop {
-                interval.tick().await;
-                match retention_pool.get().await {
-                    Ok(client) => {
-                        let cutoff = format!("{} days", retention_days);
-                        match client
-                            .execute(
-                                "DELETE FROM metric_samples WHERE recorded_at < NOW() - $1::INTERVAL",
-                                &[&cutoff],
-                            )
-                            .await
-                        {
-                            Ok(deleted) => {
-                                if deleted > 0 {
-                                    info!(deleted, retention_days, "retention cleanup completed");
-                                }
-                            }
-                            Err(e) => warn!(%e, "retention cleanup failed"),
-                        }
-                    }
-                    Err(e) => warn!(?e, "retention cleanup: pool get failed"),
-                }
-            }
-        });
-    }
 
     let mut sub = sub;
     let mut rule_cache: Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)> = None;
@@ -345,23 +313,64 @@ async fn write_metrics(
     db: &PgClient,
     telemetry: &TelemetryAccepted,
 ) -> Result<(), tokio_postgres::Error> {
-    for m in &telemetry.metrics {
-        let labels_json = if m.labels.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(&m.labels).unwrap_or_default()
-        };
-        db.execute(
+    if telemetry.metrics.is_empty() {
+        return Ok(());
+    }
+
+    // Single multi-row INSERT per telemetry message (TASK-042-D).
+    // Previously did one round-trip per metric — at 1 Hz × ~30 metrics
+    // per server this pegged alert-evaluator at ~31% CPU baseline. The
+    // batch form keeps INSERTs atomic per message and removes ~95% of
+    // per-row protocol overhead.
+    let server_id = telemetry.server_id.to_string();
+    let labels_jsons: Vec<String> = telemetry
+        .metrics
+        .iter()
+        .map(|m| {
+            if m.labels.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&m.labels).unwrap_or_default()
+            }
+        })
+        .collect();
+
+    // tokio-postgres caps statement params at u16::MAX (65535). Four
+    // params per row → 16383 rows per statement upper bound. Real
+    // messages carry ~30 rows, but we batch defensively in case an
+    // agent ships a huge accumulated message after reconnect.
+    const MAX_ROWS_PER_BATCH: usize = 8000;
+
+    for chunk_start in (0..telemetry.metrics.len()).step_by(MAX_ROWS_PER_BATCH) {
+        let chunk_end =
+            (chunk_start + MAX_ROWS_PER_BATCH).min(telemetry.metrics.len());
+        let rows = &telemetry.metrics[chunk_start..chunk_end];
+        let labels = &labels_jsons[chunk_start..chunk_end];
+
+        let mut placeholders: Vec<String> = Vec::with_capacity(rows.len());
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            Vec::with_capacity(rows.len() * 4);
+        for (i, m) in rows.iter().enumerate() {
+            let base = i * 4;
+            placeholders.push(format!(
+                "(${},${},${},${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+            ));
+            params.push(&server_id);
+            params.push(&m.metric_key);
+            params.push(&m.value);
+            params.push(&labels[i]);
+        }
+
+        let stmt = format!(
             "INSERT INTO metric_samples (server_id, metric_key, metric_value, labels_json) \
-             VALUES ($1, $2, $3, $4)",
-            &[
-                &telemetry.server_id.to_string(),
-                &m.metric_key,
-                &m.value,
-                &labels_json,
-            ],
-        )
-        .await?;
+             VALUES {}",
+            placeholders.join(","),
+        );
+        db.execute(stmt.as_str(), &params).await?;
     }
     Ok(())
 }

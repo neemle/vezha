@@ -2270,6 +2270,16 @@ SELECT create_hypertable('metric_samples', 'recorded_at',
     chunk_time_interval => INTERVAL '1 day',
     if_not_exists => TRUE);
 
+-- Compound index for the dominant access pattern: filter by server +
+-- (often) metric, return rows ordered by time DESC. Without this,
+-- per-server queries scan whole uncompressed chunks for the time
+-- predicate. Compressed chunks already have effective filtering via
+-- compress_segmentby = (server_id, metric_key) below, so this index
+-- only materialises on uncompressed chunks where it matters most.
+-- Added in TASK-042-B.
+CREATE INDEX IF NOT EXISTS idx_metric_samples_server_metric_time
+    ON metric_samples (server_id, metric_key, recorded_at DESC);
+
 -- TimescaleDB native compression (segments by server+metric, ordered by time)
 ALTER TABLE metric_samples SET (
     timescaledb.compress,
@@ -2280,6 +2290,31 @@ SELECT add_compression_policy('metric_samples', INTERVAL '1 day', if_not_exists 
 
 -- 7-day retention policy (automatic chunk drop)
 SELECT add_retention_policy('metric_samples', INTERVAL '7 days', if_not_exists => TRUE);
+
+-- Continuous aggregate: pre-bucketed 1-minute samples for fast
+-- historical chart rendering (TASK-042-C). Refreshes every 5 minutes;
+-- real-time aggregation unions materialised data with recent raw
+-- rows (TSDB default `materialized_only = false`), so charts include
+-- the freshest minute without waiting for the refresh.
+CREATE MATERIALIZED VIEW IF NOT EXISTS metric_samples_1m
+    WITH (timescaledb.continuous) AS
+    SELECT time_bucket('1 minute', recorded_at) AS bucket,
+           server_id,
+           metric_key,
+           labels_json,
+           AVG(metric_value) AS avg_val,
+           MIN(metric_value) AS min_val,
+           MAX(metric_value) AS max_val,
+           COUNT(*) AS sample_count
+      FROM metric_samples
+     GROUP BY bucket, server_id, metric_key, labels_json
+    WITH NO DATA;
+
+SELECT add_continuous_aggregate_policy('metric_samples_1m',
+    start_offset      => INTERVAL '7 days',
+    end_offset        => INTERVAL '1 minute',
+    schedule_interval => INTERVAL '5 minutes',
+    if_not_exists     => TRUE);
 "#;
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
@@ -11213,23 +11248,29 @@ async fn get_historical_metrics(
         _ => None,
     };
 
+    // Query the 1-minute continuous aggregate (TASK-042-C). Real-time
+    // aggregation unions materialised data with raw recent rows, so
+    // the freshest minute is always present. Sample counts are stored
+    // in the CAGG so we can do a properly weighted average when
+    // collapsing N 1-minute buckets into a coarser bucket.
     let rows = match (from_dt, to_dt) {
         (Some(f), Some(t)) => {
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', recorded_at) \
-                           + (EXTRACT(MINUTE FROM recorded_at)::int / $4) \
-                             * ($4 || ' minutes')::interval AS bucket, \
+                         date_trunc('hour', bucket) \
+                           + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                             * ($4 || ' minutes')::interval AS coarse, \
                          metric_key, \
-                         AVG(metric_value) AS avg_val, \
-                         MIN(metric_value) AS min_val, \
-                         MAX(metric_value) AS max_val \
-                     FROM metric_samples \
+                         SUM(avg_val * sample_count) \
+                             / NULLIF(SUM(sample_count), 0) AS avg_val, \
+                         MIN(min_val) AS min_val, \
+                         MAX(max_val) AS max_val \
+                     FROM metric_samples_1m \
                      WHERE server_id = $1 \
-                       AND recorded_at >= $2 AND recorded_at <= $3 \
-                     GROUP BY bucket, metric_key \
-                     ORDER BY bucket ASC, metric_key ASC",
+                       AND bucket >= $2 AND bucket <= $3 \
+                     GROUP BY coarse, metric_key \
+                     ORDER BY coarse ASC, metric_key ASC",
                     &[&server_id_str, &f, &t, &interval],
                 )
                 .await
@@ -11238,17 +11279,18 @@ async fn get_historical_metrics(
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', recorded_at) \
-                           + (EXTRACT(MINUTE FROM recorded_at)::int / $2) \
-                             * ($2 || ' minutes')::interval AS bucket, \
+                         date_trunc('hour', bucket) \
+                           + (EXTRACT(MINUTE FROM bucket)::int / $2) \
+                             * ($2 || ' minutes')::interval AS coarse, \
                          metric_key, \
-                         AVG(metric_value) AS avg_val, \
-                         MIN(metric_value) AS min_val, \
-                         MAX(metric_value) AS max_val \
-                     FROM metric_samples \
+                         SUM(avg_val * sample_count) \
+                             / NULLIF(SUM(sample_count), 0) AS avg_val, \
+                         MIN(min_val) AS min_val, \
+                         MAX(max_val) AS max_val \
+                     FROM metric_samples_1m \
                      WHERE server_id = $1 \
-                     GROUP BY bucket, metric_key \
-                     ORDER BY bucket ASC, metric_key ASC",
+                     GROUP BY coarse, metric_key \
+                     ORDER BY coarse ASC, metric_key ASC",
                     &[&server_id_str, &interval],
                 )
                 .await
@@ -11259,7 +11301,7 @@ async fn get_historical_metrics(
     let host_metrics: Vec<MetricBucket> = rows
         .iter()
         .map(|row| MetricBucket {
-            bucket: to_rfc3339(row.get("bucket")),
+            bucket: to_rfc3339(row.get("coarse")),
             metric_key: row.get("metric_key"),
             avg: row.get("avg_val"),
             min: row.get("min_val"),
@@ -11358,26 +11400,28 @@ async fn stream_historical_metrics(
 
             let (chunk_start, chunk_end) = chunks[idx];
 
-            // Query the chunk data. We use a helper block + explicit drop
-            // to ensure the RwLockReadGuard is released before we move pool.
+            // Query the chunk data from the 1-minute continuous aggregate
+            // (TASK-042-C). We use a helper block + explicit drop to ensure
+            // the RwLockReadGuard is released before we move pool.
             let metrics: Vec<MetricBucket> = {
                 let query_result = async {
                     let met_client = pool.get().await.map_err(|_| ())?;
                     met_client
                         .query(
                             "SELECT \
-                                 date_trunc('hour', recorded_at) \
-                                   + (EXTRACT(MINUTE FROM recorded_at)::int / $4) \
-                                     * ($4 || ' minutes')::interval AS bucket, \
+                                 date_trunc('hour', bucket) \
+                                   + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                                     * ($4 || ' minutes')::interval AS coarse, \
                                  metric_key, \
-                                 AVG(metric_value) AS avg_val, \
-                                 MIN(metric_value) AS min_val, \
-                                 MAX(metric_value) AS max_val \
-                             FROM metric_samples \
+                                 SUM(avg_val * sample_count) \
+                                     / NULLIF(SUM(sample_count), 0) AS avg_val, \
+                                 MIN(min_val) AS min_val, \
+                                 MAX(max_val) AS max_val \
+                             FROM metric_samples_1m \
                              WHERE server_id = $1 \
-                               AND recorded_at >= $2 AND recorded_at < $3 \
-                             GROUP BY bucket, metric_key \
-                             ORDER BY bucket ASC, metric_key ASC",
+                               AND bucket >= $2 AND bucket < $3 \
+                             GROUP BY coarse, metric_key \
+                             ORDER BY coarse ASC, metric_key ASC",
                             &[&sid, &chunk_start, &chunk_end, &interval],
                         )
                         .await
@@ -11389,7 +11433,7 @@ async fn stream_historical_metrics(
                     Ok(rows) => rows
                         .iter()
                         .map(|row| MetricBucket {
-                            bucket: to_rfc3339(row.get("bucket")),
+                            bucket: to_rfc3339(row.get("coarse")),
                             metric_key: row.get("metric_key"),
                             avg: row.get("avg_val"),
                             min: row.get("min_val"),
