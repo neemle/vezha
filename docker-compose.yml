@@ -35,7 +35,7 @@ services:
       - "-c"
       - "effective_cache_size=2GB"
       - "-c"
-      - "maintenance_work_mem=64MB"
+      - "maintenance_work_mem=256MB"
       - "-c"
       - "work_mem=4MB"
       - "-c"
