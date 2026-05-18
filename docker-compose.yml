@@ -20,6 +20,32 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: vezha_metrics
+    # Tuned for a SHARED host (TASK-042-A): vezha.io is 4c/8GB running
+    # 30+ containers. Stock TimescaleDB image autotunes for a dedicated
+    # box (shared_buffers ~25% of RAM → ~2GB here). On a shared host
+    # that's wasteful for a workload that's almost entirely append +
+    # last-N-minutes reads. 256MB shared_buffers keeps the hot working
+    # set without claiming GBs of OS page cache.
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=timescaledb"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=2GB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "max_worker_processes=4"
+      - "-c"
+      - "max_parallel_workers=2"
+      - "-c"
+      - "max_parallel_workers_per_gather=1"
+      - "-c"
+      - "timescaledb.max_background_workers=2"
     volumes:
       - ./data/db/timescale:/var/lib/postgresql
     healthcheck:
