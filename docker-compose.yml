@@ -26,6 +26,17 @@ services:
     # that's wasteful for a workload that's almost entirely append +
     # last-N-minutes reads. 256MB shared_buffers keeps the hot working
     # set without claiming GBs of OS page cache.
+    #
+    # WORKER COUNTS (BUG-004): the RAM win is ENTIRELY from shared_buffers.
+    # An earlier revision also cut max_worker_processes to 4, which
+    # starved the TimescaleDB job scheduler — launcher(1) + per-db
+    # scheduler(1) + parallel(2) left ZERO slots to launch compression/
+    # retention/CAGG job-runners. Those jobs silently stopped for 20 days
+    # → metric_samples grew unbounded → repeated disk-full incidents.
+    # Worker SLOTS are nearly free in RAM (only active workers use up to
+    # work_mem). Keep them generous so policies always run. Required:
+    # max_worker_processes >= 1 + (#dbs) + max_background_workers +
+    # max_parallel_workers + headroom.
     command:
       - "postgres"
       - "-c"
@@ -39,13 +50,13 @@ services:
       - "-c"
       - "work_mem=4MB"
       - "-c"
-      - "max_worker_processes=4"
+      - "max_worker_processes=16"
       - "-c"
-      - "max_parallel_workers=2"
+      - "max_parallel_workers=4"
       - "-c"
-      - "max_parallel_workers_per_gather=1"
+      - "max_parallel_workers_per_gather=2"
       - "-c"
-      - "timescaledb.max_background_workers=2"
+      - "timescaledb.max_background_workers=8"
     volumes:
       - ./data/db/timescale:/var/lib/postgresql
     healthcheck:
