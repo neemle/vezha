@@ -48,7 +48,7 @@ services:
       - "-c"
       - "maintenance_work_mem=256MB"
       - "-c"
-      - "work_mem=4MB"
+      - "work_mem=16MB"
       - "-c"
       - "max_worker_processes=16"
       - "-c"

@@ -322,6 +322,13 @@ async fn write_metrics(
     // per server this pegged alert-evaluator at ~31% CPU baseline. The
     // batch form keeps INSERTs atomic per message and removes ~95% of
     // per-row protocol overhead.
+    //
+    // ATOMICITY NOTE (BUG-004 audit): a single failing row aborts the
+    // whole message's batch. This is safe ONLY because metric_samples
+    // has no per-row constraints beyond NOT NULL and the call path
+    // guarantees non-null values. If a CHECK/UNIQUE/FK is ever added to
+    // metric_samples, one bad row would silently drop an entire
+    // telemetry message — switch to per-row or COPY-with-skip then.
     let server_id = telemetry.server_id.to_string();
     let labels_jsons: Vec<String> = telemetry
         .metrics
