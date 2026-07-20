@@ -2267,8 +2267,13 @@ CREATE TABLE IF NOT EXISTS metric_samples (
 -- Convert to hypertable if not already (idempotent).
 -- Requires no PRIMARY KEY on id column — partitioning uses recorded_at.
 SELECT create_hypertable('metric_samples', 'recorded_at',
-    chunk_time_interval => INTERVAL '1 day',
+    chunk_time_interval => INTERVAL '6 hours',
     if_not_exists => TRUE);
+-- create_hypertable only sets the interval at creation time, so existing
+-- deployments need this too. 6h chunks (was 1 day) shrink the always-hot
+-- uncompressed window: at ~3.7 GB/day of ingest, day-sized chunks kept up
+-- to 2 days (~6 GB) raw at all times.
+SELECT set_chunk_time_interval('metric_samples', INTERVAL '6 hours');
 
 -- Compound index for the dominant access pattern: filter by server +
 -- (often) metric, return rows ordered by time DESC. Without this,
@@ -2310,8 +2315,15 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS metric_samples_1m
      GROUP BY bucket, server_id, metric_key, labels_json
     WITH NO DATA;
 
+-- start_offset is the window re-materialised on every run. 7 days meant
+-- re-aggregating a week every 5 minutes (wasted CPU) AND it forced
+-- compress_after >= 7 days, since compressing inside the refresh window
+-- makes the refresh decompress/recompress chunks. 12 hours is ample for
+-- real-time telemetry and tolerates a 12h job outage; longer gaps are
+-- recoverable via refresh_continuous_aggregate() while the raw data is
+-- still inside its 7-day retention.
 SELECT add_continuous_aggregate_policy('metric_samples_1m',
-    start_offset      => INTERVAL '7 days',
+    start_offset      => INTERVAL '12 hours',
     end_offset        => INTERVAL '1 minute',
     schedule_interval => INTERVAL '5 minutes',
     if_not_exists     => TRUE);
@@ -2324,8 +2336,10 @@ SELECT add_continuous_aggregate_policy('metric_samples_1m',
 -- Keeping 90 days of compressed 1-minute history is the whole point of
 -- the aggregate (raw data only survives 7 days) and costs ~1 GB.
 ALTER MATERIALIZED VIEW metric_samples_1m SET (timescaledb.compress = true);
+-- Must stay > the refresh start_offset above (12h), otherwise the refresh
+-- job fights the compression job over the same chunks.
 SELECT add_compression_policy('metric_samples_1m',
-    compress_after => INTERVAL '7 days',
+    compress_after => INTERVAL '1 day',
     if_not_exists  => TRUE);
 SELECT add_retention_policy('metric_samples_1m',
     drop_after    => INTERVAL '90 days',
