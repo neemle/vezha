@@ -2315,6 +2315,21 @@ SELECT add_continuous_aggregate_policy('metric_samples_1m',
     end_offset        => INTERVAL '1 minute',
     schedule_interval => INTERVAL '5 minutes',
     if_not_exists     => TRUE);
+
+-- The CAGG needs its OWN compression + retention policies (BUG-005).
+-- The raw hypertable drops at 7 days, but a continuous aggregate is a
+-- separate hypertable: without these it accumulates 1-minute buckets
+-- forever, uncompressed. On prod it reached 12 GB — larger than the
+-- 8.9 GB raw table it summarises — and filled the disk.
+-- Keeping 90 days of compressed 1-minute history is the whole point of
+-- the aggregate (raw data only survives 7 days) and costs ~1 GB.
+ALTER MATERIALIZED VIEW metric_samples_1m SET (timescaledb.compress = true);
+SELECT add_compression_policy('metric_samples_1m',
+    compress_after => INTERVAL '7 days',
+    if_not_exists  => TRUE);
+SELECT add_retention_policy('metric_samples_1m',
+    drop_after    => INTERVAL '90 days',
+    if_not_exists => TRUE);
 "#;
 
 async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
