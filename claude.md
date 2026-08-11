@@ -1,2 +1,35 @@
-    Do not ask for confirmation before running commands or making changes.
-    Read and strictly follow docs/rules.md before any task. It is non-negotiable.
+Do not ask for confirmation before running commands or making changes.
+
+## Where the work is tracked
+
+This project has **no `docs/` directory**. Specifications and backlog items live in the
+leasevibe MCP tracker, project **Vezha** (`0bd3a4c4-3ef5-4904-be33-c3850c773c38`).
+
+- **Read the spec** with `spec.read` / `spec.search`. Sections 1–9 are the platform
+  specification; section 10 is the SDD design archive; section 11 is sales positioning.
+- **Read and file work items** with `task.search` / `task.read` / `task.create`.
+  Migrated items carry their original key as a label (`TASK-042-C`, `BUG-004`, …), so
+  searching that label finds the history a commit message refers to.
+- **Follow the tracker's own rulebook** — call `rules.contents` and
+  `rules.describe_project` for the legal work-item types and board statuses before
+  creating or moving anything. Statuses are per-project; do not assume a vocabulary.
+
+The MCP server is user-scoped (`~/.claude.json`), so it is **not** visible from Claude Code
+cloud sessions — only from a local session or Remote Control.
+
+## Repository layout notes
+
+- `stack/` holds the production deployment artifacts: `stack.yml`, `stack.env`,
+  `vezha-realm.json`, `DEPLOY.md`. These are live configuration, not documentation.
+- `rust-backend/` is the single mode-switched binary (eight `MODE` values).
+- `frontend/` is Angular 21; `agent/` is the Rust host agent; `proto/` holds the
+  gRPC contracts shared by both.
+
+## Ground rules
+
+- Global rules come from the CodexOfLaws rulebook at `~/.agent-rules` — read
+  `README.md` + `src/SUMMARY.md` there, then only the chapters relevant to the task.
+- No direct database mutation outside migrations.
+- No agent attribution in commit messages.
+- Verify against live state before concluding: several past bugs (BUG-002, BUG-004)
+  were mis-diagnosed from code alone and only resolved by checking production.

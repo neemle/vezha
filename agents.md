@@ -1,2 +1,7 @@
 Do not ask for confirmation before running commands or making changes.
-Read and strictly follow docs/rules.md before any task. It is non-negotiable.
+
+See `CLAUDE.md` for where this project's specification and backlog live — they are in
+the leasevibe MCP tracker (project **Vezha**, `0bd3a4c4-3ef5-4904-be33-c3850c773c38`),
+not in the repository. There is no `docs/` directory.
+
+Global rules come from the CodexOfLaws rulebook at `~/.agent-rules`.

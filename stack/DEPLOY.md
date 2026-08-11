@@ -44,15 +44,15 @@ docker network create --driver overlay --attachable traefik-net
 ## 3. Create Docker Swarm Configs
 
 In Portainer go to **Configs** and create the following entries.
-Use the content from the reference files in `docs/traefik/configs/`.
+Use the content from the reference files in `stack/configs/`.
 
 | Config Name | Source File |
 |---|---|
-| `vezha-realm` | `docs/traefik/vezha-realm.json` (or `docker/keycloak/vezha-realm.json`) |
-| `prometheus-config` | `docs/traefik/configs/prometheus.yml` |
-| `loki-config` | `docs/traefik/configs/loki.yml` |
-| `promtail-config` | `docs/traefik/configs/promtail.yml` |
-| `grafana-datasources` | `docs/traefik/configs/grafana-datasources.yml` |
+| `vezha-realm` | `stack/vezha-realm.json` (or `docker/keycloak/vezha-realm.json`) |
+| `prometheus-config` | `stack/configs/prometheus.yml` |
+| `loki-config` | `stack/configs/loki.yml` |
+| `promtail-config` | `stack/configs/promtail.yml` |
+| `grafana-datasources` | `stack/configs/grafana-datasources.yml` |
 
 > **Note on loki-config:** The Loki config uses environment variable placeholders
 > (`${S3_ENDPOINT}`, `${S3_ACCESS_KEY}`, etc.). Paste the file as-is.

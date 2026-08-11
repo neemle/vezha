@@ -161,12 +161,12 @@ The agent can be upgraded directly from the UI. The server verifies the binary S
 Production deployment uses Docker Swarm with Traefik as the reverse proxy.
 
 ```bash
-# 1. Configure stack.env (see docs/traefik/stack.env for template)
-cp docs/traefik/stack.env /path/to/stack.env
+# 1. Configure stack.env (see stack/stack.env for template)
+cp stack/stack.env /path/to/stack.env
 # Edit values: domain, database credentials, OIDC settings, SMTP, Telegram bot token
 
 # 2. Deploy the stack
-docker stack deploy -c docs/traefik/stack.yml vezha
+docker stack deploy -c stack/stack.yml vezha
 ```
 
 The stack exposes three Traefik-routed hosts:
