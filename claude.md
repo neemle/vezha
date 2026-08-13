@@ -38,8 +38,10 @@ connected.
 
 ## Ground rules
 
-- Global rules come from the CodexOfLaws rulebook at `~/.agent-rules` — read
-  `README.md` + `src/SUMMARY.md` there, then only the chapters relevant to the task.
+- Global rules come from the CodexOfLaws rulebook (`agent-rules-v4.3.0`), served by the
+  tracker, not from a checkout on disk: call `rules.contents` for the overview, then
+  `rules.list_chapters` / `rules.read_chapter` for only the chapters relevant to the task.
+  The old `~/.agent-rules` path is stale — do not look for it.
 - No direct database mutation outside migrations.
 - No agent attribution in commit messages.
 - Verify against live state before concluding: several past bugs (BUG-002, BUG-004)
