@@ -14,8 +14,19 @@ leasevibe MCP tracker, project **Vezha** (`0bd3a4c4-3ef5-4904-be33-c3850c773c38`
   `rules.describe_project` for the legal work-item types and board statuses before
   creating or moving anything. Statuses are per-project; do not assume a vocabulary.
 
-The MCP server is user-scoped (`~/.claude.json`), so it is **not** visible from Claude Code
-cloud sessions — only from a local session or Remote Control.
+The MCP server is registered at **user scope** (`~/.claude.json` → `mcpServers`), which applies
+to every project and needs no per-project approval. It authenticates with a personal access
+token — not OAuth — taken from the `LEASEVIBE_TOKEN` environment variable and stored as the
+literal placeholder `${LEASEVIBE_TOKEN}`, expanded at connect time, so the token never reaches
+disk. Cloud environments register it from their setup script; local sessions keep the same
+user-scoped entry. Cloud sessions therefore do reach the tracker, provided the environment
+supplies `LEASEVIBE_TOKEN`.
+
+Do **not** register it through a project-scoped `.mcp.json`: in a non-interactive session it
+stays "pending approval" permanently, and neither `enabledMcpjsonServers` nor
+`enableAllProjectMcpServers` clears that. If the `spec.*` / `task.*` / `rules.*` tools are
+missing, check that `LEASEVIBE_TOKEN` is set and that `claude mcp list` reports the server
+connected.
 
 ## Repository layout notes
 
