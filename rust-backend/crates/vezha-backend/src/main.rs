@@ -2610,6 +2610,28 @@ async fn run_business_api() -> Result<()> {
     }
     let expose_swagger = should_expose_swagger_ui();
 
+    let app = build_router(state, expose_swagger);
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+
+    info!(%bind_addr, "business-api mode started");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("business-api server terminated with error")
+}
+
+/// Assembles the business-api router: the route table, the SPA fallback, the
+/// optional swagger routes, the CSRF guard layer and the application state.
+///
+/// Split out of `run_business_api` so the router can be built without the
+/// startup side effects (embedded gRPC, Keycloak sync, socket bind) - first
+/// in tests (VEZHA-40). The body is the original assembly moved verbatim:
+/// route and layer ORDER is behaviour in axum, and `route_inventory_tests`
+/// guards it.
+fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/health", get(health))
@@ -2976,15 +2998,7 @@ async fn run_business_api() -> Result<()> {
         .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state);
 
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {bind_addr}"))?;
-
-    info!(%bind_addr, "business-api mode started");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("business-api server terminated with error")
+    app
 }
 
 async fn build_app_state(
