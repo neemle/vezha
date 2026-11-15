@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "leasevibe": {
+      "type": "http",
+      "url": "https://leasevibe.dev/mcp",
+      "headers": { "Authorization": "Bearer ${LEASEVIBE_PAT}" }
+    }
+  }
+}
