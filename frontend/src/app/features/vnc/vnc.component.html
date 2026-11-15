@@ -10,14 +10,71 @@
         {{ connected() ? ('vnc.connected' | translate) : ('vnc.disconnected' | translate) }}
       </nz-tag>
     </div>
-    <nz-card class="vnc-card">
+
+    @if (isWindows() && rdpState() === 'connected') {
+      <div class="rdp-toolbar">
+        <button nz-button nzSize="small" type="button" (click)="sendCtrlAltDel()">
+          {{ 'vnc.ctrlAltDel' | translate }}
+        </button>
+        <button
+          nz-button
+          nzSize="small"
+          type="button"
+          [nzType]="micOn() ? 'primary' : 'default'"
+          (click)="toggleMic()">
+          {{ (micOn() ? 'vnc.microphoneOn' : 'vnc.microphone') | translate }}
+        </button>
+        @if (micOn() && !micWanted()) {
+          <span class="rdp-hint">{{ 'vnc.micIdle' | translate }}</span>
+        }
+        @if (micError()) {
+          <span class="rdp-error-inline">{{ micError() }}</span>
+        }
+      </div>
+    }
+
+    <nz-card class="vnc-card" #vncWrap>
+      @if (isWindows() && rdpState() !== 'connected') {
+        <form class="rdp-login" (submit)="onLoginSubmit($event)" autocomplete="on">
+          <h3>{{ 'vnc.loginTitle' | translate }}</h3>
+          <p class="rdp-hint">{{ 'vnc.loginHint' | translate }}</p>
+          @if (rdpError()) {
+            <div class="rdp-error">{{ rdpError() }}</div>
+          }
+          <input
+            nz-input
+            name="username"
+            autocomplete="username"
+            [placeholder]="'vnc.username' | translate"
+            [value]="username()"
+            (input)="onUsername($event)" />
+          <input
+            nz-input
+            type="password"
+            name="password"
+            autocomplete="current-password"
+            [placeholder]="'vnc.password' | translate"
+            [value]="password()"
+            (input)="onPassword($event)" />
+          <button
+            nz-button
+            nzType="primary"
+            type="submit"
+            [nzLoading]="rdpState() === 'connecting'"
+            [disabled]="!username().trim() || !connected() || rdpState() === 'connecting'">
+            {{ 'vnc.connect' | translate }}
+          </button>
+        </form>
+      }
       <canvas
         #vncCanvas
         class="vnc-canvas"
+        [class.vnc-hidden]="isWindows() && rdpState() !== 'connected'"
         tabindex="0"
         (mousemove)="onMouseMove($event)"
         (mousedown)="onMouseDown($event)"
         (mouseup)="onMouseUp($event)"
+        (wheel)="onWheel($event)"
         (keydown)="onKeyDown($event)"
         (keyup)="onKeyUp($event)"
         (contextmenu)="$event.preventDefault()">
