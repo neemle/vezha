@@ -104,13 +104,28 @@ pub async fn perform_upgrade(
     // 6. Platform-specific swap
     swap_binary(&install_path, &tmp_path)?;
 
-    tracing::info!("Binary swapped. Restarting service...");
-    // Give the CommandResult message a moment to flush over gRPC
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    restart_service();
-    // If restart_service fails or returns (shouldn't), exit as fallback
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    std::process::exit(0);
+    tracing::info!("Binary swapped. Restarting service shortly...");
+    // Return first so the caller can send the success CommandResult over
+    // gRPC (previously the process exited before it was ever sent), then
+    // restart after a short grace period.
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        restart_service();
+        // If restart_service fails or returns (shouldn't), exit as fallback
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+/// Windows: delete the `.old` binary a previous auto-update renamed
+/// itself to (a running exe can be renamed but not deleted). Called at
+/// startup of the new version.
+#[cfg(windows)]
+pub fn cleanup_old_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = fs::remove_file(exe.with_extension("old"));
+    }
 }
 
 /// Verify the Ed25519 signature over the binary's SHA256 (32 bytes)
@@ -200,11 +215,25 @@ fn restart_service() {
 
     #[cfg(target_os = "windows")]
     {
-        // Use cmd /c to restart in background — the current process will be killed
-        tracing::info!("Executing: net stop VezhaAgent && net start VezhaAgent");
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "net stop VezhaAgent & net start VezhaAgent"])
-            .spawn();
+        if crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            // Service: nothing to do here. The caller exits the process
+            // without reporting STOPPED, which the SCM treats as a
+            // failure and restarts us per the recovery actions that
+            // `install` configured — the same "exit and let the service
+            // manager restart us" model as systemd on Linux.
+            tracing::info!("Exiting so the Service Control Manager restarts the new binary");
+        } else if let Ok(exe) = std::env::current_exe() {
+            // Foreground `run` (console): there is no supervisor, so
+            // relaunch ourselves detached from this console.
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            tracing::info!("Relaunching {} (foreground mode)", exe.display());
+            let _ = std::process::Command::new(exe)
+                .arg("run")
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn();
+        }
     }
 }
 
@@ -262,26 +291,11 @@ fn resolve_install_path() -> Result<PathBuf, Box<dyn std::error::Error + Send + 
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(output) = std::process::Command::new("sc")
-            .args(["qc", "VezhaAgent"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&output.stdout);
-            for line in s.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("BINARY_PATH_NAME") {
-                    if let Some(idx) = trimmed.find(':') {
-                        let path = trimmed[idx + 1..].trim().trim_matches('"').to_string();
-                        // May include args after exe
-                        let exe = path.split_whitespace().next().unwrap_or("").to_string();
-                        if !exe.is_empty() {
-                            return Ok(PathBuf::from(exe));
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(PathBuf::from(r"C:\Program Files\Vezha\vezha-agent.exe"));
+        // A Windows exe is a real file on disk (no memfd tricks), so the
+        // running image *is* the install path. This replaces the old
+        // `sc qc` parsing, which kept the trailing quote of the quoted
+        // binPath and split paths on spaces ("C:\Program Files\…").
+        return Ok(std::env::current_exe()?);
     }
 
     #[allow(unreachable_code)]
@@ -333,6 +347,10 @@ fn swap_binary(
     // Clean up any prior .old from a previous upgrade
     let _ = fs::remove_file(&old_path);
     fs::rename(install, &old_path)?;
-    fs::rename(new_file, install)?;
+    if let Err(e) = fs::rename(new_file, install) {
+        // Don't leave the install path empty: put the old binary back.
+        let _ = fs::rename(&old_path, install);
+        return Err(e.into());
+    }
     Ok(())
 }

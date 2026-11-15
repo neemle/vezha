@@ -37,8 +37,13 @@ mod imp {
 
     /// Channel commands the inhibitor thread listens for.
     enum Cmd {
+        /// An interactive session started: keep system + display on.
         Hold,
+        /// Last interactive session ended: drop back to the baseline.
         Release,
+        /// Enable / disable the process-lifetime "system required"
+        /// baseline (see [`super::set_baseline`]).
+        Baseline(bool),
     }
 
     struct WakeLockState {
@@ -58,26 +63,42 @@ mod imp {
             std::thread::Builder::new()
                 .name("vezha-wake-lock".to_string())
                 .spawn(move || {
+                    // The execution state is per-thread and the last
+                    // call wins, so recompute the full flag set from
+                    // both inputs on every transition.
+                    let mut baseline = false;
+                    let mut display = false;
                     while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            Cmd::Hold => display = true,
+                            Cmd::Release => display = false,
+                            Cmd::Baseline(on) => baseline = on,
+                        }
+                        let mut flags = ES_CONTINUOUS;
+                        if baseline || display {
+                            flags |= ES_SYSTEM_REQUIRED;
+                        }
+                        if display {
+                            flags |= ES_DISPLAY_REQUIRED;
+                        }
                         unsafe {
-                            match cmd {
-                                Cmd::Hold => {
-                                    SetThreadExecutionState(
-                                        ES_CONTINUOUS
-                                            | ES_SYSTEM_REQUIRED
-                                            | ES_DISPLAY_REQUIRED,
-                                    );
-                                }
-                                Cmd::Release => {
-                                    SetThreadExecutionState(ES_CONTINUOUS);
-                                }
-                            }
+                            SetThreadExecutionState(flags);
                         }
                     }
                 })
                 .ok();
             WakeLockState { counter: AtomicUsize::new(0), tx }
         })
+    }
+
+    pub fn set_baseline(on: bool) {
+        let state = ensure_state();
+        let _ = state.tx.send(Cmd::Baseline(on));
+        if on {
+            tracing::info!("Sleep inhibitor active (Windows): system kept awake while the agent runs");
+        } else {
+            tracing::info!("Sleep inhibitor disabled by config (prevent_sleep = false)");
+        }
     }
 
     pub fn acquire() {
@@ -106,8 +127,18 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn set_baseline(_on: bool) {}
     pub fn acquire() {}
     pub fn release() {}
+}
+
+/// Process-lifetime inhibitor: keep the system awake (display may
+/// still blank) for as long as the agent runs, so idle-timeout sleep
+/// does not drop the monitoring stream. Interactive sessions still
+/// raise the stronger display-required hold through [`Guard`].
+/// Windows only; no-op elsewhere.
+pub fn set_baseline(on: bool) {
+    imp::set_baseline(on);
 }
 
 /// RAII guard. `acquire()` on creation, `release()` on Drop. Use

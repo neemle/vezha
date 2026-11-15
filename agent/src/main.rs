@@ -75,6 +75,10 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
+    /// Run under the Windows Service Control Manager (used by the
+    /// installed service; not meant to be run by hand)
+    #[command(hide = true)]
+    Service,
     /// Install as system service
     Install,
     /// Uninstall system service
@@ -86,9 +90,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let default_level = if cli.verbose { "vezha_agent=debug" } else { "vezha_agent=info" };
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive(default_level.parse()?))
-        .init();
+    let filter = EnvFilter::from_default_env().add_directive(default_level.parse()?);
+    if matches!(cli.command, Commands::Service) {
+        // A service has no console: log to a file next to the config.
+        let file = open_service_log()?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 
     match cli.command {
         Commands::Join { cluster_id, otp, endpoint, ingress_endpoint } => {
@@ -135,53 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Config saved. Run 'vezha-agent run' to start.");
         }
         Commands::Run { config: config_path } => {
-            let path = config_path.unwrap_or_else(|| {
-                config::AgentConfig::config_dir()
-                    .join("agent.toml")
-                    .to_string_lossy()
-                    .to_string()
-            });
-            let cfg = config::AgentConfig::load(&path)?;
-            tracing::info!("Starting agent for server_id={}", cfg.server_id);
-            // Background loops that run independently of the gRPC stream.
-            // Each one logs and swallows its own failures — they must not
-            // panic the agent.
-            //
-            // * integrity_scheduler: 4h directory-integrity snapshots.
-            // * web_discovery: capability advertisement for the Web Stats
-            //   and Stream Web sub-nav. Always-on so the UI links appear
-            //   even when no viewer has ever clicked them (otherwise the
-            //   on-demand collectors never get a chance to start).
-            integrity::spawn_scheduler();
-            // TASK-038-G — when the agent receives SIGTERM (systemd
-            // stop) or SIGINT (Ctrl-C in foreground), tell the
-            // integrity scheduler to exit instead of letting it die
-            // mid-sleep when the process is force-killed. The
-            // scheduler polls the flag every 2 s, so worst-case
-            // shutdown lag is 2 s on top of whatever cycle is in
-            // flight.
-            tokio::spawn(async {
-                #[cfg(unix)]
-                {
-                    let mut term = match tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::terminate(),
-                    ) {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    };
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-                integrity::request_shutdown();
-            });
-            metrics::streamweb::spawn_discovery_loop();
-            grpc::stream::run_agent_loop(cfg).await?;
+            run_agent(config_path).await?;
+        }
+        Commands::Service => {
+            #[cfg(target_os = "windows")]
+            service::run_as_service()?;
+            #[cfg(not(target_os = "windows"))]
+            return Err("`service` mode is only available on Windows".into());
         }
         Commands::Install => {
             service::install()?;
@@ -192,4 +165,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Shared by `run` (foreground) and `service` (Windows SCM).
+/// Only returns on error.
+async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let path = config_path.unwrap_or_else(|| {
+        config::AgentConfig::config_dir()
+            .join("agent.toml")
+            .to_string_lossy()
+            .to_string()
+    });
+    let cfg = config::AgentConfig::load(&path)?;
+    tracing::info!("Starting agent for server_id={}", cfg.server_id);
+    #[cfg(windows)]
+    upgrade::cleanup_old_binary();
+    // Windows: hold ES_SYSTEM_REQUIRED for the agent's lifetime so idle
+    // sleep does not drop the monitoring stream (no-op elsewhere).
+    wake_lock::set_baseline(cfg.prevent_sleep);
+    // Background loops that run independently of the gRPC stream.
+    // Each one logs and swallows its own failures — they must not
+    // panic the agent.
+    //
+    // * integrity_scheduler: 4h directory-integrity snapshots.
+    // * web_discovery: capability advertisement for the Web Stats
+    //   and Stream Web sub-nav. Always-on so the UI links appear
+    //   even when no viewer has ever clicked them (otherwise the
+    //   on-demand collectors never get a chance to start).
+    integrity::spawn_scheduler();
+    // TASK-038-G — when the agent receives SIGTERM (systemd
+    // stop) or SIGINT (Ctrl-C in foreground), tell the
+    // integrity scheduler to exit instead of letting it die
+    // mid-sleep when the process is force-killed. The
+    // scheduler polls the flag every 2 s, so worst-case
+    // shutdown lag is 2 s on top of whatever cycle is in
+    // flight.
+    tokio::spawn(async {
+        #[cfg(unix)]
+        {
+            let mut term = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        integrity::request_shutdown();
+    });
+    metrics::streamweb::spawn_discovery_loop();
+    grpc::stream::run_agent_loop(cfg).await?;
+    Ok(())
+}
+
+/// Open (append) `agent.log` in the data dir, rotating it once past 5 MiB.
+fn open_service_log() -> std::io::Result<std::fs::File> {
+    let dir = config::AgentConfig::data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("agent.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("agent.log.old"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }

@@ -32,6 +32,17 @@ pub struct AgentConfig {
     /// Windows already cleans up via the existing exit path.
     #[serde(default)]
     pub kill_terminal_process_group: bool,
+    /// Windows only: while the agent runs, tell the OS the system is
+    /// required (`ES_SYSTEM_REQUIRED`) so idle-timeout sleep does not
+    /// suspend the host and drop the monitoring stream. On by default;
+    /// set to `false` to let the machine sleep normally between
+    /// interactive sessions. Ignored on Linux/macOS.
+    #[serde(default = "default_prevent_sleep")]
+    pub prevent_sleep: bool,
+}
+
+fn default_prevent_sleep() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,11 +73,6 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-#[cfg(not(unix))]
-fn is_root() -> bool {
-    false
-}
-
 impl AgentConfig {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
@@ -94,6 +100,7 @@ impl AgentConfig {
             topn_size: default_topn(),
             integrity_allowed_paths: Vec::new(),
             kill_terminal_process_group: false,
+            prevent_sleep: default_prevent_sleep(),
         }
     }
 
@@ -123,7 +130,58 @@ impl AgentConfig {
         Ok(())
     }
 
+    /// Windows: the agent runs as a LocalSystem service, whose profile
+    /// (`C:\Windows\System32\config\systemprofile\AppData\Roaming`) is
+    /// not where `join` — run by an interactive admin — stored the
+    /// config and certificates. The machine-wide location is
+    /// `%ProgramData%\Vezha`. `vezha-agent install` migrates the
+    /// per-user files there; until it has, fall back to the per-user
+    /// directory so a foreground `run` keeps working on old installs.
+    #[cfg(windows)]
+    pub fn program_data_dir() -> PathBuf {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("Vezha")
+    }
+
+    #[cfg(windows)]
+    pub fn legacy_user_dir() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Vezha")
+    }
+
+    #[cfg(windows)]
+    fn windows_dir() -> PathBuf {
+        let machine = Self::program_data_dir();
+        if machine.join("agent.toml").exists() {
+            machine
+        } else {
+            Self::legacy_user_dir()
+        }
+    }
+
     pub fn config_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            return Self::windows_dir();
+        }
+        #[cfg(not(windows))]
+        Self::unix_config_dir()
+    }
+
+    pub fn data_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            return Self::windows_dir();
+        }
+        #[cfg(not(windows))]
+        Self::unix_data_dir()
+    }
+
+    #[cfg(not(windows))]
+    fn unix_config_dir() -> PathBuf {
         if cfg!(target_os = "linux") {
             if is_root() {
                 PathBuf::from("/etc/vezha")
@@ -139,7 +197,8 @@ impl AgentConfig {
         }
     }
 
-    pub fn data_dir() -> PathBuf {
+    #[cfg(not(windows))]
+    fn unix_data_dir() -> PathBuf {
         if cfg!(target_os = "linux") {
             if is_root() {
                 PathBuf::from("/var/lib/vezha")
