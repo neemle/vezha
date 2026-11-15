@@ -39,6 +39,16 @@ pub struct AgentConfig {
     /// interactive sessions. Ignored on Linux/macOS.
     #[serde(default = "default_prevent_sleep")]
     pub prevent_sleep: bool,
+    /// Windows only: let the RDP bridge turn the host's Remote Desktop
+    /// service on while a viewer session is open (and off again after) if
+    /// it is disabled. No firewall rule is added; the agent connects over
+    /// loopback only. Set to `false` to require RDP to be enabled by hand.
+    #[serde(default = "default_rdp_auto_enable")]
+    pub rdp_auto_enable: bool,
+}
+
+fn default_rdp_auto_enable() -> bool {
+    true
 }
 
 fn default_prevent_sleep() -> bool {
@@ -101,6 +111,7 @@ impl AgentConfig {
             integrity_allowed_paths: Vec::new(),
             kill_terminal_process_group: false,
             prevent_sleep: default_prevent_sleep(),
+            rdp_auto_enable: default_rdp_auto_enable(),
         }
     }
 

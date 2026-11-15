@@ -23,153 +23,182 @@ pub async fn capture_loop(
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let sid = session_id.to_string();
-    let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
 
     let handle = tokio::task::spawn_blocking(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut grabber = FrameGrabber::new()?;
         let rt = tokio::runtime::Handle::current();
-
-        let width = grabber.width();
-        let height = grabber.height();
-
-        // Pre-allocate reusable buffers
-        let mut rgb = vec![0u8; width * height * 3];
-
-        // Frame-deduplication state. `last_frame_hash` is the FxHash of
-        // the BGRA buffer of the last frame we actually sent. If the
-        // current frame hashes to the same value AND it's been less
-        // than KEEPALIVE_FRAME_INTERVAL since that send, we skip the
-        // JPEG encode + transmit entirely. Skipping is a *huge* win:
-        // an idle desktop frames out at ~10 fps × ~80 KB = ~800 KB/s
-        // even when nothing is changing on screen, and that
-        // bandwidth eats into the agent's single h2 stream that's
-        // also carrying telemetry, terminal data, and command
-        // results. Heavy VNC bandwidth was triggering h2 flow-control
-        // stalls and stream resets, which manifested to the user as
-        // both VNC AND terminal freezing during the 5s reconnect.
-        //
-        // We use BGRA as the hash input rather than the encoded JPEG:
-        // the screen is almost always pixel-identical when idle, but
-        // JPEG output can vary subtly between encodes (encoder state
-        // / DCT rounding) → encoded-byte hash would fail to dedupe.
-        let mut last_frame_hash: u64 = 0;
-        let mut last_send_at = Instant::now() - KEEPALIVE_FRAME_INTERVAL;
-
-        loop {
-            if cancel.is_cancelled() {
-                break;
-            }
-
-            let frame_start = Instant::now();
-
-            // grab() populates grabber's internal BGRA buffer
-            match grabber.grab() {
-                GrabStatus::Ok => {}
-                GrabStatus::Retry => {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                GrabStatus::Error(e) => {
-                    // Don't break the capture loop on a single grab
-                    // failure — it strands the session forever even
-                    // after the underlying cause is gone. Most often
-                    // this fires when:
-                    //   - the host PC is sleeping (BitBlt fails until
-                    //     the desktop session is resumed)
-                    //   - the active session changed (UAC prompt,
-                    //     fast-user-switch, lock screen)
-                    //   - GPU driver hiccup
-                    // Each of these recovers within seconds. Log,
-                    // back off briefly, and retry — the user gets a
-                    // black screen for the duration of the issue but
-                    // VNC resumes the moment grab() succeeds again.
-                    tracing::warn!(
-                        "VNC capture error (retrying in 1s): {}", e,
-                    );
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-            }
-
-            let bgra = grabber.bgra();
-            let w = grabber.width();
-            let h = grabber.height();
-
-            // Frame dedup: hash the BGRA buffer. If the screen is
-            // unchanged AND we've sent something recently enough,
-            // skip the whole encode+send.
-            let frame_hash = fast_hash(bgra);
-            if frame_hash == last_frame_hash
-                && last_send_at.elapsed() < KEEPALIVE_FRAME_INTERVAL
-            {
-                let elapsed = frame_start.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
-                }
-                continue;
-            }
-
-            // Resize RGB buffer if dimensions changed
-            let rgb_len = w * h * 3;
-            if rgb.len() != rgb_len {
-                rgb.resize(rgb_len, 0);
-            }
-
-            // Convert BGRA to RGB in pre-allocated buffer
-            let stride = bgra.len() / h;
-            let mut dst = 0;
-            for y in 0..h {
-                for x in 0..w {
-                    let i = y * stride + x * 4;
-                    rgb[dst] = bgra[i + 2];     // R
-                    rgb[dst + 1] = bgra[i + 1]; // G
-                    rgb[dst + 2] = bgra[i];     // B
-                    dst += 3;
-                }
-            }
-
-            // Encode JPEG
-            let mut jpeg_buf = Cursor::new(Vec::new());
-            let mut encoder = JpegEncoder::new_with_quality(
-                &mut jpeg_buf,
-                quality,
-            );
-            if let Err(e) = encoder.encode(
-                &rgb[..rgb_len],
-                w as u32,
-                h as u32,
-                ColorType::Rgb8.into(),
-            ) {
-                tracing::error!("JPEG encode error: {}", e);
-                continue;
-            }
-
-            let jpeg_bytes = jpeg_buf.into_inner();
-
-            if rt.block_on(tx.send(AgentToServer {
+        run_capture(quality, fps, &cancel, |jpeg_bytes| {
+            rt.block_on(tx.send(AgentToServer {
                 payload: Some(agent_to_server::Payload::VncData(VncData {
                     session_id: sid.clone(),
                     data: jpeg_bytes,
                     action: VncAction::Frame.into(),
                 })),
-            })).is_err() {
-                break;
+            })).is_ok()
+        })
+    });
+
+    handle.await??;
+    Ok(())
+}
+
+/// Blocking capture + JPEG-encode loop. Each encoded frame is handed to
+/// `send_frame`; returning `false` from it ends the loop. Shared by the
+/// in-process path (`capture_loop`) and the Windows console-session
+/// helper (`win_session`), which ships frames over a named pipe.
+pub fn run_capture(
+    quality: u8,
+    fps: u32,
+    cancel: &CancellationToken,
+    mut send_frame: impl FnMut(Vec<u8>) -> bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
+    let mut grabber = FrameGrabber::new()?;
+
+
+    let width = grabber.width();
+    let height = grabber.height();
+
+    // Pre-allocate reusable buffers
+    let mut rgb = vec![0u8; width * height * 3];
+
+    // Frame-deduplication state. `last_frame_hash` is the FxHash of
+    // the BGRA buffer of the last frame we actually sent. If the
+    // current frame hashes to the same value AND it's been less
+    // than KEEPALIVE_FRAME_INTERVAL since that send, we skip the
+    // JPEG encode + transmit entirely. Skipping is a *huge* win:
+    // an idle desktop frames out at ~10 fps × ~80 KB = ~800 KB/s
+    // even when nothing is changing on screen, and that
+    // bandwidth eats into the agent's single h2 stream that's
+    // also carrying telemetry, terminal data, and command
+    // results. Heavy VNC bandwidth was triggering h2 flow-control
+    // stalls and stream resets, which manifested to the user as
+    // both VNC AND terminal freezing during the 5s reconnect.
+    //
+    // We use BGRA as the hash input rather than the encoded JPEG:
+    // the screen is almost always pixel-identical when idle, but
+    // JPEG output can vary subtly between encodes (encoder state
+    // / DCT rounding) → encoded-byte hash would fail to dedupe.
+    let mut last_frame_hash: u64 = 0;
+    let mut last_send_at = Instant::now() - KEEPALIVE_FRAME_INTERVAL;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        let frame_start = Instant::now();
+
+        // Follow desktop switches (login screen / lock / UAC) and
+        // display-mode changes (viewer-driven resize). A rebuilt grabber
+        // has new dimensions, so force the next frame out.
+        match grabber.refresh() {
+            Ok(true) => last_frame_hash = 0,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("VNC grabber refresh failed (retrying): {}", e);
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
+        }
 
-            last_frame_hash = frame_hash;
-            last_send_at = Instant::now();
+        // grab() populates grabber's internal BGRA buffer
+        match grabber.grab() {
+            GrabStatus::Ok => {}
+            GrabStatus::Retry => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            GrabStatus::Error(e) => {
+                // Don't break the capture loop on a single grab
+                // failure — it strands the session forever even
+                // after the underlying cause is gone. Most often
+                // this fires when:
+                //   - the host PC is sleeping (BitBlt fails until
+                //     the desktop session is resumed)
+                //   - the active session changed (UAC prompt,
+                //     fast-user-switch, lock screen)
+                //   - GPU driver hiccup
+                // Each of these recovers within seconds. Log,
+                // back off briefly, and retry — the user gets a
+                // black screen for the duration of the issue but
+                // VNC resumes the moment grab() succeeds again.
+                tracing::warn!(
+                    "VNC capture error (retrying in 1s): {}", e,
+                );
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
 
+        let bgra = grabber.bgra();
+        let w = grabber.width();
+        let h = grabber.height();
+
+        // Frame dedup: hash the BGRA buffer. If the screen is
+        // unchanged AND we've sent something recently enough,
+        // skip the whole encode+send.
+        let frame_hash = fast_hash(bgra);
+        if frame_hash == last_frame_hash
+            && last_send_at.elapsed() < KEEPALIVE_FRAME_INTERVAL
+        {
             let elapsed = frame_start.elapsed();
             if elapsed < frame_interval {
                 std::thread::sleep(frame_interval - elapsed);
             }
+            continue;
         }
 
-        grabber.cleanup();
-        Ok(())
-    });
+        // Resize RGB buffer if dimensions changed
+        let rgb_len = w * h * 3;
+        if rgb.len() != rgb_len {
+            rgb.resize(rgb_len, 0);
+        }
 
-    handle.await??;
+        // Convert BGRA to RGB in pre-allocated buffer
+        let stride = bgra.len() / h;
+        let mut dst = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                rgb[dst] = bgra[i + 2];     // R
+                rgb[dst + 1] = bgra[i + 1]; // G
+                rgb[dst + 2] = bgra[i];     // B
+                dst += 3;
+            }
+        }
+
+        // Encode JPEG
+        let mut jpeg_buf = Cursor::new(Vec::new());
+        let mut encoder = JpegEncoder::new_with_quality(
+            &mut jpeg_buf,
+            quality,
+        );
+        if let Err(e) = encoder.encode(
+            &rgb[..rgb_len],
+            w as u32,
+            h as u32,
+            ColorType::Rgb8.into(),
+        ) {
+            tracing::error!("JPEG encode error: {}", e);
+            continue;
+        }
+
+        let jpeg_bytes = jpeg_buf.into_inner();
+
+        if !send_frame(jpeg_bytes) {
+            break;
+        }
+
+        last_frame_hash = frame_hash;
+        last_send_at = Instant::now();
+
+        let elapsed = frame_start.elapsed();
+        if elapsed < frame_interval {
+            std::thread::sleep(frame_interval - elapsed);
+        }
+    }
+
+    grabber.cleanup();
     Ok(())
 }
 
@@ -218,6 +247,10 @@ struct FrameGrabber {
 
 #[cfg(target_os = "macos")]
 impl FrameGrabber {
+    fn refresh(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let display = scrap::Display::primary()
             .map_err(|e| format!("No display: {}", e))?;
@@ -337,6 +370,7 @@ impl FrameGrabber {
     fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Err("Screen capture is not supported on headless Linux".into())
     }
+    fn refresh(&mut self) -> Result<bool, String> { Ok(false) }
     fn width(&self) -> usize { 0 }
     fn height(&self) -> usize { 0 }
     fn bgra(&self) -> &[u8] { &[] }
@@ -359,11 +393,53 @@ struct FrameGrabber {
     bmp: winapi::shared::windef::HBITMAP,
     old_obj: winapi::shared::windef::HGDIOBJ,
     bgra_buf: Vec<u8>,
+    follower: super::win_desktop::DesktopFollower,
 }
 
 #[cfg(windows)]
 impl FrameGrabber {
     fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        // Attach to the input desktop *before* touching any DC: GDI
+        // resources belong to the desktop the thread is on.
+        let mut follower = super::win_desktop::DesktopFollower::new();
+        follower.follow();
+        Self::open(follower)
+    }
+
+    /// Re-attach to the input desktop and rebuild the DCs / bitmap if
+    /// the desktop or the screen size changed. `Ok(true)` = rebuilt.
+    fn refresh(&mut self) -> Result<bool, String> {
+        use winapi::um::winuser::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        let desktop_changed = self.follower.follow();
+        let (w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN) as usize,
+                GetSystemMetrics(SM_CYSCREEN) as usize,
+            )
+        };
+        if !desktop_changed && w == self.w && h == self.h {
+            return Ok(false);
+        }
+        if w == 0 || h == 0 {
+            return Err("screen reports 0x0 (display not ready)".into());
+        }
+        let follower = std::mem::replace(
+            &mut self.follower,
+            super::win_desktop::DesktopFollower::new(),
+        );
+        let fresh = Self::open(follower).map_err(|e| e.to_string())?;
+        // Release the old DCs, then take the new state (its Drop-less
+        // fields are plain handles, so a field-wise swap is enough).
+        self.cleanup();
+        *self = fresh;
+        tracing::info!("VNC grabber rebuilt for {}x{}", self.w, self.h);
+        Ok(true)
+    }
+
+    fn open(
+        follower: super::win_desktop::DesktopFollower,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         use std::ptr;
         use winapi::um::wingdi::{
             CreateCompatibleBitmap, CreateCompatibleDC, SelectObject,
@@ -404,6 +480,7 @@ impl FrameGrabber {
                 bmp,
                 old_obj,
                 bgra_buf: vec![0u8; w * h * 4],
+                follower,
             })
         }
     }

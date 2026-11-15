@@ -1,0 +1,880 @@
+//! Loopback RDP bridge (Windows).
+//!
+//! The agent connects to the host's *own* Remote Desktop service on
+//! 127.0.0.1 as an RDP client and tunnels the session to the browser
+//! viewer through the existing gRPC stream. That gives the viewer what a
+//! real RDP client gets — a session with its own virtual display, dynamic
+//! resolution that follows the viewer window, and audio in both
+//! directions — with nobody logged on at the console and no monitor.
+//!
+//! # In-band protocol
+//!
+//! The backend relays VNC bytes opaquely, so everything rides inside the
+//! existing `VncData` payloads and no proto/backend change is needed.
+//!
+//! viewer → agent (`VncAction::Input`):
+//! * JSON text: `rdp_login`, `resize`, `mousemove|mousedown|mouseup`,
+//!   `wheel`, `keydown|keyup`, `ctrl_alt_del`.
+//! * binary `[0x02] + PCM s16le`: microphone samples in the format the
+//!   agent announced with `mic_open`.
+//!
+//! agent → viewer (tag byte first; legacy raw JPEG frames start with 0xFF
+//! and never collide with these):
+//! * `[0x01] + JPEG`: a frame.
+//! * `[0x02] + u32le rate + u8 channels + PCM s16le`: desktop audio.
+//! * `[0x03] + JSON`: status (`rdp_connecting|rdp_connected|rdp_error|
+//!   mic_open|mic_close`).
+//!
+//! The password arrives in `rdp_login`, is used for the NLA handshake and
+//! dropped; it is never logged or stored.
+
+use std::borrow::Cow;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::ColorType;
+use ironrdp_connector::connection_activation::ConnectionActivationState;
+use ironrdp_connector::{BitmapConfig, ClientConnector, Config, Credentials, DesktopSize};
+use ironrdp_core::WriteBuf;
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType};
+use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler, RdpeaiClient};
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
+use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{fast_path, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_svc::SvcMessage;
+use ironrdp_tokio::reqwest::ReqwestNetworkClient;
+use ironrdp_tokio::{single_sequence_step_read, split_tokio_framed, FramedWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
+
+const TAG_FRAME: u8 = 0x01;
+const TAG_AUDIO: u8 = 0x02;
+const TAG_STATUS: u8 = 0x03;
+
+/// Credentials + initial size supplied by the viewer.
+pub struct Login {
+    pub username: String,
+    pub password: String,
+    pub domain: Option<String>,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Parse an `rdp_login` message; `None` if `data` is anything else.
+pub fn parse_login(data: &[u8]) -> Option<Login> {
+    let v: serde_json::Value = serde_json::from_slice(data).ok()?;
+    if v.get("type")?.as_str()? != "rdp_login" {
+        return None;
+    }
+    let username = v.get("username")?.as_str()?.trim().to_owned();
+    let password = v.get("password")?.as_str()?.to_owned();
+    if username.is_empty() {
+        return None;
+    }
+    let domain = v
+        .get("domain")
+        .and_then(|d| d.as_str())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned);
+    let dim = |k: &str, default: u64| v.get(k).and_then(|x| x.as_u64()).unwrap_or(default);
+    let (width, height) = clamp_size(dim("width", 1280), dim("height", 720));
+    Some(Login { username, password, domain, width, height })
+}
+
+fn clamp_size(w: u64, h: u64) -> (u16, u16) {
+    let w = (w.clamp(640, 4096) as u16) & !1;
+    let h = (h.clamp(480, 4096) as u16) & !1;
+    (w, h)
+}
+
+// ---------------------------------------------------------------------------
+// Output plumbing (agent → viewer)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Out {
+    tx: mpsc::Sender<AgentToServer>,
+    sid: String,
+}
+
+impl Out {
+    fn msg(&self, bytes: Vec<u8>) -> AgentToServer {
+        AgentToServer {
+            payload: Some(agent_to_server::Payload::VncData(VncData {
+                session_id: self.sid.clone(),
+                data: bytes,
+                action: VncAction::Frame.into(),
+            })),
+        }
+    }
+
+    /// Awaited send, for frames and status (back-pressure is fine).
+    async fn send(&self, bytes: Vec<u8>) -> bool {
+        self.tx.send(self.msg(bytes)).await.is_ok()
+    }
+
+    /// Non-blocking send for callbacks running inside the session loop
+    /// (audio, mic status): drop rather than stall the stream.
+    fn try_send(&self, bytes: Vec<u8>) {
+        let _ = self.tx.try_send(self.msg(bytes));
+    }
+
+    fn status_bytes(json: serde_json::Value) -> Vec<u8> {
+        let mut v = vec![TAG_STATUS];
+        v.extend_from_slice(json.to_string().as_bytes());
+        v
+    }
+
+    async fn status(&self, json: serde_json::Value) {
+        let _ = self.send(Self::status_bytes(json)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio: desktop sound out, microphone in
+// ---------------------------------------------------------------------------
+
+fn pcm_formats() -> Vec<AudioFormat> {
+    // Offer plain PCM only; the browser plays it through Web Audio.
+    [(44_100u32, 2u16), (48_000, 2), (44_100, 1)]
+        .into_iter()
+        .map(|(rate, ch)| AudioFormat {
+            format: WaveFormat::PCM,
+            n_channels: ch,
+            n_samples_per_sec: rate,
+            n_avg_bytes_per_sec: rate * u32::from(ch) * 2,
+            n_block_align: ch * 2,
+            bits_per_sample: 16,
+            data: None,
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct SoundOut {
+    formats: Vec<AudioFormat>,
+    out: Out,
+}
+
+impl std::fmt::Debug for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Out").field("sid", &self.sid).finish()
+    }
+}
+
+impl RdpsndClientHandler for SoundOut {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+        let mut v = Vec::with_capacity(data.len() + 6);
+        v.push(TAG_AUDIO);
+        v.extend_from_slice(&format.n_samples_per_sec.to_le_bytes());
+        v.push(format.n_channels as u8);
+        v.extend_from_slice(&data);
+        self.out.try_send(v);
+    }
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+    fn close(&mut self) {}
+}
+
+#[derive(Default)]
+struct MicState {
+    sink: Option<AudioPacketSink>,
+    packet_size: usize,
+    pending: Vec<u8>,
+}
+
+impl MicState {
+    /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
+    fn push(&mut self, pcm: &[u8]) {
+        if self.sink.is_none() || self.packet_size == 0 {
+            return;
+        }
+        self.pending.extend_from_slice(pcm);
+        // Don't let a stalled uplink build an unbounded backlog (> ~0.5 s).
+        if self.pending.len() > self.packet_size * 16 {
+            self.pending.clear();
+            return;
+        }
+        while self.pending.len() >= self.packet_size {
+            let packet: Vec<u8> = self.pending.drain(..self.packet_size).collect();
+            if let Some(sink) = self.sink.as_mut() {
+                sink(packet);
+            }
+        }
+    }
+}
+
+struct MicIn {
+    formats: Vec<AudioFormat>,
+    state: Arc<Mutex<MicState>>,
+    out: Out,
+}
+
+impl RdpeaiCaptureHandler for MicIn {
+    fn supported_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+    fn open(
+        &mut self,
+        capture_format: &AudioFormat,
+        _encode_format: &AudioFormat,
+        packet_size: usize,
+        sink: AudioPacketSink,
+    ) -> i32 {
+        if let Ok(mut st) = self.state.lock() {
+            st.sink = Some(sink);
+            st.packet_size = packet_size;
+            st.pending.clear();
+        }
+        self.out.try_send(Out::status_bytes(serde_json::json!({
+            "type": "mic_open",
+            "rate": capture_format.n_samples_per_sec,
+            "channels": capture_format.n_channels,
+            "packet_size": packet_size,
+        })));
+        0
+    }
+    fn set_format(&mut self, _encode_format: &AudioFormat, _packet_size: usize) -> bool {
+        true
+    }
+    fn close(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.sink = None;
+            st.pending.clear();
+        }
+        self.out
+            .try_send(Out::status_bytes(serde_json::json!({ "type": "mic_close" })));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+trait Rw: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> Rw for T {}
+type Framed = ironrdp_tokio::TokioFramed<Box<dyn Rw + Unpin + Send + Sync>>;
+
+enum Cmd {
+    Dvc(Vec<SvcMessage>),
+}
+
+fn build_config(login: &Login) -> Result<Config, String> {
+    let codecs = client_codecs_capabilities(&[]).map_err(|e| e.to_string())?;
+    Ok(Config {
+        credentials: Credentials::UsernamePassword {
+            username: login.username.clone(),
+            password: login.password.clone(),
+        },
+        domain: login.domain.clone(),
+        enable_tls: true,
+        enable_credssp: true,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_layout: 0,
+        keyboard_functional_keys_count: 12,
+        ime_file_name: String::new(),
+        dig_product_id: String::new(),
+        desktop_size: DesktopSize { width: login.width, height: login.height },
+        desktop_scale_factor: 0,
+        bitmap: Some(BitmapConfig { color_depth: 32, lossy_compression: true, codecs }),
+        client_build: 0,
+        client_name: "vezha-agent".to_owned(),
+        client_dir: String::new(),
+        platform: MajorPlatformType::WINDOWS,
+        hardware_id: None,
+        license_cache: None,
+        // The cursor is composited into the frame (software rendering), so
+        // the browser needs no separate pointer handling.
+        enable_server_pointer: true,
+        autologon: false,
+        enable_audio_playback: true,
+        request_data: None,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        compression_type: Some(ironrdp_pdu::rdp::client_info::CompressionType::K64),
+        performance_flags: PerformanceFlags::default(),
+        timezone_info: TimezoneInfo::default(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        monitor_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        enable_standard_rdp_security: false,
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        enable_audio_capture: true,
+        support_dyn_vc_gfx_protocol: false,
+    })
+}
+
+struct Connected {
+    result: ironrdp_connector::ConnectionResult,
+    framed: Framed,
+}
+
+async fn connect(
+    login: &Login,
+    port: u16,
+    out: &Out,
+    mic: Arc<Mutex<MicState>>,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+) -> Result<Connected, String> {
+    let config = build_config(login)?;
+
+    let mic_client = RdpeaiClient::new(
+        Box::new(MicIn { formats: pcm_formats(), state: mic, out: out.clone() }),
+        Box::new(move |_channel_id, messages| {
+            let _ = cmd_tx.send(Cmd::Dvc(messages));
+            Ok(())
+        }),
+    );
+    let drdynvc = ironrdp_dvc::DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+        .with_dynamic_channel(mic_client);
+
+    let addr = format!("127.0.0.1:{port}");
+    let stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("Remote Desktop service is not reachable on this host ({e})"))?;
+    let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
+
+    let mut connector = ClientConnector::new(config, client_addr)
+        .with_static_channel(drdynvc)
+        .with_static_channel(Rdpsnd::new(Box::new(SoundOut {
+            formats: pcm_formats(),
+            out: out.clone(),
+        })));
+
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .map_err(|e| format!("RDP negotiation failed: {e}"))?;
+    let (initial, leftover) = framed.into_inner();
+    let (tls, cert) = ironrdp_tls::upgrade(initial, "127.0.0.1")
+        .await
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let erased: Box<dyn Rw + Unpin + Send + Sync> = Box::new(tls);
+    let mut framed: Framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased, leftover);
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
+        .ok_or_else(|| "server certificate has no public key".to_owned())?
+        .to_owned();
+
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut ReqwestNetworkClient::new(),
+        "127.0.0.1".to_owned().into(),
+        server_public_key,
+        None,
+    )
+    .await
+    .map_err(|e| format!("Login failed: {e}"))?;
+
+    match outcome {
+        ironrdp_connector::ConnectionOutcome::Connected(result) => Ok(Connected { result, framed }),
+        _ => Err("server redirected the connection (not supported)".to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input mapping
+// ---------------------------------------------------------------------------
+
+/// DOM `KeyboardEvent.code` → PS/2 set-1 scancode (what RDP carries).
+fn scancode_for(code: &str) -> Option<Scancode> {
+    let (ext, sc): (bool, u8) = match code {
+        "Escape" => (false, 0x01),
+        "Digit1" => (false, 0x02), "Digit2" => (false, 0x03), "Digit3" => (false, 0x04),
+        "Digit4" => (false, 0x05), "Digit5" => (false, 0x06), "Digit6" => (false, 0x07),
+        "Digit7" => (false, 0x08), "Digit8" => (false, 0x09), "Digit9" => (false, 0x0A),
+        "Digit0" => (false, 0x0B), "Minus" => (false, 0x0C), "Equal" => (false, 0x0D),
+        "Backspace" => (false, 0x0E), "Tab" => (false, 0x0F),
+        "KeyQ" => (false, 0x10), "KeyW" => (false, 0x11), "KeyE" => (false, 0x12),
+        "KeyR" => (false, 0x13), "KeyT" => (false, 0x14), "KeyY" => (false, 0x15),
+        "KeyU" => (false, 0x16), "KeyI" => (false, 0x17), "KeyO" => (false, 0x18),
+        "KeyP" => (false, 0x19), "BracketLeft" => (false, 0x1A), "BracketRight" => (false, 0x1B),
+        "Enter" => (false, 0x1C), "ControlLeft" => (false, 0x1D),
+        "KeyA" => (false, 0x1E), "KeyS" => (false, 0x1F), "KeyD" => (false, 0x20),
+        "KeyF" => (false, 0x21), "KeyG" => (false, 0x22), "KeyH" => (false, 0x23),
+        "KeyJ" => (false, 0x24), "KeyK" => (false, 0x25), "KeyL" => (false, 0x26),
+        "Semicolon" => (false, 0x27), "Quote" => (false, 0x28), "Backquote" => (false, 0x29),
+        "ShiftLeft" => (false, 0x2A), "Backslash" => (false, 0x2B),
+        "KeyZ" => (false, 0x2C), "KeyX" => (false, 0x2D), "KeyC" => (false, 0x2E),
+        "KeyV" => (false, 0x2F), "KeyB" => (false, 0x30), "KeyN" => (false, 0x31),
+        "KeyM" => (false, 0x32), "Comma" => (false, 0x33), "Period" => (false, 0x34),
+        "Slash" => (false, 0x35), "ShiftRight" => (false, 0x36),
+        "NumpadMultiply" => (false, 0x37), "AltLeft" => (false, 0x38), "Space" => (false, 0x39),
+        "CapsLock" => (false, 0x3A),
+        "F1" => (false, 0x3B), "F2" => (false, 0x3C), "F3" => (false, 0x3D), "F4" => (false, 0x3E),
+        "F5" => (false, 0x3F), "F6" => (false, 0x40), "F7" => (false, 0x41), "F8" => (false, 0x42),
+        "F9" => (false, 0x43), "F10" => (false, 0x44),
+        "NumLock" => (false, 0x45), "ScrollLock" => (false, 0x46),
+        "Numpad7" => (false, 0x47), "Numpad8" => (false, 0x48), "Numpad9" => (false, 0x49),
+        "NumpadSubtract" => (false, 0x4A),
+        "Numpad4" => (false, 0x4B), "Numpad5" => (false, 0x4C), "Numpad6" => (false, 0x4D),
+        "NumpadAdd" => (false, 0x4E),
+        "Numpad1" => (false, 0x4F), "Numpad2" => (false, 0x50), "Numpad3" => (false, 0x51),
+        "Numpad0" => (false, 0x52), "NumpadDecimal" => (false, 0x53),
+        "IntlBackslash" => (false, 0x56), "F11" => (false, 0x57), "F12" => (false, 0x58),
+        // Extended (E0-prefixed) keys.
+        "NumpadEnter" => (true, 0x1C), "ControlRight" => (true, 0x1D),
+        "NumpadDivide" => (true, 0x35), "PrintScreen" => (true, 0x37), "AltRight" => (true, 0x38),
+        "Home" => (true, 0x47), "ArrowUp" => (true, 0x48), "PageUp" => (true, 0x49),
+        "ArrowLeft" => (true, 0x4B), "ArrowRight" => (true, 0x4D), "End" => (true, 0x4F),
+        "ArrowDown" => (true, 0x50), "PageDown" => (true, 0x51), "Insert" => (true, 0x52),
+        "Delete" => (true, 0x53), "MetaLeft" => (true, 0x5B), "MetaRight" => (true, 0x5C),
+        "ContextMenu" => (true, 0x5D),
+        _ => return None,
+    };
+    Some(Scancode::from_u8(ext, sc))
+}
+
+/// Everything the active-session loop needs to turn viewer messages into
+/// RDP input; kept separate so the loop stays readable.
+struct InputState {
+    db: Database,
+    width: u16,
+    height: u16,
+}
+
+enum InputAction {
+    Events(Vec<ironrdp_pdu::input::fast_path::FastPathInputEvent>),
+    Resize(u32, u32),
+    Mic(Vec<u8>),
+    None,
+}
+
+impl InputState {
+    fn pos(&self, v: &serde_json::Value) -> MousePosition {
+        let x = v.get("x").and_then(|n| n.as_i64()).unwrap_or(0);
+        let y = v.get("y").and_then(|n| n.as_i64()).unwrap_or(0);
+        MousePosition {
+            x: x.clamp(0, i64::from(self.width.saturating_sub(1))) as u16,
+            y: y.clamp(0, i64::from(self.height.saturating_sub(1))) as u16,
+        }
+    }
+
+    fn handle(&mut self, data: &[u8]) -> InputAction {
+        if data.first() == Some(&TAG_AUDIO) {
+            return InputAction::Mic(data[1..].to_vec());
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return InputAction::None;
+        };
+        let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let ops: Vec<Operation> = match ty {
+            "mousemove" => vec![Operation::MouseMove(self.pos(&v))],
+            "mousedown" | "mouseup" => {
+                let button = v
+                    .get("button")
+                    .and_then(|b| b.as_u64())
+                    .and_then(|b| MouseButton::from_web_button(b as u8));
+                let mut ops = vec![Operation::MouseMove(self.pos(&v))];
+                if let Some(b) = button {
+                    ops.push(if ty == "mousedown" {
+                        Operation::MouseButtonPressed(b)
+                    } else {
+                        Operation::MouseButtonReleased(b)
+                    });
+                }
+                ops
+            }
+            "wheel" => {
+                let dy = v.get("dy").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                let dx = v.get("dx").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                let mut ops = vec![Operation::MouseMove(self.pos(&v))];
+                // Browser: +deltaY scrolls down; RDP: +units scroll up.
+                if dy != 0.0 {
+                    ops.push(Operation::WheelRotations(WheelRotations {
+                        is_vertical: true,
+                        rotation_units: (-dy.signum() * 120.0) as i16,
+                    }));
+                }
+                if dx != 0.0 {
+                    ops.push(Operation::WheelRotations(WheelRotations {
+                        is_vertical: false,
+                        rotation_units: (dx.signum() * 120.0) as i16,
+                    }));
+                }
+                ops
+            }
+            "keydown" | "keyup" => {
+                let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                let key = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                let down = ty == "keydown";
+                if let Some(sc) = scancode_for(code) {
+                    vec![if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) }]
+                } else if key.chars().count() == 1 {
+                    let c = key.chars().next().unwrap_or(' ');
+                    vec![if down {
+                        Operation::UnicodeKeyPressed(c)
+                    } else {
+                        Operation::UnicodeKeyReleased(c)
+                    }]
+                } else {
+                    return InputAction::None;
+                }
+            }
+            // Windows reserves Ctrl+Alt+Del for the local console; over RDP
+            // the equivalent is Ctrl+Alt+End.
+            "ctrl_alt_del" => {
+                let (ctrl, alt, end) = (
+                    Scancode::from_u8(false, 0x1D),
+                    Scancode::from_u8(false, 0x38),
+                    Scancode::from_u8(true, 0x4F),
+                );
+                vec![
+                    Operation::KeyPressed(ctrl),
+                    Operation::KeyPressed(alt),
+                    Operation::KeyPressed(end),
+                    Operation::KeyReleased(end),
+                    Operation::KeyReleased(alt),
+                    Operation::KeyReleased(ctrl),
+                ]
+            }
+            "resize" => {
+                let w = v.get("width").and_then(|n| n.as_u64()).unwrap_or(0);
+                let h = v.get("height").and_then(|n| n.as_u64()).unwrap_or(0);
+                if w < 200 || h < 200 {
+                    return InputAction::None;
+                }
+                let (w, h) = clamp_size(w, h);
+                return InputAction::Resize(u32::from(w), u32::from(h));
+            }
+            _ => return InputAction::None,
+        };
+        InputAction::Events(self.db.apply(ops).into_iter().collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+fn encode_jpeg(image: &DecodedImage, quality: u8, rgb: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let (w, h) = (u32::from(image.width()), u32::from(image.height()));
+    rgb.clear();
+    rgb.reserve(image.data().len() / 4 * 3);
+    for px in image.data().chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut buf = Cursor::new(vec![TAG_FRAME]);
+    buf.set_position(1);
+    JpegEncoder::new_with_quality(&mut buf, quality)
+        .encode(rgb, w, h, ColorType::Rgb8.into())
+        .ok()?;
+    Some(buf.into_inner())
+}
+
+/// Run one RDP bridge session until the viewer leaves, `cancel` fires or
+/// the RDP connection drops. Reports problems to the viewer as status
+/// messages; never returns an error to the caller.
+pub async fn run(
+    sid: String,
+    tx: mpsc::Sender<AgentToServer>,
+    login: Login,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
+    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    let out = Out { tx, sid: sid.clone() };
+    out.status(serde_json::json!({ "type": "rdp_connecting" })).await;
+
+    // Make sure the host's RDP service is on (and put it back afterwards).
+    let host = super::rdp_host::HostGuard::acquire().await;
+    let port = match &host {
+        Ok(g) => g.port(),
+        Err(e) => {
+            out.status(serde_json::json!({ "type": "rdp_error", "message": e })).await;
+            return;
+        }
+    };
+
+    let mic = Arc::new(Mutex::new(MicState::default()));
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+
+    let connected = tokio::select! {
+        r = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect(&login, port, &out, mic.clone(), cmd_tx),
+        ) => match r {
+            Ok(r) => r,
+            Err(_) => Err("Timed out connecting to the Remote Desktop service".to_owned()),
+        },
+        _ = cancel.cancelled() => return,
+    };
+    // The password is not needed past this point.
+    drop(login);
+
+    let Connected { result, framed } = match connected {
+        Ok(c) => c,
+        Err(message) => {
+            tracing::warn!("RDP bridge {}: {}", sid, message);
+            out.status(serde_json::json!({ "type": "rdp_error", "message": message })).await;
+            return;
+        }
+    };
+
+    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let mut image =
+        DecodedImage::new(PixelFormat::RgbA32, result.desktop_size.width, result.desktop_size.height);
+    let activation_factory = result.activation_factory;
+    let mut stage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build();
+
+    out.status(serde_json::json!({
+        "type": "rdp_connected",
+        "width": image.width(),
+        "height": image.height(),
+    }))
+    .await;
+    tracing::info!("RDP bridge {} connected ({}x{})", sid, image.width(), image.height());
+
+    let mut input = InputState {
+        db: Database::new(),
+        width: image.width(),
+        height: image.height(),
+    };
+    let frame_interval = Duration::from_millis(1000 / u64::from(fps.max(1)));
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let mut dirty = false;
+    let mut last_sent = Instant::now() - frame_interval;
+    let mut rgb: Vec<u8> = Vec::new();
+
+    'session: loop {
+        let outputs: Vec<ActiveStageOutput> = tokio::select! {
+            _ = cancel.cancelled() => {
+                if let Ok(o) = stage.graceful_shutdown() {
+                    for item in o {
+                        if let ActiveStageOutput::ResponseFrame(f) = item {
+                            let _ = writer.write_all(&f).await;
+                        }
+                    }
+                }
+                break 'session;
+            }
+            frame = reader.read_pdu() => {
+                let (action, payload) = match frame {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::info!("RDP bridge {} read ended: {}", sid, e);
+                        out.status(serde_json::json!({
+                            "type": "rdp_error", "message": "Remote Desktop connection closed"
+                        })).await;
+                        break 'session;
+                    }
+                };
+                match stage.process(&mut image, action, &payload, None) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        out.status(serde_json::json!({
+                            "type": "rdp_error", "message": format!("RDP protocol error: {e}")
+                        })).await;
+                        break 'session;
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => match cmd {
+                Some(Cmd::Dvc(messages)) => match stage.encode_dvc_messages(messages) {
+                    Ok(f) => vec![ActiveStageOutput::ResponseFrame(f)],
+                    Err(_) => Vec::new(),
+                },
+                None => Vec::new(),
+            },
+            data = input_rx.recv() => {
+                let Some(data) = data else { break 'session };
+                match input.handle(&data) {
+                    InputAction::Events(ev) if !ev.is_empty() => {
+                        stage.process_fastpath_input(&mut image, &ev).unwrap_or_default()
+                    }
+                    InputAction::Resize(w, h) => {
+                        let (w, h) = MonitorLayoutEntry::adjust_display_size(w, h);
+                        match stage.encode_resize(w, h, None, None) {
+                            Some(Ok(f)) => vec![ActiveStageOutput::ResponseFrame(f)],
+                            _ => Vec::new(),
+                        }
+                    }
+                    InputAction::Mic(pcm) => {
+                        if let Ok(mut st) = mic.lock() {
+                            st.push(&pcm);
+                        }
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ = tick.tick() => {
+                if dirty && last_sent.elapsed() >= frame_interval {
+                    dirty = false;
+                    last_sent = Instant::now();
+                    if let Some(jpeg) = encode_jpeg(&image, quality, &mut rgb) {
+                        if !out.send(jpeg).await {
+                            break 'session;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        };
+
+        for item in outputs {
+            match item {
+                ActiveStageOutput::ResponseFrame(f) => {
+                    if writer.write_all(&f).await.is_err() {
+                        break 'session;
+                    }
+                }
+                ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                ActiveStageOutput::DeactivateAll => {
+                    // Server re-created the desktop (e.g. after a resize).
+                    let mut act = activation_factory.create();
+                    let mut buf = WriteBuf::new();
+                    loop {
+                        let written = match single_sequence_step_read(&mut reader, &mut act, &mut buf).await {
+                            Ok(w) => w,
+                            Err(_) => break 'session,
+                        };
+                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err() {
+                            break 'session;
+                        }
+                        if let ConnectionActivationState::Finalized {
+                            desktop_size,
+                            share_id,
+                            enable_server_pointer,
+                            pointer_software_rendering,
+                            ..
+                        } = act.connection_activation_state()
+                        {
+                            image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                            input.width = desktop_size.width;
+                            input.height = desktop_size.height;
+                            stage.set_fastpath_processor(
+                                fast_path::ProcessorBuilder {
+                                    io_channel_id: act.io_channel_id(),
+                                    user_channel_id: act.user_channel_id(),
+                                    share_id,
+                                    enable_server_pointer,
+                                    pointer_software_rendering,
+                                }
+                                .build(),
+                            );
+                            stage.set_share_id(share_id);
+                            stage.set_enable_server_pointer(enable_server_pointer);
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+                ActiveStageOutput::Terminate(_) => break 'session,
+                _ => {}
+            }
+        }
+    }
+
+    tracing::info!("RDP bridge {} ended", sid);
+    drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rdp_login_and_clamps_size() {
+        let l = parse_login(
+            br#"{"type":"rdp_login","username":" admin ","password":"p w","domain":"","width":99999,"height":10}"#,
+        )
+        .expect("login");
+        assert_eq!(l.username, "admin");
+        assert_eq!(l.password, "p w");
+        assert!(l.domain.is_none());
+        assert_eq!((l.width, l.height), (4096, 480));
+    }
+
+    #[test]
+    fn rejects_other_messages_and_empty_user() {
+        assert!(parse_login(br#"{"type":"mousemove","x":1,"y":2}"#).is_none());
+        assert!(parse_login(br#"{"type":"rdp_login","username":"  ","password":"x"}"#).is_none());
+        assert!(parse_login(b"not json").is_none());
+    }
+
+    #[test]
+    fn maps_dom_codes_to_scancodes() {
+        assert_eq!(scancode_for("KeyA"), Some(Scancode::from_u8(false, 0x1E)));
+        assert_eq!(scancode_for("ArrowLeft"), Some(Scancode::from_u8(true, 0x4B)));
+        assert_eq!(scancode_for("NumpadEnter"), Some(Scancode::from_u8(true, 0x1C)));
+        assert_eq!(scancode_for("Nope"), None);
+    }
+
+    #[test]
+    fn input_state_translates_viewer_events() {
+        let mut st = InputState { db: Database::new(), width: 100, height: 50 };
+        // coordinates are clamped to the desktop
+        match st.handle(br#"{"type":"mousemove","x":5000,"y":-3}"#) {
+            InputAction::Events(ev) => assert_eq!(ev.len(), 1),
+            _ => panic!("expected events"),
+        }
+        assert!(matches!(
+            st.handle(br#"{"type":"resize","width":1000,"height":700}"#),
+            InputAction::Resize(1000, 700)
+        ));
+        assert!(matches!(
+            st.handle(br#"{"type":"resize","width":10,"height":10}"#),
+            InputAction::None
+        ));
+        assert!(matches!(st.handle(&[TAG_AUDIO, 1, 2, 3, 4]), InputAction::Mic(v) if v.len() == 4));
+        match st.handle(br#"{"type":"ctrl_alt_del"}"#) {
+            InputAction::Events(ev) => assert_eq!(ev.len(), 6),
+            _ => panic!("expected events"),
+        }
+    }
+
+    #[test]
+    fn mic_rechunks_into_fixed_packets() {
+        let got = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let g = got.clone();
+        let mut st = MicState {
+            sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
+            packet_size: 8,
+            pending: Vec::new(),
+        };
+        st.push(&[0u8; 5]);
+        assert!(got.lock().unwrap().is_empty());
+        st.push(&[0u8; 14]); // 19 bytes pending -> two packets, 3 left
+        assert_eq!(*got.lock().unwrap(), vec![8, 8]);
+        assert_eq!(st.pending.len(), 3);
+    }
+}
