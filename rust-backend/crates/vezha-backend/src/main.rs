@@ -34,6 +34,8 @@ mod grpc_modes;
 mod metrics;
 mod notify;
 mod proto;
+#[cfg(test)]
+mod route_inventory_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
