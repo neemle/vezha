@@ -37,3 +37,9 @@ nuget.config
 # Agent rule pointer files (local, not committed)
 AGENTS.md
 CLAUDE.md
+
+# agent-rules:begin
+# Built on the target machine from MCP-served contracts; never committed (rulebook 6 / 10005.1).
+.claude/hooks/
+.leasevibe.yaml
+# agent-rules:end
