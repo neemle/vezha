@@ -150,9 +150,10 @@ fn route_inventory_is_unchanged() {
         std::fs::write(SNAPSHOT_PATH, format!("{actual}\n")).expect("write snapshot");
         return;
     }
+    // Git may check the snapshot out with CRLF on Windows; compare LF-normalised.
     assert_eq!(
         actual.trim(),
-        SNAPSHOT.trim(),
+        SNAPSHOT.replace("\r\n", "\n").trim(),
         "the router's route/layer inventory changed; if intentional run \
          `VEZHA_UPDATE_SNAPSHOT=1 cargo test route_inventory` and review the diff"
     );
