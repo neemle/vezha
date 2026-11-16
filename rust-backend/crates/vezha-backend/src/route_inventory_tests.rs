@@ -103,8 +103,27 @@ fn router_region() -> &'static str {
     &rest[..end]
 }
 
+/// Registration forms recorded as `label <collapsed arguments>`. `.route(` is
+/// handled separately (path + method handlers). Anything that can add, wrap,
+/// mount or re-state a route belongs here, otherwise a change using it would
+/// pass the guard unnoticed (found by the independent QA of VEZHA-40).
+const CALL_FORMS: &[(&str, &str)] = &[
+    (".fallback(", "fallback"),
+    (".fallback_service(", "fallback_service"),
+    (".layer(", "layer"),
+    (".route_layer(", "route_layer"),
+    (".route_service(", "route_service"),
+    (".nest(", "nest"),
+    (".nest_service(", "nest_service"),
+    (".merge(", "merge"),
+    (".with_state(", "with_state"),
+];
+
 fn inventory() -> String {
-    let region = router_region();
+    inventory_of(router_region())
+}
+
+fn inventory_of(region: &str) -> String {
     let mut lines = Vec::new();
     let mut i = 0;
     while i < region.len() {
@@ -125,33 +144,20 @@ fn inventory() -> String {
             let handlers = method_handlers(&inner[q2 + 1..]);
             lines.push(format!("route {path} => {handlers}"));
             i = close;
-        } else if tail.starts_with(".fallback(") {
-            let open = i + ".fallback".len();
-            let close = matching_paren(region, open).expect("unbalanced .fallback(");
+        } else if let Some((prefix, label)) = CALL_FORMS.iter().find(|(p, _)| tail.starts_with(p)) {
+            let open = i + prefix.len() - 1;
+            let close = matching_paren(region, open).expect("unbalanced call");
             lines.push(format!(
-                "fallback {}",
+                "{label} {}",
                 collapse_ws(&region[open + 1..close - 1])
             ));
             i = close;
-        } else if tail.starts_with(".layer(") {
-            let open = i + ".layer".len();
-            let close = matching_paren(region, open).expect("unbalanced .layer(");
-            lines.push(format!(
-                "layer {}",
-                collapse_ws(&region[open + 1..close - 1])
-            ));
-            i = close;
-        } else if tail.starts_with(".with_state(") {
-            let open = i + ".with_state".len();
-            let close = matching_paren(region, open).expect("unbalanced .with_state(");
-            lines.push(format!(
-                "with_state {}",
-                collapse_ws(&region[open + 1..close - 1])
-            ));
-            i = close;
-        } else if tail.starts_with("if expose_swagger") {
-            lines.push("cond expose_swagger".to_string());
-            i += "if expose_swagger".len();
+        } else if tail.starts_with("if ") {
+            // The WHOLE condition is recorded, so `if expose_swagger || true`
+            // is a different inventory from `if expose_swagger`.
+            let end = tail.find('{').unwrap_or(tail.len());
+            lines.push(format!("cond {}", collapse_ws(&tail[3..end])));
+            i += end;
         } else {
             // advance one UTF-8 character
             i += tail.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -174,6 +180,56 @@ fn route_inventory_is_unchanged() {
         "the router's route/layer inventory changed; if intentional run \
          `VEZHA_UPDATE_SNAPSHOT=1 cargo test route_inventory` and review the diff"
     );
+}
+
+#[test]
+fn extractor_records_every_registration_form() {
+    // Mutation tests of the extractor on a synthetic region: each change a
+    // reviewer could slip into the router must change the inventory.
+    let base = r#"let mut app = Router::new()
+        .route("/a", get(a))
+        .fallback(spa);
+    if expose_swagger { app = app.route("/s", get(s)); }
+    let app = app.layer(guard).with_state(state)"#;
+    let reference = inventory_of(base);
+    let variants = [
+        (
+            "extra route_layer",
+            base.replace(".fallback(spa)", ".route_layer(rl).fallback(spa)"),
+        ),
+        (
+            "extra merge",
+            base.replace(".fallback(spa)", ".merge(Router::new()).fallback(spa)"),
+        ),
+        (
+            "extra nest",
+            base.replace(
+                ".fallback(spa)",
+                ".nest(\"/x\", Router::new()).fallback(spa)",
+            ),
+        ),
+        (
+            "swagger condition widened",
+            base.replace("if expose_swagger {", "if expose_swagger || true {"),
+        ),
+        ("handler renamed", base.replace("get(a)", "get(b)")),
+        ("method changed", base.replace("get(a)", "post(a)")),
+        ("layer removed", base.replace(".layer(guard)", "")),
+        ("route dropped", base.replace(".route(\"/a\", get(a))", "")),
+    ];
+    for (name, src) in variants {
+        assert_ne!(
+            inventory_of(&src),
+            reference,
+            "mutation not detected: {name}"
+        );
+    }
+    // ...and re-formatting alone must NOT change it.
+    let reformatted = base.replace(
+        ".route(\"/a\", get(a))",
+        ".route(\n    \"/a\",\n    get(a),\n)",
+    );
+    assert_eq!(inventory_of(&reformatted), reference);
 }
 
 #[test]
