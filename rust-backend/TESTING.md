@@ -140,7 +140,7 @@ How the runner behaves (details in the `characterization.rs` header):
   A write request never shares a database, even when it is expected to be denied.
   Cases are order-independent and run concurrently (6 at a time; the runtime is
   single-threaded, this only overlaps database waits). The suite 2 database tier
-  takes about 25 s on Windows; the plain `cargo test` suite about 2 s.
+  takes about 30-37 s on Windows (more under CPU load); the plain `cargo test` suite about 2 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a

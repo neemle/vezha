@@ -87,6 +87,12 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 /// reason. Documentation only (nothing can enumerate branches).
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
+        "in-memory authorisation (`has_cluster_access`, `get_caller_cluster_role_mem`) against an existing cluster",
+        "all role matrices run on the database-backed twins (DB-tier apps always have a business DB); the in-memory twins are only reached by the \
+         anonymous/plain-user sweeps, which create no cluster. Without a business database several routes skip authorisation entirely (VEZHA-64); \
+         a mutation of the in-memory twins is not caught by any test",
+    ),
+    (
         "GET /api/clusters, GET /api/clusters/{id}: legacy `cluster_access_grants` branch",
         "BUSINESS_SCHEMA_SQL never creates cluster_access_grants (an older deployment table); the handlers fall back on 'undefined table', \
          which is what is pinned. Grant-holders 'act as owner' (TASK-039-J) only exists on databases that still have the table",
@@ -139,11 +145,15 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "assign_unknown_license_fails_after_deactivating_the_current_one",
-        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: a licenseId that does not exist (or belongs to no one) fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic",
+        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67)",
+    ),
+    (
+        "assign_a_licence_of_another_customer_is_accepted",
+        "a cluster Admin can attach a licence owned by a DIFFERENT customer to a server: 201, no ownership check (VEZHA-73)",
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
-        "deletes run several statements without a transaction and leave the unified `otps` rows behind (otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
+        "server delete runs several statements without a transaction (cluster delete is one check plus a single DELETE, the rest goes by foreign-key cascade); both leave the unified `otps` rows behind (VEZHA-68;otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
     ),
     (
         "update_server_as_owner / pause_server_as_owner",
@@ -1606,7 +1616,7 @@ fn write_matrices() -> Vec<Matrix> {
         with_probes(
             write_matrix("post_generate_otp", "POST", GENERATE_OTP, None),
             &[(
-                "seeded join OTP still stored",
+                "seeded join OTP rows (the call replaces the seeded code)",
                 "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{cluster_id}' AND otp = '222222'",
             )],
         ),

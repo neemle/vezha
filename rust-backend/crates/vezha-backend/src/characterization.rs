@@ -1199,6 +1199,15 @@ fn finish(suite: &Suite, tier: Tier, failures: Vec<String>, ran: usize) {
             .map(|f| format!(" (VEZHA_CASE=`{f}`)"))
             .unwrap_or_default()
     );
+    if ran == 0 && case_filter().is_some() {
+        // Not a failure (the filter may select cases of the other tier only),
+        // but a typo must not look like a green run: say so on stderr.
+        eprintln!(
+            "WARNING: VEZHA_CASE matched no case in the {tier:?} tier of suite `{}`; \
+             if it matches none in the other tier either, nothing was checked",
+            suite.name
+        );
+    }
     assert!(
         failures.is_empty(),
         "{} of {ran} snapshot cases failed:\n\n{}",

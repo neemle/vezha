@@ -4,11 +4,11 @@ matrix: post_generate_otp
 
 POST /api/clusters/{cluster_id}/servers/generate-otp
   anonymous       401 0x00010023 missing bearer token | db: unchanged
-  platform admin  200 | db: seeded join OTP still stored 1->0
-  owner           200 | db: seeded join OTP still stored 1->0
-  Admin           200 | db: seeded join OTP still stored 1->0
-  Manager         200 | db: seeded join OTP still stored 1->0
-  Viewer          200 | db: seeded join OTP still stored 1->0
+  platform admin  200 | db: seeded join OTP rows (the call replaces the seeded code) 1->0
+  owner           200 | db: seeded join OTP rows (the call replaces the seeded code) 1->0
+  Admin           200 | db: seeded join OTP rows (the call replaces the seeded code) 1->0
+  Manager         200 | db: seeded join OTP rows (the call replaces the seeded code) 1->0
+  Viewer          200 | db: seeded join OTP rows (the call replaces the seeded code) 1->0
   outsider        403 0x0003000C cluster access denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged
   deleted         403 0x00010016 account has been deleted | db: unchanged
