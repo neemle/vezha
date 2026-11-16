@@ -177,6 +177,22 @@ fn agent_binary_checksums_read_the_supplied_directory() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Redis, NATS and GeoIP values were read with a plain `env::var` before the
+/// seam (no trimming, no blank filtering); that must not change silently.
+#[test]
+fn redis_nats_and_geoip_values_stay_raw() {
+    let mut pairs: Vec<(&str, &str)> = MIN_OIDC.to_vec();
+    pairs.extend([
+        ("REDIS_CONNECTION", "  redis.test  "),
+        ("NATS_URL", "   "),
+        ("GEOIP_DB_PATH", ""),
+    ]);
+    let cfg = AppConfig::from_lookup(&lookup_from(&pairs)).unwrap();
+    assert_eq!(cfg.redis_addr.as_deref(), Some("  redis.test  "));
+    assert_eq!(cfg.nats_url.as_deref(), Some("   "));
+    assert_eq!(cfg.geoip_path.as_deref(), Some(""));
+}
+
 /// Every configuration key is wired to the field it belongs to. Each key
 /// gets a distinct value, so a swapped or renamed key shows up here.
 #[test]
@@ -273,6 +289,12 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
             .batch_execute(&format!("CREATE DATABASE {db_name}"))
             .await
             .unwrap();
+        // From here on the scratch database is removed when this guard is
+        // dropped - on success, on an error and on a panic (unwinding).
+        let _scratch = ScratchDatabase {
+            admin_url: admin_url.clone(),
+            name: db_name.clone(),
+        };
 
         // Same server, fresh database: swap the path segment of the URL
         // (any `?query` part is kept after the new database name).
@@ -290,8 +312,6 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
 
         let checks = async {
             let state = result?;
-            // `ensure!` (not `assert!`) so a failed check still reaches the
-            // DROP DATABASE below instead of unwinding past it.
             anyhow::ensure!(state.metrics_db.is_none(), "metrics DB must be unset");
             anyhow::ensure!(
                 state.redis_conn.is_none() && state.nats_client.is_none(),
@@ -318,10 +338,37 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
         }
         .await;
 
-        // Always drop the scratch database, whether the checks passed or not.
-        let _ = admin
-            .batch_execute(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
-            .await;
         checks.unwrap();
     });
+}
+
+/// Removes a scratch database when dropped, including during a panic. The
+/// removal runs on its own thread and runtime so it works even while the
+/// test's runtime is unwinding.
+struct ScratchDatabase {
+    admin_url: String,
+    name: String,
+}
+
+impl Drop for ScratchDatabase {
+    fn drop(&mut self) {
+        let admin_url = self.admin_url.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                if let Ok(admin) = connect_postgres(&admin_url, "test-cleanup").await {
+                    let _ = admin
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
 }
