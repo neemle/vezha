@@ -1437,10 +1437,7 @@ pub(crate) fn assert_in_scope_routes_covered_or_listed(suite: &Suite) {
     let mut missing = Vec::new();
     for (method, path) in &inventory {
         let key = route_key(method, path);
-        if (suite.in_scope)(path)
-            && !covered.iter().any(|k| *k == key)
-            && !listed.contains(&key.as_str())
-        {
+        if (suite.in_scope)(path) && !covered.contains(&key) && !listed.contains(&key.as_str()) {
             missing.push(key);
         }
     }
@@ -1575,25 +1572,26 @@ fn matrix_outcomes(
     let mut out = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
-        if !line.starts_with(' ') && !line.starts_with('>') {
-            let mut parts = line.splitn(2, ' ');
-            if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
-                if path.starts_with('/') && method.chars().all(|c| c.is_ascii_uppercase()) {
-                    current = inventory_key_for(inventory, method, path);
-                }
-            }
-        } else if line.starts_with("  ") {
-            if let Some(key) = &current {
+        match (route_header(line), &current) {
+            (Some((method, path)), _) => current = inventory_key_for(inventory, method, path),
+            (None, Some(key)) if line.starts_with("  ") => {
                 let status = line
                     .split_whitespace()
                     .find_map(|token| token.parse::<u16>().ok().filter(|s| (100..600).contains(s)));
-                if let Some(status) = status {
-                    out.push((key.clone(), status));
-                }
+                out.extend(status.map(|status| (key.clone(), status)));
             }
+            _ => {}
         }
     }
     out
+}
+
+/// `("METHOD", "/path")` when `line` is the header line of a matrix route
+/// block (`GET /api/...`).
+fn route_header(line: &str) -> Option<(&str, &str)> {
+    let (method, path) = line.split_once(' ')?;
+    (path.starts_with('/') && method.chars().all(|c| c.is_ascii_uppercase()))
+        .then_some((method, path))
 }
 
 /// With `strict_coverage`: every in-scope route (not listed as uncovered) has
@@ -1645,10 +1643,13 @@ pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
 // Ownership of the route inventory across suites
 // ---------------------------------------------------------------------------
 
+/// Decides from a route path whether the route belongs to a group.
+pub(crate) type PathPredicate = fn(&str) -> bool;
+
 /// Route groups that no suite covers yet, named after the suite that will.
 /// A route that matches none of these and no suite's scope fails
 /// `every_route_has_exactly_one_owner`, so a new route cannot slip through.
-pub(crate) const DEFERRED_GROUPS: &[(&str, fn(&str) -> bool)] = &[
+pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
     ("alert rules and groups, incidents, process favorites (alerts suite)", deferred_alerts),
     ("notifications", |p| p.starts_with("/api/notifications/")),
     ("platform admin", |p| p.starts_with("/api/platform-admin/")),

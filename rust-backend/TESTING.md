@@ -103,26 +103,73 @@ Still not covered after VEZHA-44: the IdP admin endpoints (Keycloak user
 creation for self-serve registration) and behaviours tracked in VEZHA-55 (no
 `aud` check, fail-open blocked check on a DB error).
 
-### HTTP characterization suite (VEZHA-44)
+### HTTP characterization suites (VEZHA-44, VEZHA-45)
 
-Pins what the router answers today (status, selected headers, body) as
+Pin what the router answers today (status, selected headers, body) as
 reviewable text files, so a refactor that changes a response fails a test with a
 readable diff. Parts (all test-only, `cfg(test)`):
 
 | File | What |
 |------|------|
-| `src/http_harness.rs` | `TestApp` (moved from `oidc_stub.rs`, which re-exports it), `TestRequest`, `HttpResponse`; documents the client-IP, rate-limit and CSRF facts the harness is built around |
-| `src/snapshot.rs` | `Normalizer` (UUIDs, timestamps, JWTs, opaque tokens, the stub origin -> placeholders; keys sorted; header allowlist; cookie values dropped), `render`, line diff, `check_snapshot` / `verify_snapshot` / `assert_snapshot` |
-| `src/http_characterization_tests.rs` | suite `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered, and the coverage guard |
-| `snapshots/<suite>/<case>.snap` | the recorded responses |
+| `src/http_harness.rs` | `TestApp` (moved from `oidc_stub.rs`, which re-exports it), `TestRequest`, `HttpResponse`; documents the client-IP, rate-limit and CSRF facts the harness is built around. Builder options for suite 2: a metrics database stand-in and an agent binary directory |
+| `src/snapshot.rs` | `Normalizer` (UUIDs, timestamps, dates, JWTs, opaque tokens, the stub origin -> placeholders; secret-named keys such as `otp`; ids a fixture NAMED -> `<label>`; keys sorted; header allowlist; cookie values dropped), `render` / `render_named`, line diff, `check_snapshot` / `verify_snapshot` / `assert_snapshot` |
+| `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
+| `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
+| `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
+| `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
+| `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
 ```powershell
 cd rust-backend
 cargo test -p vezha-backend http_characterization          # compare (no database)
 cargo test -p vezha-backend -- --ignored http_characterization   # + database cases (VEZHA_TEST_DATABASE_URL)
+$env:VEZHA_CASE = 'delete_server'                          # only cases / matrices whose name contains this
 $env:VEZHA_UPDATE_SNAPSHOTS = '1'                          # record / accept a change ...
 cargo test -p vezha-backend http_characterization          # ... then unset it and READ the git diff
 ```
+
+How the runner behaves (details in the `characterization.rs` header):
+
+- `VEZHA_CASE=<substring>` runs only the cases and matrices (a matrix is named
+  `matrix_<name>`) whose name contains the substring; the variable is read once.
+  The guards ignore it. Combine it with the update switch to re-record one case.
+- Every selected case runs and ALL failures are reported together; a panic inside
+  a case (a failed probe, an unwrap) is caught and reported like a mismatch.
+- Database cases are `Db::Shared` (read-only: one fixture database per run) or
+  `Db::Own` (a fresh clone of the template, seeded with the fixture, per case).
+  A write request never shares a database, even when it is expected to be denied.
+  Cases are order-independent and run concurrently (6 at a time; the runtime is
+  single-threaded, this only overlaps database waits). The suite 2 database tier
+  takes about 25 s on Windows; the plain `cargo test` suite about 2 s.
+- A case can list `probe(label, SQL)` count queries; they run on their own
+  connection before and after the call and the snapshot records
+  `label: before -> after`. This is how the multi-step writes that run without a
+  transaction (server delete, cluster delete, member removal, licence
+  assignment) are pinned.
+- `{name}` in a case path, body or probe SQL is replaced by a fixture id (the
+  names match the route parameter names: `{cluster_id}`, `{server_id}`,
+  `{user_id}` = the Viewer, `{invitation_id}`, plus `{empty_cluster_id}`,
+  `{other_server_id}`, ...). The snapshot keeps the symbolic path and shows ids
+  in responses as `<owner>`, `<cluster-a>`, `<server-web>`.
+- A matrix (`matrix_<route>.snap`) runs one route against the actors anonymous /
+  platform admin / owner / Admin / Manager / Viewer / outsider / blocked /
+  deleted: one line each with status, error code and message; in write matrices
+  also `| db: <what changed>`. In-memory sweeps list every route against an
+  anonymous and a plain user.
+- Identity provider outages: `OidcStub::drop_connections()` (accept, then close
+  at once) replaces stopping the stub; a refused loopback connect costs about
+  2 s per attempt on Windows. Only NEW connections are dropped.
+- Guards (plain `cargo test`): every in-scope route is covered or listed as
+  uncovered with a reason; suite 2 (`strict_coverage`) derives coverage from the
+  cases and matrices it runs and requires a recorded success AND denial per
+  route by reading the snapshot files; every case has a recorded file and every
+  file a case; every inventory route belongs to exactly one suite or deferred
+  group.
+- Not covered in suite 2 and why: the legacy `cluster_access_grants` branch, the
+  NATS relay of the upgrade route, the licence log with rows, TimescaleDB storage
+  features; the full list is `UNCOVERED_BEHAVIOURS`. No in-scope handler calls
+  Keycloak, SMTP or Redis (an invitation only inserts a row), so no stub for
+  them was needed; the metrics database is a plain-Postgres stand-in.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
   when `VEZHA_UPDATE_SNAPSHOTS` is exactly `1`. A mismatch prints a line diff
@@ -148,12 +195,14 @@ cargo test -p vezha-backend http_characterization          # ... then unset it a
   `CARGO_MANIFEST_DIR` at compile time, so run the tests from the same checkout
   they were built in.
 - Pinned behaviour that looks wrong is listed in `PINNED_QUESTIONABLE` in the
-  suite file and tracked as VEZHA-64 (auth items: VEZHA-55). Follow-ups for the
-  next suites, from the TL review: extract the case runner (`Case`, `case()`,
-  `execute`, coverage guard) into its own module before VEZHA-45, drop the 4 s
-  Windows refused-connection cases (`OidcStub::stop`), keep
-  `inventory_routes()` as the only adapter to the route inventory so VEZHA-37
-  can repoint it, and consider an optional `VEZHA_CASE=<substring>` filter.
+  suite file (suite 1: tracked as VEZHA-64, auth items VEZHA-55; suite 2: listed
+  in the VEZHA-45 report for tracking). The follow-ups of the VEZHA-44 TL review
+  are done in VEZHA-45: the case runner is its own module, the 4 s Windows
+  refused-connection cases use the stub's drop mode, `inventory_routes()` stays
+  the only adapter to the route inventory so VEZHA-37 can repoint it, and
+  `VEZHA_CASE` exists. The next suites (alerts and incidents, notifications,
+  platform admin, the agent-facing server sub-resources) add a `Suite` and move
+  their routes out of `DEFERRED_GROUPS`.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 

@@ -61,9 +61,8 @@
 use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots,
-    assert_reasons_documented, case, inventory_routes, route_key, run_suite, seed_auth_fixture,
-    Case, Creds, Env, Idp, Matrix, Suite, Tier, Who,
+    assert_no_orphan_snapshots, assert_reasons_documented, case, inventory_routes, route_key,
+    run_suite, seed_auth_fixture, Case, Creds, Env, Idp, Matrix, Suite, Tier, Who,
 };
 use super::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use super::oidc_stub::{TokenMode, TokenSpec};
