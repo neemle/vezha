@@ -47,8 +47,11 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 function Get-ContainerState {
     $state = docker ps -a --filter "name=^${Container}$" --format '{{.State}}'
     if ($LASTEXITCODE -ne 0) { throw 'docker ps failed (is the Docker daemon running?)' }
-    # Always a string: `switch` skips every clause for $null, even `''`.
-    return [string]($state | Select-Object -First 1)
+    # Always a string: `switch` skips every clause for $null, even `''`, and
+    # `[string]` of an empty pipeline result is $null on Windows PowerShell 5.1.
+    $first = $state | Select-Object -First 1
+    if ($null -eq $first) { return '' }
+    return [string]$first
 }
 
 function Test-PortOpen {
@@ -200,6 +203,11 @@ switch ($Action) {
         exit 3
     }
     'url' {
+        # Same as start/status: an existing container's own port wins.
+        try {
+            if ((Get-ContainerState) -ne '') { Use-ContainerPort }
+        }
+        catch { }
         Write-Output $Url
     }
 }

@@ -550,12 +550,11 @@ mod tests {
         }
     }
 
-    /// The production template: the same name every time, exactly one of it
-    /// on the server, complete and marked as a template.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-    async fn production_template_is_unique_and_stable() {
-        // Known FNV-1a test vectors, and a name that is stable across runs.
+    /// Pure helpers: known FNV-1a vectors, a template name that is stable and
+    /// schema-dependent, and the URL swap. No database needed, so this one
+    /// runs in every plain `cargo test`.
+    #[test]
+    fn template_naming_and_url_helpers() {
         assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(business_template_name(), business_template_name());
@@ -565,7 +564,13 @@ mod tests {
             "postgres://u@h:1/x?sslmode=disable"
         );
         assert!(url_for_database("host=h dbname=postgres", "x").is_err());
+    }
 
+    /// The production template: exactly one of it on the server, complete and
+    /// marked as a template, however many databases are cloned at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn production_template_is_unique_and_stable() {
         let admin_url = admin_url_from_env().unwrap();
         let mut tasks = Vec::new();
         for _ in 0..6 {

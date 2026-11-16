@@ -33,7 +33,7 @@ export VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54330/postgres     
 |----------|--------------------------------------------------------------------------------|
 | `start`  | create / start the container, wait for readiness, print the URL                |
 | `stop`   | `docker stop vezha-test-db` (the container and its data are kept)              |
-| `status` | container state, whether it accepts connections (exit 0 = ready, 3 = not up)   |
+| `status` | container state, whether it accepts connections (exit 0 = ready, 1 = running but not ready yet, 3 = not up) |
 | `url`    | print only the URL                                                             |
 
 Notes:
@@ -65,6 +65,17 @@ cargo test -p vezha-backend -- --ignored --test-threads 8
 `VEZHA_TEST_DATABASE_URL` is an **admin** URL (`postgres://` form, naming a database
 such as `postgres`; the role needs `CREATEDB`). It is used only to find the server
 and to create/drop databases; tests never run against that database itself.
+
+Use a superuser (the scripts' `postgres`) on a shared server: the template is owned
+by whichever role built it, and a role that is only `CREATEDB` can clone it but then
+gets `permission denied` on the cloned tables.
+
+Two smoke tests (`parallel_isolation_a` / `_b`) wait up to 2.5 s for each other so
+they overlap; with `--test-threads 1` they cannot overlap and still pass. The
+deterministic isolation proof is `two_simultaneous_databases_are_independent`.
+
+A test process that is killed (not just failing) leaves its `vezha_t_*` clones
+behind; nothing sweeps them automatically. See the stale-database section below.
 
 ## 3. Writing a test that needs a database
 
