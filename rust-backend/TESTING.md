@@ -95,7 +95,14 @@ with `tower::ServiceExt::oneshot` - and `src/auth_tests.rs` uses it. Tests that 
 no database (the verifier, and the router in in-memory mode) run in every
 `cargo test`; the ones that seed users run under `--ignored` like the rest. The
 header of `oidc_stub.rs` states which checks read token claims and which read the
-database. The embedded RSA keys are TEST ONLY, generated for this purpose.
+database. The embedded RSA keys are TEST ONLY, generated for this purpose (a
+secret scanner such as gitleaks would flag the PEM blocks: allowlist the file if
+one is introduced). The production HTTP client honours proxy environment
+variables, so behind a corporate proxy run these tests with `NO_PROXY=127.0.0.1`.
+Not yet covered (for the HTTP harness, VEZHA-44): request bodies and response
+headers in `TestApp`, userinfo 5xx/malformed/unreachable, the IdP `/token` and
+admin endpoints, and behaviours tracked in VEZHA-55 (no `aud` check, fail-open
+blocked check on a DB error).
 
 ## 3. Writing a test that needs a database
 

@@ -148,7 +148,8 @@ async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
     assert!(!verify_admin_role(&cold, &rogue).await);
 }
 
-/// Documents current behaviour (not an endorsement): a key that is already
+/// Documents current behaviour (not an endorsement; tracked as VEZHA-55, so a
+/// deliberate hardening flips this test on purpose): a key that is already
 /// in the cache keeps verifying after the IdP withdraws it, until
 /// `JWKS_CACHE_TTL` (1 h) expires. Key revocation therefore lags by up to an
 /// hour.
@@ -344,8 +345,9 @@ async fn app_rejects_bad_tokens_the_idp_refuses() {
 /// The production verifier on its own: an identity provider that vouches for
 /// everything (`Lenient`) does not make a forged token an admin. The caller is
 /// still authenticated as an ordinary user, because `fetch_oidc_profile`
-/// trusts the IdP's answer - that is how production is built (TASK-039-H adds
-/// the local check only for the admin claim).
+/// trusts the IdP's answer - that is how production is built today (TASK-039-H
+/// adds the local check only for the admin claim). Tracked as VEZHA-55: if
+/// authentication moves to local validation, this test is meant to flip.
 #[tokio::test]
 async fn app_verifier_denies_admin_even_if_the_idp_vouches_for_a_forged_token() {
     let app = TestApp::in_memory().await;
@@ -406,9 +408,6 @@ async fn app_verifier_denies_admin_even_if_the_idp_vouches_for_a_forged_token() 
 // 3. The handler stack over a seeded disposable Postgres
 // ---------------------------------------------------------------------------
 
-const NEEDS_DB: &str =
-    "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)";
-
 async fn seeded_app() -> (TestApp, AuthFixture) {
     let db = TestDb::create().await.expect("create the test database");
     let fixture = AuthFixture::seed(&db).await;
@@ -425,10 +424,9 @@ async fn stored_admin_flag(app: &TestApp, id: Uuid) -> bool {
         .get(0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_platform_admin_reaches_the_admin_route() {
-    let _ = NEEDS_DB;
     let (app, fx) = seeded_app().await;
     assert!(app.state.business_db.is_some(), "database-backed mode");
     let token = app.stub.mint(&fx.platform_admin.token_spec().admin());
@@ -458,7 +456,7 @@ async fn db_platform_admin_reaches_the_admin_route() {
     assert_eq!(emails, expected);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_cluster_roles_do_not_grant_platform_admin() {
     let (app, fx) = seeded_app().await;
@@ -486,7 +484,7 @@ async fn db_cluster_roles_do_not_grant_platform_admin() {
 
 /// Cluster roles are read from `clusters.owner_id` / `cluster_members.role`
 /// in the database, never from the token.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_cluster_role_comes_from_the_database() {
     let (app, fx) = seeded_app().await;
@@ -528,7 +526,7 @@ async fn db_cluster_role_comes_from_the_database() {
 /// Blocked and deleted are DB decisions (step 6 in the `oidc_stub` module
 /// comment): a perfectly valid, correctly signed token is still refused with
 /// 403 on every authenticated route, admin claim or not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_blocked_and_deleted_users_are_rejected() {
     let (app, fx) = seeded_app().await;
@@ -551,7 +549,7 @@ async fn db_blocked_and_deleted_users_are_rejected() {
 
 /// The block is live: flipping `blocked_at` in the database changes the very
 /// next request, with the same token (there is no token-side state).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_block_and_unblock_take_effect_on_the_next_request() {
     let (app, fx) = seeded_app().await;
@@ -588,7 +586,7 @@ async fn db_block_and_unblock_take_effect_on_the_next_request() {
 
 /// The token claim, not the stored `is_admin` flag, is authoritative - and
 /// the flag is rewritten to match on each request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_admin_claim_overrides_the_stored_flag() {
     let (app, fx) = seeded_app().await;
@@ -613,7 +611,7 @@ async fn db_admin_claim_overrides_the_stored_flag() {
 /// A stored admin flag cannot be used to keep admin rights with a forged
 /// token: the IdP (Keycloak-like stub) refuses it outright, and a vouching
 /// IdP still gets the production verifier's denial plus a demotion.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_forged_tokens_do_not_keep_a_stored_admin_flag() {
     let (app, fx) = seeded_app().await;
@@ -643,7 +641,7 @@ async fn db_forged_tokens_do_not_keep_a_stored_admin_flag() {
     assert!(!stored_admin_flag(&app, admin.id).await);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_first_login_provisions_the_user_from_the_token() {
     let (app, _fx) = seeded_app().await;
