@@ -1,0 +1,22 @@
+PUT /api/platform-admin/users/{platform_admin_user_id}/role
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"isPlatformAdmin":true}
+
+200 OK
+content-type: application/json
+
+{
+  "blockedAt": null,
+  "createdAt": "<ts>",
+  "deletedAt": null,
+  "id": "<platform-admin>",
+  "ipMismatchPolicy": "Allow",
+  "isPlatformAdmin": true,
+  "licenseLevel": "Total",
+  "name": "root@vezha.test",
+  "platformPaused": false
+}
+
+database rows, before -> after the call:
+  app_users with is_admin: 2 -> 2

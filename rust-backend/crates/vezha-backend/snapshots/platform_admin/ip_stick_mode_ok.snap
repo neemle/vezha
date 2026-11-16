@@ -1,0 +1,11 @@
+PUT /api/platform-admin/servers/{server_id}/ip-stick-mode
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"enabled":false}
+
+204 No Content
+
+<empty body>
+
+database rows, before -> after the call:
+  servers with ip_stick_mode: 3 -> 2

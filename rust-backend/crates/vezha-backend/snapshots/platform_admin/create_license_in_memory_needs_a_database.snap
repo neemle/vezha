@@ -1,0 +1,11 @@
+POST /api/platform-admin/licenses
+> auth: bearer token of a valid platform admin
+> body: {"customerId":"{owner_user_id}","durationMonths":1200,"level":"Level360","startDate":"<date>"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x0008002B",
+  "error": "DB required"
+}

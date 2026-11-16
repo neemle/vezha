@@ -1,0 +1,30 @@
+PUT /api/platform-admin/licenses/{license_id}/cancel
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"comment":"moved to another provider","reason":"requested by the customer"}
+
+200 OK
+content-type: application/json
+
+{
+  "cancelComment": "moved to another provider",
+  "cancelReason": "requested by the customer",
+  "cancelledAt": "<ts>",
+  "createdAt": "<ts>",
+  "createdByUserId": "<platform-admin>",
+  "customerId": "<owner>",
+  "deletedAt": null,
+  "durationMonths": 12,
+  "endDate": "<date>",
+  "id": "<license-total>",
+  "isActive": false,
+  "level": "Total",
+  "pauseReason": null,
+  "pausedAt": null,
+  "startDate": "<date>"
+}
+
+database rows, before -> after the call:
+  cancelled licenses: 1 -> 2
+  active license assignments of server web: 1 -> 0
+  license assignments of server web: 1 -> 1

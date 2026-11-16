@@ -1,0 +1,10 @@
+GET /api/platform-admin/users
+> auth: bearer token of a valid user
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00080038",
+  "error": "platform admin role is required"
+}

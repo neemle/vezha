@@ -155,6 +155,7 @@ pub(crate) static SUITE: Suite = Suite {
     matrices: no_matrices,
     seed: seed_auth_fixture,
     seed_metrics: None,
+    metrics_note: "",
     db_note: "database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)",
     strict_coverage: false,
     uncovered_routes: UNCOVERED_ROUTES,

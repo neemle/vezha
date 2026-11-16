@@ -1,0 +1,14 @@
+matrix: put_license_cancel
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+PUT /api/platform-admin/licenses/{license_id}/cancel
+> body: {"reason":"requested by the customer","comment":"moved to another provider"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: cancelled licenses 1->2, active license assignments of server web 1->0
+  owner           403 0x00080038 platform admin role is required | db: unchanged
+  Admin           403 0x00080038 platform admin role is required | db: unchanged
+  Viewer          403 0x00080038 platform admin role is required | db: unchanged
+  outsider        403 0x00080038 platform admin role is required | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

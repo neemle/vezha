@@ -1,0 +1,13 @@
+matrix: post_customer_block
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+POST /api/platform-admin/customers/{outsider_user_id}/block
+  anonymous       401 0x00010023 missing bearer token | db: unchanged | kc calls: 0
+  platform admin  204 | db: blocked users 1->2 | kc calls: 2
+  owner           403 0x00080038 platform admin role is required | db: unchanged | kc calls: 0
+  Admin           403 0x00080038 platform admin role is required | db: unchanged | kc calls: 0
+  Viewer          403 0x00080038 platform admin role is required | db: unchanged | kc calls: 0
+  outsider        403 0x00080038 platform admin role is required | db: unchanged | kc calls: 0
+  blocked         403 0x00010017 account has been blocked | db: unchanged | kc calls: 0
+  deleted         403 0x00010016 account has been deleted | db: unchanged | kc calls: 0

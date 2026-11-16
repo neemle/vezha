@@ -1,0 +1,23 @@
+GET /api/platform-admin/global-geo-blocks
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "blockType": "Ingress",
+    "code": "RU",
+    "createdAt": "<ts>",
+    "id": "<global-ru>",
+    "level": "Country"
+  },
+  {
+    "blockType": "Total",
+    "code": "AS",
+    "createdAt": "<ts>",
+    "id": "<global-as>",
+    "level": "Continent"
+  }
+]

@@ -1,0 +1,7 @@
+GET /api/platform-admin/customers/{owner_user_id}/licenses
+> auth: bearer token of a valid platform admin
+
+200 OK
+content-type: application/json
+
+[]

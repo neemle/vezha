@@ -43,6 +43,13 @@
 //!   separate connection before and after the HTTP call and the snapshot
 //!   records `before -> after` (multi-step writes run without a transaction,
 //!   so what they leave behind is part of the behaviour).
+//!   A probe SQL that starts with [`METRICS_PROBE`] (`@metrics `) runs against
+//!   the metrics database stand-in (`Env::Metrics`) instead (VEZHA-46).
+//! * **Keycloak admin API (VEZHA-46).** The stub serves the admin endpoints the
+//!   customer block / unblock / delete routes call and records the calls.
+//!   `Case::kc(AdminMode)` sets how it behaves and makes the snapshot list the
+//!   calls the backend made; `Matrix::with_kc_calls` adds a call count to every
+//!   matrix row.
 //! * **Matrices.** A [`Matrix`] runs routes x actors and records one compact
 //!   status table (`matrix_<name>.snap`).
 //!
@@ -74,7 +81,9 @@ use uuid::Uuid;
 
 use crate::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use crate::is_truthy_env_flag;
-use crate::oidc_stub::{AuthFixture, TokenMode, TokenSpec, UserinfoMode};
+use crate::oidc_stub::{
+    AdminCall, AdminMode, AuthFixture, TokenMode, TokenSpec, UserinfoMode, ADMIN_ACCESS_TOKEN,
+};
 use crate::pg_test_harness::TestDb;
 use crate::snapshot::{
     recorded_names, render_named, snapshots_dir, verify_snapshot, BodyView, Normalizer, SnapCase,
@@ -115,6 +124,10 @@ pub(crate) struct Suite {
     pub(crate) seed: SeedFn,
     /// Fills the metrics stand-in for `Env::Metrics`; `None` when unused.
     pub(crate) seed_metrics: Option<MetricsSeedFn>,
+    /// What the metrics stand-in holds, as the tail of the note
+    /// `metrics database: a plain-Postgres stand-in for TimescaleDB with ...`
+    /// (VEZHA-46: suites seed different samples). Unused without `seed_metrics`.
+    pub(crate) metrics_note: &'static str,
     /// The line recorded as `> database: ...` in every database case.
     pub(crate) db_note: &'static str,
     /// Derive route coverage from the cases and matrices (method + path
@@ -372,8 +385,13 @@ pub(crate) enum Db {
     Own,
 }
 
-/// `(label, SQL returning one count)`.
+/// `(label, SQL returning one count)`. A SQL text that starts with
+/// [`METRICS_PROBE`] runs against the metrics database stand-in
+/// (`Env::Metrics`) instead of the business database.
 pub(crate) type Probe = (&'static str, &'static str);
+
+/// Prefix of a probe SQL that targets the metrics database stand-in.
+pub(crate) const METRICS_PROBE: &str = "@metrics ";
 
 #[derive(Clone)]
 pub(crate) struct Case {
@@ -385,6 +403,10 @@ pub(crate) struct Case {
     pub(crate) body: Body,
     pub(crate) headers: Vec<(&'static str, &'static str)>,
     pub(crate) idp: Idp,
+    /// (VEZHA-46) `Some(mode)`: the Keycloak ADMIN API of the stub behaves
+    /// this way and the snapshot lists the admin calls the backend made
+    /// (`None`: calls are not recorded in the snapshot).
+    pub(crate) kc: Option<AdminMode>,
     pub(crate) env: Env,
     pub(crate) db: Db,
     pub(crate) probes: Vec<Probe>,
@@ -404,6 +426,7 @@ pub(crate) fn case(name: &'static str, method: &'static str, path: &'static str)
         body: Body::None,
         headers: Vec::new(),
         idp: Idp::Default,
+        kc: None,
         env: Env::Plain,
         db: Db::None,
         probes: Vec::new(),
@@ -444,6 +467,12 @@ impl Case {
     }
     pub(crate) fn env(mut self, env: Env) -> Self {
         self.env = env;
+        self
+    }
+    /// (VEZHA-46) Set the behaviour of the stub's Keycloak admin API and
+    /// record the admin calls the backend makes in the snapshot.
+    pub(crate) fn kc(mut self, mode: AdminMode) -> Self {
+        self.kc = Some(mode);
         self
     }
     pub(crate) fn shared_db(mut self) -> Self {
@@ -493,6 +522,9 @@ pub(crate) struct Matrix {
     pub(crate) actors: &'static [Actor],
     pub(crate) db: Db,
     pub(crate) env: Env,
+    /// (VEZHA-46) Show, in every row, how many calls the backend made to the
+    /// stub's Keycloak admin API.
+    pub(crate) kc_calls: bool,
     pub(crate) routes: Vec<MatrixRoute>,
 }
 
@@ -515,6 +547,7 @@ pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Ma
         actors,
         db,
         env: Env::Plain,
+        kc_calls: false,
         routes: Vec::new(),
     }
 }
@@ -522,6 +555,12 @@ pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Ma
 impl Matrix {
     pub(crate) fn env(mut self, env: Env) -> Self {
         self.env = env;
+        self
+    }
+    /// (VEZHA-46) Add `| kc calls: N` to every row (the number of requests
+    /// the cell made to the Keycloak admin API).
+    pub(crate) fn with_kc_calls(mut self) -> Self {
+        self.kc_calls = true;
         self
     }
     pub(crate) fn route(mut self, method: &'static str, path: &'static str) -> Self {
@@ -805,8 +844,53 @@ fn describe_idp(case: &Case) -> Option<String> {
     })
 }
 
+fn describe_kc(case: &Case) -> Option<String> {
+    Some(match case.kc? {
+        AdminMode::Ok => "keycloak admin API: answers normally (token 200, user calls 204)".to_string(),
+        AdminMode::TokenStatus(status) => {
+            format!("keycloak admin API: the admin token endpoint answers {status}")
+        }
+        AdminMode::UsersStatus(status) => format!(
+            "keycloak admin API: the admin token endpoint works, user calls answer {status}"
+        ),
+        AdminMode::Unreachable => {
+            "keycloak admin API: unreachable after the caller was authenticated (connections are accepted, then closed without a response)"
+                .to_string()
+        }
+    })
+}
+
+/// The admin calls the stub recorded, as snapshot text (ids shown as the
+/// fixture's labels).
+fn render_admin_calls(calls: &[AdminCall], names: &[(String, String)]) -> String {
+    let mut n = Normalizer::with_names(names);
+    let mut out = String::from("\nkeycloak admin API calls the backend made:\n");
+    if calls.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for (index, call) in calls.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {} {}\n",
+            index + 1,
+            call.method,
+            n.text(&call.path)
+        ));
+        match call.authorization.as_deref() {
+            None => {}
+            Some(value) if value == format!("Bearer {ADMIN_ACCESS_TOKEN}") => {
+                out.push_str("       authorization: Bearer <the admin token the stub issued>\n");
+            }
+            Some(value) => out.push_str(&format!("       authorization: {}\n", n.text(value))),
+        }
+        if !call.body.is_empty() {
+            out.push_str(&format!("       body: {}\n", n.text(&call.body)));
+        }
+    }
+    out
+}
+
 /// Notes describing the environment (shared by cases and matrices).
-fn env_notes(env: Env) -> Vec<String> {
+fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
     match env {
         Env::Plain => Vec::new(),
         Env::Swagger => vec!["router: expose_swagger = true".to_string()],
@@ -821,10 +905,10 @@ fn env_notes(env: Env) -> Vec<String> {
             "agent: a Linux agent binary is installed and the agent of server web-01 is connected"
                 .to_string(),
         ],
-        Env::Metrics => vec![
-            "metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples for both servers of cluster A"
-                .to_string(),
-        ],
+        Env::Metrics => vec![format!(
+            "metrics database: a plain-Postgres stand-in for TimescaleDB with {}",
+            suite.metrics_note
+        )],
     }
 }
 
@@ -832,13 +916,14 @@ fn snap_notes(suite: &Suite, case: &Case) -> Vec<String> {
     let mut notes = Vec::new();
     notes.extend(describe_creds(case));
     notes.extend(describe_idp(case));
+    notes.extend(describe_kc(case));
     for (name, value) in &case.headers {
         notes.push(format!("header: {name}: {value}"));
     }
     if matches!(case.body, Body::JsonWithoutContentType(_)) {
         notes.push("no Content-Type header".to_string());
     }
-    notes.extend(env_notes(case.env));
+    notes.extend(env_notes(suite, case.env));
     if case.db != Db::None {
         notes.push(suite.db_note.to_string());
     }
@@ -870,6 +955,10 @@ async fn configure_idp(app: &TestApp, case: &Case, fixture: Option<&Fixture>) {
         }
         Idp::Down => app.stub.drop_connections(),
     }
+    // (VEZHA-46) the Keycloak admin API: normal unless the case says otherwise,
+    // and no calls remembered from an earlier case of a shared app.
+    app.stub.clear_admin_calls();
+    app.stub.set_admin_mode(case.kc.unwrap_or(AdminMode::Ok));
 }
 
 fn resolve(fixture: Option<&Fixture>, template: &str) -> String {
@@ -926,13 +1015,33 @@ async fn probe_counts(app: &TestApp, fixture: Option<&Fixture>, probes: &[Probe]
     if probes.is_empty() {
         return Vec::new();
     }
-    let db = app.db.as_ref().expect("probes need a database");
-    let client = crate::connect_postgres(db.url(), "characterization-probe")
+    let business = app.db.as_ref().expect("probes need a database");
+    let business_client = crate::connect_postgres(business.url(), "characterization-probe")
         .await
         .expect("connect the probe");
+    // (VEZHA-46) connected on first use: only `@metrics` probes need it
+    let mut metrics_client = None;
     let mut counts = Vec::new();
     for (label, sql) in probes {
         let sql = resolve(fixture, sql);
+        let client = match sql.strip_prefix(METRICS_PROBE) {
+            Some(_) => {
+                if metrics_client.is_none() {
+                    let metrics = app
+                        .metrics_db
+                        .as_ref()
+                        .expect("an `@metrics` probe needs Env::Metrics");
+                    metrics_client = Some(
+                        crate::connect_postgres(metrics.url(), "characterization-metrics-probe")
+                            .await
+                            .expect("connect the metrics probe"),
+                    );
+                }
+                metrics_client.as_ref().expect("just connected")
+            }
+            None => &business_client,
+        };
+        let sql = sql.strip_prefix(METRICS_PROBE).unwrap_or(&sql).to_string();
         let row = client
             .query_one(sql.as_str(), &[])
             .await
@@ -972,6 +1081,9 @@ async fn execute(suite: &Suite, case: &Case, app: &TestApp, fixture: Option<&Fix
         for ((label, _), (b, a)) in case.probes.iter().zip(before.iter().zip(after.iter())) {
             rendered.push_str(&format!("  {label}: {b} -> {a}\n"));
         }
+    }
+    if case.kc.is_some() {
+        rendered.push_str(&render_admin_calls(&app.stub.admin_calls(), &names));
     }
     rendered
 }
@@ -1040,7 +1152,7 @@ async fn run_cell(
 }
 
 /// One matrix row for `actor` against the app of `built`.
-async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built) -> String {
+async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built, kc_calls: bool) -> String {
     let (response, deltas) = run_cell(route, actor, built).await;
     // Every cell is normalised on its own, with ITS fixture's labels (an own
     // database has fresh ids per cell), so cells read alike.
@@ -1050,7 +1162,15 @@ async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built) -> String 
         .map(Fixture::name_pairs)
         .unwrap_or_default();
     let text = outcome_text(&mut Normalizer::with_names(&names), &response);
-    row(actor, &text, &route.probes, &deltas)
+    let mut line = row(actor, &text, &route.probes, &deltas);
+    if kc_calls {
+        line.pop();
+        line.push_str(&format!(
+            " | kc calls: {}\n",
+            built.app.stub.admin_calls().len()
+        ));
+    }
+    line
 }
 
 /// Drops an application and its database off the async threads: removing a
@@ -1081,7 +1201,7 @@ async fn render_matrix(
     if matrix.db != Db::None {
         out.push_str(&format!("> {}\n", suite.db_note));
     }
-    for note in env_notes(matrix.env) {
+    for note in env_notes(suite, matrix.env) {
         out.push_str(&format!("> {note}\n"));
     }
 
@@ -1097,7 +1217,7 @@ async fn render_matrix(
             let line = match matrix.db {
                 Db::Shared => {
                     let built = shared.get(suite, matrix.env, dirs).await;
-                    matrix_row(route, *actor, &built).await
+                    matrix_row(route, *actor, &built, matrix.kc_calls).await
                 }
                 Db::None | Db::Own => {
                     let built = if matrix.db == Db::None {
@@ -1105,7 +1225,7 @@ async fn render_matrix(
                     } else {
                         build_database_app(suite, matrix.env, dirs).await
                     };
-                    let line = matrix_row(route, *actor, &built).await;
+                    let line = matrix_row(route, *actor, &built, matrix.kc_calls).await;
                     retire(built).await;
                     line
                 }
@@ -1661,7 +1781,10 @@ pub(crate) type PathPredicate = fn(&str) -> bool;
 pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
     ("alert rules and groups, incidents, process favorites (alerts suite)", deferred_alerts),
     ("notifications", |p| p.starts_with("/api/notifications/")),
-    ("platform admin", |p| p.starts_with("/api/platform-admin/")),
+    (
+        "platform admin dashboard: a WebSocket upgrade, not a request/response route (the platform admin suite owns every other /api/platform-admin/* route)",
+        deferred_admin_dashboard,
+    ),
     ("prometheus scrape endpoints", |p| p.starts_with("/api/prometheus/")),
     (
         "server sub-resources that talk to the agent or stream (live telemetry, historical stream, services, docker, web stats, integrity, terminal, vnc)",
@@ -1675,6 +1798,15 @@ fn cluster_sub_segments(path: &str) -> Option<Vec<&str>> {
     let mut segments = rest.split('/');
     segments.next()?; // {cluster_id}
     Some(segments.collect())
+}
+
+/// The one platform admin route the platform admin suite (VEZHA-46) does not
+/// own: `GET /api/platform-admin/dashboard` is a WebSocket upgrade (the
+/// handler takes a `WebSocketUpgrade` extractor, and its authentication runs
+/// only after a successful upgrade handshake); it belongs with the streaming
+/// routes (VEZHA-48).
+fn deferred_admin_dashboard(path: &str) -> bool {
+    path == "/api/platform-admin/dashboard"
 }
 
 fn deferred_alerts(path: &str) -> bool {
@@ -1718,6 +1850,7 @@ mod tests {
         vec![
             &crate::http_characterization_tests::SUITE,
             &crate::http_characterization_clusters_tests::SUITE,
+            &crate::http_characterization_admin_tests::SUITE,
         ]
     }
 
@@ -1819,6 +1952,9 @@ mod tests {
         assert!(!deferred_agent_facing(
             "/api/clusters/{cluster_id}/servers/{server_id}/pause"
         ));
+        assert!(deferred_admin_dashboard("/api/platform-admin/dashboard"));
+        assert!(!deferred_admin_dashboard("/api/platform-admin/users"));
+        assert!(!deferred_admin_dashboard("/api/platform-admin/dashboard/x"));
     }
 
     fn dummy_auth() -> AuthFixture {

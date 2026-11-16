@@ -1,0 +1,8 @@
+POST /api/platform-admin/global-geo-blocks
+> auth: bearer token of a valid platform admin
+> body: {"level":"Country"}
+
+422 Unprocessable Entity
+content-type: text/plain; charset=utf-8
+
+Failed to deserialize the JSON body into the target type: missing field `code` at line 1 column 19

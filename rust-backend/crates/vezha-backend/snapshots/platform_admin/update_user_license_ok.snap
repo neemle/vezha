@@ -1,0 +1,22 @@
+PUT /api/platform-admin/users/{user_id}/license
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"licenseExpiresAt":"<ts>","licenseLevel":"Level360"}
+
+200 OK
+content-type: application/json
+
+{
+  "blockedAt": null,
+  "createdAt": "<ts>",
+  "deletedAt": null,
+  "id": "<viewer>",
+  "ipMismatchPolicy": "Allow",
+  "isPlatformAdmin": false,
+  "licenseLevel": "Level360",
+  "name": "viewer@vezha.test",
+  "platformPaused": false
+}
+
+database rows, before -> after the call:
+  users on Level360 until 2030: 0 -> 1

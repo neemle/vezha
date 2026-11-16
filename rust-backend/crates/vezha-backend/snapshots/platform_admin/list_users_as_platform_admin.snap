@@ -1,0 +1,126 @@
+GET /api/platform-admin/users
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "root@vezha.test",
+    "id": "<platform-admin>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": true,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "root@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "owner@vezha.test",
+    "id": "<owner>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "owner@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "cluster-admin@vezha.test",
+    "id": "<cluster-admin>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "cluster-admin@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "manager@vezha.test",
+    "id": "<manager>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "manager@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "viewer@vezha.test",
+    "id": "<viewer>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "viewer@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "outsider@vezha.test",
+    "id": "<outsider>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "outsider@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "blocked@vezha.test",
+    "id": "<blocked>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "blocked@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "other-owner@vezha.test",
+    "id": "<other-owner>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": false,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "other-owner@vezha.test",
+    "platformPaused": false
+  },
+  {
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "email": "root2@vezha.test",
+    "id": "<second-admin>",
+    "ipMismatchPolicy": "Allow",
+    "isInGracePeriod": false,
+    "isPlatformAdmin": true,
+    "licenseExpiresAt": null,
+    "licenseLevel": "Total",
+    "name": "root2@vezha.test",
+    "platformPaused": false
+  }
+]

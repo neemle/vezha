@@ -1,0 +1,11 @@
+GET /api/platform-admin/users
+> auth: bearer token of a blocked user
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00010017",
+  "error": "account has been blocked"
+}

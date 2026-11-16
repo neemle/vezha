@@ -1,0 +1,15 @@
+POST /api/platform-admin/geo-blocks/by-user
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"code":"FR","level":"country","userId":"{user_id}"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x0008000C",
+  "error": "invalid geo block level"
+}
+
+database rows, before -> after the call:
+  geo_blocks rows: 3 -> 3

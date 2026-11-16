@@ -1,0 +1,11 @@
+PUT /api/platform-admin/licenses/{license_id}/cancel
+> auth: bearer token of a valid platform admin
+> body: {"comment":"moved to another provider","reason":"requested by the customer"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00080007",
+  "error": "cancel requires database mode"
+}

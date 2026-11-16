@@ -1,0 +1,19 @@
+DELETE /api/platform-admin/customers/{outsider_user_id}
+> auth: bearer token of a user outside the cluster
+> keycloak admin API: answers normally (token 200, user calls 204)
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00080038",
+  "error": "platform admin role is required"
+}
+
+database rows, before -> after the call:
+  deleted users: 1 -> 1
+  app_users rows: 10 -> 10
+
+keycloak admin API calls the backend made:
+  (none)

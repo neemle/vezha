@@ -263,6 +263,7 @@ pub(crate) static SUITE: Suite = Suite {
     matrices,
     seed: cluster_fixture::seed,
     seed_metrics: Some(cluster_fixture::seed_metrics),
+    metrics_note: "recent samples for both servers of cluster A",
     db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)",
     strict_coverage: true,
     uncovered_routes: UNCOVERED_ROUTES,

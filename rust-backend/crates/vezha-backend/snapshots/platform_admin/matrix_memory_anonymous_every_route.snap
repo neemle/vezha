@@ -1,0 +1,106 @@
+matrix: memory_anonymous_every_route
+> every cell runs on a fresh in-memory app (no database)
+
+GET /api/platform-admin/users
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/users/{user_id}/license
+> body: {"licenseLevel":"Level360","licenseExpiresAt":"2030-01-01T00:00:00Z"}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/users/{user_id}/pause
+> body: {"paused":true}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/users/{user_id}/ip-policy
+> body: {"ipMismatchPolicy":"Deny"}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/users/{user_id}/role
+> body: {"isPlatformAdmin":true}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/clusters
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/servers
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/servers/disk-usage
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/servers/{server_id}/block
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/servers/{server_id}/unblock
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/servers/{server_id}/ip-stick-mode
+> body: {"enabled":false}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/servers/{server_id}/license-assignments
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/servers/{server_id}/issue-license
+> body: {"level":"Level720","startDate":"2020-01-01","endDate":"2120-01-01"}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/servers/{server_id}/clear-metrics
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/customers
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/customers/{owner_user_id}/licenses
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/customers/{outsider_user_id}/block
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/customers/{blocked_user_id}/unblock
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/platform-admin/customers/{outsider_user_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/licenses
+> body: {"customerId":"{owner_user_id}","level":"Level360","durationMonths":1200,"startDate":"2020-01-01"}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/licenses/{license_id}/pause
+> body: {"reason":"invoice overdue"}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/licenses/{paused_license_id}/unpause
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/platform-admin/licenses/{license_id}/cancel
+> body: {"reason":"requested by the customer","comment":"moved to another provider"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/platform-admin/licenses/{license_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/geo-blocks/user/{owner_user_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/geo-blocks/by-user
+> body: {"userId":"{user_id}","level":"Country","code":"FR"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/platform-admin/geo-blocks/{geo_block_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/platform-admin/global-geo-blocks
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/global-geo-blocks
+> body: {"level":"Country","code":"KP","blockType":"Ingress"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/platform-admin/global-geo-blocks/{global_geo_block_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/platform-admin/vacuum-metrics
+  anonymous       401 0x00010023 missing bearer token

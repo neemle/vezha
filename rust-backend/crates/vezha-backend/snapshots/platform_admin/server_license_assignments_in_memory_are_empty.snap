@@ -1,0 +1,7 @@
+GET /api/platform-admin/servers/{server_id}/license-assignments
+> auth: bearer token of a valid platform admin
+
+200 OK
+content-type: application/json
+
+[]

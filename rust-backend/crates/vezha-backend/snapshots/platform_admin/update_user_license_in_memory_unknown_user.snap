@@ -1,0 +1,11 @@
+PUT /api/platform-admin/users/{user_id}/license
+> auth: bearer token of a valid platform admin
+> body: {"licenseExpiresAt":"<ts>","licenseLevel":"Level360"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080017",
+  "error": "user not found"
+}

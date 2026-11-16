@@ -1,0 +1,106 @@
+matrix: memory_plain_user_every_route
+> every cell runs on a fresh in-memory app (no database)
+
+GET /api/platform-admin/users
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/users/{user_id}/license
+> body: {"licenseLevel":"Level360","licenseExpiresAt":"2030-01-01T00:00:00Z"}
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/users/{user_id}/pause
+> body: {"paused":true}
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/users/{user_id}/ip-policy
+> body: {"ipMismatchPolicy":"Deny"}
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/users/{user_id}/role
+> body: {"isPlatformAdmin":true}
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/clusters
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/servers
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/servers/disk-usage
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/servers/{server_id}/block
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/servers/{server_id}/unblock
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/servers/{server_id}/ip-stick-mode
+> body: {"enabled":false}
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/servers/{server_id}/license-assignments
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/servers/{server_id}/issue-license
+> body: {"level":"Level720","startDate":"2020-01-01","endDate":"2120-01-01"}
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/servers/{server_id}/clear-metrics
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/customers
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/customers/{owner_user_id}/licenses
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/customers/{outsider_user_id}/block
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/customers/{blocked_user_id}/unblock
+  plain user      403 0x00080038 platform admin role is required
+
+DELETE /api/platform-admin/customers/{outsider_user_id}
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/licenses
+> body: {"customerId":"{owner_user_id}","level":"Level360","durationMonths":1200,"startDate":"2020-01-01"}
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/licenses/{license_id}/pause
+> body: {"reason":"invoice overdue"}
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/licenses/{paused_license_id}/unpause
+  plain user      403 0x00080038 platform admin role is required
+
+PUT /api/platform-admin/licenses/{license_id}/cancel
+> body: {"reason":"requested by the customer","comment":"moved to another provider"}
+  plain user      403 0x00080038 platform admin role is required
+
+DELETE /api/platform-admin/licenses/{license_id}
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/geo-blocks/user/{owner_user_id}
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/geo-blocks/by-user
+> body: {"userId":"{user_id}","level":"Country","code":"FR"}
+  plain user      403 0x00080038 platform admin role is required
+
+DELETE /api/platform-admin/geo-blocks/{geo_block_id}
+  plain user      403 0x00080038 platform admin role is required
+
+GET /api/platform-admin/global-geo-blocks
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/global-geo-blocks
+> body: {"level":"Country","code":"KP","blockType":"Ingress"}
+  plain user      403 0x00080038 platform admin role is required
+
+DELETE /api/platform-admin/global-geo-blocks/{global_geo_block_id}
+  plain user      403 0x00080038 platform admin role is required
+
+POST /api/platform-admin/vacuum-metrics
+  plain user      403 0x00080038 platform admin role is required

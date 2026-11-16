@@ -1,0 +1,12 @@
+PUT /api/platform-admin/licenses/{deleted_license_id}/cancel
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"comment":"moved to another provider","reason":"requested by the customer"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080008",
+  "error": "license not found"
+}

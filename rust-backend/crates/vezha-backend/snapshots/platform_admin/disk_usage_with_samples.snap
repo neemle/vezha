@@ -1,0 +1,19 @@
+GET /api/platform-admin/servers/disk-usage
+> auth: bearer token of a valid platform admin
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples (and two 1-minute buckets) for server web-01 only: with one server the disk-usage rows cannot change order between runs
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "actualBytes": 0,
+    "estimatedBytes": 0,
+    "newestRecord": "<ts>",
+    "oldestRecord": "<ts>",
+    "retentionDays": 7,
+    "rowCount": 2,
+    "serverId": "<server-web>"
+  }
+]

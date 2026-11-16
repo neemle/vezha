@@ -1,0 +1,14 @@
+POST /api/platform-admin/global-geo-blocks
+> auth: bearer token of a valid platform admin
+> body: {"blockType":"Ingress","code":"KP","level":"Country"}
+
+201 Created
+content-type: application/json
+
+{
+  "blockType": "Ingress",
+  "code": "KP",
+  "createdAt": "<ts>",
+  "id": "<uuid-1>",
+  "level": "Country"
+}

@@ -218,8 +218,49 @@ pub(crate) enum TokenMode {
     Fixed { status: u16, body: String },
 }
 
+/// (VEZHA-46) The access token the stub's Keycloak ADMIN token endpoint
+/// issues; every admin call must carry it as a bearer token.
+pub(crate) const ADMIN_ACCESS_TOKEN: &str = "stub-keycloak-admin-token";
+
+/// (VEZHA-46) How the stub's Keycloak ADMIN API behaves. The backend's admin
+/// client (customer block / unblock / delete) POSTs a form to the master
+/// realm's token endpoint and then PUTs / DELETEs
+/// `/admin/realms/<realm>/users/<id>`; both are served by the stub and every
+/// call is recorded ([`OidcStub::admin_calls`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AdminMode {
+    /// The token endpoint issues [`ADMIN_ACCESS_TOKEN`]; user calls answer 204.
+    Ok,
+    /// The admin token endpoint answers this status (a Keycloak that refuses
+    /// the admin credentials, or fails).
+    TokenStatus(u16),
+    /// The token endpoint works; PUT / DELETE on a user answer this status.
+    UsersStatus(u16),
+    /// The identity provider becomes unreachable right after it has served the
+    /// request's authentication (userinfo and the first JWKS fetch): every
+    /// stub response carries `Connection: close` (so no pooled connection
+    /// survives) and, once the JWKS has been served, new connections are
+    /// accepted and closed at once. Assumes the app's JWKS cache is empty, i.e.
+    /// the case sends the first request of a fresh app.
+    Unreachable,
+}
+
+/// (VEZHA-46) One request the backend made to the stub's Keycloak admin API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AdminCall {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    /// The raw `Authorization` header, if any.
+    pub(crate) authorization: Option<String>,
+    /// The request body as text (a urlencoded form for the token call).
+    pub(crate) body: String,
+}
+
 struct StubState {
     issuer: String,
+    /// (VEZHA-46) See [`AdminMode`].
+    admin_mode: Mutex<AdminMode>,
+    admin_calls: Mutex<Vec<AdminCall>>,
     addr: std::net::SocketAddr,
     /// (VEZHA-45) When set, the listener accepts a connection and closes it
     /// at once, without reading a request. See [`OidcStub::drop_connections`].
@@ -276,8 +317,86 @@ impl axum::serve::Listener for StubListener {
     }
 }
 
+/// (VEZHA-46) In [`AdminMode::Unreachable`] every response closes its
+/// connection, so the backend's HTTP client cannot reuse one that predates
+/// the switch to dropping.
+async fn close_connections_when_unreachable(
+    State(state): State<Arc<StubState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if *state.admin_mode.lock().unwrap() == AdminMode::Unreachable {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+/// (VEZHA-46) `POST /realms/master/protocol/openid-connect/token`: the
+/// admin-cli / service-account token the admin client asks for first.
+async fn serve_admin_token(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: String,
+) -> Response {
+    state.admin_calls.lock().unwrap().push(AdminCall {
+        method: "POST".to_string(),
+        path: uri.path().to_string(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        body,
+    });
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::TokenStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => Json(serde_json::json!({
+            "access_token": ADMIN_ACCESS_TOKEN,
+            "expires_in": 60,
+            "token_type": "Bearer",
+        }))
+        .into_response(),
+    }
+}
+
+/// (VEZHA-46) `PUT|DELETE /admin/realms/{realm}/users/{id}`.
+async fn serve_admin_user(
+    State(state): State<Arc<StubState>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    state.admin_calls.lock().unwrap().push(AdminCall {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        body,
+    });
+    let mode = *state.admin_mode.lock().unwrap();
+    match mode {
+        AdminMode::UsersStatus(status) => {
+            fixed_json_response(status, r#"{"error":"stub_admin_failure"}"#.to_string())
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
 async fn serve_jwks(State(state): State<Arc<StubState>>) -> Json<serde_json::Value> {
     state.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    if *state.admin_mode.lock().unwrap() == AdminMode::Unreachable {
+        // From now on every NEW connection is dropped (see AdminMode).
+        state.dropping.store(true, Ordering::SeqCst);
+    }
     let keys: Vec<serde_json::Value> = state
         .published
         .lock()
@@ -388,6 +507,8 @@ impl OidcStub {
         let issuer = format!("http://127.0.0.1:{port}/realms/{REALM}");
         let state = Arc::new(StubState {
             issuer,
+            admin_mode: Mutex::new(AdminMode::Ok),
+            admin_calls: Mutex::new(Vec::new()),
             addr,
             dropping: std::sync::atomic::AtomicBool::new(false),
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
@@ -414,6 +535,21 @@ impl OidcStub {
                 &format!("/realms/{REALM}/protocol/openid-connect/token"),
                 post(serve_token),
             )
+            // (VEZHA-46) the Keycloak admin API the customer block / unblock /
+            // delete routes call: the master realm's token endpoint and the
+            // user resource of any realm.
+            .route(
+                "/realms/master/protocol/openid-connect/token",
+                post(serve_admin_token),
+            )
+            .route(
+                "/admin/realms/{realm}/users/{id}",
+                axum::routing::put(serve_admin_user).delete(serve_admin_user),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                close_connections_when_unreachable,
+            ))
             .with_state(state.clone());
         let listener = StubListener {
             inner: listener,
@@ -456,6 +592,21 @@ impl OidcStub {
 
     pub(crate) fn set_token_mode(&self, mode: TokenMode) {
         *self.state.token_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-46) How the Keycloak admin API behaves from now on.
+    pub(crate) fn set_admin_mode(&self, mode: AdminMode) {
+        *self.state.admin_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-46) Every admin API request received so far, in order.
+    pub(crate) fn admin_calls(&self) -> Vec<AdminCall> {
+        self.state.admin_calls.lock().unwrap().clone()
+    }
+
+    /// (VEZHA-46) Forgets the recorded admin calls.
+    pub(crate) fn clear_admin_calls(&self) {
+        self.state.admin_calls.lock().unwrap().clear();
     }
 
     /// (VEZHA-45) "Identity provider unreachable", cheaply: from now on every

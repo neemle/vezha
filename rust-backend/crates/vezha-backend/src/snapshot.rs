@@ -19,6 +19,7 @@
 //!   | `http(s)://127.0.0.1:PORT` (also `localhost`, `[::1]`) | `<origin>` | no |
 //!   | value of a secret-named JSON key (`accessToken`, `refresh_token`, `password`, `otp`, `bootstrapToken`, `licenseKey`, ...) that no class above caught | `<secret>` | no |
 //!   | an id that a fixture NAMED (VEZHA-45, [`Normalizer::with_names`]) | `<label>` | no: named ids do not consume a `<uuid-N>` number |
+//!   | the number under a day-count key (VEZHA-46: `licenseDaysRemaining` = end date - today) | `"<days>"` | no (null stays null) |
 //!
 //!   JSON objects are rebuilt with their keys sorted. Placeholders never match
 //!   a class, so normalising twice gives the same text (idempotent).
@@ -100,6 +101,19 @@ const SECRET_KEYS: &[&str] = &[
     "invitetoken",
     "invitationtoken",
 ];
+
+/// JSON keys (same comparison) whose NUMBER is a count of days from today
+/// (VEZHA-46): it changes every day, so it is recorded as `"<days>"`.
+const DAY_COUNT_KEYS: &[&str] = &["licensedaysremaining"];
+
+fn is_day_count_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    DAY_COUNT_KEYS.contains(&key.as_str())
+}
 
 const TOKEN_MIN_LEN: usize = 32;
 
@@ -389,6 +403,9 @@ impl Normalizer {
                     out.insert(new_key, new_value);
                 }
                 Value::Object(out)
+            }
+            Value::Number(_) if key.is_some_and(is_day_count_key) => {
+                Value::String("<days>".to_string())
             }
             other => other.clone(),
         }
@@ -846,6 +863,22 @@ mod tests {
         assert_eq!(out["target_version"], "<latest-agent-version>");
         // A server's own installed version is data, not the current release.
         assert_eq!(out["agentVersion"], "0.8.30");
+    }
+
+    #[test]
+    fn a_days_remaining_count_is_redacted_by_key() {
+        // (VEZHA-46) `licenseDaysRemaining` = end date - today: it changes
+        // every day. A null (no licence) stays visible; other numbers are data.
+        let value = serde_json::json!({
+            "licenseDaysRemaining": 26000,
+            "items": [{ "license_days_remaining": 5 }, { "licenseDaysRemaining": null }],
+            "durationMonths": 12,
+        });
+        let out = Normalizer::new().json(&value);
+        assert_eq!(out["licenseDaysRemaining"], "<days>");
+        assert_eq!(out["items"][0]["license_days_remaining"], "<days>");
+        assert!(out["items"][1]["licenseDaysRemaining"].is_null());
+        assert_eq!(out["durationMonths"], 12);
     }
 
     #[test]

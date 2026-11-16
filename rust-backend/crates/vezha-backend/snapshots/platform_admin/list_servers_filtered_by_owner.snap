@@ -1,0 +1,49 @@
+GET /api/platform-admin/servers?ownerId={owner_user_id}
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "activeLicenseId": null,
+    "activeLicenseLevel": null,
+    "activeSshSession": false,
+    "activeVncSession": false,
+    "alias": "primary db",
+    "clusterId": "<cluster-a>",
+    "clusterName": "fixture-cluster",
+    "createdAt": "<ts>",
+    "hostname": "db-01.example.test",
+    "id": "<server-db>",
+    "ingestMode": "Ignore",
+    "ipStickMode": true,
+    "licenseDaysRemaining": null,
+    "name": "db-01",
+    "os": "freebsd",
+    "ownerEmail": "owner@vezha.test",
+    "ownerId": "<owner>",
+    "platformPaused": true
+  },
+  {
+    "activeLicenseId": "<license-total>",
+    "activeLicenseLevel": "Total",
+    "activeSshSession": false,
+    "activeVncSession": false,
+    "alias": null,
+    "clusterId": "<cluster-a>",
+    "clusterName": "fixture-cluster",
+    "createdAt": "<ts>",
+    "hostname": "web-01.example.test",
+    "id": "<server-web>",
+    "ingestMode": "Active",
+    "ipStickMode": true,
+    "licenseDaysRemaining": "<days>",
+    "name": "web-01",
+    "os": "linux",
+    "ownerEmail": "owner@vezha.test",
+    "ownerId": "<owner>",
+    "platformPaused": false
+  }
+]

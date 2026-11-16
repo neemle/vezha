@@ -1,0 +1,14 @@
+PUT /api/platform-admin/licenses/{paused_license_id}/unpause
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00080038",
+  "error": "platform admin role is required"
+}
+
+database rows, before -> after the call:
+  paused licenses: 1 -> 1

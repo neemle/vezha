@@ -99,11 +99,12 @@ database. The embedded RSA keys are TEST ONLY, generated for this purpose (a
 secret scanner such as gitleaks would flag the PEM blocks: allowlist the file if
 one is introduced). The production HTTP client honours proxy environment
 variables, so behind a corporate proxy run these tests with `NO_PROXY=127.0.0.1`.
-Still not covered after VEZHA-44: the IdP admin endpoints (Keycloak user
-creation for self-serve registration) and behaviours tracked in VEZHA-55 (no
+Still not covered after VEZHA-44: the IdP admin endpoint that creates a Keycloak
+user for self-serve registration (the block / unblock / delete calls are
+covered since VEZHA-46, see below) and behaviours tracked in VEZHA-55 (no
 `aud` check, fail-open blocked check on a DB error).
 
-### HTTP characterization suites (VEZHA-44, VEZHA-45)
+### HTTP characterization suites (VEZHA-44, VEZHA-45, VEZHA-46)
 
 Pin what the router answers today (status, selected headers, body) as
 reviewable text files, so a refactor that changes a response fails a test with a
@@ -116,6 +117,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
+| `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences), 211 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -140,12 +142,17 @@ How the runner behaves (details in the `characterization.rs` header):
   A write request never shares a database, even when it is expected to be denied.
   Cases are order-independent and run concurrently (6 at a time; the runtime is
   single-threaded, this only overlaps database waits). The suite 2 database tier
-  takes about 30-37 s on Windows (more under CPU load); the plain `cargo test` suite about 2 s.
+  takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 40-45 s
+  (about 300 database clones: every write matrix cell has its own), so the whole
+  `--ignored` run (all suites and the other database tests, `--test-threads 8`)
+  is about 60-75 s (34 tests); the plain `cargo test` suite about 2 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
   transaction (server delete, cluster delete, member removal, licence
-  assignment) are pinned.
+  assignment, and since suite 3 the platform admin writes) are pinned. A probe
+  whose SQL starts with `@metrics ` runs against the metrics stand-in
+  (`Env::Metrics`) instead of the business database.
 - `{name}` in a case path, body or probe SQL is replaced by a fixture id (the
   names match the route parameter names: `{cluster_id}`, `{server_id}`,
   `{user_id}` = the Viewer, `{invitation_id}`, plus `{empty_cluster_id}`,
@@ -159,6 +166,21 @@ How the runner behaves (details in the `characterization.rs` header):
 - Identity provider outages: `OidcStub::drop_connections()` (accept, then close
   at once) replaces stopping the stub; a refused loopback connect costs about
   2 s per attempt on Windows. Only NEW connections are dropped.
+- The Keycloak ADMIN API (VEZHA-46): the stub also serves the master realm's
+  token endpoint and `PUT|DELETE /admin/realms/{realm}/users/{id}` and records
+  every call (`OidcStub::admin_calls()`: method, path, bearer, body). The
+  backend's admin client reaches it through the issuer URL the test
+  configuration already gives it (admin-user password grant; the
+  service-account grant is not exercised). `case.kc(AdminMode::..)` sets the
+  stub's behaviour (`Ok`, `TokenStatus(n)`, `UsersStatus(n)`, `Unreachable` =
+  the provider vanishes once the caller is authenticated; it assumes the first
+  request of a fresh app) and makes the snapshot list the calls ("(none)" when
+  a denied request must not reach Keycloak); a matrix built with
+  `with_kc_calls()` shows `| kc calls: N` in every row.
+- A suite names what its metrics stand-in holds (`Suite::metrics_note`); suite 3
+  keeps ONE server's samples because `disk-usage` groups by server id in hash
+  order and ids are random per run, so two servers would make its snapshot
+  flip. `licenseDaysRemaining` (end date - today) is normalised to `"<days>"`.
 - Guards (plain `cargo test`): every in-scope route is covered or listed as
   uncovered with a reason; suite 2 (`strict_coverage`) derives coverage from the
   cases and matrices it runs and requires a recorded success AND denial per
@@ -170,6 +192,21 @@ How the runner behaves (details in the `characterization.rs` header):
   features; the full list is `UNCOVERED_BEHAVIOURS`. No in-scope handler calls
   Keycloak, SMTP or Redis (an invitation only inserts a row), so no stub for
   them was needed; the metrics database is a plain-Postgres stand-in.
+- Suite 3 (`platform_admin`): every route has a recorded success and denial
+  (anonymous 401, plain user / cluster roles / blocked / deleted 403, in
+  matrices and cases) and `matrix_memory_*` sweeps run in the plain `cargo test`.
+  Customer block / unblock / delete record the Keycloak calls and the failure
+  paths (what stays behind in the database when Keycloak answers 500, refuses the
+  admin token or is unreachable). TimescaleDB-dependent routes (disk usage,
+  clear-metrics, vacuum-metrics) are recorded against the plain-Postgres
+  stand-in and listed in `UNCOVERED_BEHAVIOURS` (needs the extension, VEZHA-31).
+  `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
+  in-process router has no upgrade state (it answers 426 whatever the token), so
+  its authentication cannot be reached and it stays in `DEFERRED_GROUPS` for the
+  streaming suite (VEZHA-48); the 400 / 426 it does give are asserted in a plain
+  test. The suite's questionable behaviour (a licence duration that panics the
+  handler, Keycloak calls after the database write, no audit rows, ...) is
+  `PINNED_QUESTIONABLE`.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
   when `VEZHA_UPDATE_SNAPSHOTS` is exactly `1`. A mismatch prints a line diff
@@ -200,9 +237,10 @@ How the runner behaves (details in the `characterization.rs` header):
   are done in VEZHA-45: the case runner is its own module, the 4 s Windows
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and
-  `VEZHA_CASE` exists. The next suites (alerts and incidents, notifications,
-  platform admin, the agent-facing server sub-resources) add a `Suite` and move
-  their routes out of `DEFERRED_GROUPS`.
+  `VEZHA_CASE` exists. Suite 3 (platform admin, VEZHA-46) is done; the next
+  suites (alerts and incidents, notifications, prometheus, the agent-facing
+  server sub-resources and the dashboard / streaming routes) add a `Suite` and
+  move their routes out of `DEFERRED_GROUPS`.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 

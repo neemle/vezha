@@ -1,0 +1,10 @@
+DELETE /api/platform-admin/global-geo-blocks/{global_geo_block_id}
+> auth: bearer token of a valid platform admin
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080014",
+  "error": "global geo block not found"
+}

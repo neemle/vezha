@@ -1,0 +1,28 @@
+PUT /api/platform-admin/licenses/{license_id}/pause
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"reason":"invoice overdue"}
+
+200 OK
+content-type: application/json
+
+{
+  "cancelComment": null,
+  "cancelReason": null,
+  "cancelledAt": null,
+  "createdAt": "<ts>",
+  "createdByUserId": "<platform-admin>",
+  "customerId": "<owner>",
+  "deletedAt": null,
+  "durationMonths": 12,
+  "endDate": "<date>",
+  "id": "<license-total>",
+  "isActive": false,
+  "level": "Total",
+  "pauseReason": "invoice overdue",
+  "pausedAt": "<ts>",
+  "startDate": "<date>"
+}
+
+database rows, before -> after the call:
+  paused licenses: 1 -> 2

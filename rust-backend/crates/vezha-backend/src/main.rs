@@ -43,6 +43,8 @@ mod characterization;
 #[cfg(test)]
 mod cluster_fixture;
 #[cfg(test)]
+mod http_characterization_admin_tests;
+#[cfg(test)]
 mod http_characterization_clusters_tests;
 #[cfg(test)]
 mod http_characterization_tests;

@@ -1,0 +1,13 @@
+GET /api/platform-admin/customers?search=%25_
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+{
+  "items": [],
+  "page": 1,
+  "pageSize": 50,
+  "total": 0
+}

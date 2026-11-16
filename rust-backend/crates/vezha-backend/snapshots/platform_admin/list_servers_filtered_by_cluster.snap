@@ -1,0 +1,29 @@
+GET /api/platform-admin/servers?clusterId={other_cluster_id}
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "activeLicenseId": null,
+    "activeLicenseLevel": null,
+    "activeSshSession": false,
+    "activeVncSession": false,
+    "alias": null,
+    "clusterId": "<cluster-b>",
+    "clusterName": "other-cluster",
+    "createdAt": "<ts>",
+    "hostname": "b-01.example.test",
+    "id": "<server-b>",
+    "ingestMode": "Active",
+    "ipStickMode": true,
+    "licenseDaysRemaining": null,
+    "name": "b-01",
+    "os": "macos",
+    "ownerEmail": "other-owner@vezha.test",
+    "ownerId": "<other-owner>",
+    "platformPaused": false
+  }
+]

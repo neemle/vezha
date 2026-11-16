@@ -1,0 +1,22 @@
+PUT /api/platform-admin/users/{user_id}/ip-policy
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"ipMismatchPolicy":"Deny"}
+
+200 OK
+content-type: application/json
+
+{
+  "blockedAt": null,
+  "createdAt": "<ts>",
+  "deletedAt": null,
+  "id": "<viewer>",
+  "ipMismatchPolicy": "Deny",
+  "isPlatformAdmin": false,
+  "licenseLevel": "Total",
+  "name": "viewer@vezha.test",
+  "platformPaused": false
+}
+
+database rows, before -> after the call:
+  users with policy Deny: 0 -> 1

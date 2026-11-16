@@ -1,0 +1,10 @@
+POST /api/platform-admin/vacuum-metrics
+> auth: bearer token of a valid platform admin
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00080029",
+  "error": "metrics DB not available"
+}

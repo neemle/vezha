@@ -1,0 +1,15 @@
+POST /api/platform-admin/licenses
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"customerId":"<uuid-1>","durationMonths":12,"level":"Total","startDate":"<date>"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00FF0002",
+  "error": "failed to create license"
+}
+
+database rows, before -> after the call:
+  licenses rows: 6 -> 6

@@ -1,0 +1,15 @@
+POST /api/platform-admin/licenses
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"customerId":"{owner_user_id}","durationMonths":12,"level":"Platinum","startDate":"<date>"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x0008002A",
+  "error": "invalid license level"
+}
+
+database rows, before -> after the call:
+  licenses rows: 6 -> 6

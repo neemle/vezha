@@ -1,0 +1,56 @@
+GET /api/platform-admin/customers?from=<ts>&to=<ts>&sortField=email&sortOrder=asc
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+{
+  "items": [
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "cluster-admin@vezha.test",
+      "id": "<cluster-admin>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "cluster-admin@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "manager@vezha.test",
+      "id": "<manager>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "manager@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "viewer@vezha.test",
+      "id": "<viewer>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "viewer@vezha.test",
+      "serverCount": 0
+    }
+  ],
+  "page": 1,
+  "pageSize": 50,
+  "total": 3
+}

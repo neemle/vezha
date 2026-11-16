@@ -1,0 +1,11 @@
+DELETE /api/platform-admin/licenses/<uuid-1>
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00080032",
+  "error": "license not found"
+}

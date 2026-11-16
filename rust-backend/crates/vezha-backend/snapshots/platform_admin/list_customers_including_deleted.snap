@@ -1,0 +1,154 @@
+GET /api/platform-admin/customers?includeDeleted=true&sortField=email&sortOrder=asc
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+200 OK
+content-type: application/json
+
+{
+  "items": [
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": "<ts>",
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "blocked@vezha.test",
+      "id": "<blocked>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "blocked@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "cluster-admin@vezha.test",
+      "id": "<cluster-admin>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "cluster-admin@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": "<ts>",
+      "email": "deleted@vezha.test",
+      "id": "<deleted>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "deleted@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "manager@vezha.test",
+      "id": "<manager>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "manager@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 1,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "other-owner@vezha.test",
+      "id": "<other-owner>",
+      "isPlatformAdmin": false,
+      "licenseCount": 1,
+      "name": "other-owner@vezha.test",
+      "serverCount": 1
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "outsider@vezha.test",
+      "id": "<outsider>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "outsider@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 2,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "owner@vezha.test",
+      "id": "<owner>",
+      "isPlatformAdmin": false,
+      "licenseCount": 4,
+      "name": "owner@vezha.test",
+      "serverCount": 2
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "root2@vezha.test",
+      "id": "<second-admin>",
+      "isPlatformAdmin": true,
+      "licenseCount": 0,
+      "name": "root2@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "root@vezha.test",
+      "id": "<platform-admin>",
+      "isPlatformAdmin": true,
+      "licenseCount": 0,
+      "name": "root@vezha.test",
+      "serverCount": 0
+    },
+    {
+      "activeSshSessions": 0,
+      "activeVncSessions": 0,
+      "blockedAt": null,
+      "clusterCount": 0,
+      "createdAt": "<ts>",
+      "deletedAt": null,
+      "email": "viewer@vezha.test",
+      "id": "<viewer>",
+      "isPlatformAdmin": false,
+      "licenseCount": 0,
+      "name": "viewer@vezha.test",
+      "serverCount": 0
+    }
+  ],
+  "page": 1,
+  "pageSize": 50,
+  "total": 10
+}

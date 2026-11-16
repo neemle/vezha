@@ -1,0 +1,11 @@
+PUT /api/platform-admin/users/{user_id}/role
+> auth: bearer token of a valid platform admin
+> body: {"isPlatformAdmin":true}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x0008001F",
+  "error": "user not found"
+}

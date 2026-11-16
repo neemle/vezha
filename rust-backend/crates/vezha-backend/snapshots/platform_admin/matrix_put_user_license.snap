@@ -1,0 +1,14 @@
+matrix: put_user_license
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+PUT /api/platform-admin/users/{user_id}/license
+> body: {"licenseLevel":"Level360","licenseExpiresAt":"2030-01-01T00:00:00Z"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: users on Level360 0->1
+  owner           403 0x00080038 platform admin role is required | db: unchanged
+  Admin           403 0x00080038 platform admin role is required | db: unchanged
+  Viewer          403 0x00080038 platform admin role is required | db: unchanged
+  outsider        403 0x00080038 platform admin role is required | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

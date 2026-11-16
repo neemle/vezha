@@ -1,0 +1,14 @@
+POST /api/platform-admin/customers/{outsider_user_id}/block
+> auth: bearer token of a valid platform admin
+> keycloak admin API: answers normally (token 200, user calls 204)
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00080021",
+  "error": "DB required"
+}
+
+keycloak admin API calls the backend made:
+  (none)

@@ -1,0 +1,14 @@
+DELETE /api/platform-admin/geo-blocks/{geo_block_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00080038",
+  "error": "platform admin role is required"
+}
+
+database rows, before -> after the call:
+  geo_blocks rows: 3 -> 3

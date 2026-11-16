@@ -1,0 +1,22 @@
+DELETE /api/platform-admin/customers/{outsider_user_id}
+> auth: bearer token of a valid platform admin
+> keycloak admin API: the admin token endpoint works, user calls answer 500
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x0001000E",
+  "error": "failed to delete user in identity provider"
+}
+
+database rows, before -> after the call:
+  deleted users: 1 -> 2
+  app_users rows: 10 -> 10
+
+keycloak admin API calls the backend made:
+  1. POST /realms/master/protocol/openid-connect/token
+       body: grant_type=password&client_id=admin-cli&username=stub-admin&password=
+  2. DELETE /admin/realms/vezha-test/users/<outsider>
+       authorization: Bearer <the admin token the stub issued>

@@ -1,0 +1,2423 @@
+//! HTTP characterization suite 3: platform admin (VEZHA-46).
+//!
+//! Pins what the business-api router answers TODAY for the `/api/platform-admin/*`
+//! routes - status, selected headers, body, error code, and (for writes) the
+//! database state left behind and the calls made to the identity provider's
+//! admin API - so that the refactor (VEZHA-30/37) fails a test with a readable
+//! diff when anything changes. Nothing here says the behaviour is right: what
+//! looks wrong is left alone and listed in [`PINNED_QUESTIONABLE`], so fixing
+//! it later flips a snapshot on purpose. The case DSL, the runner and the guards
+//! are `characterization`; the database world is [`seed`] (the cluster fixture
+//! of suite 2 plus geo blocks, more licences and a second platform admin).
+//!
+//! # Scope (the in-scope predicate is [`in_scope`])
+//!
+//! Every `/api/platform-admin/*` route except the dashboard (31 routes):
+//!
+//! * users: `GET users`, `PUT users/{id}/license|pause|ip-policy|role`
+//! * `GET clusters`, `GET servers`, `GET servers/disk-usage`,
+//!   `PUT servers/{id}/block|unblock|ip-stick-mode`,
+//!   `GET servers/{id}/license-assignments`, `POST servers/{id}/issue-license`,
+//!   `POST servers/{id}/clear-metrics`
+//! * customers: `GET customers`, `GET customers/{id}/licenses`,
+//!   `POST customers/{id}/block|unblock`, `DELETE customers/{id}`
+//! * licences: `POST licenses`, `PUT licenses/{id}/pause|unpause|cancel`,
+//!   `DELETE licenses/{id}`
+//! * geo blocks: `GET geo-blocks/user/{id}`, `POST geo-blocks/by-user`,
+//!   `DELETE geo-blocks/{id}`, `GET|POST global-geo-blocks`,
+//!   `DELETE global-geo-blocks/{id}`
+//! * `POST vacuum-metrics`
+//!
+//! Deliberately NOT here: `GET /api/platform-admin/dashboard`. It is a
+//! WebSocket upgrade (`stream_admin_dashboard` takes a `WebSocketUpgrade`
+//! extractor and streams a JSON snapshot every 3 s), not an SSE route and not a
+//! request/response route; it stays in `characterization::DEFERRED_GROUPS` for
+//! the streaming suite (VEZHA-48).
+//!
+//! # What is recorded
+//!
+//! * **Cases** (`snapshots/platform_admin/<case>.snap`): one request, the
+//!   status, headers and body; writes record `rows before -> after` of the
+//!   tables they touch (the handlers run several statements WITHOUT a
+//!   transaction, so what they leave behind is behaviour), and the customer
+//!   block / unblock / delete cases record every call the backend made to the
+//!   Keycloak ADMIN API. That API is the OIDC stub (`oidc_stub::AdminMode`): the
+//!   backend's admin client is pointed at it by the same configuration the
+//!   production client reads, the stub serves the master realm's token endpoint
+//!   and `PUT|DELETE /admin/realms/{realm}/users/{id}`, and the snapshot lists
+//!   method, path, bearer token and body of each call. Failure paths (the token
+//!   endpoint or the user call answering 500, Keycloak answering 404, the
+//!   provider becoming unreachable after the caller was authenticated) are
+//!   pinned together with what stays behind in the database.
+//! * **Matrices** (`matrix_<route>.snap`): every route against the actors
+//!   anonymous / platform admin / cluster owner / cluster Admin / cluster Viewer
+//!   / outsider / blocked / deleted. Read routes share one database; write
+//!   routes run every cell on its own copy and the row shows which cells changed
+//!   the database (customer matrices also count the Keycloak calls). Two
+//!   in-memory sweeps run in every plain `cargo test`: every route against an
+//!   anonymous and a plain user.
+//! * Every route has at least one recorded success AND one denial (guard
+//!   `every_route_has_a_recorded_success_and_denial`, which reads the snapshot
+//!   files).
+//!
+//! # Determinism
+//!
+//! Ids are random per database and appear as `<owner>`, `<license-total>` ...
+//! (named ids); timestamps, dates and the number of days a licence has left
+//! are normalised (`snapshot::Normalizer`); every case that writes has its own
+//! database. Bodies of licence creation always give `startDate`: without it the
+//! start is "tomorrow" (still normalised to `<date>`, but the case would
+//! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is read by the
+//! disk-usage handler at request time; the suite assumes it is unset.
+//!
+//! # TimescaleDB
+//!
+//! The metrics database is the plain-Postgres stand-in of suite 2
+//! (`cluster_fixture::seed_metrics`). Disk usage, clear-metrics and
+//! vacuum-metrics are recorded as they behave against it (`hypertable_size`
+//! does not exist there, so the handler's fallback to 0 is what is pinned);
+//! storage behaviour is listed in [`UNCOVERED_BEHAVIOURS`] (VEZHA-31).
+
+use axum::http::StatusCode;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
+use uuid::Uuid;
+
+use super::characterization::{
+    Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
+    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
+    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
+    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
+    assert_reasons_documented, build_database_app, case, matrix, run_suite, token_spec,
+};
+use super::cluster_fixture;
+use super::connect_postgres;
+use super::http_harness::{HttpResponse, TestRequest, next_client_ip};
+use super::oidc_stub::{AdminMode, SeedUser, TokenSpec};
+use super::pg_test_harness::TestDb;
+
+const SUITE_NAME: &str = "platform_admin";
+
+/// In-scope routes that no case covers, as `("METHOD path", reason)`.
+const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
+
+/// Branches of covered routes that are deliberately NOT characterised, with the
+/// reason. Documentation only (nothing can enumerate branches).
+const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
+    (
+        "GET /api/platform-admin/dashboard (WebSocket)",
+        "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; owned by the streaming suite (VEZHA-48) through characterization::DEFERRED_GROUPS",
+    ),
+    (
+        "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",
+        "needs the timescaledb extension (VEZHA-31); on the plain-Postgres stand-in `hypertable_size('metric_samples')` does not exist, the handler falls back to 0 and every actualBytes / estimatedBytes is 0 - that fallback is what is pinned, real storage sizes are not",
+    ),
+    (
+        "POST servers/{id}/clear-metrics: background `VACUUM metric_samples`, hypertable chunk deletes, the 1-minute continuous aggregate",
+        "needs the timescaledb extension (VEZHA-31); the stand-in is a plain table, so the DELETE row counts are pinned but whether the continuous aggregate (metric_samples_1m) is invalidated, how chunks are dropped, and what the spawned VACUUM does are not; the VACUUM task is fire-and-forget and its result is never observable through the API",
+    ),
+    (
+        "POST vacuum-metrics: `VACUUM FULL metric_samples` on a hypertable",
+        "needs the timescaledb extension (VEZHA-31); only the immediate 202 (and the 500 without a metrics database) is pinned: the vacuum runs in a spawned task whose outcome, duration and ACCESS EXCLUSIVE lock are not observable, and on a hypertable it works per chunk",
+    ),
+    (
+        "Keycloak admin client with a service account (KEYCLOAK_SERVICE_CLIENT_ID / _SECRET)",
+        "the test configuration uses the admin-user password grant (KEYCLOAK_ADMIN); the client_credentials branch of get_keycloak_admin_token builds a different token request (same endpoint family, realm instead of master) and is not exercised",
+    ),
+    (
+        "Keycloak admin token reuse / expiry",
+        "every block, unblock and delete asks for a fresh admin token (no cache); the stub's token never expires, so a refused token mid-request is not modelled beyond the 500 answers",
+    ),
+    (
+        "user and customer updates: legacy `customers` / `users` mirror (ensure_legacy_user_row)",
+        "only runs when both legacy tables exist; BUSINESS_SCHEMA_SQL creates neither, so the call is a no-op here and the legacy upsert is not pinned",
+    ),
+    (
+        "in-memory authorisation of the platform admin routes beyond the sweeps",
+        "without a business database `require_admin` trusts the token claim only; the sweeps pin anonymous 401 and plain-user 403 for every route and a few in-memory successes, the many 'DB required' answers are listed as one group in PINNED_QUESTIONABLE",
+    ),
+    (
+        "pool exhaustion / database errors (500 0x00FF0002)",
+        "needs fault injection into the connection pool; only the 500s produced by a foreign-key violation (licence for an unknown customer) and a unique violation (duplicate global geo block) are pinned",
+    ),
+    (
+        "SMTP, Redis, NATS",
+        "none of the platform admin handlers calls them: block / unblock / delete talk to the identity provider only, nothing is mailed or published",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
+/// a deliberate decision. Each entry names the snapshots that show it.
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    // ---- looks like a bug --------------------------------------------------
+    (
+        "a_negative_or_absurd_licence_duration_panics_the_handler (dedicated test, no snapshot)",
+        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `NaiveDate + Months`, which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test)",
+    ),
+    (
+        "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
+        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success",
+    ),
+    (
+        "update_user_license_of_a_deleted_user_still_works / update_user_role_promotes_a_blocked_user",
+        "the four PUT users/{id}/... routes RETURN a column list without blocked_at / deleted_at, so their response says blockedAt: null, deletedAt: null for a blocked or deleted account; none of them filters out a deleted account (200, the tombstone is edited); the same stale row is written into the in-memory user cache",
+    ),
+    (
+        "a_role_change_is_overwritten_by_the_next_request_of_that_user (dedicated test, no snapshot) / update_user_role_promotes_a_user",
+        "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between",
+    ),
+    (
+        "issue_license_ok / issue_license_accepts_an_unknown_level / issue_license_end_before_start_gets_zero_months / issue_license_activates_an_ignored_server",
+        "POST servers/{id}/issue-license runs three writes without a transaction (licence, assignment, ingest_mode) and does not validate level ('Platinum' is stored; create_license does validate it) or the date order (end before start is accepted as a 0-month licence); it does not deactivate the server's current assignment, so the server ends up with TWO active assignments; the licence belongs to the cluster owner as customer",
+    ),
+    (
+        "delete_license_ok_leaves_its_server_assignment_active / pause_license_that_is_cancelled_is_accepted / cancel_license_ok / list_clusters_as_platform_admin",
+        "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active",
+    ),
+    // ---- data and history left behind ---------------------------------------
+    (
+        "delete_customer_that_owns_clusters_leaves_them_behind / a_deleted_customers_clusters_stay_usable_for_their_members",
+        "deleting a customer is a tombstone (deleted_at) that cascades nowhere: the owner's clusters, servers, licences, assignments, members and OTPs all stay (clusters 3 -> 3, servers 3 -> 3) and the cluster keeps working for its members under an owner who can no longer sign in; there is no transfer and no check that the customer owns anything",
+    ),
+    (
+        "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
+        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table",
+    ),
+    (
+        "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
+        "the only guard on block / delete / demote is 'not yourself': any platform admin can block or delete another platform admin (there is no last-admin or peer protection); a blocked admin is then refused at 0x00010017 before the role check",
+    ),
+    (
+        "block_customer_refreshes_blocked_at_of_a_blocked_customer",
+        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost",
+    ),
+    (
+        "a_paused_user_can_still_use_the_api (dedicated test, no snapshot) / pause_user_ok",
+        "PUT users/{id}/pause stores platformPaused and the HTTP request path never reads it: a paused user is not refused (their clusters answer 200); only blocking a customer, and pausing a server, change what a request gets",
+    ),
+    (
+        "clear_metrics_accepts_any_text_as_a_server_id / clear_metrics_ok",
+        "POST servers/{id}/clear-metrics takes the id as free text (no uuid check, no check that the server exists) and always answers 204, even when nothing was deleted; it deletes a customer's metric history with no confirmation and no audit row, then spawns a VACUUM whose result nobody sees",
+    ),
+    (
+        "vacuum_metrics_is_accepted",
+        "POST vacuum-metrics answers 202 and spawns `VACUUM FULL metric_samples` whose failure is dropped (`let _ =`); every call spawns another one (no single-flight, no rate limit). From the code: VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31)",
+    ),
+    // ---- validation and shape ----------------------------------------------
+    (
+        "create_license_for_an_unknown_customer_fails_on_the_foreign_key / create_global_geo_block_duplicate_fails_on_the_unique_index",
+        "database constraint violations surface as 500 0x00FF0002 instead of 404 / 409: a licence for an unknown customer (foreign key) and a duplicate global geo block (unique level + code + type); create_geo_block_by_user checks the user itself and answers 400, not 404",
+    ),
+    (
+        "create_license_zero_months_ends_the_day_it_starts / create_license_for_a_blocked_customer_is_accepted",
+        "no validation of durationMonths (0 gives a licence that ends the day it starts) or of the customer's state (blocked and deleted customers can be given licences); the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made",
+    ),
+    (
+        "create_geo_block_duplicate_is_accepted / create_geo_block_accepts_any_code / create_geo_block_for_a_deleted_user_is_accepted / create_global_geo_block_total_type_and_any_code / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
+        "geo blocks have no validation beyond the level / type words: the code may be empty or any text (no ISO check), the same per-user block can be created twice, a deleted user can be given one; the global list shows a block of level City with an empty code",
+    ),
+    (
+        "block_server_unknown_id_is_not_found vs clear_metrics_accepts_any_text_as_a_server_id vs server_license_assignments_of_an_unknown_server_are_empty vs customer_licenses_of_an_unknown_customer_are_empty vs create_geo_block_unknown_user_is_a_bad_request",
+        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete), 200 [] (assignments, customer licences, geo blocks of a user), 204 (clear-metrics), 400 (geo block creation), 500 (licence creation)",
+    ),
+    (
+        "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
+        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has lastSeenAt and the active licence null (GET servers shows the licence); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster",
+    ),
+    (
+        "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
+        "the customer list silently ignores an unparsable from / to and an unknown sortField or sortOrder and clamps pageSize, where update_user_license answers 400 for an unparsable date; invalid page numbers are a text/plain 400 from the query extractor",
+    ),
+    (
+        "ip_stick_mode_bad_body_is_rejected_before_authentication / *_rejected_by_the_extractor / pause_user_snake_case_field_is_rejected",
+        "body and query extractors run before the handler's authentication: an anonymous request with a malformed body gets a text/plain 422 that names the missing field and the column, not the JSON 401; extractor errors are not in the {code,error} envelope (also pinned for suite 2)",
+    ),
+    (
+        "matrix_memory_plain_user_every_route / block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
+        "without a business database (a dev fallback) 'DB required' is a 500 for block / unblock / delete / licence create / pause / unpause / delete / issue and a 400 for cancel; the user and customer lists show only the caller (the one row the store holds); server and geo-block routes act on the in-memory store (unknown ids: 404 / 400)",
+    ),
+];
+
+/// Snapshots written by dedicated tests rather than by the case table: none.
+const EXTRA_SNAPSHOTS: &[&str] = &[];
+
+pub(crate) static SUITE: Suite = Suite {
+    name: SUITE_NAME,
+    in_scope,
+    cases,
+    matrices,
+    seed,
+    seed_metrics: Some(seed_metrics),
+    metrics_note: "recent samples (and two 1-minute buckets) for server web-01 only: with one server the disk-usage rows cannot change order between runs",
+    db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences",
+    strict_coverage: true,
+    uncovered_routes: UNCOVERED_ROUTES,
+    uncovered_behaviours: UNCOVERED_BEHAVIOURS,
+    pinned: PINNED_QUESTIONABLE,
+    extra_snapshots: EXTRA_SNAPSHOTS,
+};
+
+/// The in-scope predicate: every `/api/platform-admin/*` route but the
+/// dashboard WebSocket.
+fn in_scope(path: &str) -> bool {
+    path.starts_with("/api/platform-admin/") && path != "/api/platform-admin/dashboard"
+}
+
+#[test]
+fn the_in_scope_predicate_selects_the_platform_admin_routes_but_the_dashboard() {
+    for path in [
+        "/api/platform-admin/users",
+        "/api/platform-admin/users/{user_id}/role",
+        "/api/platform-admin/servers/disk-usage",
+        "/api/platform-admin/global-geo-blocks/{id}",
+        "/api/platform-admin/vacuum-metrics",
+    ] {
+        assert!(in_scope(path), "{path}");
+    }
+    for path in [
+        "/api/platform-admin/dashboard",
+        "/api/clusters",
+        "/api/auth/me",
+        "/api/platform-admin",
+        "",
+    ] {
+        assert!(!in_scope(path), "{path}");
+    }
+}
+
+#[test]
+fn in_scope_routes_are_covered_or_listed() {
+    assert_in_scope_routes_covered_or_listed(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_success_and_denial() {
+    assert_every_route_has_a_success_and_a_denial(&SUITE);
+}
+
+#[test]
+fn case_names_are_unique_and_snapshot_safe() {
+    assert_case_names_unique_and_snapshot_safe(&SUITE);
+}
+
+#[test]
+fn every_recorded_snapshot_belongs_to_a_case_or_matrix() {
+    assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn every_case_and_matrix_has_a_recorded_snapshot() {
+    assert_every_case_has_a_recorded_snapshot(&SUITE);
+}
+
+#[test]
+fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
+    assert_reasons_documented(&SUITE);
+}
+
+#[tokio::test]
+async fn in_memory_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Memory).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Database).await;
+}
+
+// ---------------------------------------------------------------------------
+// The database world
+// ---------------------------------------------------------------------------
+
+/// `(id name for `{...}` templates, label shown in snapshots)` added to the
+/// cluster fixture's names.
+const NAMED: &[(&str, &str)] = &[
+    ("second_admin_user_id", "second-admin"),
+    ("geo_block_id", "geo-owner-de"),
+    ("geo_block_2_id", "geo-owner-as"),
+    ("other_geo_block_id", "geo-other"),
+    ("global_geo_block_id", "global-ru"),
+    ("global_geo_block_2_id", "global-as"),
+    ("paused_license_id", "license-paused"),
+    ("cancelled_license_id", "license-cancelled"),
+    ("deleted_license_id", "license-deleted"),
+];
+
+/// The extra rows; `@name@` is replaced by the id of that name. Ordering
+/// columns are made explicit (the suite-2 rows share one `NOW()` per
+/// statement), so list orders never depend on ties.
+const ADMIN_WORLD_SQL: &str = "
+UPDATE app_users u SET created_at = TIMESTAMPTZ '2025-01-01 00:00:00+00' + (r.n || ' hours')::interval
+  FROM (SELECT id, row_number() OVER (ORDER BY created_at, email) AS n FROM app_users) r
+  WHERE u.id = r.id;
+
+UPDATE licenses SET created_at = NOW() - interval '10 hours' WHERE id = '@license_id@';
+UPDATE licenses SET created_at = NOW() - interval '9 hours' WHERE id = '@spare_license_id@';
+UPDATE licenses SET created_at = NOW() - interval '8 hours' WHERE id = '@foreign_license_id@';
+UPDATE incidents SET created_at = NOW() - interval '2 hours' WHERE id = '@incident_id@';
+UPDATE incidents SET created_at = NOW() - interval '1 hour' WHERE id = '@cluster_incident_id@';
+
+INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id,
+                      created_at, paused_at, pause_reason, is_active, cancelled_at, cancel_reason,
+                      cancel_comment, deleted_at) VALUES
+  ('@paused_license_id@', '@owner_user_id@', 'Level720', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
+   NOW() - interval '7 hours', NOW() - interval '1 day', 'invoice overdue', true, NULL, NULL, NULL, NULL),
+  ('@cancelled_license_id@', '@owner_user_id@', 'Free', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
+   NOW() - interval '6 hours', NULL, NULL, false, NOW() - interval '2 days', 'Cancelled by admin', 'duplicate order', NULL),
+  ('@deleted_license_id@', '@owner_user_id@', 'Total', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
+   NOW() - interval '5 hours', NULL, NULL, true, NULL, NULL, NULL, NOW() - interval '1 day');
+
+INSERT INTO geo_blocks (id, customer_id, level, code, created_at) VALUES
+  ('@geo_block_id@', '@owner_user_id@', 'Country', 'DE', NOW() - interval '2 hours'),
+  ('@geo_block_2_id@', '@owner_user_id@', 'Continent', 'AS', NOW() - interval '1 hour'),
+  ('@other_geo_block_id@', '@other_owner_user_id@', 'City', 'Berlin', NOW());
+
+INSERT INTO global_geo_blocks (id, level, code, block_type, created_at) VALUES
+  ('@global_geo_block_id@', 'Country', 'RU', 'Ingress', NOW() - interval '2 hours'),
+  ('@global_geo_block_2_id@', 'Continent', 'AS', 'Total', NOW() - interval '1 hour');
+";
+
+/// The cluster fixture of suite 2 plus the rows above.
+fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
+    Box::pin(async move {
+        let mut fixture = cluster_fixture::seed(db).await;
+        let client = connect_postgres(db.url(), "admin-fixture")
+            .await
+            .expect("connect to the test database");
+        let second_admin = SeedUser::new("root2@vezha.test").platform_admin();
+        second_admin.insert(&client).await;
+
+        for (name, label) in NAMED {
+            let id = if *name == "second_admin_user_id" {
+                second_admin.id
+            } else {
+                Uuid::new_v4()
+            };
+            fixture.ids.push(((*name).to_string(), id));
+            fixture.labels.push((id, (*label).to_string()));
+        }
+        let mut sql = ADMIN_WORLD_SQL.to_string();
+        for (name, id) in &fixture.ids {
+            sql = sql.replace(&format!("@{name}@"), &id.to_string());
+        }
+        assert!(!sql.contains("_id@"), "an id placeholder was not replaced");
+        client
+            .batch_execute(&sql)
+            .await
+            .expect("seed the platform admin fixture");
+        fixture
+    })
+}
+
+/// The metrics stand-in of suite 2 with only the web server's samples left:
+/// `disk-usage` groups by server id in hash order, and the ids are random per
+/// run, so two servers would make its row order (and the snapshot) flip.
+fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, ()> {
+    Box::pin(async move {
+        cluster_fixture::seed_metrics(db, fixture).await;
+        let client = connect_postgres(db.url(), "admin-metrics-stand-in")
+            .await
+            .expect("connect to the metrics stand-in");
+        client
+            .execute(
+                "DELETE FROM metric_samples WHERE server_id = $1",
+                &[&fixture.id("db_server_id").to_string()],
+            )
+            .await
+            .expect("keep only the web server's samples");
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Routes, bodies and probes
+// ---------------------------------------------------------------------------
+
+const USERS: &str = "/api/platform-admin/users";
+const USER_LICENSE: &str = "/api/platform-admin/users/{user_id}/license";
+const USER_PAUSE: &str = "/api/platform-admin/users/{user_id}/pause";
+const USER_IP_POLICY: &str = "/api/platform-admin/users/{user_id}/ip-policy";
+const USER_ROLE: &str = "/api/platform-admin/users/{user_id}/role";
+const CLUSTERS: &str = "/api/platform-admin/clusters";
+const SERVERS: &str = "/api/platform-admin/servers";
+const DISK_USAGE: &str = "/api/platform-admin/servers/disk-usage";
+const SERVER_BLOCK: &str = "/api/platform-admin/servers/{server_id}/block";
+const SERVER_UNBLOCK: &str = "/api/platform-admin/servers/{server_id}/unblock";
+const IP_STICK: &str = "/api/platform-admin/servers/{server_id}/ip-stick-mode";
+const ASSIGNMENTS: &str = "/api/platform-admin/servers/{server_id}/license-assignments";
+const ISSUE_LICENSE: &str = "/api/platform-admin/servers/{server_id}/issue-license";
+const CLEAR_METRICS: &str = "/api/platform-admin/servers/{server_id}/clear-metrics";
+const CUSTOMERS: &str = "/api/platform-admin/customers";
+const CUSTOMER_LICENSES: &str = "/api/platform-admin/customers/{owner_user_id}/licenses";
+const CUSTOMER_BLOCK: &str = "/api/platform-admin/customers/{outsider_user_id}/block";
+const CUSTOMER_UNBLOCK: &str = "/api/platform-admin/customers/{blocked_user_id}/unblock";
+const CUSTOMER: &str = "/api/platform-admin/customers/{outsider_user_id}";
+const LICENSES: &str = "/api/platform-admin/licenses";
+const LICENSE_PAUSE: &str = "/api/platform-admin/licenses/{license_id}/pause";
+const LICENSE_UNPAUSE: &str = "/api/platform-admin/licenses/{paused_license_id}/unpause";
+const LICENSE_CANCEL: &str = "/api/platform-admin/licenses/{license_id}/cancel";
+const LICENSE: &str = "/api/platform-admin/licenses/{license_id}";
+const GEO_BY_USER: &str = "/api/platform-admin/geo-blocks/user/{owner_user_id}";
+const GEO_CREATE: &str = "/api/platform-admin/geo-blocks/by-user";
+const GEO_DELETE: &str = "/api/platform-admin/geo-blocks/{geo_block_id}";
+const GLOBAL_GEO: &str = "/api/platform-admin/global-geo-blocks";
+const GLOBAL_GEO_DELETE: &str = "/api/platform-admin/global-geo-blocks/{global_geo_block_id}";
+const VACUUM: &str = "/api/platform-admin/vacuum-metrics";
+
+const LICENSE_BODY: &str =
+    r#"{"licenseLevel":"Level360","licenseExpiresAt":"2030-01-01T00:00:00Z"}"#;
+const PAUSE_BODY: &str = r#"{"paused":true}"#;
+const IP_POLICY_BODY: &str = r#"{"ipMismatchPolicy":"Deny"}"#;
+const ROLE_BODY: &str = r#"{"isPlatformAdmin":true}"#;
+const STICK_BODY: &str = r#"{"enabled":false}"#;
+const ISSUE_BODY: &str = r#"{"level":"Level720","startDate":"2020-01-01","endDate":"2120-01-01"}"#;
+const CREATE_LICENSE_BODY: &str = r#"{"customerId":"{owner_user_id}","level":"Level360","durationMonths":1200,"startDate":"2020-01-01"}"#;
+const PAUSE_LICENSE_BODY: &str = r#"{"reason":"invoice overdue"}"#;
+const CANCEL_BODY: &str =
+    r#"{"reason":"requested by the customer","comment":"moved to another provider"}"#;
+const GEO_BODY: &str = r#"{"userId":"{user_id}","level":"Country","code":"FR"}"#;
+const GLOBAL_GEO_BODY: &str = r#"{"level":"Country","code":"KP","blockType":"Ingress"}"#;
+
+const P_ADMINS: (&str, &str) = (
+    "app_users with is_admin",
+    "SELECT count(*) FROM app_users WHERE is_admin",
+);
+const P_BLOCKED: (&str, &str) = (
+    "blocked users",
+    "SELECT count(*) FROM app_users WHERE blocked_at IS NOT NULL",
+);
+const P_DELETED: (&str, &str) = (
+    "deleted users",
+    "SELECT count(*) FROM app_users WHERE deleted_at IS NOT NULL",
+);
+const P_USERS: (&str, &str) = ("app_users rows", "SELECT count(*) FROM app_users");
+const P_PAUSED_USERS: (&str, &str) = (
+    "paused users",
+    "SELECT count(*) FROM app_users WHERE platform_paused",
+);
+const P_PAUSED_SERVERS: (&str, &str) = (
+    "platform-paused servers",
+    "SELECT count(*) FROM servers WHERE platform_paused",
+);
+const P_STICKY_SERVERS: (&str, &str) = (
+    "servers with ip_stick_mode",
+    "SELECT count(*) FROM servers WHERE ip_stick_mode",
+);
+const P_LICENSES: (&str, &str) = ("licenses rows", "SELECT count(*) FROM licenses");
+const P_LIVE_LICENSES: (&str, &str) = (
+    "licenses not deleted",
+    "SELECT count(*) FROM licenses WHERE deleted_at IS NULL",
+);
+const P_PAUSED_LICENSES: (&str, &str) = (
+    "paused licenses",
+    "SELECT count(*) FROM licenses WHERE paused_at IS NOT NULL AND deleted_at IS NULL",
+);
+const P_CANCELLED_LICENSES: (&str, &str) = (
+    "cancelled licenses",
+    "SELECT count(*) FROM licenses WHERE cancelled_at IS NOT NULL",
+);
+const P_ACTIVE_ASSIGNMENTS: (&str, &str) = (
+    "active license assignments of server web",
+    "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL",
+);
+const P_ASSIGNMENTS: (&str, &str) = (
+    "license assignments of server web",
+    "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
+);
+const P_GEO: (&str, &str) = ("geo_blocks rows", "SELECT count(*) FROM geo_blocks");
+const P_GLOBAL_GEO: (&str, &str) = (
+    "global_geo_blocks rows",
+    "SELECT count(*) FROM global_geo_blocks",
+);
+const P_CLUSTERS: (&str, &str) = ("clusters", "SELECT count(*) FROM clusters");
+const P_SERVERS: (&str, &str) = ("servers", "SELECT count(*) FROM servers");
+const P_OTPS: (&str, &str) = ("otps rows", "SELECT count(*) FROM otps");
+const P_AUDIT: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log");
+
+/// The platform admin acts on someone else (the outsider) in the customer
+/// matrices; these are the rows a customer block / unblock / delete touches.
+const CUSTOMER_PROBES: &[(&str, &str)] = &[P_BLOCKED, P_DELETED];
+
+const ADMIN_ACTORS: &[Actor] = &[
+    Actor::Anonymous,
+    Actor::As(Who::Admin),
+    Actor::As(Who::Owner),
+    Actor::As(Who::ClusterAdmin),
+    Actor::As(Who::Viewer),
+    Actor::As(Who::Outsider),
+    Actor::As(Who::Blocked),
+    Actor::As(Who::Deleted),
+];
+
+const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
+const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
+
+/// Every in-scope route with a body that gets past the extractor, for the two
+/// in-memory sweeps.
+const ALL_ROUTES: &[(&str, &str, Option<&str>)] = &[
+    ("GET", USERS, None),
+    ("PUT", USER_LICENSE, Some(LICENSE_BODY)),
+    ("PUT", USER_PAUSE, Some(PAUSE_BODY)),
+    ("PUT", USER_IP_POLICY, Some(IP_POLICY_BODY)),
+    ("PUT", USER_ROLE, Some(ROLE_BODY)),
+    ("GET", CLUSTERS, None),
+    ("GET", SERVERS, None),
+    ("GET", DISK_USAGE, None),
+    ("PUT", SERVER_BLOCK, None),
+    ("PUT", SERVER_UNBLOCK, None),
+    ("PUT", IP_STICK, Some(STICK_BODY)),
+    ("GET", ASSIGNMENTS, None),
+    ("POST", ISSUE_LICENSE, Some(ISSUE_BODY)),
+    ("POST", CLEAR_METRICS, None),
+    ("GET", CUSTOMERS, None),
+    ("GET", CUSTOMER_LICENSES, None),
+    ("POST", CUSTOMER_BLOCK, None),
+    ("POST", CUSTOMER_UNBLOCK, None),
+    ("DELETE", CUSTOMER, None),
+    ("POST", LICENSES, Some(CREATE_LICENSE_BODY)),
+    ("PUT", LICENSE_PAUSE, Some(PAUSE_LICENSE_BODY)),
+    ("PUT", LICENSE_UNPAUSE, None),
+    ("PUT", LICENSE_CANCEL, Some(CANCEL_BODY)),
+    ("DELETE", LICENSE, None),
+    ("GET", GEO_BY_USER, None),
+    ("POST", GEO_CREATE, Some(GEO_BODY)),
+    ("DELETE", GEO_DELETE, None),
+    ("GET", GLOBAL_GEO, None),
+    ("POST", GLOBAL_GEO, Some(GLOBAL_GEO_BODY)),
+    ("DELETE", GLOBAL_GEO_DELETE, None),
+    ("POST", VACUUM, None),
+];
+
+// ---------------------------------------------------------------------------
+// The case table
+// ---------------------------------------------------------------------------
+
+fn cases() -> Vec<Case> {
+    let mut all = memory_cases();
+    all.extend(database_cases());
+    all
+}
+
+/// Cases that need no database: they run in every `cargo test`. Without a
+/// business database `require_admin` only needs the `platform-admin` claim.
+fn memory_cases() -> Vec<Case> {
+    let admin = Who::Admin;
+    vec![
+        case("list_users_in_memory_lists_the_caller_only", "GET", USERS).bearer_of(admin),
+        case("list_clusters_in_memory", "GET", CLUSTERS).bearer_of(admin),
+        case(
+            "list_clusters_in_memory_invalid_owner_id",
+            "GET",
+            "/api/platform-admin/clusters?ownerId=nope",
+        )
+        .bearer_of(admin),
+        case("list_servers_in_memory", "GET", SERVERS).bearer_of(admin),
+        case(
+            "list_customers_in_memory_lists_the_caller_only",
+            "GET",
+            CUSTOMERS,
+        )
+        .bearer_of(admin),
+        case(
+            "customer_licenses_in_memory_are_empty",
+            "GET",
+            CUSTOMER_LICENSES,
+        )
+        .bearer_of(admin),
+        case(
+            "server_license_assignments_in_memory_are_empty",
+            "GET",
+            ASSIGNMENTS,
+        )
+        .bearer_of(admin),
+        case("disk_usage_in_memory_is_empty", "GET", DISK_USAGE).bearer_of(admin),
+        case(
+            "update_user_license_in_memory_unknown_user",
+            "PUT",
+            USER_LICENSE,
+        )
+        .bearer_of(admin)
+        .json(LICENSE_BODY),
+        case("update_user_role_in_memory_unknown_user", "PUT", USER_ROLE)
+            .bearer_of(admin)
+            .json(ROLE_BODY),
+        case("block_server_in_memory_unknown_server", "PUT", SERVER_BLOCK).bearer_of(admin),
+        case("create_global_geo_block_in_memory", "POST", GLOBAL_GEO)
+            .bearer_of(admin)
+            .json(GLOBAL_GEO_BODY),
+        case(
+            "delete_global_geo_block_in_memory_unknown",
+            "DELETE",
+            GLOBAL_GEO_DELETE,
+        )
+        .bearer_of(admin),
+        case(
+            "create_geo_block_in_memory_unknown_user",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(admin)
+        .json(GEO_BODY),
+        case(
+            "block_customer_in_memory_needs_a_database",
+            "POST",
+            CUSTOMER_BLOCK,
+        )
+        .bearer_of(admin)
+        .kc(AdminMode::Ok),
+        case(
+            "create_license_in_memory_needs_a_database",
+            "POST",
+            LICENSES,
+        )
+        .bearer_of(admin)
+        .json(CREATE_LICENSE_BODY),
+        case(
+            "cancel_license_in_memory_needs_a_database",
+            "PUT",
+            LICENSE_CANCEL,
+        )
+        .bearer_of(admin)
+        .json(CANCEL_BODY),
+        case(
+            "clear_metrics_without_a_metrics_database",
+            "POST",
+            CLEAR_METRICS,
+        )
+        .bearer_of(admin),
+        case("vacuum_metrics_without_a_metrics_database", "POST", VACUUM).bearer_of(admin),
+        case("list_users_without_token", "GET", USERS),
+        case("list_users_as_plain_user_is_denied", "GET", USERS).bearer_of(Who::User),
+        case(
+            "ip_stick_mode_bad_body_is_rejected_before_authentication",
+            "PUT",
+            IP_STICK,
+        )
+        .json("{}"),
+        case(
+            "create_global_geo_block_missing_field_is_rejected_by_the_extractor",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(admin)
+        .json(r#"{"level":"Country"}"#),
+    ]
+}
+
+/// Cases that need the disposable Postgres. A case that changes the database
+/// has its own copy (`own_db`); the others share one.
+fn database_cases() -> Vec<Case> {
+    let mut all = Vec::new();
+    all.extend(user_cases());
+    all.extend(cluster_and_server_cases());
+    all.extend(server_action_cases());
+    all.extend(customer_cases());
+    all.extend(license_cases());
+    all.extend(geo_cases());
+    all.extend(metrics_cases());
+    // A request that can write never shares a database, even when it is
+    // EXPECTED to be denied: if a regression let it through, the damage must
+    // stay in its own copy instead of cascading into the cases that share.
+    for case in &mut all {
+        if case.method != "GET" && case.db == Db::Shared {
+            case.db = Db::Own;
+        }
+    }
+    all
+}
+
+fn user_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET users ---------------------------------------------------
+        case("list_users_as_platform_admin", "GET", USERS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_users_as_cluster_owner_is_denied", "GET", USERS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_users_as_blocked_platform_admin_is_denied", "GET", USERS)
+            .bearer_of(Blocked)
+            .shared_db(),
+        // ---- PUT users/{id}/license --------------------------------------
+        case("update_user_license_ok", "PUT", USER_LICENSE)
+            .bearer_of(Admin)
+            .json(LICENSE_BODY)
+            .own_db()
+            .probe(
+                "users on Level360 until 2030",
+                "SELECT count(*) FROM app_users WHERE id = '{user_id}' AND license_level = 'Level360' AND license_expires_at IS NOT NULL",
+            ),
+        case("update_user_license_without_expiry_clears_it", "PUT", USER_LICENSE)
+            .bearer_of(Admin)
+            .json(r#"{"licenseLevel":"Free"}"#)
+            .own_db(),
+        case("update_user_license_invalid_level", "PUT", USER_LICENSE)
+            .bearer_of(Admin)
+            .json(r#"{"licenseLevel":"Platinum"}"#)
+            .shared_db(),
+        case("update_user_license_invalid_expiry", "PUT", USER_LICENSE)
+            .bearer_of(Admin)
+            .json(r#"{"licenseLevel":"Total","licenseExpiresAt":"next year"}"#)
+            .shared_db(),
+        case("update_user_license_unknown_user", "PUT", "/api/platform-admin/users/00000000-0000-4000-8000-00000000dead/license")
+            .bearer_of(Admin)
+            .json(LICENSE_BODY)
+            .shared_db(),
+        case("update_user_license_invalid_uuid", "PUT", "/api/platform-admin/users/not-a-uuid/license")
+            .bearer_of(Admin)
+            .json(LICENSE_BODY)
+            .shared_db(),
+        case("update_user_license_of_a_deleted_user_still_works", "PUT", "/api/platform-admin/users/{deleted_user_id}/license")
+            .bearer_of(Admin)
+            .json(LICENSE_BODY)
+            .own_db()
+            .probe(P_DELETED.0, P_DELETED.1),
+        case("update_user_license_as_cluster_owner_is_denied", "PUT", USER_LICENSE)
+            .bearer_of(Owner)
+            .json(LICENSE_BODY)
+            .shared_db(),
+        // ---- PUT users/{id}/pause ----------------------------------------
+        case("pause_user_ok", "PUT", USER_PAUSE)
+            .bearer_of(Admin)
+            .json(PAUSE_BODY)
+            .own_db()
+            .probe(P_PAUSED_USERS.0, P_PAUSED_USERS.1),
+        case("unpause_user_ok", "PUT", USER_PAUSE)
+            .bearer_of(Admin)
+            .json(r#"{"paused":false}"#)
+            .own_db()
+            .probe(P_PAUSED_USERS.0, P_PAUSED_USERS.1),
+        case("pause_user_unknown_user", "PUT", "/api/platform-admin/users/00000000-0000-4000-8000-00000000dead/pause")
+            .bearer_of(Admin)
+            .json(PAUSE_BODY)
+            .shared_db(),
+        case("pause_user_snake_case_field_is_rejected", "PUT", USER_PAUSE)
+            .bearer_of(Admin)
+            .json(r#"{"is_paused":true}"#)
+            .shared_db(),
+        case("pause_user_as_outsider_is_denied", "PUT", USER_PAUSE)
+            .bearer_of(Outsider)
+            .json(PAUSE_BODY)
+            .shared_db()
+            .probe(P_PAUSED_USERS.0, P_PAUSED_USERS.1),
+        // ---- PUT users/{id}/ip-policy ------------------------------------
+        case("update_user_ip_policy_ok", "PUT", USER_IP_POLICY)
+            .bearer_of(Admin)
+            .json(IP_POLICY_BODY)
+            .own_db()
+            .probe(
+                "users with policy Deny",
+                "SELECT count(*) FROM app_users WHERE ip_mismatch_policy = 'Deny'",
+            ),
+        case("update_user_ip_policy_invalid_value", "PUT", USER_IP_POLICY)
+            .bearer_of(Admin)
+            .json(r#"{"ipMismatchPolicy":"deny"}"#)
+            .shared_db(),
+        case("update_user_ip_policy_unknown_user", "PUT", "/api/platform-admin/users/00000000-0000-4000-8000-00000000dead/ip-policy")
+            .bearer_of(Admin)
+            .json(IP_POLICY_BODY)
+            .shared_db(),
+        case("update_user_ip_policy_as_viewer_is_denied", "PUT", USER_IP_POLICY)
+            .bearer_of(Viewer)
+            .json(IP_POLICY_BODY)
+            .shared_db(),
+        // ---- PUT users/{id}/role -----------------------------------------
+        case("update_user_role_promotes_a_user", "PUT", USER_ROLE)
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .own_db()
+            .probes(&[P_ADMINS, P_AUDIT]),
+        case("update_user_role_demotes_another_platform_admin", "PUT", "/api/platform-admin/users/{second_admin_user_id}/role")
+            .bearer_of(Admin)
+            .json(r#"{"isPlatformAdmin":false}"#)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_cannot_demote_yourself", "PUT", "/api/platform-admin/users/{platform_admin_user_id}/role")
+            .bearer_of(Admin)
+            .json(r#"{"isPlatformAdmin":false}"#)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_re_promoting_yourself_is_accepted", "PUT", "/api/platform-admin/users/{platform_admin_user_id}/role")
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_promotes_a_blocked_user", "PUT", "/api/platform-admin/users/{blocked_user_id}/role")
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .own_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+        case("update_user_role_unknown_user", "PUT", "/api/platform-admin/users/00000000-0000-4000-8000-00000000dead/role")
+            .bearer_of(Admin)
+            .json(ROLE_BODY)
+            .shared_db(),
+        case("update_user_role_as_cluster_owner_is_denied", "PUT", USER_ROLE)
+            .bearer_of(Owner)
+            .json(ROLE_BODY)
+            .shared_db()
+            .probe(P_ADMINS.0, P_ADMINS.1),
+    ]
+}
+
+fn cluster_and_server_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET clusters ------------------------------------------------
+        case("list_clusters_as_platform_admin", "GET", CLUSTERS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case(
+            "list_clusters_filtered_by_owner",
+            "GET",
+            "/api/platform-admin/clusters?ownerId={other_owner_user_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "list_clusters_of_an_owner_without_clusters",
+            "GET",
+            "/api/platform-admin/clusters?ownerId={outsider_user_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "list_clusters_invalid_owner_id",
+            "GET",
+            "/api/platform-admin/clusters?ownerId=nope",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case("list_clusters_as_cluster_owner_is_denied", "GET", CLUSTERS)
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- GET servers -------------------------------------------------
+        case("list_servers_as_platform_admin", "GET", SERVERS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case(
+            "list_servers_filtered_by_cluster",
+            "GET",
+            "/api/platform-admin/servers?clusterId={other_cluster_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "list_servers_filtered_by_owner",
+            "GET",
+            "/api/platform-admin/servers?ownerId={owner_user_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "list_servers_filtered_by_owner_and_a_cluster_of_someone_else",
+            "GET",
+            "/api/platform-admin/servers?ownerId={owner_user_id}&clusterId={other_cluster_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "list_servers_invalid_cluster_id",
+            "GET",
+            "/api/platform-admin/servers?clusterId=nope",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case("list_servers_as_cluster_admin_is_denied", "GET", SERVERS)
+            .bearer_of(ClusterAdmin)
+            .shared_db(),
+        // ---- GET servers/{id}/license-assignments -------------------------
+        case(
+            "server_license_assignments_as_platform_admin",
+            "GET",
+            ASSIGNMENTS,
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_of_a_server_without_any",
+            "GET",
+            "/api/platform-admin/servers/{db_server_id}/license-assignments",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_of_an_unknown_server_are_empty",
+            "GET",
+            "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/license-assignments",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_invalid_uuid",
+            "GET",
+            "/api/platform-admin/servers/not-a-uuid/license-assignments",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_as_the_clusters_owner_is_denied",
+            "GET",
+            ASSIGNMENTS,
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+    ]
+}
+
+fn server_action_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- PUT servers/{id}/block --------------------------------------
+        case("block_server_ok", "PUT", SERVER_BLOCK)
+            .bearer_of(Admin)
+            .own_db()
+            .probes(&[P_PAUSED_SERVERS, P_AUDIT]),
+        case(
+            "block_server_that_is_already_blocked",
+            "PUT",
+            "/api/platform-admin/servers/{db_server_id}/block",
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_PAUSED_SERVERS.0, P_PAUSED_SERVERS.1),
+        case(
+            "block_server_unknown_id_is_not_found",
+            "PUT",
+            "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/block",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "block_server_invalid_uuid",
+            "PUT",
+            "/api/platform-admin/servers/not-a-uuid/block",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "block_server_as_the_clusters_owner_is_denied",
+            "PUT",
+            SERVER_BLOCK,
+        )
+        .bearer_of(Owner)
+        .shared_db()
+        .probe(P_PAUSED_SERVERS.0, P_PAUSED_SERVERS.1),
+        // ---- PUT servers/{id}/unblock ------------------------------------
+        case(
+            "unblock_server_ok",
+            "PUT",
+            "/api/platform-admin/servers/{db_server_id}/unblock",
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_PAUSED_SERVERS.0, P_PAUSED_SERVERS.1),
+        case("unblock_server_that_is_not_blocked", "PUT", SERVER_UNBLOCK)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_PAUSED_SERVERS.0, P_PAUSED_SERVERS.1),
+        case(
+            "unblock_server_unknown_id_is_not_found",
+            "PUT",
+            "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/unblock",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "unblock_server_as_viewer_is_denied",
+            "PUT",
+            "/api/platform-admin/servers/{db_server_id}/unblock",
+        )
+        .bearer_of(Viewer)
+        .shared_db()
+        .probe(P_PAUSED_SERVERS.0, P_PAUSED_SERVERS.1),
+        // ---- PUT servers/{id}/ip-stick-mode ------------------------------
+        case("ip_stick_mode_ok", "PUT", IP_STICK)
+            .bearer_of(Admin)
+            .json(STICK_BODY)
+            .own_db()
+            .probe(P_STICKY_SERVERS.0, P_STICKY_SERVERS.1),
+        case(
+            "ip_stick_mode_unknown_server",
+            "PUT",
+            "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/ip-stick-mode",
+        )
+        .bearer_of(Admin)
+        .json(STICK_BODY)
+        .shared_db(),
+        case(
+            "ip_stick_mode_missing_field_is_rejected_by_the_extractor",
+            "PUT",
+            IP_STICK,
+        )
+        .bearer_of(Admin)
+        .json("{}")
+        .shared_db(),
+        case("ip_stick_mode_as_outsider_is_denied", "PUT", IP_STICK)
+            .bearer_of(Outsider)
+            .json(STICK_BODY)
+            .shared_db()
+            .probe(P_STICKY_SERVERS.0, P_STICKY_SERVERS.1),
+        // ---- POST servers/{id}/issue-license -----------------------------
+        case("issue_license_ok", "POST", ISSUE_LICENSE)
+            .bearer_of(Admin)
+            .json(ISSUE_BODY)
+            .own_db()
+            .probes(&[P_LICENSES, P_ASSIGNMENTS, P_ACTIVE_ASSIGNMENTS, P_AUDIT]),
+        case(
+            "issue_license_activates_an_ignored_server",
+            "POST",
+            "/api/platform-admin/servers/{db_server_id}/issue-license",
+        )
+        .bearer_of(Admin)
+        .json(ISSUE_BODY)
+        .own_db()
+        .probes(&[
+            P_LICENSES,
+            (
+                "servers with ingest_mode Active",
+                "SELECT count(*) FROM servers WHERE ingest_mode = 'Active'",
+            ),
+        ]),
+        case(
+            "issue_license_accepts_an_unknown_level",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Platinum","startDate":"2020-01-01","endDate":"2120-01-01"}"#)
+        .own_db()
+        .probe(P_LICENSES.0, P_LICENSES.1),
+        case(
+            "issue_license_end_before_start_gets_zero_months",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Total","startDate":"2021-01-01","endDate":"2020-01-01"}"#)
+        .own_db()
+        .probe(P_LICENSES.0, P_LICENSES.1),
+        case("issue_license_invalid_start_date", "POST", ISSUE_LICENSE)
+            .bearer_of(Admin)
+            .json(r#"{"level":"Total","startDate":"01/01/2020","endDate":"2021-01-01"}"#)
+            .own_db()
+            .probes(&[P_LICENSES, P_ASSIGNMENTS]),
+        case("issue_license_invalid_end_date", "POST", ISSUE_LICENSE)
+            .bearer_of(Admin)
+            .json(r#"{"level":"Total","startDate":"2020-01-01","endDate":"soon"}"#)
+            .own_db()
+            .probes(&[P_LICENSES, P_ASSIGNMENTS]),
+        case(
+            "issue_license_unknown_server",
+            "POST",
+            "/api/platform-admin/servers/00000000-0000-4000-8000-00000000dead/issue-license",
+        )
+        .bearer_of(Admin)
+        .json(ISSUE_BODY)
+        .own_db()
+        .probe(P_LICENSES.0, P_LICENSES.1),
+        case(
+            "issue_license_as_the_clusters_owner_is_denied",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Owner)
+        .json(ISSUE_BODY)
+        .own_db()
+        .probes(&[P_LICENSES, P_ASSIGNMENTS]),
+    ]
+}
+
+fn customer_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET customers -----------------------------------------------
+        case("list_customers_as_platform_admin", "GET", CUSTOMERS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_second_page", "GET", "/api/platform-admin/customers?page=2&pageSize=3")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_page_size_is_clamped_to_200", "GET", "/api/platform-admin/customers?pageSize=1000&page=0")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_page_size_zero_is_clamped_to_one", "GET", "/api/platform-admin/customers?pageSize=0")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_search_by_email", "GET", "/api/platform-admin/customers?search=OWNER&sortField=clusterCount&sortOrder=desc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_search_treats_percent_and_underscore_literally", "GET", "/api/platform-admin/customers?search=%25_")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_sorted_by_email_ascending", "GET", "/api/platform-admin/customers?sortField=email&sortOrder=ASC")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_unknown_sort_field_falls_back_to_creation_time", "GET", "/api/platform-admin/customers?sortField=password&sortOrder=sideways")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_including_deleted", "GET", "/api/platform-admin/customers?includeDeleted=true&sortField=email&sortOrder=asc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_created_window", "GET", "/api/platform-admin/customers?from=2025-01-01T03:00:00Z&to=2025-01-01T05:00:00Z&sortField=email&sortOrder=asc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_invalid_dates_are_ignored", "GET", "/api/platform-admin/customers?from=yesterday&to=tomorrow&pageSize=2")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_invalid_page_is_rejected_by_the_extractor", "GET", "/api/platform-admin/customers?page=-1")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_as_manager_is_denied", "GET", CUSTOMERS)
+            .bearer_of(Manager)
+            .shared_db(),
+        // ---- GET customers/{id}/licenses ---------------------------------
+        case("customer_licenses_as_platform_admin", "GET", CUSTOMER_LICENSES)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("customer_licenses_of_a_customer_without_any", "GET", "/api/platform-admin/customers/{outsider_user_id}/licenses")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("customer_licenses_of_an_unknown_customer_are_empty", "GET", "/api/platform-admin/customers/00000000-0000-4000-8000-00000000dead/licenses")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("customer_licenses_invalid_uuid", "GET", "/api/platform-admin/customers/not-a-uuid/licenses")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("customer_licenses_as_the_customer_itself_is_denied", "GET", CUSTOMER_LICENSES)
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- POST customers/{id}/block (calls Keycloak) ------------------
+        case("block_customer_ok", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_BLOCKED, P_DELETED, P_AUDIT]),
+        case("block_customer_refreshes_blocked_at_of_a_blocked_customer", "POST", "/api/platform-admin/customers/{blocked_user_id}/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_that_owns_clusters", "POST", "/api/platform-admin/customers/{owner_user_id}/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_BLOCKED, P_CLUSTERS, P_SERVERS]),
+        case("block_another_platform_admin_is_allowed", "POST", "/api/platform-admin/customers/{second_admin_user_id}/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_BLOCKED, P_ADMINS]),
+        case("block_customer_cannot_block_yourself", "POST", "/api/platform-admin/customers/{platform_admin_user_id}/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_unknown_id", "POST", "/api/platform-admin/customers/00000000-0000-4000-8000-00000000dead/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_that_is_deleted_is_not_found", "POST", "/api/platform-admin/customers/{deleted_user_id}/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_invalid_uuid", "POST", "/api/platform-admin/customers/not-a-uuid/block")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db(),
+        case("block_customer_as_the_customers_cluster_owner_is_denied", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Owner)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_keycloak_token_endpoint_fails_after_the_row_is_blocked", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_keycloak_refuses_the_admin_credentials", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(401))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_keycloak_user_call_fails_after_the_row_is_blocked", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(500))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_keycloak_does_not_know_the_user", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(404))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("block_customer_keycloak_is_unreachable", "POST", CUSTOMER_BLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::Unreachable)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        // ---- POST customers/{id}/unblock (calls Keycloak) ----------------
+        case("unblock_customer_ok", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_that_is_not_blocked", "POST", "/api/platform-admin/customers/{outsider_user_id}/unblock")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_that_is_deleted_is_not_found", "POST", "/api/platform-admin/customers/{deleted_user_id}/unblock")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_unknown_id", "POST", "/api/platform-admin/customers/00000000-0000-4000-8000-00000000dead/unblock")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db(),
+        case("unblock_customer_keycloak_user_call_fails_after_the_row_is_unblocked", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(500))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_keycloak_token_endpoint_fails", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        case("unblock_customer_as_outsider_is_denied", "POST", CUSTOMER_UNBLOCK)
+            .bearer_of(Outsider)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(CUSTOMER_PROBES),
+        // ---- DELETE customers/{id} (calls Keycloak) ----------------------
+        case("delete_customer_ok", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS, P_OTPS, P_AUDIT]),
+        case("delete_customer_that_owns_clusters_leaves_them_behind", "DELETE", "/api/platform-admin/customers/{owner_user_id}")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[
+                P_DELETED,
+                P_USERS,
+                P_CLUSTERS,
+                P_SERVERS,
+                P_LIVE_LICENSES,
+                P_ACTIVE_ASSIGNMENTS,
+                P_OTPS,
+                (
+                    "cluster members (all clusters)",
+                    "SELECT count(*) FROM cluster_members",
+                ),
+            ]),
+        case("delete_customer_cannot_delete_yourself", "DELETE", "/api/platform-admin/customers/{platform_admin_user_id}")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_that_is_already_deleted", "DELETE", "/api/platform-admin/customers/{deleted_user_id}")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_unknown_id", "DELETE", "/api/platform-admin/customers/00000000-0000-4000-8000-00000000dead")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_another_platform_admin_is_allowed", "DELETE", "/api/platform-admin/customers/{second_admin_user_id}")
+            .bearer_of(Admin)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_ADMINS]),
+        case("delete_customer_as_outsider_is_denied", "DELETE", CUSTOMER)
+            .bearer_of(Outsider)
+            .kc(AdminMode::Ok)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_token_endpoint_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::TokenStatus(500))
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_user_call_fails_after_the_row_is_tombstoned", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(500))
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_does_not_know_the_user", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::UsersStatus(404))
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+        case("delete_customer_keycloak_is_unreachable", "DELETE", CUSTOMER)
+            .bearer_of(Admin)
+            .kc(AdminMode::Unreachable)
+            .own_db()
+            .probes(&[P_DELETED, P_USERS]),
+    ]
+}
+
+fn license_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- POST licenses -----------------------------------------------
+        case("create_license_ok", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(CREATE_LICENSE_BODY)
+            .own_db()
+            .probes(&[P_LICENSES, P_AUDIT]),
+        case("create_license_starting_in_the_future_is_not_active_yet", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12,"startDate":"2099-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_zero_months_ends_the_day_it_starts", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{owner_user_id}","level":"Free","durationMonths":0,"startDate":"2020-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_for_a_blocked_customer_is_accepted", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{blocked_user_id}","level":"Level720","durationMonths":6,"startDate":"2020-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_for_an_unknown_customer_fails_on_the_foreign_key", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"00000000-0000-4000-8000-00000000dead","level":"Total","durationMonths":12,"startDate":"2020-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_invalid_level", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{owner_user_id}","level":"Platinum","durationMonths":12,"startDate":"2020-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_invalid_start_date", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12,"startDate":"2020-13-45"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_invalid_customer_uuid", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"nobody","level":"Total","durationMonths":12,"startDate":"2020-01-01"}"#)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        case("create_license_missing_duration_is_rejected_by_the_extractor", "POST", LICENSES)
+            .bearer_of(Admin)
+            .json(r#"{"customerId":"{owner_user_id}","level":"Total"}"#)
+            .own_db(),
+        case("create_license_as_cluster_owner_is_denied", "POST", LICENSES)
+            .bearer_of(Owner)
+            .json(CREATE_LICENSE_BODY)
+            .own_db()
+            .probe(P_LICENSES.0, P_LICENSES.1),
+        // ---- PUT licenses/{id}/pause -------------------------------------
+        case("pause_license_ok", "PUT", LICENSE_PAUSE)
+            .bearer_of(Admin)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        case("pause_license_that_is_already_paused", "PUT", "/api/platform-admin/licenses/{paused_license_id}/pause")
+            .bearer_of(Admin)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        case("pause_license_that_is_deleted_is_not_found", "PUT", "/api/platform-admin/licenses/{deleted_license_id}/pause")
+            .bearer_of(Admin)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db(),
+        case("pause_license_that_is_cancelled_is_accepted", "PUT", "/api/platform-admin/licenses/{cancelled_license_id}/pause")
+            .bearer_of(Admin)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        case("pause_license_unknown_id", "PUT", "/api/platform-admin/licenses/00000000-0000-4000-8000-00000000dead/pause")
+            .bearer_of(Admin)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db(),
+        case("pause_license_without_a_reason_is_rejected_by_the_extractor", "PUT", LICENSE_PAUSE)
+            .bearer_of(Admin)
+            .json("{}")
+            .own_db(),
+        case("pause_license_as_cluster_owner_is_denied", "PUT", LICENSE_PAUSE)
+            .bearer_of(Owner)
+            .json(PAUSE_LICENSE_BODY)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        // ---- PUT licenses/{id}/unpause -----------------------------------
+        case("unpause_license_ok", "PUT", LICENSE_UNPAUSE)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        case("unpause_license_that_is_not_paused", "PUT", "/api/platform-admin/licenses/{license_id}/unpause")
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        case("unpause_license_unknown_id", "PUT", "/api/platform-admin/licenses/00000000-0000-4000-8000-00000000dead/unpause")
+            .bearer_of(Admin)
+            .own_db(),
+        case("unpause_license_as_viewer_is_denied", "PUT", LICENSE_UNPAUSE)
+            .bearer_of(Viewer)
+            .own_db()
+            .probe(P_PAUSED_LICENSES.0, P_PAUSED_LICENSES.1),
+        // ---- PUT licenses/{id}/cancel ------------------------------------
+        case("cancel_license_ok", "PUT", LICENSE_CANCEL)
+            .bearer_of(Admin)
+            .json(CANCEL_BODY)
+            .own_db()
+            .probes(&[P_CANCELLED_LICENSES, P_ACTIVE_ASSIGNMENTS, P_ASSIGNMENTS]),
+        case("cancel_license_default_reason", "PUT", LICENSE_CANCEL)
+            .bearer_of(Admin)
+            .json("{}")
+            .own_db()
+            .probe(P_CANCELLED_LICENSES.0, P_CANCELLED_LICENSES.1),
+        case("cancel_license_that_is_already_cancelled", "PUT", "/api/platform-admin/licenses/{cancelled_license_id}/cancel")
+            .bearer_of(Admin)
+            .json(CANCEL_BODY)
+            .own_db()
+            .probe(P_CANCELLED_LICENSES.0, P_CANCELLED_LICENSES.1),
+        case("cancel_license_that_is_deleted_is_not_found", "PUT", "/api/platform-admin/licenses/{deleted_license_id}/cancel")
+            .bearer_of(Admin)
+            .json(CANCEL_BODY)
+            .own_db(),
+        case("cancel_license_unknown_id", "PUT", "/api/platform-admin/licenses/00000000-0000-4000-8000-00000000dead/cancel")
+            .bearer_of(Admin)
+            .json(CANCEL_BODY)
+            .own_db(),
+        case("cancel_license_without_a_body_is_rejected_by_the_extractor", "PUT", LICENSE_CANCEL)
+            .bearer_of(Admin)
+            .own_db(),
+        case("cancel_license_as_outsider_is_denied", "PUT", LICENSE_CANCEL)
+            .bearer_of(Outsider)
+            .json(CANCEL_BODY)
+            .own_db()
+            .probes(&[P_CANCELLED_LICENSES, P_ACTIVE_ASSIGNMENTS]),
+        // ---- DELETE licenses/{id} ----------------------------------------
+        case("delete_license_ok_leaves_its_server_assignment_active", "DELETE", LICENSE)
+            .bearer_of(Admin)
+            .own_db()
+            .probes(&[P_LIVE_LICENSES, P_LICENSES, P_ACTIVE_ASSIGNMENTS, P_ASSIGNMENTS]),
+        case("delete_license_that_is_already_deleted", "DELETE", "/api/platform-admin/licenses/{deleted_license_id}")
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_LIVE_LICENSES.0, P_LIVE_LICENSES.1),
+        case("delete_license_unknown_id", "DELETE", "/api/platform-admin/licenses/00000000-0000-4000-8000-00000000dead")
+            .bearer_of(Admin)
+            .own_db(),
+        case("delete_license_invalid_uuid", "DELETE", "/api/platform-admin/licenses/not-a-uuid")
+            .bearer_of(Admin)
+            .own_db(),
+        case("delete_license_as_cluster_owner_is_denied", "DELETE", LICENSE)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_LIVE_LICENSES, P_ACTIVE_ASSIGNMENTS]),
+    ]
+}
+
+fn geo_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET geo-blocks/user/{id} ------------------------------------
+        case("geo_blocks_of_a_user", "GET", GEO_BY_USER)
+            .bearer_of(Admin)
+            .shared_db(),
+        case(
+            "geo_blocks_of_a_user_without_any",
+            "GET",
+            "/api/platform-admin/geo-blocks/user/{outsider_user_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "geo_blocks_of_an_unknown_user_are_empty",
+            "GET",
+            "/api/platform-admin/geo-blocks/user/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "geo_blocks_invalid_uuid",
+            "GET",
+            "/api/platform-admin/geo-blocks/user/not-a-uuid",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "geo_blocks_of_oneself_as_the_owner_is_denied",
+            "GET",
+            GEO_BY_USER,
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- POST geo-blocks/by-user -------------------------------------
+        case("create_geo_block_ok", "POST", GEO_CREATE)
+            .bearer_of(Admin)
+            .json(GEO_BODY)
+            .own_db()
+            .probe(P_GEO.0, P_GEO.1),
+        case("create_geo_block_duplicate_is_accepted", "POST", GEO_CREATE)
+            .bearer_of(Admin)
+            .json(r#"{"userId":"{owner_user_id}","level":"Country","code":"DE"}"#)
+            .own_db()
+            .probe(P_GEO.0, P_GEO.1),
+        case("create_geo_block_accepts_any_code", "POST", GEO_CREATE)
+            .bearer_of(Admin)
+            .json(r#"{"userId":"{user_id}","level":"City","code":""}"#)
+            .own_db()
+            .probe(P_GEO.0, P_GEO.1),
+        case(
+            "create_geo_block_for_a_deleted_user_is_accepted",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"userId":"{deleted_user_id}","level":"Country","code":"FR"}"#)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case("create_geo_block_invalid_level", "POST", GEO_CREATE)
+            .bearer_of(Admin)
+            .json(r#"{"userId":"{user_id}","level":"country","code":"FR"}"#)
+            .own_db()
+            .probe(P_GEO.0, P_GEO.1),
+        case(
+            "create_geo_block_unknown_user_is_a_bad_request",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"userId":"00000000-0000-4000-8000-00000000dead","level":"Country","code":"FR"}"#)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case("create_geo_block_invalid_user_uuid", "POST", GEO_CREATE)
+            .bearer_of(Admin)
+            .json(r#"{"userId":"x","level":"Country","code":"FR"}"#)
+            .own_db(),
+        case(
+            "create_geo_block_as_the_user_itself_is_denied",
+            "POST",
+            GEO_CREATE,
+        )
+        .bearer_of(Viewer)
+        .json(GEO_BODY)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        // ---- DELETE geo-blocks/{id} --------------------------------------
+        case("delete_geo_block_ok", "DELETE", GEO_DELETE)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_GEO.0, P_GEO.1),
+        case(
+            "delete_geo_block_of_another_customer_is_accepted_by_id_alone",
+            "DELETE",
+            "/api/platform-admin/geo-blocks/{other_geo_block_id}",
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case(
+            "delete_geo_block_unknown_id",
+            "DELETE",
+            "/api/platform-admin/geo-blocks/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        case(
+            "delete_geo_block_invalid_uuid",
+            "DELETE",
+            "/api/platform-admin/geo-blocks/not-a-uuid",
+        )
+        .bearer_of(Admin)
+        .own_db(),
+        case(
+            "delete_geo_block_as_the_blocked_customer_is_denied",
+            "DELETE",
+            GEO_DELETE,
+        )
+        .bearer_of(Owner)
+        .own_db()
+        .probe(P_GEO.0, P_GEO.1),
+        // ---- GET global-geo-blocks ---------------------------------------
+        case("list_global_geo_blocks", "GET", GLOBAL_GEO)
+            .bearer_of(Admin)
+            .shared_db(),
+        case(
+            "list_global_geo_blocks_as_outsider_is_denied",
+            "GET",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Outsider)
+        .shared_db(),
+        // ---- POST global-geo-blocks --------------------------------------
+        case("create_global_geo_block_ok", "POST", GLOBAL_GEO)
+            .bearer_of(Admin)
+            .json(GLOBAL_GEO_BODY)
+            .own_db()
+            .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_total_type_and_any_code",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"City","code":"","blockType":"Total"}"#)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_duplicate_fails_on_the_unique_index",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Country","code":"RU","blockType":"Ingress"}"#)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_same_code_other_type_is_accepted",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Country","code":"RU","blockType":"Total"}"#)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case("create_global_geo_block_invalid_level", "POST", GLOBAL_GEO)
+            .bearer_of(Admin)
+            .json(r#"{"level":"Planet","code":"X","blockType":"Total"}"#)
+            .own_db()
+            .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_invalid_block_type",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Country","code":"X","blockType":"Egress"}"#)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "create_global_geo_block_as_cluster_owner_is_denied",
+            "POST",
+            GLOBAL_GEO,
+        )
+        .bearer_of(Owner)
+        .json(GLOBAL_GEO_BODY)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        // ---- DELETE global-geo-blocks/{id} -------------------------------
+        case("delete_global_geo_block_ok", "DELETE", GLOBAL_GEO_DELETE)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "delete_global_geo_block_unknown_id",
+            "DELETE",
+            "/api/platform-admin/global-geo-blocks/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+        case(
+            "delete_global_geo_block_as_cluster_admin_is_denied",
+            "DELETE",
+            GLOBAL_GEO_DELETE,
+        )
+        .bearer_of(ClusterAdmin)
+        .own_db()
+        .probe(P_GLOBAL_GEO.0, P_GLOBAL_GEO.1),
+    ]
+}
+
+/// Routes that talk to the metrics database (the plain-Postgres stand-in of
+/// `Env::Metrics`, or no metrics database at all).
+fn metrics_cases() -> Vec<Case> {
+    use Who::*;
+    let samples_of_web = (
+        "metric samples of server web (metrics database)",
+        "@metrics SELECT count(*) FROM metric_samples WHERE server_id = '{server_id}'",
+    );
+    let samples_all = (
+        "metric samples (metrics database)",
+        "@metrics SELECT count(*) FROM metric_samples",
+    );
+    let buckets = (
+        "1-minute buckets (metrics database)",
+        "@metrics SELECT count(*) FROM metric_samples_1m",
+    );
+    vec![
+        // ---- GET servers/disk-usage --------------------------------------
+        case("disk_usage_with_samples", "GET", DISK_USAGE)
+            .bearer_of(Admin)
+            .env(Env::Metrics)
+            .shared_db(),
+        case(
+            "disk_usage_without_a_metrics_database_is_empty",
+            "GET",
+            DISK_USAGE,
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case("disk_usage_as_cluster_owner_is_denied", "GET", DISK_USAGE)
+            .bearer_of(Owner)
+            .env(Env::Metrics)
+            .shared_db(),
+        // ---- POST servers/{id}/clear-metrics -----------------------------
+        case("clear_metrics_ok", "POST", CLEAR_METRICS)
+            .bearer_of(Admin)
+            .env(Env::Metrics)
+            .own_db()
+            .probes(&[samples_of_web, buckets]),
+        case(
+            "clear_metrics_of_a_server_without_samples",
+            "POST",
+            "/api/platform-admin/servers/{other_server_id}/clear-metrics",
+        )
+        .bearer_of(Admin)
+        .env(Env::Metrics)
+        .own_db()
+        .probes(&[samples_of_web]),
+        case(
+            "clear_metrics_accepts_any_text_as_a_server_id",
+            "POST",
+            "/api/platform-admin/servers/not-a-uuid/clear-metrics",
+        )
+        .bearer_of(Admin)
+        .env(Env::Metrics)
+        .own_db()
+        .probes(&[samples_all]),
+        case(
+            "clear_metrics_without_a_metrics_database_in_database_mode",
+            "POST",
+            CLEAR_METRICS,
+        )
+        .bearer_of(Admin)
+        .own_db(),
+        case(
+            "clear_metrics_as_the_clusters_owner_is_denied",
+            "POST",
+            CLEAR_METRICS,
+        )
+        .bearer_of(Owner)
+        .env(Env::Metrics)
+        .own_db()
+        .probes(&[samples_all]),
+        // ---- POST vacuum-metrics -----------------------------------------
+        case("vacuum_metrics_is_accepted", "POST", VACUUM)
+            .bearer_of(Admin)
+            .env(Env::Metrics)
+            .own_db(),
+        case(
+            "vacuum_metrics_without_a_metrics_database_in_database_mode",
+            "POST",
+            VACUUM,
+        )
+        .bearer_of(Admin)
+        .own_db(),
+        case("vacuum_metrics_as_viewer_is_denied", "POST", VACUUM)
+            .bearer_of(Viewer)
+            .env(Env::Metrics)
+            .own_db(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// The matrices
+// ---------------------------------------------------------------------------
+
+fn matrices() -> Vec<Matrix> {
+    let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
+    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
+    for (method, path, body) in ALL_ROUTES {
+        match body {
+            Some(body) => {
+                sweep_anonymous = sweep_anonymous.route_with(method, path, body);
+                sweep_user = sweep_user.route_with(method, path, body);
+            }
+            None => {
+                sweep_anonymous = sweep_anonymous.route(method, path);
+                sweep_user = sweep_user.route(method, path);
+            }
+        }
+    }
+    let mut all = vec![sweep_anonymous, sweep_user];
+    all.extend(read_matrices());
+    all.extend(write_matrices());
+    all
+}
+
+/// One shared database per matrix: the routes only read.
+fn read_matrix(name: &'static str, path: &'static str) -> Matrix {
+    matrix(name, ADMIN_ACTORS, Db::Shared).route("GET", path)
+}
+
+fn read_matrices() -> Vec<Matrix> {
+    vec![
+        read_matrix("get_users", USERS),
+        read_matrix("get_clusters", CLUSTERS),
+        read_matrix("get_servers", SERVERS),
+        read_matrix("get_disk_usage", DISK_USAGE).env(Env::Metrics),
+        read_matrix("get_server_license_assignments", ASSIGNMENTS),
+        read_matrix("get_customers", CUSTOMERS),
+        read_matrix("get_customer_licenses", CUSTOMER_LICENSES),
+        read_matrix("get_user_geo_blocks", GEO_BY_USER),
+        read_matrix("get_global_geo_blocks", GLOBAL_GEO),
+    ]
+}
+
+/// Own database per cell: the routes write, and the row shows which cells did.
+fn write_matrix(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+    probes: &[(&'static str, &'static str)],
+) -> Matrix {
+    let mut m = matrix(name, ADMIN_ACTORS, Db::Own);
+    m = match body {
+        Some(body) => m.route_with(method, path, body),
+        None => m.route(method, path),
+    };
+    for (label, sql) in probes {
+        m = m.probe(label, sql);
+    }
+    m
+}
+
+fn write_matrices() -> Vec<Matrix> {
+    vec![
+        write_matrix(
+            "put_user_license",
+            "PUT",
+            USER_LICENSE,
+            Some(LICENSE_BODY),
+            &[(
+                "users on Level360",
+                "SELECT count(*) FROM app_users WHERE license_level = 'Level360'",
+            )],
+        ),
+        write_matrix(
+            "put_user_pause",
+            "PUT",
+            USER_PAUSE,
+            Some(PAUSE_BODY),
+            &[P_PAUSED_USERS],
+        ),
+        write_matrix(
+            "put_user_ip_policy",
+            "PUT",
+            USER_IP_POLICY,
+            Some(IP_POLICY_BODY),
+            &[(
+                "users with policy Deny",
+                "SELECT count(*) FROM app_users WHERE ip_mismatch_policy = 'Deny'",
+            )],
+        ),
+        write_matrix(
+            "put_user_role",
+            "PUT",
+            USER_ROLE,
+            Some(ROLE_BODY),
+            &[P_ADMINS],
+        ),
+        write_matrix(
+            "put_server_block",
+            "PUT",
+            SERVER_BLOCK,
+            None,
+            &[P_PAUSED_SERVERS],
+        ),
+        write_matrix(
+            "put_server_unblock",
+            "PUT",
+            "/api/platform-admin/servers/{db_server_id}/unblock",
+            None,
+            &[P_PAUSED_SERVERS],
+        ),
+        write_matrix(
+            "put_server_ip_stick_mode",
+            "PUT",
+            IP_STICK,
+            Some(STICK_BODY),
+            &[P_STICKY_SERVERS],
+        ),
+        write_matrix(
+            "post_server_issue_license",
+            "POST",
+            ISSUE_LICENSE,
+            Some(ISSUE_BODY),
+            &[P_LICENSES, P_ASSIGNMENTS],
+        ),
+        write_matrix(
+            "post_server_clear_metrics",
+            "POST",
+            CLEAR_METRICS,
+            None,
+            &[(
+                "metric samples (metrics database)",
+                "@metrics SELECT count(*) FROM metric_samples",
+            )],
+        )
+        .env(Env::Metrics),
+        write_matrix(
+            "post_customer_block",
+            "POST",
+            CUSTOMER_BLOCK,
+            None,
+            CUSTOMER_PROBES,
+        )
+        .with_kc_calls(),
+        write_matrix(
+            "post_customer_unblock",
+            "POST",
+            CUSTOMER_UNBLOCK,
+            None,
+            CUSTOMER_PROBES,
+        )
+        .with_kc_calls(),
+        write_matrix("delete_customer", "DELETE", CUSTOMER, None, CUSTOMER_PROBES).with_kc_calls(),
+        write_matrix(
+            "post_license",
+            "POST",
+            LICENSES,
+            Some(CREATE_LICENSE_BODY),
+            &[P_LICENSES],
+        ),
+        write_matrix(
+            "put_license_pause",
+            "PUT",
+            LICENSE_PAUSE,
+            Some(PAUSE_LICENSE_BODY),
+            &[P_PAUSED_LICENSES],
+        ),
+        write_matrix(
+            "put_license_unpause",
+            "PUT",
+            LICENSE_UNPAUSE,
+            None,
+            &[P_PAUSED_LICENSES],
+        ),
+        write_matrix(
+            "put_license_cancel",
+            "PUT",
+            LICENSE_CANCEL,
+            Some(CANCEL_BODY),
+            &[P_CANCELLED_LICENSES, P_ACTIVE_ASSIGNMENTS],
+        ),
+        write_matrix(
+            "delete_license",
+            "DELETE",
+            LICENSE,
+            None,
+            &[P_LIVE_LICENSES],
+        ),
+        write_matrix(
+            "post_geo_block",
+            "POST",
+            GEO_CREATE,
+            Some(GEO_BODY),
+            &[P_GEO],
+        ),
+        write_matrix("delete_geo_block", "DELETE", GEO_DELETE, None, &[P_GEO]),
+        write_matrix(
+            "post_global_geo_block",
+            "POST",
+            GLOBAL_GEO,
+            Some(GLOBAL_GEO_BODY),
+            &[P_GLOBAL_GEO],
+        ),
+        write_matrix(
+            "delete_global_geo_block",
+            "DELETE",
+            GLOBAL_GEO_DELETE,
+            None,
+            &[P_GLOBAL_GEO],
+        ),
+        write_matrix("post_vacuum_metrics", "POST", VACUUM, None, &[]).env(Env::Metrics),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Behaviour that a snapshot cannot express (database tier, each on its own
+// fixture database)
+// ---------------------------------------------------------------------------
+
+/// A request as `who` (`None` = no token) against the app of `built`.
+async fn call(
+    built: &Built,
+    who: Option<Who>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> HttpResponse {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let mut request = TestRequest::new(method, &fixture.resolve(path)).client_ip(&next_client_ip());
+    if let Some(who) = who {
+        request = request.bearer(&built.app.stub.mint(&token_spec(who, Some(fixture))));
+    }
+    if let Some(body) = body {
+        request = request.json_body(&fixture.resolve(body));
+    }
+    built.app.fetch(request).await
+}
+
+/// `SELECT` of one text column, one row, on a probe connection.
+async fn scalar(built: &Built, sql: &str) -> String {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "admin-suite-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .query_one(fixture.resolve(sql).as_str(), &[])
+        .await
+        .expect("probe query")
+        .get::<_, String>(0)
+}
+
+fn code_of(response: &HttpResponse) -> Option<String> {
+    response.json()["code"].as_str().map(str::to_string)
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_who_is_blocked_or_deleted_is_refused_before_the_role_check() {
+    assert_clean_environment();
+    for (column, expected_code) in [("blocked_at", "0x00010017"), ("deleted_at", "0x00010016")] {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let before = call(&built, Some(Who::Admin), "GET", USERS, None).await;
+        assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+
+        let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "admin-suite-probe")
+            .await
+            .unwrap();
+        client
+            .execute(
+                &format!(
+                    "UPDATE app_users SET {column} = NOW() WHERE id = '{}'",
+                    built.fixture.as_ref().unwrap().id("platform_admin_user_id")
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let after = call(&built, Some(Who::Admin), "GET", USERS, None).await;
+        assert_eq!(
+            (after.status, code_of(&after).as_deref()),
+            (StatusCode::FORBIDDEN, Some(expected_code)),
+            "{column}: {}",
+            after.text()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_role_change_is_overwritten_by_the_next_request_of_that_user() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let promoted = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{outsider_user_id}/role",
+        Some(ROLE_BODY),
+    )
+    .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
+    assert_eq!(promoted.json()["isPlatformAdmin"], true);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT is_admin::text FROM app_users WHERE id = '{outsider_user_id}'"
+        )
+        .await,
+        "true"
+    );
+
+    // The outsider's token carries no `platform-admin` role: the claim, not the
+    // stored flag, decides, and the request rewrites the flag.
+    let denied = call(&built, Some(Who::Outsider), "GET", USERS, None).await;
+    assert_eq!(
+        (denied.status, code_of(&denied).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00080038")),
+        "{}",
+        denied.text()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT is_admin::text FROM app_users WHERE id = '{outsider_user_id}'"
+        )
+        .await,
+        "false",
+        "the promotion did not survive the user's next request"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_paused_user_can_still_use_the_api() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let paused = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        "/api/platform-admin/users/{owner_user_id}/pause",
+        Some(PAUSE_BODY),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.text());
+    assert_eq!(paused.json()["platformPaused"], true);
+    let clusters = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+    assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
+    assert_eq!(
+        clusters.json().as_array().map(Vec::len),
+        Some(2),
+        "the paused owner still sees both of its clusters"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_blocked_customer_is_refused_on_the_next_request_and_an_unblocked_one_is_let_in_again() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+    assert_eq!(before.status, StatusCode::OK);
+    let blocked = call(&built, Some(Who::Admin), "POST", CUSTOMER_BLOCK, None).await;
+    assert_eq!(blocked.status, StatusCode::NO_CONTENT, "{}", blocked.text());
+    let refused = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+    assert_eq!(
+        (refused.status, code_of(&refused).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00010017"))
+    );
+    let unblocked = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        "/api/platform-admin/customers/{outsider_user_id}/unblock",
+        None,
+    )
+    .await;
+    assert_eq!(
+        unblocked.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        unblocked.text()
+    );
+    let again = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+    assert_eq!(again.status, StatusCode::OK);
+    // block, unblock: two admin tokens, two user updates, in this order
+    let calls: Vec<String> = built
+        .app
+        .stub
+        .admin_calls()
+        .iter()
+        .map(|c| format!("{} {}", c.method, c.path.rsplit('/').next().unwrap_or("")))
+        .collect();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(
+        calls[0].starts_with("POST token") && calls[2].starts_with("POST token"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let deleted = call(
+        &built,
+        Some(Who::Admin),
+        "DELETE",
+        "/api/platform-admin/customers/{owner_user_id}",
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+
+    // the owner itself is locked out ...
+    let owner = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+    assert_eq!(
+        (owner.status, code_of(&owner).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x00010016"))
+    );
+    // ... but its cluster, owned by a tombstoned account, still works for a member
+    let member = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}/servers",
+        None,
+    )
+    .await;
+    assert_eq!(member.status, StatusCode::OK, "{}", member.text());
+    assert_eq!(member.json().as_array().map(Vec::len), Some(2));
+    // and the platform admin's customer list no longer shows the owner
+    let list = call(
+        &built,
+        Some(Who::Admin),
+        "GET",
+        "/api/platform-admin/customers?search=owner%40",
+        None,
+    )
+    .await;
+    let emails: Vec<String> = list.json()["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["email"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        emails,
+        ["other-owner@vezha.test"],
+        "the deleted owner is gone from the list"
+    );
+}
+
+/// `NaiveDate + Months` of the licence end date, read through the API.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_ends_the_calendar_months_after_it_starts() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for (start, months, end) in [
+        ("2020-01-31", 1, "2020-02-29"),
+        ("2021-01-31", 1, "2021-02-28"),
+        ("2020-03-31", 12, "2021-03-31"),
+        ("2020-01-01", 0, "2020-01-01"),
+    ] {
+        let body = format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"{start}"}}"#
+        );
+        let created = call(&built, Some(Who::Admin), "POST", LICENSES, Some(&body)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        assert_eq!(created.json()["endDate"], end, "{start} + {months} months");
+    }
+}
+
+/// A negative `durationMonths` is cast with `as u32` before it reaches
+/// `chrono::Months`, and `NaiveDate + Months` panics when out of range. The
+/// production router has no panic-catching layer, so a panic in the handler
+/// aborts that request's task (no response), where the in-process router lets
+/// the panic reach the test. The panic text on stderr is expected.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_negative_or_absurd_licence_duration_panics_the_handler() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let licenses_before = scalar(&built, "SELECT count(*)::text FROM licenses").await;
+    // -1 and i32::MIN wrap to a huge u32; 4,000,000 months (333,333 years) and
+    // i32::MAX run past the last date chrono can represent.
+    for months in [-1_i64, i64::from(i32::MIN), 4_000_000, i64::from(i32::MAX)] {
+        let body = format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"2020-01-01"}}"#
+        );
+        let outcome = std::panic::AssertUnwindSafe(call(
+            &built,
+            Some(Who::Admin),
+            "POST",
+            LICENSES,
+            Some(&body),
+        ))
+        .catch_unwind()
+        .await;
+        assert!(
+            outcome.is_err(),
+            "{months} months: expected the handler to panic, got {:?}",
+            outcome.map(|r| (r.status, r.text()))
+        );
+    }
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM licenses").await,
+        licenses_before,
+        "the panic happens before the INSERT"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_deleted_licence_is_no_longer_the_servers_active_licence_in_the_admin_list() {
+    assert_clean_environment();
+    // Both go through the platform admin server list, which shows the licence
+    // of the server's active assignment only while the licence is active and
+    // not deleted.
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let level = |servers: &serde_json::Value| {
+        servers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "web-01")
+            .unwrap()["activeLicenseLevel"]
+            .clone()
+    };
+    let list = call(&built, Some(Who::Admin), "GET", SERVERS, None).await;
+    assert_eq!(level(&list.json()), "Total");
+    let deleted = call(&built, Some(Who::Admin), "DELETE", LICENSE, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let list = call(&built, Some(Who::Admin), "GET", SERVERS, None).await;
+    assert!(
+        level(&list.json()).is_null(),
+        "a deleted licence is no longer the server's active licence in the admin list"
+    );
+}
+
+/// `stream_admin_dashboard` is deferred (VEZHA-48): it is a WebSocket upgrade,
+/// and its authentication (401 / 403) runs in the handler body, after the
+/// `WebSocketUpgrade` extractor. The in-process router has no socket, so no
+/// request can get past the extractor; this records what it answers instead.
+#[tokio::test]
+async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token() {
+    assert_clean_environment();
+    let app = crate::http_harness::TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
+    let plain = app
+        .fetch(
+            TestRequest::new("GET", "/api/platform-admin/dashboard")
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(
+        (plain.status, plain.text().as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            "Connection header did not include 'upgrade'"
+        ),
+        "an authenticated admin gets no snapshot over a plain request"
+    );
+    // With the handshake headers the in-process router (no socket, so no
+    // upgrade state) still cannot upgrade; anonymous and admin get the same
+    // answer, i.e. the 401 / 403 of the handler body is not reachable here.
+    for token in [None, Some(token.as_str())] {
+        let mut request = TestRequest::new("GET", "/api/platform-admin/dashboard")
+            .client_ip(&next_client_ip())
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(token) = token {
+            request = request.bearer(token);
+        }
+        let upgraded = app.fetch(request).await;
+        assert_eq!(
+            (upgraded.status, upgraded.text().as_str()),
+            (
+                StatusCode::UPGRADE_REQUIRED,
+                "WebSocket request couldn't be upgraded since no upgrade state was present"
+            ),
+            "token present: {}",
+            token.is_some()
+        );
+    }
+}

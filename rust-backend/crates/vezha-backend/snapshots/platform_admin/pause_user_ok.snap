@@ -1,0 +1,22 @@
+PUT /api/platform-admin/users/{user_id}/pause
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"paused":true}
+
+200 OK
+content-type: application/json
+
+{
+  "blockedAt": null,
+  "createdAt": "<ts>",
+  "deletedAt": null,
+  "id": "<viewer>",
+  "ipMismatchPolicy": "Allow",
+  "isPlatformAdmin": false,
+  "licenseLevel": "Total",
+  "name": "viewer@vezha.test",
+  "platformPaused": true
+}
+
+database rows, before -> after the call:
+  paused users: 0 -> 1

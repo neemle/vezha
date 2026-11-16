@@ -1,0 +1,15 @@
+POST /api/platform-admin/licenses
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> body: {"customerId":"{owner_user_id}","durationMonths":1200,"level":"Level360","startDate":"<date>"}
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00080038",
+  "error": "platform admin role is required"
+}
+
+database rows, before -> after the call:
+  licenses rows: 6 -> 6

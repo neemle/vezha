@@ -1,0 +1,24 @@
+DELETE /api/platform-admin/customers/{owner_user_id}
+> auth: bearer token of a valid platform admin
+> keycloak admin API: answers normally (token 200, user calls 204)
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+
+204 No Content
+
+<empty body>
+
+database rows, before -> after the call:
+  deleted users: 1 -> 2
+  app_users rows: 10 -> 10
+  clusters: 3 -> 3
+  servers: 3 -> 3
+  licenses not deleted: 5 -> 5
+  active license assignments of server web: 1 -> 1
+  otps rows: 3 -> 3
+  cluster members (all clusters): 10 -> 10
+
+keycloak admin API calls the backend made:
+  1. POST /realms/master/protocol/openid-connect/token
+       body: grant_type=password&client_id=admin-cli&username=stub-admin&password=
+  2. DELETE /admin/realms/vezha-test/users/<owner>
+       authorization: Bearer <the admin token the stub issued>

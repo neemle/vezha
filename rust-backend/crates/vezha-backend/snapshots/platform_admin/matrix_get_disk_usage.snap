@@ -1,0 +1,14 @@
+matrix: get_disk_usage
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples (and two 1-minute buckets) for server web-01 only: with one server the disk-usage rows cannot change order between runs
+
+GET /api/platform-admin/servers/disk-usage
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  200
+  owner           403 0x00080038 platform admin role is required
+  Admin           403 0x00080038 platform admin role is required
+  Viewer          403 0x00080038 platform admin role is required
+  outsider        403 0x00080038 platform admin role is required
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted
