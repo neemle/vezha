@@ -134,10 +134,26 @@ cargo test -p vezha-backend http_characterization          # ... then unset it a
   keyed by the first `X-Forwarded-For` entry. Every `TestApp` therefore sends
   its own distinct client IP by default; share one app across many requests
   only with `next_client_ip()` per request.
-- The tests refuse to run when `INSECURE_DEV_COOKIES`,
-  `ALLOW_SELF_SERVE_REGISTRATION` or `PROMETHEUS_BEARER_TOKEN` is set in the
-  process environment (they change responses; the snapshots describe the
-  defaults).
+- One test fails when `INSECURE_DEV_COOKIES` or `ALLOW_SELF_SERVE_REGISTRATION`
+  is enabled (1/true/yes/on, the same parsing as production; `0`/`false` are fine)
+  or `PROMETHEUS_BEARER_TOKEN` is non-empty in the process environment (they
+  change responses; the snapshots describe the defaults).
+- Bash form of the update flow: `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p
+  vezha-backend http_characterization`. Two different switches exist:
+  `VEZHA_UPDATE_SNAPSHOTS` (this suite, `snapshots/`) and `VEZHA_UPDATE_SNAPSHOT`
+  (singular; the transitional route inventory, `src/route_inventory.snap`).
+- CI (VEZHA-50/54): assert `VEZHA_UPDATE_SNAPSHOTS` is unset, and run
+  `git diff --exit-code -- '*.snap'` after the tests, because update mode makes
+  every comparison pass. The snapshot directory is located with
+  `CARGO_MANIFEST_DIR` at compile time, so run the tests from the same checkout
+  they were built in.
+- Pinned behaviour that looks wrong is listed in `PINNED_QUESTIONABLE` in the
+  suite file and tracked as VEZHA-64 (auth items: VEZHA-55). Follow-ups for the
+  next suites, from the TL review: extract the case runner (`Case`, `case()`,
+  `execute`, coverage guard) into its own module before VEZHA-45, drop the 4 s
+  Windows refused-connection cases (`OidcStub::stop`), keep
+  `inventory_routes()` as the only adapter to the route inventory so VEZHA-37
+  can repoint it, and consider an optional `VEZHA_CASE=<substring>` filter.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 

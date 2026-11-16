@@ -4,7 +4,10 @@
 //! These tests PIN what the business-api router answers TODAY - status,
 //! selected headers, body - so that a refactor (VEZHA-30/37) that changes a
 //! response fails a test with a readable diff. They do not say the behaviour is
-//! right; where it looks wrong it is called out in a `Note:` and left alone.
+//! right; where it looks wrong it is left alone and listed in
+//! [`PINNED_QUESTIONABLE`] (tracked as VEZHA-64, auth items as VEZHA-55), so a
+//! deliberate fix flips the snapshot on purpose instead of being "repaired" by
+//! accident.
 //!
 //! # How it works
 //!
@@ -81,6 +84,11 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
          only the 404 paths are pinned, and the known-name case is skipped when /app/downloads exists",
     ),
     (
+        "aux-mode HTTP surface (`run_aux_mode`: /healthz, /api/health, /readyz, /metrics, /)",
+        "the router is built inline in a function that binds a socket, so it cannot be driven \
+         in-process without a production change; the route inventory does not see it either (VEZHA-64)",
+    ),
+    (
         "auth rate limiter: window length, sweep and entry cap",
         "the 5 s window needs a clock seam (or a 5 s wait) and the over-cap eviction needs thousands of \
          distinct client IPs; only the one-request-per-window behaviour and the first-XFF-entry keying are pinned",
@@ -92,6 +100,37 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
         "GET /api/auth/me for a user found only in the legacy `users` table",
         "needs a legacy-schema fixture (see the VEZHA-43 note in oidc_stub.rs)",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Snapshots record it as is; changing it
+/// is a deliberate decision tracked in VEZHA-64 (auth items: VEZHA-55). Case
+/// names are the snapshot files under `snapshots/health_auth/`.
+#[allow(dead_code)]
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    (
+        "metrics_with_user_token",
+        "/metrics accepts any authenticated user, not an admin or scrape scope (VEZHA-64)",
+    ),
+    (
+        "spa_answers_post_too / spa_internal_prefix_is_matched_by_prefix",
+        "SPA fallback answers POST with index.html; the internal-path guard is a prefix match (VEZHA-64)",
+    ),
+    (
+        "login_* (email vs IdP identity)",
+        "login does not compare the submitted email with the identity the IdP returns (VEZHA-64)",
+    ),
+    (
+        "csrf_*",
+        "the guard matches the substring `auth_token=` in the Cookie header and never checks the cookie holds a valid token (VEZHA-64)",
+    ),
+    (
+        "login_rate_limited / the XFF rotation case",
+        "the limiter keys on a client-supplied first X-Forwarded-For entry and fails open without an IP (VEZHA-64)",
+    ),
+    (
+        "extractor error cases (400/415/422)",
+        "framework rejections are text/plain, not the JSON {code,error} envelope; text is framework-owned and may change on a dependency bump (VEZHA-64)",
     ),
 ];
 
@@ -821,18 +860,23 @@ fn db_cases() -> Vec<Case> {
 /// (see the `http_harness` module comment); otherwise the snapshots would
 /// silently describe a developer's shell.
 fn assert_clean_environment() {
-    for var in [
-        "INSECURE_DEV_COOKIES",
-        "ALLOW_SELF_SERVE_REGISTRATION",
-        "PROMETHEUS_BEARER_TOKEN",
-    ] {
+    // The two boolean flags are parsed by production with `is_truthy_env_flag`
+    // (1/true/yes/on), so `0`/`false` leave the defaults in place and are
+    // accepted here too; the bearer token matters whenever it is non-empty.
+    for var in ["INSECURE_DEV_COOKIES", "ALLOW_SELF_SERVE_REGISTRATION"] {
         let value = std::env::var(var).unwrap_or_default();
         assert!(
-            value.trim().is_empty(),
-            "{var} is set in the test process environment; the HTTP snapshots describe the \
-             production defaults - unset it before running these tests"
+            !is_truthy_env_flag(&value),
+            "{var} is enabled in the test process environment; the HTTP snapshots describe the \
+             production defaults - unset it (or set it to 0/false) before running these tests"
         );
     }
+    let token = std::env::var("PROMETHEUS_BEARER_TOKEN").unwrap_or_default();
+    assert!(
+        token.trim().is_empty(),
+        "PROMETHEUS_BEARER_TOKEN is set in the test process environment; the HTTP snapshots \
+         describe the production defaults - unset it before running these tests"
+    );
 }
 
 #[test]
