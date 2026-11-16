@@ -138,6 +138,19 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500), 67 (licence
+    // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
+    // ignored in the path), 70 (invitations), 71 (dropped response fields),
+    // 73 (foreign licence), 74 (upgrade sidecar/500/debug text), 75 (stats and
+    // metrics without a metrics DB), 76 (licence date gap).
+    (
+        "upgrade_agent_binary_not_installed / upgrade_agent_unsupported_os",
+        "a missing agent binary answers 500 0x000D0006 (a state problem, not a server fault) and the unsupported-OS error leaks Rust debug text (`os=Some(\"freebsd\") arch=None`); the signature sidecar is read from the fixed /app/downloads (VEZHA-74)",
+    ),
+    (
+        "stats_as_viewer / stats_counts_servers_online_from_the_metrics_database",
+        "onlineServers is 1 without a metrics database (last_seen_at) and 2 with one (metric samples); a paused, ingest-ignored server counts as online; with a business DB but no metrics DB the metrics routes answer 200 empty (VEZHA-75)",
+    ),
     // ---- looks like a bug ---------------------------------------------------
     (
         "update_server_empty_alias_clears_it",
@@ -1245,7 +1258,8 @@ fn otp_and_upgrade_cases() -> Vec<Case> {
             case("upgrade_agent_as_owner", "POST", UPGRADE)
                 .bearer_of(Owner)
                 .env(Env::AgentOnline)
-                .shared_db(),
+                .shared_db()
+                .needs_no_app_downloads(),
         ),
         case(
             "upgrade_agent_download_url_follows_the_request_host_header",
@@ -1255,14 +1269,16 @@ fn otp_and_upgrade_cases() -> Vec<Case> {
         .bearer_of(Owner)
         .header("host", "attacker.example")
         .env(Env::AgentOnline)
-        .shared_db(),
+        .shared_db()
+        .needs_no_app_downloads(),
         case("upgrade_agent_not_connected", "POST", UPGRADE)
             .bearer_of(Owner)
             .env(Env::AgentOffline)
             .shared_db(),
         case("upgrade_agent_binary_not_installed", "POST", UPGRADE)
             .bearer_of(Owner)
-            .shared_db(),
+            .shared_db()
+            .needs_no_app_downloads(),
         case(
             "upgrade_agent_unsupported_os",
             "POST",
@@ -1763,7 +1779,10 @@ async fn upgrade_hands_the_connected_agent_command_19_with_the_checksum_of_the_i
     };
     assert_eq!(command.command_type, 19, "COMMAND_TYPE_UPGRADE_AGENT");
     assert_eq!(command.params["expected_sha256"], sha);
-    assert_eq!(command.params["target_version"], "0.8.35");
+    assert_eq!(
+        command.params["target_version"],
+        crate::LATEST_AGENT_VERSION
+    );
     assert!(
         command.params["download_url"].ends_with(&format!("/api/downloads/{LINUX_AGENT_FILE}")),
         "{:?}",

@@ -18,7 +18,7 @@ content-type: application/json
   "ingestMode": "Ignore",
   "ipStickMode": true,
   "lastIp": null,
-  "latestAgentVersion": "0.8.35",
+  "latestAgentVersion": "<latest-agent-version>",
   "name": "web-renamed",
   "os": "linux",
   "pinnedIp": "",

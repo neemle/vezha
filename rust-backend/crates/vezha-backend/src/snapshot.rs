@@ -74,6 +74,11 @@ pub(crate) const ALLOWED_HEADERS: &[&str] = &[
     "x-frame-options",
 ];
 
+/// JSON keys (same comparison) that carry the server's CURRENT agent release
+/// (`LATEST_AGENT_VERSION`), which changes with routine releases and must not
+/// be baked into snapshots (TL review of VEZHA-45).
+const LATEST_VERSION_KEYS: &[&str] = &["latestagentversion", "targetversion"];
+
 /// JSON keys (compared lower-case, without `_` and `-`) whose string value is
 /// a secret: it is replaced even when it matches no other class.
 const SECRET_KEYS: &[&str] = &[
@@ -355,8 +360,18 @@ impl Normalizer {
                         .to_ascii_lowercase();
                     SECRET_KEYS.contains(&k.as_str())
                 });
+                let version_key = key.is_some_and(|k| {
+                    let k: String = k
+                        .chars()
+                        .filter(|c| *c != '_' && *c != '-')
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    LATEST_VERSION_KEYS.contains(&k.as_str())
+                });
                 if secret_key && !scrubbed.is_empty() && !is_placeholder(&scrubbed) {
                     Value::String("<secret>".to_string())
+                } else if version_key && !scrubbed.is_empty() && !is_placeholder(&scrubbed) {
+                    Value::String("<latest-agent-version>".to_string())
                 } else {
                     Value::String(scrubbed)
                 }
@@ -818,6 +833,20 @@ mod tests {
     const UUID_A: &str = "3f2b8c1e-9a4d-4e6f-8b1a-0c2d3e4f5a6b";
     const UUID_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+
+    #[test]
+    fn the_current_agent_release_is_redacted_by_key() {
+        let value = serde_json::json!({
+            "latestAgentVersion": "9.9.9",
+            "target_version": "9.9.9",
+            "agentVersion": "0.8.30",
+        });
+        let out = Normalizer::new().json(&value);
+        assert_eq!(out["latestAgentVersion"], "<latest-agent-version>");
+        assert_eq!(out["target_version"], "<latest-agent-version>");
+        // A server's own installed version is data, not the current release.
+        assert_eq!(out["agentVersion"], "0.8.30");
+    }
 
     #[test]
     fn uuids_become_numbered_placeholders_by_first_appearance() {

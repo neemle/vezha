@@ -12,5 +12,5 @@ content-type: application/json
   "downloadUrl": "https://attacker.example/api/downloads/vezha-agent-linux-musl-x86_64",
   "expectedSha256": "<token>",
   "fileSize": 41,
-  "targetVersion": "0.8.35"
+  "targetVersion": "<latest-agent-version>"
 }
