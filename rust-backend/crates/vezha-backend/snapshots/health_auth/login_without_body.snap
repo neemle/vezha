@@ -1,0 +1,6 @@
+POST /api/auth/login
+
+415 Unsupported Media Type
+content-type: text/plain; charset=utf-8
+
+Expected request with `Content-Type: application/json`

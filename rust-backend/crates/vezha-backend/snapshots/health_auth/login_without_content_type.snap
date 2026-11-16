@@ -1,0 +1,8 @@
+POST /api/auth/login
+> no Content-Type header
+> body: {"email":"User@Vezha.Test","password":"<secret>"}
+
+415 Unsupported Media Type
+content-type: text/plain; charset=utf-8
+
+Expected request with `Content-Type: application/json`

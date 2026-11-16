@@ -1,0 +1,7 @@
+POST /api/auth/refresh
+> body: {"refresh_token":"<secret>"}
+
+422 Unprocessable Entity
+content-type: text/plain; charset=utf-8
+
+Failed to deserialize the JSON body into the target type: missing field `refreshToken` at line 1 column 35

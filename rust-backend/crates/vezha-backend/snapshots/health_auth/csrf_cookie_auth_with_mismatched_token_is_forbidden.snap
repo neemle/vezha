@@ -1,0 +1,10 @@
+POST /api/does-not-exist
+> auth: auth_token cookie of a valid user, X-CSRF-Token header different from the csrf_token cookie
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00010027",
+  "error": "missing or invalid X-CSRF-Token header"
+}

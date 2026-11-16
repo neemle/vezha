@@ -1,0 +1,12 @@
+GET /api/auth/me
+> auth: auth_token cookie of a valid user, no CSRF token
+
+200 OK
+content-type: application/json
+
+{
+  "email": "user@vezha.test",
+  "id": "<uuid-1>",
+  "isPlatformAdmin": false,
+  "name": "user@vezha.test"
+}

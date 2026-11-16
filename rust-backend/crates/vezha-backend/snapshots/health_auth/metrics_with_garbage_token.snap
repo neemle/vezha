@@ -1,0 +1,10 @@
+GET /metrics
+> auth: bearer token `not-a-jwt`
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x0001001E",
+  "error": "invalid access token"
+}

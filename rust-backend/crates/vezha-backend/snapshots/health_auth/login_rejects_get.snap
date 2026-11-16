@@ -1,0 +1,6 @@
+GET /api/auth/login
+
+405 Method Not Allowed
+allow: POST
+
+<empty body>

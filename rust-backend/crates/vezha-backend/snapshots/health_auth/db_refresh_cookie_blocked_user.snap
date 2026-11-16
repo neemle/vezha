@@ -1,0 +1,12 @@
+POST /api/auth/refresh-cookie
+> auth: auth_refresh_token cookie
+> idp: /token issues tokens for a blocked user
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00010017",
+  "error": "account has been blocked"
+}

@@ -1,0 +1,3 @@
+# HTTP characterization snapshots (VEZHA-44) are compared as LF text on every
+# platform; the test code also LF-normalises on read and write.
+rust-backend/crates/vezha-backend/snapshots/**/*.snap text eol=lf

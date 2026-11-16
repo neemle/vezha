@@ -1,0 +1,9 @@
+POST /api/auth/logout
+> auth: auth_token cookie of a valid user, no CSRF token
+
+204 No Content
+set-cookie: auth_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure
+set-cookie: auth_refresh_token=; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=0; Secure
+set-cookie: csrf_token=; SameSite=Strict; Path=/; Max-Age=0; Secure
+
+<empty body>

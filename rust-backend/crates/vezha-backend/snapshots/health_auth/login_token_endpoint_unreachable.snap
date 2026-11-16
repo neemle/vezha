@@ -1,0 +1,11 @@
+POST /api/auth/login
+> idp: unreachable (connection refused)
+> body: {"email":"User@Vezha.Test","password":"<secret>"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00010018",
+  "error": "identity provider token exchange failed"
+}

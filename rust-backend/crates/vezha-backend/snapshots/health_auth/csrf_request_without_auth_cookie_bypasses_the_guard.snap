@@ -1,0 +1,6 @@
+POST /api/does-not-exist
+> auth: only an unrelated cookie (theme=dark)
+
+404 Not Found
+
+<empty body>

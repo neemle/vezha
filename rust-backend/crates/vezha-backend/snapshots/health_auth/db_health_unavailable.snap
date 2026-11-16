@@ -1,0 +1,7 @@
+GET /api/health
+> database: the test database refuses connections and its open connection was terminated
+
+503 Service Unavailable
+content-type: text/plain; charset=utf-8
+
+db_unavailable

@@ -1,0 +1,10 @@
+POST /api/auth/oidc-exchange
+> body: {"code":"","code_verifier":"v","redirect_uri":"https://app.vezha.test/callback"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00010025",
+  "error": "code and code_verifier are required"
+}

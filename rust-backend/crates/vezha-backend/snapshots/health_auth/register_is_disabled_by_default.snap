@@ -1,0 +1,10 @@
+POST /api/auth/register
+> body: {"email":"new@vezha.test","name":"New User","password":"<secret>"}
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00010012",
+  "error": "self-serve registration is disabled; ask an administrator to invite you"
+}

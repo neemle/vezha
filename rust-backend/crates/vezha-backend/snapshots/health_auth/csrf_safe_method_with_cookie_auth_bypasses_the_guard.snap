@@ -1,0 +1,6 @@
+GET /api/does-not-exist
+> auth: auth_token cookie of a valid user, no CSRF token
+
+404 Not Found
+
+<empty body>

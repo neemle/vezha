@@ -99,10 +99,47 @@ database. The embedded RSA keys are TEST ONLY, generated for this purpose (a
 secret scanner such as gitleaks would flag the PEM blocks: allowlist the file if
 one is introduced). The production HTTP client honours proxy environment
 variables, so behind a corporate proxy run these tests with `NO_PROXY=127.0.0.1`.
-Not yet covered (for the HTTP harness, VEZHA-44): request bodies and response
-headers in `TestApp`, userinfo 5xx/malformed/unreachable, the IdP `/token` and
-admin endpoints, and behaviours tracked in VEZHA-55 (no `aud` check, fail-open
-blocked check on a DB error).
+Still not covered after VEZHA-44: the IdP admin endpoints (Keycloak user
+creation for self-serve registration) and behaviours tracked in VEZHA-55 (no
+`aud` check, fail-open blocked check on a DB error).
+
+### HTTP characterization suite (VEZHA-44)
+
+Pins what the router answers today (status, selected headers, body) as
+reviewable text files, so a refactor that changes a response fails a test with a
+readable diff. Parts (all test-only, `cfg(test)`):
+
+| File | What |
+|------|------|
+| `src/http_harness.rs` | `TestApp` (moved from `oidc_stub.rs`, which re-exports it), `TestRequest`, `HttpResponse`; documents the client-IP, rate-limit and CSRF facts the harness is built around |
+| `src/snapshot.rs` | `Normalizer` (UUIDs, timestamps, JWTs, opaque tokens, the stub origin -> placeholders; keys sorted; header allowlist; cookie values dropped), `render`, line diff, `check_snapshot` / `verify_snapshot` / `assert_snapshot` |
+| `src/http_characterization_tests.rs` | suite `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered, and the coverage guard |
+| `snapshots/<suite>/<case>.snap` | the recorded responses |
+
+```powershell
+cd rust-backend
+cargo test -p vezha-backend http_characterization          # compare (no database)
+cargo test -p vezha-backend -- --ignored http_characterization   # + database cases (VEZHA_TEST_DATABASE_URL)
+$env:VEZHA_UPDATE_SNAPSHOTS = '1'                          # record / accept a change ...
+cargo test -p vezha-backend http_characterization          # ... then unset it and READ the git diff
+```
+
+- A missing snapshot FAILS (it never records itself); files are rewritten only
+  when `VEZHA_UPDATE_SNAPSHOTS` is exactly `1`. A mismatch prints a line diff
+  that names the file.
+- Snapshots must not contain ports, hosts, paths, times or random ids: the
+  normaliser handles the known classes; if a new volatile value appears in a
+  response, extend `Normalizer` (with a unit test) instead of snapshotting it.
+- The auth rate limit (`enforce_auth_rate_limit`) is a process-global static
+  keyed by the first `X-Forwarded-For` entry. Every `TestApp` therefore sends
+  its own distinct client IP by default; share one app across many requests
+  only with `next_client_ip()` per request.
+- The tests refuse to run when `INSECURE_DEV_COOKIES`,
+  `ALLOW_SELF_SERVE_REGISTRATION` or `PROMETHEUS_BEARER_TOKEN` is set in the
+  process environment (they change responses; the snapshots describe the
+  defaults).
+- Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
+  proxy.
 
 ## 3. Writing a test that needs a database
 

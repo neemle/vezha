@@ -1,0 +1,21 @@
+GET /metrics
+> auth: bearer token of a valid user
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+
+200 OK
+content-type: application/openmetrics-text; version=1.0.0; charset=utf-8
+
+# HELP vezha_connected_agents Number of currently connected agents.
+# TYPE vezha_connected_agents gauge
+vezha_connected_agents 0
+# HELP vezha_total_servers Total registered servers.
+# TYPE vezha_total_servers gauge
+vezha_total_servers 0
+# HELP vezha_total_clusters Total clusters.
+# TYPE vezha_total_clusters gauge
+vezha_total_clusters 1
+# HELP vezha_total_users Total users.
+# TYPE vezha_total_users gauge
+vezha_total_users 8
+# EOF
+<ends with a newline>

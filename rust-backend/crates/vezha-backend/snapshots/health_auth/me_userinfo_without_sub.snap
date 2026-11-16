@@ -1,0 +1,11 @@
+GET /api/auth/me
+> auth: bearer token of a valid user
+> idp: userinfo answers 200 "{\"email\":\"user@vezha.test\"}"
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010020",
+  "error": "invalid access token"
+}

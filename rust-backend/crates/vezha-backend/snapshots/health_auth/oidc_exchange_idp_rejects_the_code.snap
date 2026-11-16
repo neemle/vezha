@@ -1,0 +1,10 @@
+POST /api/auth/oidc-exchange
+> body: {"code":"auth-code-1","code_verifier":"verifier-1","redirect_uri":"https://app.vezha.test/callback"}
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010019",
+  "error": "code exchange failed"
+}

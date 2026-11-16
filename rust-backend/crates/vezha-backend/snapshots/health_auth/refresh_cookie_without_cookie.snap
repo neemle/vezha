@@ -1,0 +1,9 @@
+POST /api/auth/refresh-cookie
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010026",
+  "error": "missing refresh cookie"
+}

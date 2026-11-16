@@ -1,0 +1,11 @@
+POST /api/auth/login
+> idp: /token answers 200 "garbage"
+> body: {"email":"User@Vezha.Test","password":"<secret>"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x0001001B",
+  "error": "identity provider token payload is invalid"
+}

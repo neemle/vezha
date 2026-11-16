@@ -1,0 +1,11 @@
+GET /api/auth/me
+> auth: bearer token of a valid user
+> idp: unreachable (connection refused)
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x0001001D",
+  "error": "invalid access token"
+}

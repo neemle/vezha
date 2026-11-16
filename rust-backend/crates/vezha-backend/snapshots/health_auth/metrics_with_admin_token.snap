@@ -1,0 +1,20 @@
+GET /metrics
+> auth: bearer token of a valid platform admin
+
+200 OK
+content-type: application/openmetrics-text; version=1.0.0; charset=utf-8
+
+# HELP vezha_connected_agents Number of currently connected agents.
+# TYPE vezha_connected_agents gauge
+vezha_connected_agents 0
+# HELP vezha_total_servers Total registered servers.
+# TYPE vezha_total_servers gauge
+vezha_total_servers 0
+# HELP vezha_total_clusters Total clusters.
+# TYPE vezha_total_clusters gauge
+vezha_total_clusters 0
+# HELP vezha_total_users Total users.
+# TYPE vezha_total_users gauge
+vezha_total_users 0
+# EOF
+<ends with a newline>

@@ -1,0 +1,12 @@
+GET /logo.svg
+> web root: a directory with index.html, main-3BWOMYVS.js and logo.svg
+
+200 OK
+cache-control: public, max-age=86400, must-revalidate
+content-type: image/svg+xml
+referrer-policy: strict-origin-when-cross-origin
+x-content-type-options: nosniff
+x-frame-options: DENY
+
+<svg xmlns="http://www.w3.org/2000/svg"/>
+<ends with a newline>

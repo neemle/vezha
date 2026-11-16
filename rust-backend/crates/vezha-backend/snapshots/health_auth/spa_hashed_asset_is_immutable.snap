@@ -1,0 +1,12 @@
+GET /main-3BWOMYVS.js
+> web root: a directory with index.html, main-3BWOMYVS.js and logo.svg
+
+200 OK
+cache-control: public, max-age=31536000, immutable
+content-type: text/javascript
+referrer-policy: strict-origin-when-cross-origin
+x-content-type-options: nosniff
+x-frame-options: DENY
+
+console.log('main');
+<ends with a newline>

@@ -1,0 +1,10 @@
+POST /api/auth/refresh
+> body: {"refreshToken":"<secret>"}
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010019",
+  "error": "invalid refresh token"
+}

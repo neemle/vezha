@@ -1,0 +1,6 @@
+GET /dashboard
+> web root: an empty directory
+
+404 Not Found
+
+<empty body>

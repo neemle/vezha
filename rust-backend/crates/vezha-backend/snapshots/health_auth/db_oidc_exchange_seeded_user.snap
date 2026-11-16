@@ -1,0 +1,19 @@
+POST /api/auth/oidc-exchange
+> idp: /token issues tokens for a valid user
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+> body: {"code":"auth-code-1","code_verifier":"verifier-1","redirect_uri":"https://app.vezha.test/callback"}
+
+200 OK
+content-type: application/json
+set-cookie: auth_token=<value>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<secs>; Secure
+set-cookie: auth_refresh_token=<value>; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=<secs>; Secure
+set-cookie: csrf_token=<value>; SameSite=Strict; Path=/; Max-Age=<secs>; Secure
+
+{
+  "user": {
+    "email": "outsider@vezha.test",
+    "id": "<uuid-1>",
+    "isPlatformAdmin": false,
+    "name": "outsider@vezha.test"
+  }
+}

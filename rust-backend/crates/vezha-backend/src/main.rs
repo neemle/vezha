@@ -39,11 +39,17 @@ mod app_config_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
+mod http_characterization_tests;
+#[cfg(test)]
+mod http_harness;
+#[cfg(test)]
 mod oidc_stub;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
 mod route_inventory_tests;
+#[cfg(test)]
+mod snapshot;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.

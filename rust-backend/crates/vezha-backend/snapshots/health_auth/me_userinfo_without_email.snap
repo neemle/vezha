@@ -1,0 +1,11 @@
+GET /api/auth/me
+> auth: bearer token of a valid user
+> idp: userinfo answers 200 "{\"sub\":\"s-1\",\"name\":\"No Email\"}"
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010021",
+  "error": "access token email claim is required"
+}

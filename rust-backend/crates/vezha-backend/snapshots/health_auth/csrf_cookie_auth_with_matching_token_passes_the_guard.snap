@@ -1,0 +1,6 @@
+POST /api/does-not-exist
+> auth: auth_token cookie of a valid user, X-CSRF-Token header equal to the csrf_token cookie
+
+404 Not Found
+
+<empty body>

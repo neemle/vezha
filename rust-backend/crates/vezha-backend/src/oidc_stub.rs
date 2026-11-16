@@ -76,8 +76,6 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use tower::ServiceExt;
-
 /// Realm path segment of the stub issuer (`<origin>/realms/vezha-test`).
 pub(crate) const REALM: &str = "vezha-test";
 /// `kid` of the key the stub publishes.
@@ -202,15 +200,39 @@ pub(crate) enum UserinfoMode {
     /// verifying it. Used to prove the production verifier denies admin on
     /// its own, whatever the IdP says.
     Lenient,
+    /// (VEZHA-44) Ignores the token and answers `status` with `body`
+    /// verbatim (JSON content type): a 5xx, an unparsable body, a profile
+    /// without an email, ...
+    Fixed {
+        status: u16,
+        body: &'static str,
+    },
+}
+
+/// (VEZHA-44) How the stub's `/token` endpoint behaves. The login, refresh
+/// and code-exchange routes of the backend POST a form here.
+#[derive(Clone, Debug)]
+pub(crate) enum TokenMode {
+    /// 200 with a freshly minted access token for `spec`, an opaque refresh
+    /// token and `expires_in = 300`.
+    Issue(TokenSpec),
+    /// Answers `status` with `body` verbatim (JSON content type), e.g. the
+    /// 400 `invalid_grant` a real Keycloak sends for bad credentials.
+    Fixed { status: u16, body: String },
 }
 
 struct StubState {
     issuer: String,
+    addr: std::net::SocketAddr,
     /// Published JWKS entries: `(kid, key)`.
     published: Mutex<Vec<(String, &'static TestKey)>>,
     userinfo_mode: Mutex<UserinfoMode>,
+    token_mode: Mutex<TokenMode>,
+    /// Raw `application/x-www-form-urlencoded` body of the last `/token` call.
+    last_token_form: Mutex<Option<String>>,
     jwks_hits: AtomicUsize,
     userinfo_hits: AtomicUsize,
+    token_hits: AtomicUsize,
 }
 
 /// The stub identity provider: serves the JWKS and `userinfo` on an
@@ -251,15 +273,47 @@ struct StubClaims {
     preferred_username: String,
 }
 
+/// `status` + `body` verbatim with a JSON content type.
+fn fixed_json_response(status: u16, body: String) -> Response {
+    let mut response = body.into_response();
+    *response.status_mut() = StatusCode::from_u16(status).expect("valid status code");
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// `/token` (VEZHA-44): records the form, then answers per [`TokenMode`].
+async fn serve_token(State(state): State<Arc<StubState>>, body: String) -> Response {
+    state.token_hits.fetch_add(1, Ordering::SeqCst);
+    *state.last_token_form.lock().unwrap() = Some(body);
+    let mode = state.token_mode.lock().unwrap().clone();
+    match mode {
+        TokenMode::Fixed { status, body } => fixed_json_response(status, body),
+        TokenMode::Issue(spec) => Json(serde_json::json!({
+            "access_token": mint_token(&state.issuer, &spec),
+            "refresh_token": format!("refresh-{}", Uuid::new_v4().simple()),
+            "expires_in": 300,
+            "token_type": "Bearer",
+        }))
+        .into_response(),
+    }
+}
+
 async fn serve_userinfo(
     State(state): State<Arc<StubState>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     state.userinfo_hits.fetch_add(1, Ordering::SeqCst);
-    let token = extract_bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let mode = *state.userinfo_mode.lock().unwrap();
+    if let UserinfoMode::Fixed { status, body } = mode {
+        return Ok(fixed_json_response(status, body.to_string()));
+    }
+    let token = extract_bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
 
     let claims: StubClaims = match mode {
+        UserinfoMode::Fixed { .. } => unreachable!("answered above"),
         UserinfoMode::Lenient => {
             jsonwebtoken::dangerous::insecure_decode::<StubClaims>(token)
                 .map_err(|_| StatusCode::UNAUTHORIZED)?
@@ -291,7 +345,8 @@ async fn serve_userinfo(
         "email": claims.email,
         "name": claims.name,
         "preferred_username": claims.preferred_username,
-    })))
+    }))
+    .into_response())
 }
 
 impl OidcStub {
@@ -301,14 +356,22 @@ impl OidcStub {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the OIDC stub on a loopback port");
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
         let issuer = format!("http://127.0.0.1:{port}/realms/{REALM}");
         let state = Arc::new(StubState {
             issuer,
+            addr,
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
             userinfo_mode: Mutex::new(UserinfoMode::Strict),
+            token_mode: Mutex::new(TokenMode::Fixed {
+                status: 400,
+                body: r#"{"error":"invalid_grant"}"#.to_string(),
+            }),
+            last_token_form: Mutex::new(None),
             jwks_hits: AtomicUsize::new(0),
             userinfo_hits: AtomicUsize::new(0),
+            token_hits: AtomicUsize::new(0),
         });
         let router = Router::new()
             .route(
@@ -318,6 +381,10 @@ impl OidcStub {
             .route(
                 &format!("/realms/{REALM}/protocol/openid-connect/userinfo"),
                 get(serve_userinfo),
+            )
+            .route(
+                &format!("/realms/{REALM}/protocol/openid-connect/token"),
+                post(serve_token),
             )
             .with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -343,6 +410,34 @@ impl OidcStub {
 
     pub(crate) fn set_userinfo_mode(&self, mode: UserinfoMode) {
         *self.state.userinfo_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-44) Number of times the `/token` endpoint was called.
+    pub(crate) fn token_hits(&self) -> usize {
+        self.state.token_hits.load(Ordering::SeqCst)
+    }
+
+    /// (VEZHA-44) Raw urlencoded form of the last `/token` call.
+    pub(crate) fn last_token_form(&self) -> Option<String> {
+        self.state.last_token_form.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_token_mode(&self, mode: TokenMode) {
+        *self.state.token_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-44) Stops serving: afterwards connections to the stub's port are
+    /// refused, which is what "identity provider unreachable" looks like to
+    /// the backend. Returns once the port refuses connections.
+    pub(crate) async fn stop(&self) {
+        self.task.abort();
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(self.state.addr).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the OIDC stub still accepts connections after stop()");
     }
 
     /// Replaces the published key set (e.g. to model a key rotation).
@@ -377,32 +472,7 @@ impl OidcStub {
 
     /// Mints a token according to `spec`.
     pub(crate) fn mint(&self, spec: &TokenSpec) -> String {
-        let now = Utc::now().timestamp();
-        let issuer = spec
-            .issuer
-            .clone()
-            .unwrap_or_else(|| self.issuer().to_string());
-        let mut claims = serde_json::json!({
-            "iss": issuer,
-            "aud": "account",
-            "azp": CLIENT_ID,
-            "sub": spec.sub,
-            "email": spec.email,
-            "name": spec.name,
-            "preferred_username": spec.email,
-            "iat": now + spec.issued_at_offset,
-            "exp": now + spec.expires_in,
-        });
-        if let Some(roles) = &spec.realm_roles {
-            claims["realm_access"] = serde_json::json!({ "roles": roles });
-        }
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-        header.kid = spec.kid.clone();
-        let key = match spec.signer {
-            Signer::Primary => PRIMARY.encoding_key(),
-            Signer::Rogue => ROGUE.encoding_key(),
-        };
-        jsonwebtoken::encode(&header, &claims, &key).expect("mint token")
+        mint_token(self.issuer(), spec)
     }
 
     /// A syntactically valid token whose header says HS256 and whose
@@ -424,6 +494,38 @@ impl OidcStub {
         )
         .expect("mint hs256 token")
     }
+}
+
+/// Mints a token according to `spec` for the issuer `default_issuer` (used
+/// unless the spec overrides it). A free function so the stub's own `/token`
+/// handler can mint without an `OidcStub` handle.
+fn mint_token(default_issuer: &str, spec: &TokenSpec) -> String {
+    let now = Utc::now().timestamp();
+    let issuer = spec
+        .issuer
+        .clone()
+        .unwrap_or_else(|| default_issuer.to_string());
+    let mut claims = serde_json::json!({
+        "iss": issuer,
+        "aud": "account",
+        "azp": CLIENT_ID,
+        "sub": spec.sub,
+        "email": spec.email,
+        "name": spec.name,
+        "preferred_username": spec.email,
+        "iat": now + spec.issued_at_offset,
+        "exp": now + spec.expires_in,
+    });
+    if let Some(roles) = &spec.realm_roles {
+        claims["realm_access"] = serde_json::json!({ "roles": roles });
+    }
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = spec.kid.clone();
+    let key = match spec.signer {
+        Signer::Primary => PRIMARY.encoding_key(),
+        Signer::Rogue => ROGUE.encoding_key(),
+    };
+    jsonwebtoken::encode(&header, &claims, &key).expect("mint token")
 }
 
 /// What to put in a minted token. Start from [`TokenSpec::user`] and adjust.
@@ -520,99 +622,9 @@ impl TokenSpec {
     }
 }
 
-/// One in-process instance of the real HTTP stack under test: the production
-/// `build_app_state_from` + `build_router`, with the OIDC stub behind it.
-/// Requests go through `Router::oneshot` - no socket, the whole handler stack
-/// (CSRF layer, extractors, handlers) runs for real.
-///
-/// Kept deliberately small and reusable (it is the seed of VEZHA-44).
-pub(crate) struct TestApp {
-    pub(crate) router: Router,
-    pub(crate) state: Arc<AppState>,
-    pub(crate) stub: OidcStub,
-    /// Held so the disposable database lives as long as the app; declared
-    /// last so it is dropped after the state (and its pool).
-    pub(crate) db: Option<TestDb>,
-}
-
-impl TestApp {
-    /// No business database: users live in the in-memory `Store`.
-    pub(crate) async fn in_memory() -> TestApp {
-        Self::build(OidcStub::start().await, None).await
-    }
-
-    /// Backed by `db` (already seeded by the caller if needed).
-    pub(crate) async fn with_database(db: TestDb) -> TestApp {
-        Self::build(OidcStub::start().await, Some(db)).await
-    }
-
-    async fn build(stub: OidcStub, db: Option<TestDb>) -> TestApp {
-        let mut config = AppConfig::from_lookup(&|key: &str| match key {
-            "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
-            "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
-            "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
-            _ => None,
-        })
-        .expect("test app config");
-        config.business_db_url = db.as_ref().map(|db| db.url().to_string());
-        // The production assembly path, same as `run_business_api`.
-        let state = build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
-            .await
-            .expect("build the real AppState");
-        let router = build_router(state.clone(), false);
-        TestApp {
-            router,
-            state,
-            stub,
-            db,
-        }
-    }
-
-    /// `method path` with an optional bearer token; returns status and the
-    /// body (parsed JSON, or a JSON string when the body is not JSON).
-    pub(crate) async fn request(
-        &self,
-        method: &str,
-        path: &str,
-        token: Option<&str>,
-    ) -> (StatusCode, serde_json::Value) {
-        let authorization = token.map(|t| format!("Bearer {t}"));
-        let headers: Vec<(&str, &str)> = authorization
-            .as_deref()
-            .map(|value| vec![("authorization", value)])
-            .unwrap_or_default();
-        self.request_with_headers(method, path, &headers).await
-    }
-
-    /// Like [`TestApp::request`] with arbitrary raw request headers.
-    pub(crate) async fn request_with_headers(
-        &self,
-        method: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-    ) -> (StatusCode, serde_json::Value) {
-        let mut builder = axum::http::Request::builder().method(method).uri(path);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        let request = builder
-            .body(axum::body::Body::empty())
-            .expect("build request");
-        let response = self
-            .router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("router is infallible");
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
-            .await
-            .expect("read response body");
-        let body = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
-        (status, body)
-    }
-}
+/// `TestApp` moved to `http_harness` (VEZHA-44) and generalised there; it is
+/// re-exported so `use super::oidc_stub::*` keeps working unchanged.
+pub(crate) use super::http_harness::TestApp;
 
 // ---------------------------------------------------------------------------
 // Database fixtures

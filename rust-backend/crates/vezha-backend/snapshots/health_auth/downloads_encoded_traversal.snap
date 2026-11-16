@@ -1,0 +1,5 @@
+GET /api/downloads/..%2F..%2Fetc%2Fpasswd
+
+404 Not Found
+
+<empty body>

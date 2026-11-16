@@ -1,0 +1,7 @@
+POST /api/auth/login
+> body: {not json
+
+400 Bad Request
+content-type: text/plain; charset=utf-8
+
+Failed to parse the request body as JSON: key must be a string at line 1 column 2

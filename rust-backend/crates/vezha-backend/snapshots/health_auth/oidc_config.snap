@@ -1,0 +1,9 @@
+GET /api/auth/oidc-config
+
+200 OK
+content-type: application/json
+
+{
+  "clientId": "vezha",
+  "issuerUrl": "<origin>/realms/vezha-test"
+}

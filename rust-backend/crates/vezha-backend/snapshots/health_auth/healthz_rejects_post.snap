@@ -1,0 +1,6 @@
+POST /healthz
+
+405 Method Not Allowed
+allow: GET,HEAD
+
+<empty body>

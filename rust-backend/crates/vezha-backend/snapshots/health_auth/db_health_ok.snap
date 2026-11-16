@@ -1,0 +1,7 @@
+GET /api/health
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+
+200 OK
+content-type: text/plain; charset=utf-8
+
+ok

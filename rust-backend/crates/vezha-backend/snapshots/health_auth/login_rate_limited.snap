@@ -1,0 +1,11 @@
+POST /api/auth/login
+> the second login from the same client IP within 5 seconds
+> body: {"email":"","password":""}
+
+429 Too Many Requests
+content-type: application/json
+
+{
+  "code": "0x00010013",
+  "error": "rate limit: try again in a few seconds"
+}

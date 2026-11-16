@@ -1,0 +1,13 @@
+GET /api/auth/me
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)
+
+200 OK
+content-type: application/json
+
+{
+  "email": "root@vezha.test",
+  "id": "<uuid-1>",
+  "isPlatformAdmin": true,
+  "name": "root@vezha.test"
+}

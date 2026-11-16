@@ -1,0 +1,408 @@
+//! TEST-ONLY in-process HTTP harness (VEZHA-44).
+//!
+//! `TestApp` was born in `oidc_stub` (VEZHA-43) and lives here now, generalised
+//! for the characterization suites; `oidc_stub` re-exports it, so VEZHA-43's
+//! tests (`TestApp::in_memory()`, `app.request(method, path, token)`,
+//! `app.request_with_headers(..)`, `app.state`, `app.db`) are untouched.
+//!
+//! It drives the REAL `build_app_state_from` + `build_router` with
+//! `Router::oneshot`: no socket, but the whole stack (global layers, extractors,
+//! handlers) runs for real.
+//!
+//! # Facts about the production stack that the harness is built around
+//! (all read from `main.rs` and confirmed by the suite)
+//!
+//! * **Client IP.** `extract_client_ip` takes the FIRST entry of
+//!   `X-Forwarded-For`, else `X-Real-IP`. There is no peer-address fallback.
+//!   The handlers never read `ConnectInfo`, and `oneshot` carries none anyway.
+//! * **Auth rate limit.** `enforce_auth_rate_limit` is a PROCESS-GLOBAL static
+//!   (`AUTH_RATE_LIMIT`): one request per 5 s per `(route label, client IP)`,
+//!   for `login`, `refresh` and `register` only (`refresh-cookie`,
+//!   `oidc-exchange` and `logout` are deliberately not limited). It FAILS OPEN
+//!   when no client IP can be extracted. The limiter runs AFTER the `Json`
+//!   extractor, so a request that is rejected for a malformed body does not
+//!   use up the window. Because the static is shared by every test thread, two
+//!   tests that call `login` with the same IP would see 429s depending on
+//!   scheduling. Hence: every `TestApp` gets its own default
+//!   `X-Forwarded-For` (`10.x.y.z`, from a process-wide counter), and a test
+//!   that shares one `TestApp` across many requests overrides the IP per
+//!   request with [`next_client_ip`]. A test that WANTS the limiter sends two
+//!   requests with the same IP.
+//! * **CSRF.** The only global layer is `csrf_guard` (there is NO CORS layer
+//!   and no global security-header layer in `build_router`; security headers
+//!   are added by the SPA file server only). The guard acts when ALL hold:
+//!   the method is POST/PUT/PATCH/DELETE, the path starts with `/api`, the path
+//!   is not one of the seven exempt `/api/auth/*` routes, the request has NO
+//!   `Authorization` header, and its `Cookie` header CONTAINS the substring
+//!   `auth_token=`. It then requires a non-empty `X-CSRF-Token` header equal
+//!   (constant time) to the `csrf_token` cookie, else 403 `0x00010027`. It does
+//!   not look at whether the cookie holds a valid token. Bearer requests and
+//!   cookie-less requests pass. [`TestRequest::csrf`] sets both halves.
+//! * **Environment.** Three process-environment switches change responses and
+//!   are not touched by the harness (parallel tests must not set env vars):
+//!   `INSECURE_DEV_COOKIES` (drops `Secure` from cookies),
+//!   `ALLOW_SELF_SERVE_REGISTRATION` (enables register) and
+//!   `PROMETHEUS_BEARER_TOKEN` (static scrape token). The characterization
+//!   suite asserts they are unset instead of silently snapshotting a
+//!   developer's environment.
+
+use super::oidc_stub::{OidcStub, CLIENT_ID};
+use super::pg_test_harness::TestDb;
+use super::*;
+
+use axum::body::{Body, Bytes};
+use axum::http::Request;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tower::ServiceExt;
+
+/// What the router answered: status, ALL headers, raw body bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct HttpResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
+}
+
+impl HttpResponse {
+    /// The body as text (lossy UTF-8).
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The body parsed as JSON, or a JSON string holding the text when it is
+    /// not JSON (the shape the VEZHA-43 helper always had).
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| serde_json::Value::String(self.text()))
+    }
+
+    /// First value of header `name` (case-insensitive), if present and text.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// Every value of header `name`, in order (e.g. several `Set-Cookie`).
+    pub(crate) fn header_all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect()
+    }
+}
+
+static NEXT_CLIENT_IP: AtomicU32 = AtomicU32::new(1);
+
+/// A client IP never handed out before in this process (`10.0.0.1`,
+/// `10.0.0.2`, ...). See the module comment for why requests need distinct IPs.
+pub(crate) fn next_client_ip() -> String {
+    let n = NEXT_CLIENT_IP.fetch_add(1, Ordering::SeqCst);
+    format!("10.{}.{}.{}", (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
+}
+
+#[derive(Debug, Clone)]
+enum ClientIp {
+    /// The `TestApp`'s own default IP.
+    AppDefault,
+    /// Exactly this value in `X-Forwarded-For`.
+    Fixed(String),
+    /// No client-IP header at all (the limiter then fails open).
+    Absent,
+}
+
+/// A request under construction. Plain data: the app fills in the default
+/// client IP when it sends it.
+#[derive(Debug, Clone)]
+pub(crate) struct TestRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    cookies: Vec<(String, String)>,
+    body: Vec<u8>,
+    client_ip: ClientIp,
+}
+
+impl TestRequest {
+    pub(crate) fn new(method: &str, path: &str) -> Self {
+        Self {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            cookies: Vec::new(),
+            body: Vec::new(),
+            client_ip: ClientIp::AppDefault,
+        }
+    }
+
+    /// Adds a raw header (a repeated name is sent twice).
+    pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// `Authorization: Bearer <token>`.
+    pub(crate) fn bearer(self, token: &str) -> Self {
+        self.header("authorization", &format!("Bearer {token}"))
+    }
+
+    /// Adds `name=value` to the (single, merged) `Cookie` header.
+    pub(crate) fn cookie(mut self, name: &str, value: &str) -> Self {
+        self.cookies.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Both halves of the CSRF synchroniser: the `csrf_token` cookie and the
+    /// `X-CSRF-Token` header carry `token`.
+    pub(crate) fn csrf(self, token: &str) -> Self {
+        self.cookie("csrf_token", token)
+            .header("x-csrf-token", token)
+    }
+
+    /// A body with an explicit content type.
+    pub(crate) fn body(mut self, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self.header("content-type", content_type)
+    }
+
+    /// A JSON body (`Content-Type: application/json`).
+    pub(crate) fn json_body(self, json: &str) -> Self {
+        self.body("application/json", json.as_bytes().to_vec())
+    }
+
+    /// A body with NO `Content-Type` header at all.
+    pub(crate) fn body_without_content_type(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    /// Overrides the client IP (`X-Forwarded-For`).
+    pub(crate) fn client_ip(mut self, ip: &str) -> Self {
+        self.client_ip = ClientIp::Fixed(ip.to_string());
+        self
+    }
+
+    /// Sends no client-IP header at all.
+    pub(crate) fn no_client_ip(mut self) -> Self {
+        self.client_ip = ClientIp::Absent;
+        self
+    }
+
+    fn into_http(self, app_ip: &str) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(self.method.as_str())
+            .uri(self.path.as_str());
+        for (name, value) in &self.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if !self.cookies.is_empty() {
+            let joined = self
+                .cookies
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            builder = builder.header("cookie", joined);
+        }
+        match &self.client_ip {
+            ClientIp::AppDefault => builder = builder.header("x-forwarded-for", app_ip),
+            ClientIp::Fixed(ip) => builder = builder.header("x-forwarded-for", ip.as_str()),
+            ClientIp::Absent => {}
+        }
+        builder.body(Body::from(self.body)).expect("build request")
+    }
+}
+
+/// One in-process instance of the real HTTP stack under test: the production
+/// `build_app_state_from` + `build_router`, with the OIDC stub behind it.
+pub(crate) struct TestApp {
+    pub(crate) router: Router,
+    pub(crate) state: Arc<AppState>,
+    pub(crate) stub: OidcStub,
+    /// This app's default `X-Forwarded-For`; distinct per app (see module
+    /// comment).
+    pub(crate) client_ip: String,
+    /// Held so the disposable database lives as long as the app; declared
+    /// last so it is dropped after the state (and its pool).
+    pub(crate) db: Option<TestDb>,
+}
+
+/// Options for [`TestApp`]; `TestApp::builder().build().await` is the
+/// in-memory default.
+pub(crate) struct TestAppBuilder {
+    db: Option<TestDb>,
+    web_root: PathBuf,
+    expose_swagger: bool,
+}
+
+impl TestAppBuilder {
+    /// Back the app with `db` (already seeded by the caller if needed).
+    pub(crate) fn database(mut self, db: TestDb) -> Self {
+        self.db = Some(db);
+        self
+    }
+
+    /// Directory the SPA fallback serves from (default `.`, the crate dir,
+    /// which holds no `index.html`).
+    pub(crate) fn web_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.web_root = dir.into();
+        self
+    }
+
+    /// `build_router(.., expose_swagger)`; the default `false` is what the
+    /// VEZHA-43 tests always used.
+    pub(crate) fn expose_swagger(mut self, expose: bool) -> Self {
+        self.expose_swagger = expose;
+        self
+    }
+
+    pub(crate) async fn build(self) -> TestApp {
+        let stub = OidcStub::start().await;
+        let mut config = AppConfig::from_lookup(&|key: &str| match key {
+            "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
+            "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
+            "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
+            _ => None,
+        })
+        .expect("test app config");
+        config.business_db_url = self.db.as_ref().map(|db| db.url().to_string());
+        // The production assembly path, same as `run_business_api`.
+        let state = build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new())
+            .await
+            .expect("build the real AppState");
+        let router = build_router(state.clone(), self.expose_swagger);
+        TestApp {
+            router,
+            state,
+            stub,
+            client_ip: next_client_ip(),
+            db: self.db,
+        }
+    }
+}
+
+impl TestApp {
+    pub(crate) fn builder() -> TestAppBuilder {
+        TestAppBuilder {
+            db: None,
+            web_root: PathBuf::from("."),
+            expose_swagger: false,
+        }
+    }
+
+    /// No business database: users live in the in-memory `Store`.
+    pub(crate) async fn in_memory() -> TestApp {
+        Self::builder().build().await
+    }
+
+    /// Backed by `db` (already seeded by the caller if needed).
+    pub(crate) async fn with_database(db: TestDb) -> TestApp {
+        Self::builder().database(db).build().await
+    }
+
+    /// Sends `request` as it is (no client-IP header is added) and collects
+    /// the whole response.
+    pub(crate) async fn send(&self, request: Request<Body>) -> HttpResponse {
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router is infallible");
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, 4 * 1024 * 1024)
+            .await
+            .expect("read response body");
+        HttpResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        }
+    }
+
+    /// Sends a [`TestRequest`], adding this app's default client IP unless
+    /// the request chose its own.
+    pub(crate) async fn fetch(&self, request: TestRequest) -> HttpResponse {
+        self.send(request.into_http(&self.client_ip)).await
+    }
+
+    /// `method path` with an optional bearer token; returns status and the
+    /// body (parsed JSON, or a JSON string when the body is not JSON). Thin
+    /// wrapper kept for VEZHA-43's tests.
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let authorization = token.map(|t| format!("Bearer {t}"));
+        let headers: Vec<(&str, &str)> = authorization
+            .as_deref()
+            .map(|value| vec![("authorization", value)])
+            .unwrap_or_default();
+        self.request_with_headers(method, path, &headers).await
+    }
+
+    /// Like [`TestApp::request`] with arbitrary raw request headers.
+    pub(crate) async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = TestRequest::new(method, path);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = self.fetch(request).await;
+        (response.status, response.json())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ips_are_distinct() {
+        let a = next_client_ip();
+        let b = next_client_ip();
+        assert_ne!(a, b);
+        assert!(a.starts_with("10.") && b.starts_with("10."));
+    }
+
+    #[test]
+    fn test_request_merges_cookies_and_sets_csrf_halves() {
+        let request = TestRequest::new("POST", "/x")
+            .cookie("auth_token", "t")
+            .csrf("c")
+            .into_http("10.9.9.9");
+        let headers = request.headers();
+        assert_eq!(headers["cookie"], "auth_token=t; csrf_token=c");
+        assert_eq!(headers["x-csrf-token"], "c");
+        assert_eq!(headers["x-forwarded-for"], "10.9.9.9");
+    }
+
+    #[test]
+    fn client_ip_can_be_overridden_or_omitted() {
+        let fixed = TestRequest::new("GET", "/")
+            .client_ip("1.2.3.4")
+            .into_http("10.9.9.9");
+        assert_eq!(fixed.headers()["x-forwarded-for"], "1.2.3.4");
+        let none = TestRequest::new("GET", "/")
+            .no_client_ip()
+            .into_http("10.9.9.9");
+        assert!(none.headers().get("x-forwarded-for").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_status_headers_and_body() {
+        let app = TestApp::in_memory().await;
+        let response = app.fetch(TestRequest::new("GET", "/healthz")).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.text(), "ok");
+        assert_eq!(
+            response.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+}

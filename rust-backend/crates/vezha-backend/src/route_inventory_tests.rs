@@ -202,7 +202,9 @@ const CALL_FORMS: &[(&str, &str)] = &[
     (".with_state(", "with_state"),
 ];
 
-fn inventory() -> String {
+/// `pub(crate)`: the characterization suites (VEZHA-44) read the route list
+/// from here so a new route cannot escape their coverage guard.
+pub(crate) fn inventory() -> String {
     inventory_of(&router_region())
 }
 
