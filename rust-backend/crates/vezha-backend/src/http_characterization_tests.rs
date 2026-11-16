@@ -11,12 +11,16 @@
 //!
 //! # How it works
 //!
-//! A table of cases ([`mem_cases`], [`db_cases`]) drives `TestApp` (the real
+//! A table of cases ([`mem_cases`], [`db_cases`]) is run by the shared runner
+//! (`characterization::run_suite`, which drives `TestApp`: the real
 //! `build_router`, see `http_harness`), the response is rendered and normalised
 //! (`snapshot`), and compared with `snapshots/health_auth/<case>.snap`. Record
 //! or accept a change with `VEZHA_UPDATE_SNAPSHOTS=1 cargo test -p vezha-backend
 //! http_characterization` (and `-- --ignored` for the database cases), then
-//! review the diff in git.
+//! review the diff in git. `VEZHA_CASE=<substring>` runs only the matching
+//! cases. The runner, the case DSL and the shared guards live in
+//! `characterization`; this file keeps what is specific to the suite: its
+//! scope, its tables, and the tests that a snapshot cannot express.
 //!
 //! # Route groups (judged from the route paths in the inventory)
 //!
@@ -54,13 +58,19 @@
 //! cannot couple cases; the database cases share one app and use a fresh
 //! client IP per request.
 
+use super::characterization::{
+    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
+    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
+    assert_reasons_documented, case, inventory_routes, route_key, run_suite, seed_auth_fixture,
+    Case, Creds, Env, Idp, Suite, Tier, Who,
+};
 use super::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
-use super::oidc_stub::{AuthFixture, TokenMode, TokenSpec, UserinfoMode};
+use super::oidc_stub::{TokenMode, TokenSpec};
 use super::pg_test_harness::TestDb;
-use super::snapshot::{recorded_names, render, snapshots_dir, verify_snapshot, BodyView, SnapCase};
+use super::snapshot::{render, verify_snapshot, BodyView, SnapCase};
 use super::*;
 
-const SUITE: &str = "health_auth";
+const SUITE_NAME: &str = "health_auth";
 
 /// In-scope routes that no case covers, as `("METHOD path", reason)`. Empty:
 /// every route of the two groups has at least one case.
@@ -137,8 +147,21 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
 /// Extra snapshots written by dedicated tests rather than by the tables.
 const EXTRA_SNAPSHOTS: &[&str] = &["login_rate_limited", "db_health_unavailable"];
 
+/// This suite as data for the shared runner (`characterization`).
+pub(crate) static SUITE: Suite = Suite {
+    name: SUITE_NAME,
+    in_scope,
+    cases,
+    seed: seed_auth_fixture,
+    db_note: "database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)",
+    uncovered_routes: UNCOVERED_ROUTES,
+    uncovered_behaviours: UNCOVERED_BEHAVIOURS,
+    pinned: PINNED_QUESTIONABLE,
+    extra_snapshots: EXTRA_SNAPSHOTS,
+};
+
 // ---------------------------------------------------------------------------
-// Groups and the coverage guard
+// Groups and the guards
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]
@@ -174,36 +197,8 @@ fn group_of(path: &str) -> Option<Group> {
     }
 }
 
-/// `(METHOD, path)` of every registration in the router inventory; the
-/// fallback is `("FALLBACK", "")`.
-fn inventory_routes() -> Vec<(String, String)> {
-    const METHODS: [&str; 6] = ["get", "post", "put", "delete", "patch", "any"];
-    let mut routes = Vec::new();
-    for line in super::route_inventory_tests::inventory().lines() {
-        if let Some(rest) = line.strip_prefix("route ") {
-            let (path, handlers) = rest.split_once(" => ").expect("route line shape");
-            for part in handlers.split(',') {
-                let method = part
-                    .split_once(':')
-                    .map(|(method, _)| method)
-                    .filter(|method| METHODS.contains(method));
-                if let Some(method) = method {
-                    routes.push((method.to_ascii_uppercase(), path.to_string()));
-                }
-            }
-        } else if line.starts_with("fallback ") {
-            routes.push(("FALLBACK".to_string(), String::new()));
-        }
-    }
-    routes
-}
-
-fn route_key(method: &str, path: &str) -> String {
-    if method == "FALLBACK" {
-        "FALLBACK".to_string()
-    } else {
-        format!("{method} {path}")
-    }
+fn in_scope(path: &str) -> bool {
+    matches!(group_of(path), Some(Group::HealthInfra) | Some(Group::Auth))
 }
 
 #[test]
@@ -219,241 +214,36 @@ fn every_route_belongs_to_a_group() {
     );
 }
 
-fn covered_keys() -> Vec<&'static str> {
-    mem_cases()
-        .into_iter()
-        .chain(db_cases())
-        .flat_map(|c| c.covers)
-        .collect()
-}
-
 #[test]
 fn in_scope_routes_are_covered_or_listed() {
-    let covered = covered_keys();
-    let listed: Vec<&str> = UNCOVERED_ROUTES.iter().map(|(k, _)| *k).collect();
-    let inventory = inventory_routes();
-
-    let mut missing = Vec::new();
-    for (method, path) in &inventory {
-        let in_scope = matches!(group_of(path), Some(Group::HealthInfra) | Some(Group::Auth));
-        let key = route_key(method, path);
-        if in_scope && !covered.contains(&key.as_str()) && !listed.contains(&key.as_str()) {
-            missing.push(key);
-        }
-    }
-    assert!(
-        missing.is_empty(),
-        "in-scope routes with no case and no UNCOVERED_ROUTES entry: {missing:?}"
-    );
-
-    // And the other direction: nothing stale.
-    let known: Vec<String> = inventory.iter().map(|(m, p)| route_key(m, p)).collect();
-    for key in covered.iter().chain(listed.iter()) {
-        assert!(
-            known.iter().any(|k| k == key),
-            "`{key}` is named by a case or by UNCOVERED_ROUTES but is not in the route inventory"
-        );
-    }
-    for key in &covered {
-        let path = key.split_once(' ').map(|(_, p)| p).unwrap_or("");
-        assert!(
-            matches!(group_of(path), Some(Group::HealthInfra) | Some(Group::Auth)),
-            "`{key}` is covered by this suite but belongs to a deferred group"
-        );
-    }
-    for key in &listed {
-        assert!(
-            !covered.contains(key),
-            "`{key}` is listed as UNCOVERED but a case covers it"
-        );
-    }
+    assert_in_scope_routes_covered_or_listed(&SUITE);
 }
 
 #[test]
 fn case_names_are_unique_and_snapshot_safe() {
-    let mut names: Vec<&str> = mem_cases()
-        .iter()
-        .chain(db_cases().iter())
-        .map(|c| c.name)
-        .collect();
-    names.extend(EXTRA_SNAPSHOTS);
-    let total = names.len();
-    names.sort();
-    names.dedup();
-    assert_eq!(names.len(), total, "duplicate case names");
-    for name in names {
-        assert!(
-            name.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
-            "{name}"
-        );
-    }
+    assert_case_names_unique_and_snapshot_safe(&SUITE);
 }
 
 #[test]
 fn every_recorded_snapshot_belongs_to_a_case() {
-    let mut expected: Vec<String> = mem_cases()
-        .iter()
-        .chain(db_cases().iter())
-        .map(|c| c.name.to_string())
-        .collect();
-    expected.extend(EXTRA_SNAPSHOTS.iter().map(|s| s.to_string()));
-    let orphans: Vec<String> = recorded_names(&snapshots_dir(), SUITE)
-        .into_iter()
-        .filter(|name| !expected.contains(name))
-        .collect();
-    assert!(
-        orphans.is_empty(),
-        "snapshot files with no case (delete them, or restore the case): {orphans:?}"
-    );
+    assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn uncovered_behaviours_are_documented_with_a_reason() {
+    assert_reasons_documented(&SUITE);
 }
 
 // ---------------------------------------------------------------------------
 // The case table
 // ---------------------------------------------------------------------------
 
-/// Whose token a request carries, or the IdP issues. `Blocked` / `Deleted`
-/// exist only with a database.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Who {
-    User,
-    Admin,
-    Blocked,
-    Deleted,
-}
-
-impl Who {
-    fn label(self) -> &'static str {
-        match self {
-            Who::User => "valid user",
-            Who::Admin => "valid platform admin",
-            Who::Blocked => "blocked user",
-            Who::Deleted => "deleted user",
-        }
-    }
-}
-
-/// How the request presents credentials.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Creds {
-    None,
-    Bearer,
-    BadBearer,
-    ExpiredBearer,
-    BasicScheme,
-    Cookie,
-    CookieCsrf,
-    CookieMismatchedCsrf,
-    BearerAndCookie,
-    UnrelatedCookie,
-    RefreshCookie,
-}
-
-/// How the OIDC stub behaves for the case.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Idp {
-    /// Strict userinfo; `/token` answers 400 `invalid_grant`.
-    Default,
-    /// `/token` issues tokens for the case's `who`.
-    IssueTokens,
-    /// `/token` answers this status and body.
-    TokenFixed(u16, &'static str),
-    /// userinfo answers this status and body (whatever the token).
-    UserinfoFixed(u16, &'static str),
-    /// `/token` issues tokens, but userinfo answers this status and body.
-    IssueTokensUserinfoFixed(u16, &'static str),
-    /// The stub is stopped: connections are refused.
-    Down,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Env {
-    /// Plain in-memory app, swagger off, web root `.`.
-    Plain,
-    /// `expose_swagger = true`.
-    Swagger,
-    /// Web root = temp dir with index.html, a hashed asset and a plain asset.
-    SpaFiles,
-    /// Web root = empty temp dir.
-    SpaEmpty,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Body {
-    None,
-    Json(&'static str),
-    JsonWithoutContentType(&'static str),
-}
-
-#[derive(Clone)]
-struct Case {
-    name: &'static str,
-    method: &'static str,
-    path: &'static str,
-    creds: Creds,
-    who: Who,
-    body: Body,
-    idp: Idp,
-    env: Env,
-    view: BodyView,
-    /// Skipped (loudly) when the machine has `/app/downloads`.
-    needs_no_app_downloads: bool,
-    covers: Vec<&'static str>,
-}
-
-fn case(name: &'static str, method: &'static str, path: &'static str) -> Case {
-    Case {
-        name,
-        method,
-        path,
-        creds: Creds::None,
-        who: Who::User,
-        body: Body::None,
-        idp: Idp::Default,
-        env: Env::Plain,
-        view: BodyView::Full,
-        needs_no_app_downloads: false,
-        covers: Vec::new(),
-    }
-}
-
-impl Case {
-    fn creds(mut self, creds: Creds) -> Self {
-        self.creds = creds;
-        self
-    }
-    fn who(mut self, who: Who) -> Self {
-        self.who = who;
-        self
-    }
-    fn json(mut self, body: &'static str) -> Self {
-        self.body = Body::Json(body);
-        self
-    }
-    fn json_without_content_type(mut self, body: &'static str) -> Self {
-        self.body = Body::JsonWithoutContentType(body);
-        self
-    }
-    fn idp(mut self, idp: Idp) -> Self {
-        self.idp = idp;
-        self
-    }
-    fn env(mut self, env: Env) -> Self {
-        self.env = env;
-        self
-    }
-    fn digest(mut self) -> Self {
-        self.view = BodyView::Digest;
-        self
-    }
-    fn needs_no_app_downloads(mut self) -> Self {
-        self.needs_no_app_downloads = true;
-        self
-    }
-    fn covers(mut self, keys: &[&'static str]) -> Self {
-        self.covers.extend_from_slice(keys);
-        self
-    }
+/// Every case: the memory tier, then the database tier (all `Shared`: none of
+/// them changes the database).
+fn cases() -> Vec<Case> {
+    let mut all = mem_cases();
+    all.extend(db_cases().into_iter().map(Case::shared_db));
+    all
 }
 
 const LOGIN_BODY: &str = r#"{"email":"User@Vezha.Test","password":"correct horse"}"#;
@@ -853,288 +643,18 @@ fn db_cases() -> Vec<Case> {
 }
 
 // ---------------------------------------------------------------------------
-// Running a case
+// Running the table
 // ---------------------------------------------------------------------------
-
-/// The process environment must not carry the switches that change responses
-/// (see the `http_harness` module comment); otherwise the snapshots would
-/// silently describe a developer's shell.
-fn assert_clean_environment() {
-    // The two boolean flags are parsed by production with `is_truthy_env_flag`
-    // (1/true/yes/on), so `0`/`false` leave the defaults in place and are
-    // accepted here too; the bearer token matters whenever it is non-empty.
-    for var in ["INSECURE_DEV_COOKIES", "ALLOW_SELF_SERVE_REGISTRATION"] {
-        let value = std::env::var(var).unwrap_or_default();
-        assert!(
-            !is_truthy_env_flag(&value),
-            "{var} is enabled in the test process environment; the HTTP snapshots describe the \
-             production defaults - unset it (or set it to 0/false) before running these tests"
-        );
-    }
-    let token = std::env::var("PROMETHEUS_BEARER_TOKEN").unwrap_or_default();
-    assert!(
-        token.trim().is_empty(),
-        "PROMETHEUS_BEARER_TOKEN is set in the test process environment; the HTTP snapshots \
-         describe the production defaults - unset it before running these tests"
-    );
-}
-
-#[test]
-fn the_environment_switches_that_change_responses_are_unset() {
-    assert_clean_environment();
-}
-
-/// Temp web roots (our own directories under the OS temp, removed on drop).
-struct WebRoots {
-    files: PathBuf,
-    empty: PathBuf,
-}
-
-impl WebRoots {
-    fn create() -> WebRoots {
-        let base = std::env::temp_dir().join(format!("vezha-web-{}", Uuid::new_v4().simple()));
-        let files = base.join("files");
-        let empty = base.join("empty");
-        std::fs::create_dir_all(files.join("assets")).unwrap();
-        std::fs::create_dir_all(&empty).unwrap();
-        std::fs::write(
-            files.join("index.html"),
-            "<!doctype html><title>vezha-test</title>\n",
-        )
-        .unwrap();
-        std::fs::write(files.join("main-3BWOMYVS.js"), "console.log('main');\n").unwrap();
-        std::fs::write(
-            files.join("logo.svg"),
-            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n",
-        )
-        .unwrap();
-        WebRoots { files, empty }
-    }
-
-    fn base(&self) -> &Path {
-        self.files.parent().unwrap()
-    }
-}
-
-impl Drop for WebRoots {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.base());
-    }
-}
-
-fn token_spec(who: Who, fixture: Option<&AuthFixture>) -> TokenSpec {
-    match (who, fixture) {
-        (Who::User, None) => TokenSpec::user("user@vezha.test"),
-        (Who::Admin, None) => TokenSpec::user("admin@vezha.test").admin(),
-        (Who::User, Some(f)) => f.outsider.token_spec(),
-        (Who::Admin, Some(f)) => f.platform_admin.token_spec().admin(),
-        (Who::Blocked, Some(f)) => f.blocked.token_spec(),
-        (Who::Deleted, Some(f)) => f.deleted.token_spec(),
-        (who, None) => panic!("{who:?} needs a database"),
-    }
-}
-
-fn describe_creds(case: &Case) -> Option<String> {
-    let who = case.who.label();
-    Some(match case.creds {
-        Creds::None => return None,
-        Creds::Bearer => format!("auth: bearer token of a {who}"),
-        Creds::BadBearer => "auth: bearer token `not-a-jwt`".to_string(),
-        Creds::ExpiredBearer => format!("auth: bearer token of a {who}, expired an hour ago"),
-        Creds::BasicScheme => "auth: Authorization header with the Basic scheme".to_string(),
-        Creds::Cookie => format!("auth: auth_token cookie of a {who}, no CSRF token"),
-        Creds::CookieCsrf => {
-            format!("auth: auth_token cookie of a {who}, X-CSRF-Token header equal to the csrf_token cookie")
-        }
-        Creds::CookieMismatchedCsrf => {
-            format!("auth: auth_token cookie of a {who}, X-CSRF-Token header different from the csrf_token cookie")
-        }
-        Creds::BearerAndCookie => {
-            format!("auth: bearer token and auth_token cookie of a {who}, no CSRF token")
-        }
-        Creds::UnrelatedCookie => "auth: only an unrelated cookie (theme=dark)".to_string(),
-        Creds::RefreshCookie => "auth: auth_refresh_token cookie".to_string(),
-    })
-}
-
-fn describe_idp(case: &Case) -> Option<String> {
-    let who = case.who.label();
-    Some(match case.idp {
-        Idp::Default => return None,
-        Idp::IssueTokens => format!("idp: /token issues tokens for a {who}"),
-        Idp::TokenFixed(status, body) => format!("idp: /token answers {status} {body:?}"),
-        Idp::UserinfoFixed(status, body) => format!("idp: userinfo answers {status} {body:?}"),
-        Idp::IssueTokensUserinfoFixed(status, body) => {
-            format!("idp: /token issues tokens for a {who}, userinfo answers {status} {body:?}")
-        }
-        Idp::Down => "idp: unreachable (connection refused)".to_string(),
-    })
-}
-
-fn snap_notes(case: &Case, with_database: bool) -> Vec<String> {
-    let mut notes = Vec::new();
-    notes.extend(describe_creds(case));
-    notes.extend(describe_idp(case));
-    if matches!(case.body, Body::JsonWithoutContentType(_)) {
-        notes.push("no Content-Type header".to_string());
-    }
-    match case.env {
-        Env::Plain => {}
-        Env::Swagger => notes.push("router: expose_swagger = true".to_string()),
-        Env::SpaFiles => notes.push(
-            "web root: a directory with index.html, main-3BWOMYVS.js and logo.svg".to_string(),
-        ),
-        Env::SpaEmpty => notes.push("web root: an empty directory".to_string()),
-    }
-    if with_database {
-        notes.push(
-            "database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)"
-                .to_string(),
-        );
-    }
-    notes
-}
-
-async fn configure_idp(app: &TestApp, case: &Case, fixture: Option<&AuthFixture>) {
-    // Back to the defaults first: a shared app serves many cases.
-    app.stub.set_userinfo_mode(UserinfoMode::Strict);
-    app.stub.set_token_mode(TokenMode::Fixed {
-        status: 400,
-        body: r#"{"error":"invalid_grant"}"#.to_string(),
-    });
-    let issue = || TokenMode::Issue(token_spec(case.who, fixture));
-    match case.idp {
-        Idp::Default => {}
-        Idp::IssueTokens => app.stub.set_token_mode(issue()),
-        Idp::TokenFixed(status, body) => app.stub.set_token_mode(TokenMode::Fixed {
-            status,
-            body: body.to_string(),
-        }),
-        Idp::UserinfoFixed(status, body) => app
-            .stub
-            .set_userinfo_mode(UserinfoMode::Fixed { status, body }),
-        Idp::IssueTokensUserinfoFixed(status, body) => {
-            app.stub.set_token_mode(issue());
-            app.stub
-                .set_userinfo_mode(UserinfoMode::Fixed { status, body });
-        }
-        Idp::Down => app.stub.stop().await,
-    }
-}
-
-fn build_request(case: &Case, app: &TestApp, fixture: Option<&AuthFixture>) -> TestRequest {
-    let mut request = TestRequest::new(case.method, case.path).client_ip(&next_client_ip());
-    let token = || {
-        let spec = token_spec(case.who, fixture);
-        app.stub.mint(&spec)
-    };
-    request = match case.creds {
-        Creds::None => request,
-        Creds::Bearer => request.bearer(&token()),
-        Creds::BadBearer => request.bearer("not-a-jwt"),
-        Creds::ExpiredBearer => {
-            request.bearer(&app.stub.mint(&token_spec(case.who, fixture).expired()))
-        }
-        Creds::BasicScheme => request.header("authorization", "Basic dTpw"),
-        Creds::Cookie => request.cookie("auth_token", &token()),
-        Creds::CookieCsrf => request.cookie("auth_token", &token()).csrf("csrf-value-1"),
-        Creds::CookieMismatchedCsrf => request
-            .cookie("auth_token", &token())
-            .cookie("csrf_token", "csrf-value-1")
-            .header("x-csrf-token", "csrf-value-2"),
-        Creds::BearerAndCookie => request.bearer(&token()).cookie("auth_token", &token()),
-        Creds::UnrelatedCookie => request.cookie("theme", "dark"),
-        Creds::RefreshCookie => request.cookie("auth_refresh_token", "refresh-cookie-value-1"),
-    };
-    request = match case.body {
-        Body::None => request,
-        Body::Json(body) => request.json_body(body),
-        Body::JsonWithoutContentType(body) => {
-            request.body_without_content_type(body.as_bytes().to_vec())
-        }
-    };
-    request
-}
-
-fn app_downloads_exists() -> bool {
-    Path::new("/app/downloads").exists()
-}
-
-/// Sends the case through `app` and returns the rendered snapshot text.
-async fn execute(case: &Case, app: &TestApp, fixture: Option<&AuthFixture>) -> String {
-    configure_idp(app, case, fixture).await;
-    let request = build_request(case, app, fixture);
-    let response = app.fetch(request).await;
-    let body = match case.body {
-        Body::Json(b) | Body::JsonWithoutContentType(b) => Some(b),
-        Body::None => None,
-    };
-    let snap = SnapCase {
-        method: case.method,
-        path: case.path,
-        notes: snap_notes(case, fixture.is_some()),
-        request_body: body,
-    };
-    render(&snap, &response, case.view)
-}
-
-fn finish(suite_failures: Vec<String>, ran: usize) {
-    assert!(
-        suite_failures.is_empty(),
-        "{} of {ran} snapshot cases failed:\n\n{}",
-        suite_failures.len(),
-        suite_failures.join("\n\n")
-    );
-}
 
 #[tokio::test]
 async fn in_memory_cases_match_their_snapshots() {
-    assert_clean_environment();
-    let roots = WebRoots::create();
-    let mut failures = Vec::new();
-    let cases = mem_cases();
-    let mut ran = 0;
-    for case in &cases {
-        if case.needs_no_app_downloads && app_downloads_exists() {
-            eprintln!(
-                "SKIPPED {}: /app/downloads exists on this machine",
-                case.name
-            );
-            continue;
-        }
-        let mut builder = TestApp::builder();
-        match case.env {
-            Env::Plain => {}
-            Env::Swagger => builder = builder.expose_swagger(true),
-            Env::SpaFiles => builder = builder.web_root(&roots.files),
-            Env::SpaEmpty => builder = builder.web_root(&roots.empty),
-        }
-        let app = builder.build().await;
-        let rendered = execute(case, &app, None).await;
-        ran += 1;
-        if let Err(message) = verify_snapshot(SUITE, case.name, &rendered) {
-            failures.push(message);
-        }
-    }
-    finish(failures, ran);
+    run_suite(&SUITE, Tier::Memory).await;
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn database_cases_match_their_snapshots() {
-    assert_clean_environment();
-    let db = TestDb::create().await.expect("create the test database");
-    let fixture = AuthFixture::seed(&db).await;
-    let app = TestApp::with_database(db).await;
-    let mut failures = Vec::new();
-    let cases = db_cases();
-    for case in &cases {
-        let rendered = execute(case, &app, Some(&fixture)).await;
-        if let Err(message) = verify_snapshot(SUITE, case.name, &rendered) {
-            failures.push(message);
-        }
-    }
-    finish(failures, cases.len());
+    run_suite(&SUITE, Tier::Database).await;
 }
 
 /// `/api/health` is the one route whose answer depends on the database being
@@ -1190,7 +710,8 @@ async fn database_health_reports_unavailable_when_the_database_stops_accepting_c
         &last,
         BodyView::Full,
     );
-    verify_snapshot(SUITE, "db_health_unavailable", &rendered).unwrap_or_else(|m| panic!("{m}"));
+    verify_snapshot(SUITE_NAME, "db_health_unavailable", &rendered)
+        .unwrap_or_else(|m| panic!("{m}"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,16 +728,6 @@ fn login_with(ip: &str, body: &str) -> TestRequest {
 
 fn login(ip: &str) -> TestRequest {
     login_with(ip, EMPTY_LOGIN)
-}
-
-#[test]
-fn uncovered_behaviours_are_documented_with_a_reason() {
-    for (what, why) in UNCOVERED_BEHAVIOURS.iter().chain(UNCOVERED_ROUTES) {
-        assert!(
-            !what.is_empty() && why.len() > 20,
-            "`{what}` needs a real reason"
-        );
-    }
 }
 
 fn code(response: &HttpResponse) -> String {
@@ -1250,7 +761,7 @@ async fn rate_limit_allows_one_request_per_window_per_route_and_ip() {
         &second,
         BodyView::Full,
     );
-    verify_snapshot(SUITE, "login_rate_limited", &rendered).unwrap_or_else(|m| panic!("{m}"));
+    verify_snapshot(SUITE_NAME, "login_rate_limited", &rendered).unwrap_or_else(|m| panic!("{m}"));
 
     // Another IP is not affected.
     let other = app.fetch(login(&next_client_ip())).await;

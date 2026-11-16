@@ -92,6 +92,9 @@ const TOKEN_MIN_LEN: usize = 32;
 pub(crate) struct Normalizer {
     /// UUIDs seen so far (lower-case), in order of first appearance.
     uuids: Vec<String>,
+    /// Ids that have a name (lower-case uuid, label): they become `<label>`
+    /// instead of a numbered `<uuid-N>` and do not consume a number.
+    names: Vec<(String, String)>,
 }
 
 fn is_alnum(b: u8) -> bool {
@@ -265,6 +268,20 @@ impl Normalizer {
         Self::default()
     }
 
+    /// A normaliser that shows the given `(uuid, label)` ids as `<label>`
+    /// (VEZHA-45): fixtures with well-known ids make a snapshot say WHICH
+    /// user or server a response is about. Labels must be plain words
+    /// (`[a-z0-9-]`) so that the placeholder cannot match another class.
+    pub(crate) fn with_names(names: &[(String, String)]) -> Self {
+        Self {
+            uuids: Vec::new(),
+            names: names
+                .iter()
+                .map(|(id, label)| (id.to_ascii_lowercase(), label.clone()))
+                .collect(),
+        }
+    }
+
     /// Replaces the volatile values inside free text.
     pub(crate) fn text(&mut self, input: &str) -> String {
         // Order matters: origins first (they contain digits and dots), then
@@ -273,8 +290,12 @@ impl Normalizer {
         let s = replace_matches(input, origin_at, |_| "<origin>".to_string());
         let s = replace_matches(&s, jwt_at, |_| "<jwt>".to_string());
         let uuids = &mut self.uuids;
+        let names = &self.names;
         let s = replace_matches(&s, uuid_at, |m| {
             let lower = m.to_ascii_lowercase();
+            if let Some((_, label)) = names.iter().find(|(id, _)| *id == lower) {
+                return format!("<{label}>");
+            }
             let index = match uuids.iter().position(|u| *u == lower) {
                 Some(index) => index,
                 None => {
@@ -443,7 +464,17 @@ fn render_body(n: &mut Normalizer, response: &HttpResponse, view: BodyView) -> S
 /// The stable text form of one request and its response. Ends with exactly one
 /// newline; never contains `\r`.
 pub(crate) fn render(case: &SnapCase<'_>, response: &HttpResponse, view: BodyView) -> String {
-    let mut n = Normalizer::new();
+    render_named(case, response, view, &[])
+}
+
+/// [`render`] with named ids (see [`Normalizer::with_names`]).
+pub(crate) fn render_named(
+    case: &SnapCase<'_>,
+    response: &HttpResponse,
+    view: BodyView,
+    names: &[(String, String)],
+) -> String {
+    let mut n = Normalizer::with_names(names);
     let mut out = String::new();
     out.push_str(&n.text(&format!("{} {}", case.method, case.path)));
     out.push('\n');
@@ -777,6 +808,31 @@ mod tests {
         assert_eq!(
             norm(&format!("/api/clusters/{UUID_A}/servers")),
             "/api/clusters/<uuid-1>/servers"
+        );
+    }
+
+    #[test]
+    fn named_ids_show_their_label_and_do_not_consume_a_number() {
+        let names = [(UUID_A.to_string(), "owner".to_string())];
+        let mut n = Normalizer::with_names(&names);
+        assert_eq!(
+            n.text(&format!(
+                "{UUID_B} {UUID_A} {} {UUID_B}",
+                UUID_A.to_uppercase()
+            )),
+            "<uuid-1> <owner> <owner> <uuid-1>",
+            "the label wins in any letter case and the numbering of the rest is unchanged"
+        );
+        // idempotent: a label is not a class
+        let once = Normalizer::with_names(&names).text(&format!("/x/{UUID_A}"));
+        assert_eq!(once, "/x/<owner>");
+        assert_eq!(Normalizer::with_names(&names).text(&once), once);
+        // and inside JSON keys and values
+        let input = serde_json::json!({ UUID_A: UUID_A, "other": UUID_B });
+        let out = Normalizer::with_names(&names).json(&input);
+        assert_eq!(
+            serde_json::to_string(&out).unwrap(),
+            r#"{"<owner>":"<owner>","other":"<uuid-1>"}"#
         );
     }
 

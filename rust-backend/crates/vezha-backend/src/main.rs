@@ -39,6 +39,8 @@ mod app_config_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
+mod characterization;
+#[cfg(test)]
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
