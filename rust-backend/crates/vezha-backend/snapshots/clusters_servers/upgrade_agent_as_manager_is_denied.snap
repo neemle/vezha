@@ -1,0 +1,12 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a cluster Manager member
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00FF0005",
+  "error": "server access denied"
+}

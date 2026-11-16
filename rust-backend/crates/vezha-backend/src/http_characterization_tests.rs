@@ -60,9 +60,10 @@
 
 use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
-    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
+    assert_every_case_has_a_recorded_snapshot, assert_in_scope_routes_covered_or_listed,
+    assert_no_orphan_snapshots,
     assert_reasons_documented, case, inventory_routes, route_key, run_suite, seed_auth_fixture,
-    Case, Creds, Env, Idp, Suite, Tier, Who,
+    Case, Creds, Env, Idp, Matrix, Suite, Tier, Who,
 };
 use super::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use super::oidc_stub::{TokenMode, TokenSpec};
@@ -152,13 +153,21 @@ pub(crate) static SUITE: Suite = Suite {
     name: SUITE_NAME,
     in_scope,
     cases,
+    matrices: no_matrices,
     seed: seed_auth_fixture,
+    seed_metrics: None,
     db_note: "database: disposable Postgres with the VEZHA-43 auth fixture (8 users, 1 cluster)",
+    strict_coverage: false,
     uncovered_routes: UNCOVERED_ROUTES,
     uncovered_behaviours: UNCOVERED_BEHAVIOURS,
     pinned: PINNED_QUESTIONABLE,
     extra_snapshots: EXTRA_SNAPSHOTS,
 };
+
+/// This suite has no matrices (suite 2 introduced them).
+fn no_matrices() -> Vec<Matrix> {
+    Vec::new()
+}
 
 // ---------------------------------------------------------------------------
 // Groups and the guards
@@ -227,6 +236,11 @@ fn case_names_are_unique_and_snapshot_safe() {
 #[test]
 fn every_recorded_snapshot_belongs_to_a_case() {
     assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn every_case_has_a_recorded_snapshot() {
+    assert_every_case_has_a_recorded_snapshot(&SUITE);
 }
 
 #[test]

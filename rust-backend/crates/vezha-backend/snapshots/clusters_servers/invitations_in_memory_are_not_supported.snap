@@ -1,0 +1,11 @@
+PUT /api/clusters/{cluster_id}/invitations/{invitation_id}
+> auth: bearer token of a valid user
+> body: {"role":"Manager"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00020040",
+  "error": "invitations not supported"
+}

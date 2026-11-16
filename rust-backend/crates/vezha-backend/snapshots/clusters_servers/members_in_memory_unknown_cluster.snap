@@ -1,0 +1,10 @@
+GET /api/clusters/{cluster_id}/members
+> auth: bearer token of a valid user
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x0002003B",
+  "error": "cluster not found"
+}

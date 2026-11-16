@@ -1,0 +1,15 @@
+matrix: post_member
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+POST /api/clusters/{cluster_id}/members
+> body: {"email":"outsider@vezha.test","role":"Viewer"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: members of cluster A 5->6
+  owner           200 | db: members of cluster A 5->6
+  Admin           200 | db: members of cluster A 5->6
+  Manager         403 0x00020013 cluster membership change denied | db: unchanged
+  Viewer          403 0x00020013 cluster membership change denied | db: unchanged
+  outsider        404 0x00020012 cluster not found | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

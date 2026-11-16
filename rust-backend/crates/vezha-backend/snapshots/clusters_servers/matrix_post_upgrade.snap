@@ -1,0 +1,15 @@
+matrix: post_upgrade
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  202
+  owner           202
+  Admin           202
+  Manager         403 0x00FF0005 server access denied
+  Viewer          403 0x00FF0005 server access denied
+  outsider        403 0x00FF0004 server access denied
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

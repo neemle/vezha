@@ -13,10 +13,12 @@
 //!   |--------------------------------|--------------------|-----------|
 //!   | UUID                           | `<uuid-N>`         | yes, by first appearance within one snapshot, the same UUID always gets the same N |
 //!   | RFC 3339 / `YYYY-MM-DD hh:mm:ss` timestamp | `<ts>` | no (two timestamps may or may not be equal from run to run) |
+//!   | bare date `YYYY-MM-DD` (VEZHA-45: licence and activation dates) | `<date>` | no |
 //!   | JWT (`eyJ...` three dotted segments) | `<jwt>`      | no (same reason) |
 //!   | opaque token / nonce / code: a run of >= 32 `[A-Za-z0-9_-]` that has a letter and a digit | `<token>` | no |
 //!   | `http(s)://127.0.0.1:PORT` (also `localhost`, `[::1]`) | `<origin>` | no |
-//!   | value of a secret-named JSON key (`accessToken`, `refresh_token`, `password`, ...) that no class above caught | `<secret>` | no |
+//!   | value of a secret-named JSON key (`accessToken`, `refresh_token`, `password`, `otp`, `bootstrapToken`, `licenseKey`, ...) that no class above caught | `<secret>` | no |
+//!   | an id that a fixture NAMED (VEZHA-45, [`Normalizer::with_names`]) | `<label>` | no: named ids do not consume a `<uuid-N>` number |
 //!
 //!   JSON objects are rebuilt with their keys sorted. Placeholders never match
 //!   a class, so normalising twice gives the same text (idempotent).
@@ -84,6 +86,14 @@ const SECRET_KEYS: &[&str] = &[
     "password",
     "authorization",
     "csrftoken",
+    // VEZHA-45: one-time enrolment codes (`otp` in the join / reconnect OTP
+    // responses) and the credentials the next suites will meet.
+    "otp",
+    "otpcode",
+    "bootstraptoken",
+    "licensekey",
+    "invitetoken",
+    "invitationtoken",
 ];
 
 const TOKEN_MIN_LEN: usize = 32;
@@ -201,6 +211,24 @@ fn timestamp_at(bytes: &[u8], i: usize) -> Option<usize> {
     Some(end - i)
 }
 
+/// A bare calendar date `YYYY-MM-DD` (VEZHA-45: license start / end dates and
+/// "tomorrow" activation dates), not glued to digits or letters on the left
+/// and not followed by a digit. Timestamps are replaced before this rule runs.
+fn date_at(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_alnum(bytes[i - 1]) {
+        return None;
+    }
+    let shape = digits(bytes, i, 4)
+        && bytes.get(i + 4) == Some(&b'-')
+        && digits(bytes, i + 5, 2)
+        && bytes.get(i + 7) == Some(&b'-')
+        && digits(bytes, i + 8, 2);
+    if !shape || bytes.get(i + 10).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(10)
+}
+
 /// `http(s)://` optional, host `127.0.0.1` / `localhost` / `[::1]`, `:port`.
 fn origin_at(bytes: &[u8], i: usize) -> Option<usize> {
     if i > 0 && is_alnum(bytes[i - 1]) {
@@ -306,6 +334,7 @@ impl Normalizer {
             format!("<uuid-{}>", index + 1)
         });
         let s = replace_matches(&s, timestamp_at, |_| "<ts>".to_string());
+        let s = replace_matches(&s, date_at, |_| "<date>".to_string());
         replace_matches(&s, opaque_token_at, |_| "<token>".to_string())
     }
 
@@ -861,8 +890,43 @@ mod tests {
             norm("2026-11-16T10:11:12Z 2027-01-01T00:00:00Z"),
             "<ts> <ts>"
         );
-        // a bare date is not a timestamp
-        assert_eq!(norm("2026-11-16"), "2026-11-16");
+        // a bare date is not a timestamp: it has its own class
+        assert_eq!(norm("2026-11-16"), "<date>");
+    }
+
+    #[test]
+    fn bare_dates_become_date_but_other_digit_runs_stay() {
+        assert_eq!(
+            norm("activates 2026-11-17, ends 2099-12-31."),
+            "activates <date>, ends <date>."
+        );
+        // a timestamp is one `<ts>`, not a `<ts>` plus a leftover date
+        assert_eq!(norm("at 2026-11-16T10:11:12Z"), "at <ts>");
+        // too long on the right, glued on the left, or the wrong shape: left alone
+        assert_eq!(norm("2026-11-160"), "2026-11-160");
+        assert_eq!(norm("v2026-11-16"), "v2026-11-16");
+        assert_eq!(norm("2026-1-16"), "2026-1-16");
+        // idempotent
+        assert_eq!(norm(&norm("on 2026-11-16")), "on <date>");
+    }
+
+    #[test]
+    fn otp_like_keys_are_redacted_whatever_the_value_looks_like() {
+        let input = serde_json::json!({
+            "otp": "482913", "otpCode": "1", "bootstrap_token": "b", "licenseKey": "k",
+            "inviteToken": "i", "expiresAt": "2026-11-16T10:11:12Z",
+        });
+        let out = Normalizer::new().json(&input);
+        for key in [
+            "otp",
+            "otpCode",
+            "bootstrap_token",
+            "licenseKey",
+            "inviteToken",
+        ] {
+            assert_eq!(out[key], "<secret>", "{key}");
+        }
+        assert_eq!(out["expiresAt"], "<ts>");
     }
 
     #[test]

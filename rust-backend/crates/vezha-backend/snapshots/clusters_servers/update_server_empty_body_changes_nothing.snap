@@ -1,0 +1,26 @@
+PUT /api/clusters/{cluster_id}/servers/{server_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {}
+
+200 OK
+content-type: application/json
+
+{
+  "agentVersion": "0.8.30",
+  "alias": null,
+  "arch": "x86_64",
+  "clusterId": "<cluster-a>",
+  "createdAt": "<ts>",
+  "effectiveLicenseLevel": null,
+  "hostname": "web-01.example.test",
+  "id": "<server-web>",
+  "ingestMode": "Active",
+  "ipStickMode": true,
+  "lastIp": null,
+  "latestAgentVersion": "0.8.35",
+  "name": "web-01",
+  "os": "linux",
+  "pinnedIp": "",
+  "platformPaused": false
+}

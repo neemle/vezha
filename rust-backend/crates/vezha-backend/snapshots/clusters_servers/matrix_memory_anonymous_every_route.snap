@@ -1,0 +1,94 @@
+matrix: memory_anonymous_every_route
+> every cell runs on a fresh in-memory app (no database)
+
+POST /api/clusters
+> body: {"name":"New cluster","offlineThresholdSeconds":300}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}
+> body: {"name":"Renamed"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/my-role
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/stats
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/audit
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/members
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/members
+> body: {"email":"outsider@vezha.test","role":"Viewer"}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/members/{user_id}
+> body: {"role":"Manager"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/members/{user_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/invitations
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/invitations/{invitation_id}
+> body: {"role":"Manager"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/invitations/{invitation_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/generate-otp
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/servers/{server_id}
+> body: {"name":"web-renamed"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/servers/{server_id}/pause
+> body: {"platformPaused":true}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> body: {"licenseId":"00000000-0000-0000-0000-000000000000"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/license-log
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/metrics-range
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics
+  anonymous       401 0x00010023 missing bearer token

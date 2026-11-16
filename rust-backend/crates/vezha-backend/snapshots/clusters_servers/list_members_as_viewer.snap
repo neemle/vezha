@@ -1,0 +1,51 @@
+GET /api/clusters/{cluster_id}/members
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "createdAt": "<ts>",
+    "email": "owner@vezha.test",
+    "name": "owner@vezha.test",
+    "role": "Owner",
+    "userId": "<owner>"
+  },
+  {
+    "createdAt": "<ts>",
+    "email": "blocked@vezha.test",
+    "name": "blocked@vezha.test",
+    "role": "Admin",
+    "userId": "<blocked>"
+  },
+  {
+    "createdAt": "<ts>",
+    "email": "cluster-admin@vezha.test",
+    "name": "cluster-admin@vezha.test",
+    "role": "Admin",
+    "userId": "<cluster-admin>"
+  },
+  {
+    "createdAt": "<ts>",
+    "email": "deleted@vezha.test",
+    "name": "deleted@vezha.test",
+    "role": "Admin",
+    "userId": "<deleted>"
+  },
+  {
+    "createdAt": "<ts>",
+    "email": "manager@vezha.test",
+    "name": "manager@vezha.test",
+    "role": "Manager",
+    "userId": "<manager>"
+  },
+  {
+    "createdAt": "<ts>",
+    "email": "viewer@vezha.test",
+    "name": "viewer@vezha.test",
+    "role": "Viewer",
+    "userId": "<viewer>"
+  }
+]

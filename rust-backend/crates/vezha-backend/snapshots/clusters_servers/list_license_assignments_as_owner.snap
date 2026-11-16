@@ -1,0 +1,20 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "activatesAt": "<date>",
+    "deactivatedAt": null,
+    "durationMonths": 12,
+    "endDate": "<date>",
+    "id": "<assignment>",
+    "isPending": false,
+    "level": "Total",
+    "licenseId": "<license-total>",
+    "serverId": "<server-web>"
+  }
+]

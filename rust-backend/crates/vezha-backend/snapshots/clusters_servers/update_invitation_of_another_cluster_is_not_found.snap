@@ -1,0 +1,12 @@
+PUT /api/clusters/{empty_cluster_id}/invitations/{invitation_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"role":"Manager"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00020044",
+  "error": "invitation not found"
+}

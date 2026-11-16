@@ -1,0 +1,10 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a valid user
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x000D0002",
+  "error": "server not found"
+}

@@ -230,20 +230,42 @@ pub(crate) struct TestApp {
     /// Held so the disposable database lives as long as the app; declared
     /// last so it is dropped after the state (and its pool).
     pub(crate) db: Option<TestDb>,
+    /// (VEZHA-45) The metrics database stand-in, when the test configured one.
+    #[allow(dead_code)] // held only to keep the database alive
+    pub(crate) metrics_db: Option<TestDb>,
 }
 
 /// Options for [`TestApp`]; `TestApp::builder().build().await` is the
 /// in-memory default.
 pub(crate) struct TestAppBuilder {
     db: Option<TestDb>,
+    metrics_db: Option<TestDb>,
     web_root: PathBuf,
     expose_swagger: bool,
+    agent_binary_dir: Option<PathBuf>,
 }
 
 impl TestAppBuilder {
     /// Back the app with `db` (already seeded by the caller if needed).
     pub(crate) fn database(mut self, db: TestDb) -> Self {
         self.db = Some(db);
+        self
+    }
+
+    /// (VEZHA-45) Point the metrics pool at `db`. Production uses TimescaleDB
+    /// there; the tests use a plain Postgres database that holds tables of the
+    /// same names and columns (hypertable and continuous aggregate are
+    /// storage features, the handlers only run plain SQL against them).
+    pub(crate) fn metrics_database(mut self, db: TestDb) -> Self {
+        self.metrics_db = Some(db);
+        self
+    }
+
+    /// (VEZHA-45) Directory the agent binaries are checksummed from at start
+    /// (production: the fixed `/app/downloads`; the upgrade route needs a
+    /// binary there).
+    pub(crate) fn agent_binary_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.agent_binary_dir = Some(dir.into());
         self
     }
 
@@ -271,6 +293,10 @@ impl TestAppBuilder {
         })
         .expect("test app config");
         config.business_db_url = self.db.as_ref().map(|db| db.url().to_string());
+        config.metrics_db_url = self.metrics_db.as_ref().map(|db| db.url().to_string());
+        if let Some(dir) = self.agent_binary_dir {
+            config.agent_binary_dir = dir;
+        }
         // The production assembly path, same as `run_business_api`.
         let state = build_app_state_from(config, self.web_root, grpc_modes::AgentHub::new())
             .await
@@ -282,6 +308,7 @@ impl TestAppBuilder {
             stub,
             client_ip: next_client_ip(),
             db: self.db,
+            metrics_db: self.metrics_db,
         }
     }
 }
@@ -290,8 +317,10 @@ impl TestApp {
     pub(crate) fn builder() -> TestAppBuilder {
         TestAppBuilder {
             db: None,
+            metrics_db: None,
             web_root: PathBuf::from("."),
             expose_swagger: false,
+            agent_binary_dir: None,
         }
     }
 

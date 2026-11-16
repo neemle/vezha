@@ -1,0 +1,12 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a cluster owner
+> agent: a Linux agent binary is installed, no agent is connected
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+502 Bad Gateway
+content-type: application/json
+
+{
+  "code": "0x000D0010",
+  "error": "Agent not connected"
+}

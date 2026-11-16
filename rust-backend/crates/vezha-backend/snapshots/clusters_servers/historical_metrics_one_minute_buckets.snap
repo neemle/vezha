@@ -1,0 +1,28 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics?intervalMinutes=1
+> auth: bearer token of a cluster owner
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples for both servers of cluster A
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "hostMetrics": [
+    {
+      "avg": 10.0,
+      "bucket": "<ts>",
+      "max": 10.0,
+      "metricKey": "cpu.total",
+      "min": 10.0
+    },
+    {
+      "avg": 30.0,
+      "bucket": "<ts>",
+      "max": 40.0,
+      "metricKey": "cpu.total",
+      "min": 20.0
+    }
+  ],
+  "intervalMinutes": 1,
+  "processMetrics": []
+}

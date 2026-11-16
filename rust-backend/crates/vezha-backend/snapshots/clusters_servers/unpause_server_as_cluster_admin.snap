@@ -1,0 +1,29 @@
+PUT /api/clusters/{cluster_id}/servers/{db_server_id}/pause
+> auth: bearer token of a cluster Admin member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"platformPaused":false}
+
+200 OK
+content-type: application/json
+
+{
+  "agentVersion": "0.8.20",
+  "alias": "primary db",
+  "arch": null,
+  "clusterId": "<cluster-a>",
+  "createdAt": "<ts>",
+  "effectiveLicenseLevel": null,
+  "hostname": "db-01.example.test",
+  "id": "<server-db>",
+  "ingestMode": "Ignore",
+  "ipStickMode": true,
+  "lastIp": null,
+  "latestAgentVersion": "0.8.35",
+  "name": "db-01",
+  "os": "freebsd",
+  "pinnedIp": "",
+  "platformPaused": false
+}
+
+database rows, before -> after the call:
+  paused servers of cluster A: 1 -> 0

@@ -1,0 +1,11 @@
+GET /api/clusters/{cluster_id}/my-role
+> auth: bearer token of a cluster Manager member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "isPlatformAdmin": false,
+  "role": "Manager"
+}

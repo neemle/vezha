@@ -4,10 +4,11 @@
 //!
 //! A *suite* ([`Suite`]) is a description: a name (= the directory under
 //! `snapshots/`), an in-scope predicate over the route inventory, a table of
-//! cases, the routes and behaviours it deliberately does NOT cover, and the
-//! pinned (questionable) behaviour table. [`run_suite`] executes the cases of
-//! one tier against the real `build_router` (through `TestApp`), renders each
-//! response, and compares it with `snapshots/<suite>/<case>.snap`.
+//! cases and of matrices, the routes and behaviours it deliberately does NOT
+//! cover, and the pinned (questionable) behaviour table. [`run_suite`]
+//! executes the cases of one tier against the real `build_router` (through
+//! `TestApp`), renders each response, and compares it with
+//! `snapshots/<suite>/<case>.snap`.
 //!
 //! # Behaviour worth knowing
 //!
@@ -15,18 +16,35 @@
 //!   missing snapshot and even a PANIC inside a case (a failed assertion in a
 //!   probe, an unwrap) are collected and reported together, so one run shows
 //!   the whole damage instead of the first symptom.
-//! * **`VEZHA_CASE=<substring>`** restricts a run to the cases whose name
-//!   contains the substring (read once, by [`case_filter`]). The guards are
-//!   not affected. A filter that matches nothing in a tier simply runs
-//!   nothing there; the count of selected cases is printed.
+//! * **`VEZHA_CASE=<substring>`** restricts a run to the cases (and matrices)
+//!   whose name contains the substring (read once, by [`case_filter`]). The
+//!   guards are not affected. A filter that matches nothing in a tier simply
+//!   runs nothing there; the count of selected cases is printed.
 //! * **Tiers.** [`Tier::Memory`] cases need no database and run in every
 //!   `cargo test`; [`Tier::Database`] cases need `VEZHA_TEST_DATABASE_URL`
 //!   and are `#[ignore]`d at the test-function level.
+//! * **Databases.** A database case is [`Db::Shared`] (one fixture database
+//!   per run, for cases that do not change it) or [`Db::Own`] (a fresh clone
+//!   of the template, seeded with the fixture, for every case - clones are
+//!   cheap). Cases are therefore order-independent. Shared cases of one
+//!   environment run one after the other (they toggle the stub identity
+//!   provider of a shared app); every other unit runs concurrently
+//!   ([`CONCURRENCY`] at a time), which only overlaps database waits.
 //! * **Actors.** [`Who`] names whose token a request carries (and whom the
 //!   identity-provider stub issues tokens for). The VEZHA-43 `AuthFixture`
 //!   users are `User` (= the outsider), `Admin` (platform admin), `Blocked`
 //!   and `Deleted`; the cluster-role actors `Owner`, `ClusterAdmin`,
 //!   `Manager`, `Viewer` and `Outsider` map onto the other fixture users.
+//! * **Fixture ids.** A fixture ([`Fixture`]) names ids; `{name}` in a case
+//!   path, body or probe SQL is replaced by the id, the snapshot keeps the
+//!   symbolic template, and a fixture with labels makes responses show
+//!   `<label>` instead of `<uuid-N>`.
+//! * **Probes.** A case may list `(label, SQL)` count queries; they run on a
+//!   separate connection before and after the HTTP call and the snapshot
+//!   records `before -> after` (multi-step writes run without a transaction,
+//!   so what they leave behind is part of the behaviour).
+//! * **Matrices.** A [`Matrix`] runs routes x actors and records one compact
+//!   status table (`matrix_<name>.snap`).
 //!
 //! # Shared guards
 //!
@@ -35,21 +53,37 @@
 //! and the in-scope route coverage guard against [`inventory_routes`] - the
 //! ONLY adapter between the characterization suites and the route inventory
 //! (`route_inventory_tests`), so the route-table refactor (VEZHA-37) repoints
-//! one function.
+//! one function. A suite with `strict_coverage` also gets its route coverage
+//! derived from its cases and matrices (method + path shape) and must show a
+//! success AND a denial in its recorded snapshots for every in-scope route.
+//! `every_route_has_exactly_one_owner` ties the suites and the deferred
+//! groups together.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use futures_util::future::LocalBoxFuture;
+use futures_util::stream::{self, StreamExt};
 use futures_util::FutureExt;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::http_harness::{next_client_ip, TestApp, TestRequest};
+use crate::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use crate::is_truthy_env_flag;
 use crate::oidc_stub::{AuthFixture, TokenMode, TokenSpec, UserinfoMode};
 use crate::pg_test_harness::TestDb;
-use crate::snapshot::{recorded_names, snapshots_dir, verify_snapshot, BodyView, SnapCase};
+use crate::snapshot::{
+    recorded_names, render_named, snapshots_dir, verify_snapshot, BodyView, Normalizer, SnapCase,
+};
+
+/// How many independent units (own-database cases, shared-database lanes)
+/// run at the same time. The runtime is single-threaded; this overlaps the
+/// waits for the database, it does not need more cores.
+pub(crate) const CONCURRENCY: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Suite description
@@ -57,6 +91,9 @@ use crate::snapshot::{recorded_names, snapshots_dir, verify_snapshot, BodyView, 
 
 /// Builds the database fixture of a suite inside a fresh `TestDb`.
 pub(crate) type SeedFn = for<'a> fn(&'a TestDb) -> LocalBoxFuture<'a, Fixture>;
+
+/// Fills the metrics database stand-in (`Env::Metrics`) for a fixture.
+pub(crate) type MetricsSeedFn = for<'a> fn(&'a TestDb, &'a Fixture) -> LocalBoxFuture<'a, ()>;
 
 /// A `(what, reason)` table (uncovered routes / behaviours, pinned items).
 pub(crate) type Table = &'static [(&'static str, &'static str)];
@@ -72,10 +109,18 @@ pub(crate) struct Suite {
     pub(crate) in_scope: fn(&str) -> bool,
     /// Every case of the suite, memory and database tier together.
     pub(crate) cases: fn() -> Vec<Case>,
-    /// Builds the database fixture for [`Tier::Database`] cases.
+    /// Every matrix of the suite.
+    pub(crate) matrices: fn() -> Vec<Matrix>,
+    /// Builds the database fixture for [`Tier::Database`] work.
     pub(crate) seed: SeedFn,
+    /// Fills the metrics stand-in for `Env::Metrics`; `None` when unused.
+    pub(crate) seed_metrics: Option<MetricsSeedFn>,
     /// The line recorded as `> database: ...` in every database case.
     pub(crate) db_note: &'static str,
+    /// Derive route coverage from the cases and matrices (method + path
+    /// shape) instead of explicit `covers`, and require a success and a denial
+    /// snapshot for every in-scope route.
+    pub(crate) strict_coverage: bool,
     /// In-scope routes that no case covers: `("METHOD path", reason)`.
     pub(crate) uncovered_routes: Table,
     /// Branches of covered routes that are deliberately not characterised.
@@ -87,14 +132,14 @@ pub(crate) struct Suite {
 }
 
 /// What a database fixture offers the runner: the VEZHA-43 users, and named
-/// ids usable as `{name}` in paths and request bodies.
+/// ids usable as `{name}` in paths, request bodies and probe SQL.
 pub(crate) struct Fixture {
     pub(crate) auth: AuthFixture,
-    /// `{name}` -> id. Looked up when a path or body contains `{name}`.
+    /// `{name}` -> id.
     pub(crate) ids: Vec<(String, Uuid)>,
-    /// When true, snapshots show these ids as `<name>` instead of the
-    /// numbered `<uuid-N>`.
-    pub(crate) label_ids: bool,
+    /// `(id, label)`: snapshots show these ids as `<label>` instead of the
+    /// numbered `<uuid-N>`. Empty = numbered placeholders only.
+    pub(crate) labels: Vec<(Uuid, String)>,
 }
 
 impl Fixture {
@@ -103,11 +148,20 @@ impl Fixture {
         Fixture {
             auth,
             ids: Vec::new(),
-            label_ids: false,
+            labels: Vec::new(),
         }
     }
 
-    /// Replaces every `{name}` of a path / body template with the id.
+    /// The id named `name`; panics on a typo (a fixture is code, not input).
+    pub(crate) fn id(&self, name: &str) -> Uuid {
+        self.ids
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| *id)
+            .unwrap_or_else(|| panic!("the fixture has no id named `{name}`"))
+    }
+
+    /// Replaces every `{name}` of a path / body / SQL template with the id.
     pub(crate) fn resolve(&self, template: &str) -> String {
         let mut out = template.to_string();
         for (name, id) in &self.ids {
@@ -116,16 +170,45 @@ impl Fixture {
         out
     }
 
-    /// `(uuid, label)` pairs for the normaliser; empty unless `label_ids`.
-    pub(crate) fn labels(&self) -> Vec<(String, String)> {
-        if !self.label_ids {
-            return Vec::new();
-        }
-        self.ids
+    /// `(uuid, label)` pairs for the normaliser.
+    pub(crate) fn name_pairs(&self) -> Vec<(String, String)> {
+        self.labels
             .iter()
-            .map(|(name, id)| (id.to_string(), name.clone()))
+            .map(|(id, label)| (id.to_string(), label.clone()))
             .collect()
     }
+}
+
+/// With no fixture a `{name}` placeholder (`name` = lower-case letters,
+/// digits and underscores, so JSON braces are left alone) still has to become
+/// a path: the all-zero UUID (no such row exists, so the answer is "unknown
+/// id").
+fn resolve_without_fixture(template: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let end = after.find('}');
+        let placeholder = end.is_some_and(|end| {
+            end > 0
+                && after[..end]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        });
+        match (placeholder, end) {
+            (true, Some(end)) => {
+                out.push_str(&rest[..start]);
+                out.push_str("00000000-0000-0000-0000-000000000000");
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..=start]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The seed function of suites that only need the VEZHA-43 fixture.
@@ -181,6 +264,37 @@ impl Who {
             Who::Outsider => "user outside the cluster",
         }
     }
+
+    /// The short name used in matrix rows.
+    pub(crate) fn short(self) -> &'static str {
+        match self {
+            Who::User => "plain user",
+            Who::Admin => "platform admin",
+            Who::Blocked => "blocked",
+            Who::Deleted => "deleted",
+            Who::Owner => "owner",
+            Who::ClusterAdmin => "Admin",
+            Who::Manager => "Manager",
+            Who::Viewer => "Viewer",
+            Who::Outsider => "outsider",
+        }
+    }
+}
+
+/// A matrix column: no token at all, or the token of a [`Who`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Actor {
+    Anonymous,
+    As(Who),
+}
+
+impl Actor {
+    fn label(self) -> &'static str {
+        match self {
+            Actor::Anonymous => "anonymous",
+            Actor::As(who) => who.short(),
+        }
+    }
 }
 
 /// How the request presents credentials.
@@ -216,9 +330,11 @@ pub(crate) enum Idp {
     Down,
 }
 
+/// The application environment a case runs in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Env {
-    /// Plain in-memory app, swagger off, web root `.`.
+    /// Plain app, swagger off, web root `.`, no agent binaries, no metrics
+    /// database.
     Plain,
     /// `expose_swagger = true`.
     Swagger,
@@ -226,6 +342,15 @@ pub(crate) enum Env {
     SpaFiles,
     /// Web root = empty temp dir.
     SpaEmpty,
+    /// A Linux agent binary is installed (the upgrade route checksums it) but
+    /// no agent is connected.
+    AgentOffline,
+    /// As `AgentOffline`, and the agent of the fixture's `server_id` is
+    /// connected to the hub (a channel the test holds).
+    AgentOnline,
+    /// The metrics pool points at a plain-Postgres stand-in for TimescaleDB,
+    /// filled by the suite's `seed_metrics`.
+    Metrics,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,7 +360,7 @@ pub(crate) enum Body {
     JsonWithoutContentType(&'static str),
 }
 
-/// Which database a [`Tier::Database`] case runs against.
+/// Which database a case runs against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Db {
     /// No database (memory tier).
@@ -243,7 +368,12 @@ pub(crate) enum Db {
     /// One fixture database shared by every `Shared` case of the run: only
     /// for cases that do not change it.
     Shared,
+    /// A fresh fixture database for this case alone.
+    Own,
 }
+
+/// `(label, SQL returning one count)`.
+pub(crate) type Probe = (&'static str, &'static str);
 
 #[derive(Clone)]
 pub(crate) struct Case {
@@ -253,9 +383,11 @@ pub(crate) struct Case {
     pub(crate) creds: Creds,
     pub(crate) who: Who,
     pub(crate) body: Body,
+    pub(crate) headers: Vec<(&'static str, &'static str)>,
     pub(crate) idp: Idp,
     pub(crate) env: Env,
     pub(crate) db: Db,
+    pub(crate) probes: Vec<Probe>,
     pub(crate) view: BodyView,
     /// Skipped (loudly) when the machine has `/app/downloads`.
     pub(crate) needs_no_app_downloads: bool,
@@ -270,9 +402,11 @@ pub(crate) fn case(name: &'static str, method: &'static str, path: &'static str)
         creds: Creds::None,
         who: Who::User,
         body: Body::None,
+        headers: Vec::new(),
         idp: Idp::Default,
         env: Env::Plain,
         db: Db::None,
+        probes: Vec::new(),
         view: BodyView::Full,
         needs_no_app_downloads: false,
         covers: Vec::new(),
@@ -288,12 +422,20 @@ impl Case {
         self.who = who;
         self
     }
+    /// The usual shorthand: a bearer token of `who`.
+    pub(crate) fn bearer_of(self, who: Who) -> Self {
+        self.creds(Creds::Bearer).who(who)
+    }
     pub(crate) fn json(mut self, body: &'static str) -> Self {
         self.body = Body::Json(body);
         self
     }
     pub(crate) fn json_without_content_type(mut self, body: &'static str) -> Self {
         self.body = Body::JsonWithoutContentType(body);
+        self
+    }
+    pub(crate) fn header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.headers.push((name, value));
         self
     }
     pub(crate) fn idp(mut self, idp: Idp) -> Self {
@@ -306,6 +448,20 @@ impl Case {
     }
     pub(crate) fn shared_db(mut self) -> Self {
         self.db = Db::Shared;
+        self
+    }
+    /// A fresh fixture database for this case (it changes the database).
+    pub(crate) fn own_db(mut self) -> Self {
+        self.db = Db::Own;
+        self
+    }
+    /// Records `label: before -> after` for a count query around the call.
+    pub(crate) fn probe(mut self, label: &'static str, sql: &'static str) -> Self {
+        self.probes.push((label, sql));
+        self
+    }
+    pub(crate) fn probes(mut self, probes: &[Probe]) -> Self {
+        self.probes.extend_from_slice(probes);
         self
     }
     pub(crate) fn digest(mut self) -> Self {
@@ -324,8 +480,95 @@ impl Case {
     pub(crate) fn tier(&self) -> Tier {
         match self.db {
             Db::None => Tier::Memory,
-            Db::Shared => Tier::Database,
+            Db::Shared | Db::Own => Tier::Database,
         }
+    }
+}
+
+/// Routes x actors, recorded as one table. See [`matrix`].
+#[derive(Clone)]
+pub(crate) struct Matrix {
+    /// Snapshot name WITHOUT the `matrix_` prefix.
+    pub(crate) name: &'static str,
+    pub(crate) actors: &'static [Actor],
+    pub(crate) db: Db,
+    pub(crate) env: Env,
+    pub(crate) routes: Vec<MatrixRoute>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MatrixRoute {
+    pub(crate) method: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) body: Option<&'static str>,
+    pub(crate) headers: Vec<(&'static str, &'static str)>,
+    pub(crate) probes: Vec<Probe>,
+}
+
+/// A matrix of `actors` over the routes added with [`Matrix::route`]. `db`
+/// says how the cells get their application: a fresh in-memory app per cell
+/// (`None`), one shared fixture database per matrix (`Shared`: the routes only
+/// read) or a fresh fixture database per cell (`Own`: the routes write).
+pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Matrix {
+    Matrix {
+        name,
+        actors,
+        db,
+        env: Env::Plain,
+        routes: Vec::new(),
+    }
+}
+
+impl Matrix {
+    pub(crate) fn env(mut self, env: Env) -> Self {
+        self.env = env;
+        self
+    }
+    pub(crate) fn route(mut self, method: &'static str, path: &'static str) -> Self {
+        self.routes.push(MatrixRoute {
+            method,
+            path,
+            body: None,
+            headers: Vec::new(),
+            probes: Vec::new(),
+        });
+        self
+    }
+    /// A route with a JSON request body.
+    pub(crate) fn route_with(
+        mut self,
+        method: &'static str,
+        path: &'static str,
+        body: &'static str,
+    ) -> Self {
+        self = self.route(method, path);
+        self.routes.last_mut().expect("just pushed").body = Some(body);
+        self
+    }
+    /// Count probe on the last route (own-database matrices only).
+    pub(crate) fn probe(mut self, label: &'static str, sql: &'static str) -> Self {
+        assert!(
+            self.db == Db::Own,
+            "probes only make sense when every cell has its own database"
+        );
+        self.routes
+            .last_mut()
+            .expect("add a route first")
+            .probes
+            .push((label, sql));
+        self
+    }
+
+    pub(crate) fn tier(&self) -> Tier {
+        match self.db {
+            Db::None => Tier::Memory,
+            Db::Shared | Db::Own => Tier::Database,
+        }
+    }
+
+    /// The snapshot name.
+    pub(crate) fn snapshot_name(&self) -> String {
+        format!("matrix_{}", self.name)
     }
 }
 
@@ -380,22 +623,31 @@ pub(crate) fn selected_by_filter(name: &str, filter: Option<&str>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Running a case
+// Test directories and application building
 // ---------------------------------------------------------------------------
 
-/// Temp web roots (our own directories under the OS temp, removed on drop).
-struct WebRoots {
+/// The content of the fake Linux agent binary of `Env::AgentOffline/Online`.
+pub(crate) const FAKE_AGENT_BINARY: &[u8] = b"vezha test agent binary (not executable)\n";
+
+/// File name production looks for when the agent reports `os = linux`.
+pub(crate) const LINUX_AGENT_FILE: &str = "vezha-agent-linux-musl-x86_64";
+
+/// Temp directories (our own, under the OS temp, removed on drop).
+pub(crate) struct TestDirs {
     files: PathBuf,
     empty: PathBuf,
+    agents: PathBuf,
 }
 
-impl WebRoots {
-    fn create() -> WebRoots {
+impl TestDirs {
+    pub(crate) fn create() -> TestDirs {
         let base = std::env::temp_dir().join(format!("vezha-web-{}", Uuid::new_v4().simple()));
         let files = base.join("files");
         let empty = base.join("empty");
+        let agents = base.join("agents");
         std::fs::create_dir_all(files.join("assets")).unwrap();
         std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(
             files.join("index.html"),
             "<!doctype html><title>vezha-test</title>\n",
@@ -407,7 +659,12 @@ impl WebRoots {
             "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n",
         )
         .unwrap();
-        WebRoots { files, empty }
+        std::fs::write(agents.join(LINUX_AGENT_FILE), FAKE_AGENT_BINARY).unwrap();
+        TestDirs {
+            files,
+            empty,
+            agents,
+        }
     }
 
     fn base(&self) -> &Path {
@@ -415,13 +672,82 @@ impl WebRoots {
     }
 }
 
-impl Drop for WebRoots {
+impl Drop for TestDirs {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(self.base());
     }
 }
 
-fn token_spec(who: Who, fixture: Option<&Fixture>) -> TokenSpec {
+type AgentRx = mpsc::Receiver<Result<crate::proto::v1::ServerToAgent, tonic::Status>>;
+
+/// One application under test: the app, its fixture (database tier), and the
+/// held end of the fake agent connection when the env asks for one.
+pub(crate) struct Built {
+    pub(crate) app: TestApp,
+    pub(crate) fixture: Option<Fixture>,
+    /// What the hub sends to the fake agent (`Env::AgentOnline`).
+    pub(crate) agent_rx: Option<AgentRx>,
+}
+
+fn builder_for(env: Env, dirs: &TestDirs) -> crate::http_harness::TestAppBuilder {
+    let builder = TestApp::builder();
+    match env {
+        Env::Plain | Env::Metrics => builder,
+        Env::Swagger => builder.expose_swagger(true),
+        Env::SpaFiles => builder.web_root(&dirs.files),
+        Env::SpaEmpty => builder.web_root(&dirs.empty),
+        Env::AgentOffline | Env::AgentOnline => builder.agent_binary_dir(&dirs.agents),
+    }
+}
+
+async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+    Built {
+        app: builder_for(env, dirs).build().await,
+        fixture: None,
+        agent_rx: None,
+    }
+}
+
+/// A fresh `TestDb` seeded by the suite, an app on top of it, and whatever
+/// the env adds (agent binary and connection, metrics stand-in).
+pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs) -> Built {
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = (suite.seed)(&db).await;
+    let mut builder = builder_for(env, dirs).database(db);
+    if env == Env::Metrics {
+        let seed = suite
+            .seed_metrics
+            .expect("Env::Metrics needs the suite to provide seed_metrics");
+        let metrics_db = TestDb::create_empty()
+            .await
+            .expect("create the metrics stand-in database");
+        seed(&metrics_db, &fixture).await;
+        builder = builder.metrics_database(metrics_db);
+    }
+    let app = builder.build().await;
+    let mut agent_rx = None;
+    if env == Env::AgentOnline {
+        let (tx, rx) = mpsc::channel(8);
+        app.state
+            .agent_hub
+            .register(fixture.id("server_id"), tx)
+            .await;
+        agent_rx = Some(rx);
+    }
+    Built {
+        app,
+        fixture: Some(fixture),
+        agent_rx,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running a case
+// ---------------------------------------------------------------------------
+
+/// The token the identity provider issues for `who` (the fixture's user, or
+/// the in-memory defaults without a fixture).
+pub(crate) fn token_spec(who: Who, fixture: Option<&Fixture>) -> TokenSpec {
     let Some(f) = fixture.map(|f| &f.auth) else {
         return match who {
             Who::User => TokenSpec::user("user@vezha.test"),
@@ -479,21 +805,40 @@ fn describe_idp(case: &Case) -> Option<String> {
     })
 }
 
+/// Notes describing the environment (shared by cases and matrices).
+fn env_notes(env: Env) -> Vec<String> {
+    match env {
+        Env::Plain => Vec::new(),
+        Env::Swagger => vec!["router: expose_swagger = true".to_string()],
+        Env::SpaFiles => vec![
+            "web root: a directory with index.html, main-3BWOMYVS.js and logo.svg".to_string(),
+        ],
+        Env::SpaEmpty => vec!["web root: an empty directory".to_string()],
+        Env::AgentOffline => {
+            vec!["agent: a Linux agent binary is installed, no agent is connected".to_string()]
+        }
+        Env::AgentOnline => vec![
+            "agent: a Linux agent binary is installed and the agent of server web-01 is connected"
+                .to_string(),
+        ],
+        Env::Metrics => vec![
+            "metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples for both servers of cluster A"
+                .to_string(),
+        ],
+    }
+}
+
 fn snap_notes(suite: &Suite, case: &Case) -> Vec<String> {
     let mut notes = Vec::new();
     notes.extend(describe_creds(case));
     notes.extend(describe_idp(case));
+    for (name, value) in &case.headers {
+        notes.push(format!("header: {name}: {value}"));
+    }
     if matches!(case.body, Body::JsonWithoutContentType(_)) {
         notes.push("no Content-Type header".to_string());
     }
-    match case.env {
-        Env::Plain => {}
-        Env::Swagger => notes.push("router: expose_swagger = true".to_string()),
-        Env::SpaFiles => notes.push(
-            "web root: a directory with index.html, main-3BWOMYVS.js and logo.svg".to_string(),
-        ),
-        Env::SpaEmpty => notes.push("web root: an empty directory".to_string()),
-    }
+    notes.extend(env_notes(case.env));
     if case.db != Db::None {
         notes.push(suite.db_note.to_string());
     }
@@ -530,13 +875,16 @@ async fn configure_idp(app: &TestApp, case: &Case, fixture: Option<&Fixture>) {
 fn resolve(fixture: Option<&Fixture>, template: &str) -> String {
     match fixture {
         Some(f) => f.resolve(template),
-        None => template.to_string(),
+        None => resolve_without_fixture(template),
     }
 }
 
 fn build_request(case: &Case, app: &TestApp, fixture: Option<&Fixture>) -> TestRequest {
     let mut request =
         TestRequest::new(case.method, &resolve(fixture, case.path)).client_ip(&next_client_ip());
+    for (name, value) in &case.headers {
+        request = request.header(name, value);
+    }
     let token = || {
         let spec = token_spec(case.who, fixture);
         app.stub.mint(&spec)
@@ -573,11 +921,34 @@ pub(crate) fn app_downloads_exists() -> bool {
     Path::new("/app/downloads").exists()
 }
 
+/// Runs the probe queries and returns their counts.
+async fn probe_counts(app: &TestApp, fixture: Option<&Fixture>, probes: &[Probe]) -> Vec<i64> {
+    if probes.is_empty() {
+        return Vec::new();
+    }
+    let db = app.db.as_ref().expect("probes need a database");
+    let client = crate::connect_postgres(db.url(), "characterization-probe")
+        .await
+        .expect("connect the probe");
+    let mut counts = Vec::new();
+    for (label, sql) in probes {
+        let sql = resolve(fixture, sql);
+        let row = client
+            .query_one(sql.as_str(), &[])
+            .await
+            .unwrap_or_else(|e| panic!("probe `{label}` failed: {e}\n{sql}"));
+        counts.push(row.get::<_, i64>(0));
+    }
+    counts
+}
+
 /// Sends the case through `app` and returns the rendered snapshot text.
 async fn execute(suite: &Suite, case: &Case, app: &TestApp, fixture: Option<&Fixture>) -> String {
     configure_idp(app, case, fixture).await;
+    let before = probe_counts(app, fixture, &case.probes).await;
     let request = build_request(case, app, fixture);
     let response = app.fetch(request).await;
+    let after = probe_counts(app, fixture, &case.probes).await;
     let body = match case.body {
         Body::Json(b) | Body::JsonWithoutContentType(b) => Some(b),
         Body::None => None,
@@ -585,11 +956,213 @@ async fn execute(suite: &Suite, case: &Case, app: &TestApp, fixture: Option<&Fix
     let snap = SnapCase {
         method: case.method,
         path: case.path,
-        notes: snap_notes(suite, case),
+        notes: snap_notes(suite, case)
+            .iter()
+            .map(|note| match fixture {
+                Some(f) => f.resolve(note),
+                None => note.clone(),
+            })
+            .collect(),
         request_body: body,
     };
-    let names = fixture.map(Fixture::labels).unwrap_or_default();
-    crate::snapshot::render_named(&snap, &response, case.view, &names)
+    let names = fixture.map(Fixture::name_pairs).unwrap_or_default();
+    let mut rendered = render_named(&snap, &response, case.view, &names);
+    if !case.probes.is_empty() {
+        rendered.push_str("\ndatabase rows, before -> after the call:\n");
+        for ((label, _), (b, a)) in case.probes.iter().zip(before.iter().zip(after.iter())) {
+            rendered.push_str(&format!("  {label}: {b} -> {a}\n"));
+        }
+    }
+    rendered
+}
+
+// ---------------------------------------------------------------------------
+// Running a matrix
+// ---------------------------------------------------------------------------
+
+fn cell_case(route: &MatrixRoute, actor: Actor) -> Case {
+    let mut cell = case("matrix_cell", route.method, route.path);
+    if let Actor::As(who) = actor {
+        cell = cell.bearer_of(who);
+    }
+    if let Some(body) = route.body {
+        cell = cell.json(body);
+    }
+    for (name, value) in &route.headers {
+        cell = cell.header(name, value);
+    }
+    cell
+}
+
+/// `status code message` of one response, normalised.
+fn outcome_text(n: &mut Normalizer, response: &HttpResponse) -> String {
+    let status = response.status.as_u16();
+    let json = response.json();
+    match (json.get("code"), json.get("error")) {
+        (Some(code), Some(error)) => format!(
+            "{status} {} {}",
+            code.as_str().unwrap_or(""),
+            n.text(error.as_str().unwrap_or(""))
+        ),
+        _ => {
+            let text = response.text();
+            let first = text.lines().next().unwrap_or("").trim();
+            if first.is_empty() || response.status.is_success() {
+                status.to_string()
+            } else {
+                format!("{status} text: {}", n.text(first))
+            }
+        }
+    }
+}
+
+async fn run_cell(
+    route: &MatrixRoute,
+    actor: Actor,
+    built: &Built,
+) -> (HttpResponse, Vec<(String, i64, i64)>) {
+    let fixture = built.fixture.as_ref();
+    let cell = cell_case(route, actor);
+    let before = probe_counts(&built.app, fixture, &route.probes).await;
+    configure_idp(&built.app, &cell, fixture).await;
+    let response = built
+        .app
+        .fetch(build_request(&cell, &built.app, fixture))
+        .await;
+    let after = probe_counts(&built.app, fixture, &route.probes).await;
+    let deltas = route
+        .probes
+        .iter()
+        .zip(before.into_iter().zip(after))
+        .map(|((label, _), (b, a))| (label.to_string(), b, a))
+        .collect();
+    (response, deltas)
+}
+
+/// One matrix row for `actor` against the app of `built`.
+async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built) -> String {
+    let (response, deltas) = run_cell(route, actor, built).await;
+    // Every cell is normalised on its own, with ITS fixture's labels (an own
+    // database has fresh ids per cell), so cells read alike.
+    let names = built
+        .fixture
+        .as_ref()
+        .map(Fixture::name_pairs)
+        .unwrap_or_default();
+    let text = outcome_text(&mut Normalizer::with_names(&names), &response);
+    row(actor, &text, &route.probes, &deltas)
+}
+
+/// Drops an application and its database off the async threads: removing a
+/// database waits for the server (a few hundred milliseconds), and doing that
+/// on the runtime thread would stop every other case from making progress.
+async fn retire(built: Built) {
+    let _ = tokio::task::spawn_blocking(move || drop(built)).await;
+}
+
+async fn render_matrix(
+    suite: &Suite,
+    matrix: &Matrix,
+    dirs: &TestDirs,
+    shared: &SharedApps,
+) -> String {
+    let mut out = format!("matrix: {}\n", matrix.name);
+    match matrix.db {
+        Db::None => out.push_str("> every cell runs on a fresh in-memory app (no database)\n"),
+        Db::Shared => {
+            out.push_str(
+                "> every cell reads one shared fixture database; the routes do not change it\n",
+            );
+        }
+        Db::Own => {
+            out.push_str("> every cell runs on its own fresh copy of the fixture database\n")
+        }
+    }
+    if matrix.db != Db::None {
+        out.push_str(&format!("> {}\n", suite.db_note));
+    }
+    for note in env_notes(matrix.env) {
+        out.push_str(&format!("> {note}\n"));
+    }
+
+    for route in &matrix.routes {
+        let mut block = format!("\n{} {}\n", route.method, route.path);
+        if let Some(body) = route.body {
+            block.push_str(&format!("> body: {body}\n"));
+        }
+        for (name, value) in &route.headers {
+            block.push_str(&format!("> header: {name}: {value}\n"));
+        }
+        for actor in matrix.actors {
+            let line = match matrix.db {
+                Db::Shared => {
+                    let built = shared.get(suite, matrix.env, dirs).await;
+                    matrix_row(route, *actor, &built).await
+                }
+                Db::None | Db::Own => {
+                    let built = if matrix.db == Db::None {
+                        build_memory_app(matrix.env, dirs).await
+                    } else {
+                        build_database_app(suite, matrix.env, dirs).await
+                    };
+                    let line = matrix_row(route, *actor, &built).await;
+                    retire(built).await;
+                    line
+                }
+            };
+            block.push_str(&line);
+        }
+        out.push_str(&block);
+    }
+    out
+}
+
+fn row(actor: Actor, text: &str, probes: &[Probe], deltas: &[(String, i64, i64)]) -> String {
+    let mut line = format!("  {:<15} {text}", actor.label());
+    if !probes.is_empty() {
+        let changed: Vec<String> = deltas
+            .iter()
+            .filter(|(_, b, a)| b != a)
+            .map(|(label, b, a)| format!("{label} {b}->{a}"))
+            .collect();
+        if changed.is_empty() {
+            line.push_str(" | db: unchanged");
+        } else {
+            line.push_str(&format!(" | db: {}", changed.join(", ")));
+        }
+    }
+    line.push('\n');
+    line
+}
+
+// ---------------------------------------------------------------------------
+// Running a suite
+// ---------------------------------------------------------------------------
+
+/// The apps shared by `Db::Shared` work, one per environment, built on first
+/// use.
+struct SharedApps {
+    cells: RefCell<BTreeMap<String, Rc<tokio::sync::OnceCell<Rc<Built>>>>>,
+}
+
+impl SharedApps {
+    fn new() -> SharedApps {
+        SharedApps {
+            cells: Default::default(),
+        }
+    }
+
+    async fn get(&self, suite: &Suite, env: Env, dirs: &TestDirs) -> Rc<Built> {
+        let cell = self
+            .cells
+            .borrow_mut()
+            .entry(format!("{env:?}"))
+            .or_default()
+            .clone();
+        cell.get_or_init(|| async { Rc::new(build_database_app(suite, env, dirs).await) })
+            .await
+            .clone()
+    }
 }
 
 /// Runs `fut` (which renders the case), compares the result with the
@@ -634,8 +1207,67 @@ fn finish(suite: &Suite, tier: Tier, failures: Vec<String>, ran: usize) {
     );
 }
 
-/// Executes every case of `tier` (honouring `VEZHA_CASE`), aggregates all
-/// failures and fails once at the end.
+/// One schedulable piece of work.
+enum Work<'a> {
+    Case(&'a Case),
+    Matrix(&'a Matrix),
+}
+
+impl Work<'_> {
+    fn shared_env(&self) -> Option<Env> {
+        match self {
+            Work::Case(c) if c.db == Db::Shared => Some(c.env),
+            Work::Matrix(m) if m.db == Db::Shared => Some(m.env),
+            _ => None,
+        }
+    }
+}
+
+async fn run_work(
+    suite: &Suite,
+    work: &Work<'_>,
+    dirs: &TestDirs,
+    shared: &SharedApps,
+) -> Result<(), String> {
+    match work {
+        Work::Case(case) => {
+            if case.needs_no_app_downloads && app_downloads_exists() {
+                eprintln!(
+                    "SKIPPED {}: /app/downloads exists on this machine",
+                    case.name
+                );
+                return Ok(());
+            }
+            let fut = async {
+                match case.db {
+                    Db::None => {
+                        let built = build_memory_app(case.env, dirs).await;
+                        execute(suite, case, &built.app, None).await
+                    }
+                    Db::Shared => {
+                        let built = shared.get(suite, case.env, dirs).await;
+                        execute(suite, case, &built.app, built.fixture.as_ref()).await
+                    }
+                    Db::Own => {
+                        let built = build_database_app(suite, case.env, dirs).await;
+                        let rendered =
+                            execute(suite, case, &built.app, built.fixture.as_ref()).await;
+                        retire(built).await;
+                        rendered
+                    }
+                }
+            };
+            check(suite, case.name, fut).await
+        }
+        Work::Matrix(matrix) => {
+            let name = matrix.snapshot_name();
+            check(suite, &name, render_matrix(suite, matrix, dirs, shared)).await
+        }
+    }
+}
+
+/// Executes every case and matrix of `tier` (honouring `VEZHA_CASE`),
+/// aggregates all failures and fails once at the end.
 pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
     assert_clean_environment();
     let filter = case_filter();
@@ -643,57 +1275,61 @@ pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
         .into_iter()
         .filter(|c| c.tier() == tier && selected_by_filter(c.name, filter))
         .collect();
-    let mut failures = Vec::new();
-    let mut ran = 0;
+    let matrices: Vec<Matrix> = (suite.matrices)()
+        .into_iter()
+        .filter(|m| m.tier() == tier && selected_by_filter(&m.snapshot_name(), filter))
+        .collect();
+    let total = cases.len() + matrices.len();
+    if total == 0 {
+        return finish(suite, tier, Vec::new(), 0);
+    }
 
-    match tier {
-        Tier::Memory => {
-            if cases.is_empty() {
-                return finish(suite, tier, failures, ran);
+    let dirs = TestDirs::create();
+    let shared = SharedApps::new();
+    let items: Vec<Work<'_>> = cases
+        .iter()
+        .map(Work::Case)
+        .chain(matrices.iter().map(Work::Matrix))
+        .collect();
+
+    // Lanes: all shared-database work of one environment runs in order on
+    // one app; every other item is a lane of its own.
+    let mut lanes: Vec<Vec<&Work<'_>>> = Vec::new();
+    let mut shared_lane: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &items {
+        match item.shared_env() {
+            Some(env) => {
+                let index = *shared_lane.entry(format!("{env:?}")).or_insert_with(|| {
+                    lanes.push(Vec::new());
+                    lanes.len() - 1
+                });
+                lanes[index].push(item);
             }
-            let roots = WebRoots::create();
-            for case in &cases {
-                if case.needs_no_app_downloads && app_downloads_exists() {
-                    eprintln!(
-                        "SKIPPED {}: /app/downloads exists on this machine",
-                        case.name
-                    );
-                    continue;
-                }
-                let mut builder = TestApp::builder();
-                match case.env {
-                    Env::Plain => {}
-                    Env::Swagger => builder = builder.expose_swagger(true),
-                    Env::SpaFiles => builder = builder.web_root(&roots.files),
-                    Env::SpaEmpty => builder = builder.web_root(&roots.empty),
-                }
-                let app = builder.build().await;
-                ran += 1;
-                if let Err(message) =
-                    check(suite, case.name, execute(suite, case, &app, None)).await
-                {
-                    failures.push(message);
-                }
-            }
-        }
-        Tier::Database => {
-            if cases.is_empty() {
-                return finish(suite, tier, failures, ran);
-            }
-            let db = TestDb::create().await.expect("create the test database");
-            let fixture = (suite.seed)(&db).await;
-            let app = TestApp::with_database(db).await;
-            for case in &cases {
-                ran += 1;
-                if let Err(message) =
-                    check(suite, case.name, execute(suite, case, &app, Some(&fixture))).await
-                {
-                    failures.push(message);
-                }
-            }
+            None => lanes.push(vec![item]),
         }
     }
-    finish(suite, tier, failures, ran);
+
+    let (dirs_ref, shared_ref) = (&dirs, &shared);
+    let results: Vec<Vec<Result<(), String>>> = stream::iter(lanes.iter())
+        .map(move |lane| async move {
+            let mut results = Vec::new();
+            for work in lane {
+                results.push(run_work(suite, work, dirs_ref, shared_ref).await);
+            }
+            results
+        })
+        .buffer_unordered(CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut failures: Vec<String> = results
+        .into_iter()
+        .flatten()
+        .filter_map(Result::err)
+        .collect();
+    // Concurrent completion order is not stable; report in a stable order.
+    failures.sort();
+    finish(suite, tier, failures, total);
 }
 
 // ---------------------------------------------------------------------------
@@ -734,18 +1370,65 @@ pub(crate) fn route_key(method: &str, path: &str) -> String {
     }
 }
 
-fn covered_keys(suite: &Suite) -> Vec<&'static str> {
-    (suite.cases)().into_iter().flat_map(|c| c.covers).collect()
+/// A path with every `{param}` segment reduced to `{}`: the identity of a
+/// route independent of how its parameters are named.
+pub(crate) fn path_shape(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                "{}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The inventory key (`"METHOD inventory-path"`) a request `method path`
+/// exercises, if it is a registered route.
+fn inventory_key_for(inventory: &[(String, String)], method: &str, path: &str) -> Option<String> {
+    let shape = path_shape(path);
+    inventory
+        .iter()
+        .find(|(m, p)| m == method && path_shape(p) == shape)
+        .map(|(m, p)| route_key(m, p))
+}
+
+/// Every route key a suite covers: explicit `covers`, and, with
+/// `strict_coverage`, the routes its cases and matrices call.
+fn covered_keys(suite: &Suite) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let cases = (suite.cases)();
+    for case in &cases {
+        keys.extend(case.covers.iter().map(|k| k.to_string()));
+    }
+    if suite.strict_coverage {
+        let inventory = inventory_routes();
+        for case in &cases {
+            keys.extend(inventory_key_for(&inventory, case.method, case.path));
+        }
+        for matrix in (suite.matrices)() {
+            for route in &matrix.routes {
+                keys.extend(inventory_key_for(&inventory, route.method, route.path));
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 fn all_snapshot_names(suite: &Suite) -> Vec<String> {
     let mut names: Vec<String> = (suite.cases)().iter().map(|c| c.name.to_string()).collect();
+    names.extend((suite.matrices)().iter().map(Matrix::snapshot_name));
     names.extend(suite.extra_snapshots.iter().map(|s| s.to_string()));
     names
 }
 
-/// Every in-scope `(METHOD, path)` is named by some case's `covers` or listed
-/// in `uncovered_routes` with a reason; nothing stale in either direction.
+/// Every in-scope `(METHOD, path)` is named by some case's `covers` (or, with
+/// `strict_coverage`, called by a case or matrix) or listed in
+/// `uncovered_routes` with a reason; nothing stale in either direction.
 pub(crate) fn assert_in_scope_routes_covered_or_listed(suite: &Suite) {
     let covered = covered_keys(suite);
     let listed: Vec<&str> = suite.uncovered_routes.iter().map(|(k, _)| *k).collect();
@@ -755,7 +1438,7 @@ pub(crate) fn assert_in_scope_routes_covered_or_listed(suite: &Suite) {
     for (method, path) in &inventory {
         let key = route_key(method, path);
         if (suite.in_scope)(path)
-            && !covered.contains(&key.as_str())
+            && !covered.iter().any(|k| *k == key)
             && !listed.contains(&key.as_str())
         {
             missing.push(key);
@@ -767,7 +1450,11 @@ pub(crate) fn assert_in_scope_routes_covered_or_listed(suite: &Suite) {
     );
 
     let known: Vec<String> = inventory.iter().map(|(m, p)| route_key(m, p)).collect();
-    for key in covered.iter().chain(listed.iter()) {
+    for key in covered
+        .iter()
+        .map(String::as_str)
+        .chain(listed.iter().copied())
+    {
         assert!(
             known.iter().any(|k| k == key),
             "`{key}` is named by a case or by uncovered_routes but is not in the route inventory"
@@ -783,13 +1470,13 @@ pub(crate) fn assert_in_scope_routes_covered_or_listed(suite: &Suite) {
     }
     for key in &listed {
         assert!(
-            !covered.contains(key),
+            !covered.iter().any(|k| k == key),
             "`{key}` is listed as uncovered but a case covers it"
         );
     }
 }
 
-/// Case names are unique and made of `[a-z0-9_]`.
+/// Case and matrix names are unique and made of `[a-z0-9_]`.
 pub(crate) fn assert_case_names_unique_and_snapshot_safe(suite: &Suite) {
     let mut names = all_snapshot_names(suite);
     let total = names.len();
@@ -805,7 +1492,7 @@ pub(crate) fn assert_case_names_unique_and_snapshot_safe(suite: &Suite) {
     }
 }
 
-/// Every `.snap` file under the suite's directory belongs to a case.
+/// Every `.snap` file under the suite's directory belongs to a case or matrix.
 pub(crate) fn assert_no_orphan_snapshots(suite: &Suite) {
     let expected = all_snapshot_names(suite);
     let orphans: Vec<String> = recorded_names(&snapshots_dir(), suite.name)
@@ -815,6 +1502,21 @@ pub(crate) fn assert_no_orphan_snapshots(suite: &Suite) {
     assert!(
         orphans.is_empty(),
         "snapshot files with no case (delete them, or restore the case): {orphans:?}"
+    );
+}
+
+/// The other direction: every case, matrix and extra snapshot HAS its file.
+/// Runs without a database, so a snapshot of a database case that was deleted
+/// (or never committed) is caught by a plain `cargo test`.
+pub(crate) fn assert_every_case_has_a_recorded_snapshot(suite: &Suite) {
+    let recorded = recorded_names(&snapshots_dir(), suite.name);
+    let missing: Vec<String> = all_snapshot_names(suite)
+        .into_iter()
+        .filter(|name| !recorded.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "cases without a recorded snapshot file (record with VEZHA_UPDATE_SNAPSHOTS=1, review, commit): {missing:?}"
     );
 }
 
@@ -833,9 +1535,207 @@ pub(crate) fn assert_reasons_documented(suite: &Suite) {
     }
 }
 
+/// `(route key, status)` pairs recorded in a case's snapshot file: the first
+/// `NNN reason` line.
+fn case_outcomes(suite: &Suite, case: &Case, inventory: &[(String, String)]) -> Vec<(String, u16)> {
+    let Some(key) = inventory_key_for(inventory, case.method, case.path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(
+        snapshots_dir()
+            .join(suite.name)
+            .join(format!("{}.snap", case.name)),
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .find_map(|line| {
+            let status = line.get(..3)?.parse::<u16>().ok()?;
+            (line.len() > 3 && line.as_bytes()[3] == b' ' && (100..600).contains(&status))
+                .then_some(status)
+        })
+        .map(|status| vec![(key, status)])
+        .unwrap_or_default()
+}
+
+/// `(route key, status)` pairs recorded in a matrix snapshot: a route header
+/// line starts a block, indented rows carry `<actor> <status> ...`.
+fn matrix_outcomes(
+    suite: &Suite,
+    matrix: &Matrix,
+    inventory: &[(String, String)],
+) -> Vec<(String, u16)> {
+    let Ok(text) = std::fs::read_to_string(
+        snapshots_dir()
+            .join(suite.name)
+            .join(format!("{}.snap", matrix.snapshot_name())),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if !line.starts_with(' ') && !line.starts_with('>') {
+            let mut parts = line.splitn(2, ' ');
+            if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
+                if path.starts_with('/') && method.chars().all(|c| c.is_ascii_uppercase()) {
+                    current = inventory_key_for(inventory, method, path);
+                }
+            }
+        } else if line.starts_with("  ") {
+            if let Some(key) = &current {
+                let status = line
+                    .split_whitespace()
+                    .find_map(|token| token.parse::<u16>().ok().filter(|s| (100..600).contains(s)));
+                if let Some(status) = status {
+                    out.push((key.clone(), status));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// With `strict_coverage`: every in-scope route (not listed as uncovered) has
+/// a recorded success and a recorded denial (401 or 403), whether from a case
+/// or from a matrix cell.
+pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
+    if !suite.strict_coverage {
+        return;
+    }
+    let inventory = inventory_routes();
+    let mut outcomes: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    for case in (suite.cases)() {
+        for (key, status) in case_outcomes(suite, &case, &inventory) {
+            outcomes.entry(key).or_default().push(status);
+        }
+    }
+    for matrix in (suite.matrices)() {
+        for (key, status) in matrix_outcomes(suite, &matrix, &inventory) {
+            outcomes.entry(key).or_default().push(status);
+        }
+    }
+    let listed: Vec<&str> = suite.uncovered_routes.iter().map(|(k, _)| *k).collect();
+    let mut problems = Vec::new();
+    for (method, path) in &inventory {
+        let key = route_key(method, path);
+        if !(suite.in_scope)(path) || listed.contains(&key.as_str()) {
+            continue;
+        }
+        let statuses = outcomes.get(&key).cloned().unwrap_or_default();
+        if !statuses.iter().any(|s| (200..300).contains(s)) {
+            problems.push(format!(
+                "{key}: no recorded success (2xx); recorded {statuses:?}"
+            ));
+        }
+        if !statuses.iter().any(|s| *s == 401 || *s == 403) {
+            problems.push(format!(
+                "{key}: no recorded denial (401/403); recorded {statuses:?}"
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "routes without a recorded success and denial snapshot:\n{}",
+        problems.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Ownership of the route inventory across suites
+// ---------------------------------------------------------------------------
+
+/// Route groups that no suite covers yet, named after the suite that will.
+/// A route that matches none of these and no suite's scope fails
+/// `every_route_has_exactly_one_owner`, so a new route cannot slip through.
+pub(crate) const DEFERRED_GROUPS: &[(&str, fn(&str) -> bool)] = &[
+    ("alert rules and groups, incidents, process favorites (alerts suite)", deferred_alerts),
+    ("notifications", |p| p.starts_with("/api/notifications/")),
+    ("platform admin", |p| p.starts_with("/api/platform-admin/")),
+    ("prometheus scrape endpoints", |p| p.starts_with("/api/prometheus/")),
+    (
+        "server sub-resources that talk to the agent or stream (live telemetry, historical stream, services, docker, web stats, integrity, terminal, vnc)",
+        deferred_agent_facing,
+    ),
+];
+
+/// The segments after `/api/clusters/{id}/`, or `None`.
+fn cluster_sub_segments(path: &str) -> Option<Vec<&str>> {
+    let rest = path.strip_prefix("/api/clusters/")?;
+    let mut segments = rest.split('/');
+    segments.next()?; // {cluster_id}
+    Some(segments.collect())
+}
+
+fn deferred_alerts(path: &str) -> bool {
+    if path == "/api/alert-rules" {
+        return true;
+    }
+    matches!(
+        cluster_sub_segments(path).as_deref(),
+        Some([
+            "alert-rules" | "alert-rule-groups" | "process-favorites" | "incidents",
+            ..
+        ])
+    )
+}
+
+fn deferred_agent_facing(path: &str) -> bool {
+    matches!(
+        cluster_sub_segments(path).as_deref(),
+        Some([
+            "servers",
+            _,
+            "live-telemetry"
+                | "historical-metrics-stream"
+                | "services"
+                | "docker"
+                | "web-stats"
+                | "integrity"
+                | "terminal"
+                | "vnc",
+            ..
+        ])
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The suites that exist, by name and scope.
+    fn suites() -> Vec<&'static Suite> {
+        vec![
+            &crate::http_characterization_tests::SUITE,
+            &crate::http_characterization_clusters_tests::SUITE,
+        ]
+    }
+
+    #[test]
+    fn every_route_has_exactly_one_owner() {
+        let mut problems = Vec::new();
+        for (method, path) in inventory_routes() {
+            let mut owners: Vec<String> = suites()
+                .into_iter()
+                .filter(|s| (s.in_scope)(&path))
+                .map(|s| format!("suite {}", s.name))
+                .collect();
+            owners.extend(
+                DEFERRED_GROUPS
+                    .iter()
+                    .filter(|(_, matches)| matches(&path))
+                    .map(|(name, _)| format!("deferred: {name}")),
+            );
+            if owners.len() != 1 {
+                problems.push(format!("{} -> {owners:?}", route_key(&method, &path)));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "every route must belong to exactly one suite or deferred group:\n{}",
+            problems.join("\n")
+        );
+    }
 
     #[test]
     fn the_case_filter_is_a_substring_match() {
@@ -847,23 +1747,68 @@ mod tests {
     }
 
     #[test]
-    fn a_fixture_resolves_named_ids_and_labels_them_only_on_request() {
+    fn a_fixture_resolves_named_ids_and_labels_them() {
         let id = Uuid::new_v4();
-        let mut fixture = Fixture {
+        let fixture = Fixture {
             auth: dummy_auth(),
-            ids: vec![("cluster".to_string(), id)],
-            label_ids: false,
+            ids: vec![("cluster_id".to_string(), id)],
+            labels: vec![(id, "cluster-a".to_string())],
         };
         assert_eq!(
-            fixture.resolve("/api/clusters/{cluster}/x/{unknown}"),
+            fixture.resolve("/api/clusters/{cluster_id}/x/{unknown}"),
             format!("/api/clusters/{id}/x/{{unknown}}")
         );
-        assert!(fixture.labels().is_empty());
-        fixture.label_ids = true;
+        assert_eq!(fixture.id("cluster_id"), id);
         assert_eq!(
-            fixture.labels(),
-            vec![(id.to_string(), "cluster".to_string())]
+            fixture.name_pairs(),
+            vec![(id.to_string(), "cluster-a".to_string())]
         );
+    }
+
+    #[test]
+    fn placeholders_without_a_fixture_become_the_nil_uuid() {
+        assert_eq!(
+            resolve_without_fixture("/api/clusters/{cluster_id}/servers/{server_id}?x={y}"),
+            "/api/clusters/00000000-0000-0000-0000-000000000000/servers/00000000-0000-0000-0000-000000000000?x=00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(resolve_without_fixture("/api/clusters"), "/api/clusters");
+        assert_eq!(resolve_without_fixture("/a/{open"), "/a/{open");
+        // JSON braces are not placeholders
+        assert_eq!(
+            resolve_without_fixture(r#"{"role":"Manager"}"#),
+            r#"{"role":"Manager"}"#
+        );
+        assert_eq!(
+            resolve_without_fixture(r#"{"licenseId":"{license_id}"}"#),
+            r#"{"licenseId":"00000000-0000-0000-0000-000000000000"}"#
+        );
+    }
+
+    #[test]
+    fn path_shapes_ignore_parameter_names_but_not_literal_segments() {
+        assert_eq!(
+            path_shape("/api/clusters/{cluster_id}/servers/{server_id}"),
+            path_shape("/api/clusters/{x}/servers/{y}")
+        );
+        assert_ne!(
+            path_shape("/api/clusters/{id}/servers/generate-otp"),
+            path_shape("/api/clusters/{id}/servers/{server_id}")
+        );
+    }
+
+    #[test]
+    fn deferred_group_predicates_pick_the_intended_routes() {
+        assert!(deferred_alerts(
+            "/api/clusters/{cluster_id}/incidents/{incident_id}"
+        ));
+        assert!(deferred_alerts("/api/alert-rules"));
+        assert!(!deferred_alerts("/api/clusters/{cluster_id}/servers"));
+        assert!(deferred_agent_facing(
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers"
+        ));
+        assert!(!deferred_agent_facing(
+            "/api/clusters/{cluster_id}/servers/{server_id}/pause"
+        ));
     }
 
     fn dummy_auth() -> AuthFixture {

@@ -1,0 +1,16 @@
+POST /api/clusters
+> auth: bearer token of a valid user
+> body: {"name":"New cluster","offlineThresholdSeconds":300}
+
+201 Created
+content-type: application/json
+
+{
+  "createdAt": "<ts>",
+  "enabledCollectors": null,
+  "id": "<uuid-1>",
+  "name": "New cluster",
+  "offlineThresholdSeconds": 300,
+  "ownerId": "<uuid-2>",
+  "selectedCharts": null
+}

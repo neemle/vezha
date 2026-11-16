@@ -1,0 +1,14 @@
+matrix: get_invitations
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+GET /api/clusters/{cluster_id}/invitations
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  200
+  owner           200
+  Admin           200
+  Manager         403 0x0002003E admin access required
+  Viewer          403 0x0002003E admin access required
+  outsider        404 0x0002003D cluster not found
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

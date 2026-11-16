@@ -1,0 +1,15 @@
+POST /api/clusters/{cluster_id}/servers/generate-otp
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x0003000C",
+  "error": "cluster access denied"
+}
+
+database rows, before -> after the call:
+  join OTPs of cluster A: 1 -> 1
+  join OTPs (unified otps table): 1 -> 1

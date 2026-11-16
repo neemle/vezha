@@ -724,7 +724,7 @@ impl SeedUser {
         TokenSpec::user(&self.email).sub(self.id)
     }
 
-    async fn insert(&self, client: &tokio_postgres::Client) {
+    pub(crate) async fn insert(&self, client: &tokio_postgres::Client) {
         let now = Utc::now();
         let blocked_at: Option<DateTime<Utc>> = self.blocked.then_some(now);
         let deleted_at: Option<DateTime<Utc>> = self.deleted.then_some(now);

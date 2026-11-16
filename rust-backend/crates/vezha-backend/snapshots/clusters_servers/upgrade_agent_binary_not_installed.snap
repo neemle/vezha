@@ -1,0 +1,11 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x000D0006",
+  "error": "agent binary vezha-agent-linux-musl-x86_64 is not installed on the server"
+}

@@ -1,0 +1,22 @@
+PUT /api/clusters/{cluster_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"enabledCollectors":["docker"],"name":"Renamed","offlineThresholdSeconds":600,"selectedCharts":["cpu","mem"]}
+
+200 OK
+content-type: application/json
+
+{
+  "createdAt": "<ts>",
+  "enabledCollectors": [
+    "docker"
+  ],
+  "id": "<cluster-a>",
+  "name": "Renamed",
+  "offlineThresholdSeconds": 600,
+  "ownerId": "<owner>",
+  "selectedCharts": [
+    "cpu",
+    "mem"
+  ]
+}

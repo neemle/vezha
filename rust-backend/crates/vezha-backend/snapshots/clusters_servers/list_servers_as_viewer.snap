@@ -1,0 +1,46 @@
+GET /api/clusters/{cluster_id}/servers
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "agentVersion": "0.8.30",
+    "alias": null,
+    "arch": "x86_64",
+    "clusterId": "<cluster-a>",
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": "Total",
+    "hasGui": false,
+    "hostname": "web-01.example.test",
+    "id": "<server-web>",
+    "ingestMode": "Active",
+    "ipStickMode": true,
+    "lastIp": "203.0.113.10",
+    "latestAgentVersion": "0.8.35",
+    "name": "web-01",
+    "os": "linux",
+    "pinnedIp": "",
+    "platformPaused": false
+  },
+  {
+    "agentVersion": "0.8.20",
+    "alias": "primary db",
+    "arch": null,
+    "clusterId": "<cluster-a>",
+    "createdAt": "<ts>",
+    "effectiveLicenseLevel": null,
+    "hostname": "db-01.example.test",
+    "id": "<server-db>",
+    "ingestMode": "Ignore",
+    "ipStickMode": true,
+    "lastIp": null,
+    "latestAgentVersion": "0.8.35",
+    "name": "db-01",
+    "os": "freebsd",
+    "pinnedIp": "",
+    "platformPaused": true
+  }
+]

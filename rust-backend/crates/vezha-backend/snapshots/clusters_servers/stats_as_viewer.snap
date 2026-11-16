@@ -1,0 +1,13 @@
+GET /api/clusters/{cluster_id}/stats
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "activeIncidents": 2,
+  "onlineServers": 1,
+  "totalServers": 2,
+  "unacknowledgedIncidents": 2
+}

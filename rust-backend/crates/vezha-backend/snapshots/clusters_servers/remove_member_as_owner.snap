@@ -1,0 +1,12 @@
+DELETE /api/clusters/{cluster_id}/members/{user_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+204 No Content
+
+<empty body>
+
+database rows, before -> after the call:
+  members of cluster A: 5 -> 4
+  invitations of cluster A: 1 -> 1
+  audit rows of cluster A: 2 -> 2

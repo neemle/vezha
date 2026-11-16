@@ -1,0 +1,18 @@
+PUT /api/clusters/{cluster_id}/members/{blocked_user_id}
+> auth: bearer token of a cluster Admin member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"role":"Viewer"}
+
+200 OK
+content-type: application/json
+
+{
+  "createdAt": "<ts>",
+  "email": "blocked@vezha.test",
+  "name": "blocked@vezha.test",
+  "role": "Viewer",
+  "userId": "<blocked>"
+}
+
+database rows, before -> after the call:
+  Admin members of cluster A: 3 -> 2

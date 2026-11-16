@@ -1,0 +1,10 @@
+POST /api/clusters
+> body: {"name":"New cluster","offlineThresholdSeconds":300}
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010023",
+  "error": "missing bearer token"
+}

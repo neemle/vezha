@@ -1,0 +1,1876 @@
+//! HTTP characterization suite 2: clusters and servers (VEZHA-45).
+//!
+//! Pins what the business-api router answers TODAY for cluster and server
+//! management - status, selected headers, body, error code, and (for writes)
+//! the database state left behind - so that the refactor (VEZHA-30/37) that
+//! moves these handlers fails a test with a readable diff when anything
+//! changes. Nothing here says the behaviour is right: what looks wrong is left
+//! alone and listed in [`PINNED_QUESTIONABLE`], so fixing it later flips a
+//! snapshot on purpose. The case DSL, the runner and the guards are
+//! `characterization`; the database world is `cluster_fixture`.
+//!
+//! # Scope (the in-scope predicate is [`in_scope`])
+//!
+//! Every route under `/api/clusters` that manages clusters, members,
+//! invitations, servers, their OTPs and licences, and reads their stats, audit
+//! log and metric ranges:
+//!
+//! * `POST|GET /api/clusters`, `GET|PUT|DELETE /api/clusters/{id}`,
+//!   `GET .../my-role`, `.../stats`, `.../audit`
+//! * `GET|POST .../members`, `PUT|DELETE .../members/{user_id}`
+//! * `GET .../invitations`, `PUT|DELETE .../invitations/{invitation_id}`
+//! * `GET .../servers`, `POST .../servers/generate-otp`,
+//!   `GET|PUT|DELETE .../servers/{server_id}`, `PUT .../pause`,
+//!   `POST .../upgrade`, `POST .../reconnect-otp`,
+//!   `GET|POST .../license-assignments`, `GET .../license-log`,
+//!   `GET .../metrics-range`, `GET .../historical-metrics`
+//!
+//! Deliberately NOT here (see `characterization::DEFERRED_GROUPS`, each owned
+//! by a later suite): alert rules and alert-rule groups, incidents, process
+//! favorites, everything under `.../servers/{id}/` that talks to the agent or
+//! streams (live telemetry, the historical-metrics SSE stream, services,
+//! docker, web stats / forensic reports, integrity, terminal and vnc
+//! websockets), `/api/alert-rules`, `/api/notifications/*`,
+//! `/api/platform-admin/*`, `/api/prometheus/*`.
+//!
+//! # What is recorded
+//!
+//! * **Cases** (`snapshots/clusters_servers/<case>.snap`): one request, the
+//!   status, headers and body; writes also record `rows before -> after` of
+//!   the tables they touch (these handlers run several statements WITHOUT a
+//!   transaction, so what they leave behind is behaviour).
+//! * **Matrices** (`matrix_<route>.snap`): every in-scope route against the
+//!   actors anonymous / platform admin / cluster owner / Admin / Manager /
+//!   Viewer / outsider / blocked / deleted. Read routes share one database;
+//!   write routes run every cell on its own copy, and the row shows which
+//!   cells changed the database. Two in-memory sweeps run in every plain
+//!   `cargo test`.
+//! * Every in-scope route has at least one recorded success AND one denial
+//!   (guard `every_route_has_a_recorded_success_and_denial`, which reads the
+//!   snapshot files).
+//!
+//! # Method
+//!
+//! Expected statuses were derived by RUNNING the code and then cross-checked
+//! against `cluster_role_rank`, `get_caller_cluster_role_db`,
+//! `has_cluster_access_db`, `require_server_cluster_admin_db` and the handlers
+//! (see the table in [`PINNED_QUESTIONABLE`] for every place the two disagree
+//! with what one would expect).
+//!
+//! # Determinism
+//!
+//! Ids are random per database and appear as `<owner>`, `<cluster-a>`,
+//! `<server-web>` ... (named ids, see `snapshot::Normalizer::with_names`);
+//! timestamps, dates, OTP codes and tokens are normalised. Every mutating case
+//! has its own database, so cases are order-independent.
+
+use axum::http::StatusCode;
+use sha2::{Digest, Sha256};
+
+use super::characterization::{
+    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
+    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
+    assert_in_scope_routes_covered_or_listed,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, case, matrix,
+    run_suite, token_spec, Actor, Built, Case, Db, Env, Matrix, Suite, TestDirs, Tier, Who,
+    FAKE_AGENT_BINARY, LINUX_AGENT_FILE,
+};
+use super::cluster_fixture;
+use super::http_harness::{next_client_ip, HttpResponse, TestRequest};
+use super::oidc_stub::TokenSpec;
+
+const SUITE_NAME: &str = "clusters_servers";
+
+/// In-scope routes that no case covers, as `("METHOD path", reason)`.
+const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
+
+/// Branches of covered routes that are deliberately NOT characterised, with the
+/// reason. Documentation only (nothing can enumerate branches).
+const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
+    (
+        "GET /api/clusters, GET /api/clusters/{id}: legacy `cluster_access_grants` branch",
+        "BUSINESS_SCHEMA_SQL never creates cluster_access_grants (an older deployment table); the handlers fall back on 'undefined table', \
+         which is what is pinned. Grant-holders 'act as owner' (TASK-039-J) only exists on databases that still have the table",
+    ),
+    (
+        "POST /api/clusters: legacy `customers`/`users` mirror (ensure_legacy_user_row)",
+        "only runs when both legacy tables exist; a pristine business schema has neither, so the branch is a no-op here",
+    ),
+    (
+        "DELETE .../servers/{id}: legacy `enrollment_otps` and `server_certificates` cleanup",
+        "the statements run with their errors ignored and neither table is in BUSINESS_SCHEMA_SQL; only the effect on the tables that exist is pinned",
+    ),
+    (
+        "GET .../servers/{id}/license-log with rows",
+        "daily_license_logs is not in BUSINESS_SCHEMA_SQL (created elsewhere); on a pristine schema the route always answers []",
+    ),
+    (
+        "POST .../servers/{id}/upgrade: relay over NATS when the agent is not on this instance",
+        "needs a NATS server; the suite pins the not-connected answer (502) and the direct dispatch to a connected agent",
+    ),
+    (
+        "POST .../servers/{id}/upgrade: Ed25519 signature sidecar (`/app/downloads/<file>.sig`)",
+        "the path is the fixed /app/downloads (not configurable without a production change); the signature is empty in every case",
+    ),
+    (
+        "GET .../servers/{id}: web-discovery enrichment from the latest telemetry sample",
+        "the sample lives in the in-process agent hub, written by the gRPC ingest path; no telemetry is fed here, so the optional fields are absent",
+    ),
+    (
+        "stats / metrics-range / historical-metrics against TimescaleDB",
+        "the metrics database is a plain-Postgres stand-in (no hypertable, no continuous aggregate, no compression or retention policy); the handlers' SQL is plain, so responses are pinned, storage behaviour is not",
+    ),
+    (
+        "pool exhaustion / database errors (500 0x00FF0002)",
+        "needs fault injection into the connection pool; only the 500 produced by a foreign-key violation is pinned",
+    ),
+    (
+        "Keycloak admin API, SMTP, Redis",
+        "none of the in-scope handlers calls them: member invitations only INSERT a row (no mail is sent), user block/disable and registration are platform-admin and auth routes (other suites)",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
+/// a deliberate decision. Each entry names the snapshots that show it.
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    // ---- looks like a bug ---------------------------------------------------
+    (
+        "update_server_empty_alias_clears_it",
+        "BUG: PUT .../servers/{id} with {\"alias\":\"\"} (the UI's way to clear an alias) answers 500 0x00FF0002: the `alias = NULL` statement has 3 placeholders but the call binds 4 parameters, so Postgres refuses it. Clearing an alias has never worked through this route",
+    ),
+    (
+        "assign_unknown_license_fails_after_deactivating_the_current_one",
+        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: a licenseId that does not exist (or belongs to no one) fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic",
+    ),
+    (
+        "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
+        "deletes run several statements without a transaction and leave the unified `otps` rows behind (otp_type server_reconnect / cluster_join keep pointing at a deleted subject; the legacy per-table OTP rows go by foreign-key cascade)",
+    ),
+    (
+        "update_server_as_owner / pause_server_as_owner",
+        "the UPDATE ... RETURNING column list omits last_ip, has_gui and the effective licence level, so the PUT / pause responses show lastIp null, no hasGui and effectiveLicenseLevel null for a server whose GET shows them",
+    ),
+    // ---- access rules that look inconsistent -------------------------------
+    (
+        "matrix_get_servers / matrix_get_server vs matrix_get_historical_metrics / matrix_get_metrics_range / matrix_get_license_assignments / matrix_get_license_log",
+        "any member (Viewer, Manager) can read a server, but metric ranges, historical metrics, licence assignments and the licence log need cluster Admin (require_server_cluster_admin_db): a Viewer sees the server and not its history; read access is not one rule across the read routes",
+    ),
+    (
+        "matrix_post_generate_otp / matrix_post_reconnect_otp",
+        "any cluster MEMBER, a Viewer included, can mint the OTP that enrols a new server or re-enrols an existing one (has_cluster_access only); every other server write needs Admin",
+    ),
+    (
+        "matrix_get_audit / audit_as_viewer",
+        "the cluster audit log is readable by every member including Viewer; the membership and server writes in this suite write NO audit row (audit rows 2 -> 2 in every write case): only incident acknowledgement and a few others do",
+    ),
+    (
+        "matrix_get_clusters / list_clusters_as_platform_admin_sees_only_its_own",
+        "a platform admin can open any cluster (get_cluster, members, servers ...) but GET /api/clusters lists only clusters it owns or belongs to, so an admin cannot discover clusters the UI would let it open",
+    ),
+    (
+        "matrix_delete_cluster / delete_cluster_as_platform_admin_is_denied",
+        "only the owner can delete a cluster: platform admins and cluster Admins get 403 0x0002000C (everything else platform admins do bypasses the checks); there is no ownership transfer route in scope, so an abandoned cluster with servers cannot be removed through the API",
+    ),
+    (
+        "matrix_put_cluster",
+        "update is allowed for the owner, a platform admin and a literal 'Admin' member, but not for a grant-holder, who has owner rank in every membership route (get_caller_cluster_role_db): two different definitions of 'can manage the cluster'",
+    ),
+    (
+        "get_cluster_unknown_id_is_forbidden_not_404 / update_cluster_unknown_is_not_found / delete_cluster_unknown_is_not_found / my_role_unknown_cluster",
+        "an unknown cluster id is 403 on GET /api/clusters/{id} but 404 on PUT, DELETE, my-role and every sub-route; and the membership WRITE routes answer 404 'cluster not found' to an outsider where the reads answer 403 (matrix_post_member, matrix_get_members)",
+    ),
+    (
+        "get_server_access_follows_the_servers_cluster_not_the_path / delete_server_through_another_clusters_path_works_if_the_servers_cluster_allows_it / get_server_of_a_cluster_the_caller_cannot_access_is_denied",
+        "every server route ignores {cluster_id} in the path: access is decided by the server's own cluster, so /clusters/B/servers/<server of A> works for someone who may access A, and the URL cannot be used to scope an authorisation or an audit entry",
+    ),
+    (
+        "upgrade_agent_download_url_follows_the_request_host_header",
+        "the download URL handed to the agent is built from the request's X-Forwarded-Host / Host header, i.e. from client input (only the SHA-256 and an optional signature bind the binary); safe only if the proxy overwrites the header",
+    ),
+    // ---- rank rules and dead code -------------------------------------------
+    (
+        "update_member_role_admin_demotes_another_admin / remove_member_equal_rank_is_denied",
+        "an Admin may change the role of another Admin (even demote them) but may not remove one: update_member_role has no target-rank check, remove_cluster_member has; the two rules disagree",
+    ),
+    (
+        "remove_member_a_viewer_cannot_leave / remove_member_an_admin_can_remove_itself",
+        "self-removal is allowed only to Admins (the caller must already outrank Viewer / Manager to reach the handler's rule), so ordinary members cannot leave a cluster",
+    ),
+    (
+        "(no case can reach it) 0x00020014, 0x0002002B, 0x00020043, 0x00020016",
+        "dead branches: 'cannot grant/assign a role higher than own' can never fire (callers are Owner-rank or Admin, and Owner is not a valid role to grant); 0x00020016 'invitation already pending' needs a unique index that BUSINESS_SCHEMA_SQL does not create (add_member_duplicate_invitation_is_accepted stores a second row)",
+    ),
+    (
+        "an_invitation_is_never_accepted_when_the_invited_person_signs_in",
+        "invitations are only created, listed, re-roled and cancelled: nothing turns a pending invitation into a membership when the invited person signs up or in, and no mail is sent; the invitation list grows with duplicates (add_member_duplicate_invitation_is_accepted)",
+    ),
+    // ---- validation and shape ----------------------------------------------
+    (
+        "create_cluster_empty_name_and_negative_threshold_are_accepted / update_cluster_*",
+        "no validation of cluster name (empty accepted) or offlineThresholdSeconds (negative accepted) on create or update",
+    ),
+    (
+        "create_cluster_bad_body_is_rejected_before_authentication / create_cluster_missing_name",
+        "body extractors run before the handler's authentication: an anonymous request with a malformed body gets the framework's text/plain 4xx, not the JSON 401; extractor errors are text/plain, not the {code,error} envelope",
+    ),
+    (
+        "list_members_as_viewer",
+        "the member list shows blocked and deleted accounts as ordinary members, and createdAt is the USER's creation time (there is no membership timestamp); adding a member does not look at the target's blocked / deleted state",
+    ),
+    (
+        "audit_as_viewer",
+        "the audit item field `actorId` carries the actor's EMAIL (falling back to the id, then to an em dash) while `resourceId` carries an id",
+    ),
+    (
+        "matrix_memory_plain_user_every_route / stats_in_memory_needs_a_database",
+        "without a business database (a dev fallback) several routes skip authorisation entirely (invitations, licence assignments, licence log, metrics answer 200 empty to any signed-in user), stats answers 500 'no database', invitation updates answer 404 'not supported'",
+    ),
+    (
+        "matrix_post_cluster",
+        "any signed-in, non-blocked user can create a cluster and becomes its owner (no limit, no licence check)",
+    ),
+];
+
+/// Snapshots written by dedicated tests rather than by the case table: none.
+const EXTRA_SNAPSHOTS: &[&str] = &[];
+
+pub(crate) static SUITE: Suite = Suite {
+    name: SUITE_NAME,
+    in_scope,
+    cases,
+    matrices,
+    seed: cluster_fixture::seed,
+    seed_metrics: Some(cluster_fixture::seed_metrics),
+    db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)",
+    strict_coverage: true,
+    uncovered_routes: UNCOVERED_ROUTES,
+    uncovered_behaviours: UNCOVERED_BEHAVIOURS,
+    pinned: PINNED_QUESTIONABLE,
+    extra_snapshots: EXTRA_SNAPSHOTS,
+};
+
+/// The in-scope predicate: the cluster and server MANAGEMENT routes listed in
+/// the module header. Matched on path segments after `/api/clusters`.
+fn in_scope(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/clusters") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').skip(1).collect();
+    matches!(
+        segments.as_slice(),
+        [] | [_]
+            | [
+                _,
+                "my-role" | "members" | "invitations" | "stats" | "audit" | "servers"
+            ]
+            | [_, "members" | "invitations", _]
+            | [_, "servers", _]
+            | [
+                _,
+                "servers",
+                _,
+                "pause"
+                    | "upgrade"
+                    | "reconnect-otp"
+                    | "license-assignments"
+                    | "license-log"
+                    | "metrics-range"
+                    | "historical-metrics"
+            ]
+    )
+}
+
+#[test]
+fn the_in_scope_predicate_selects_the_management_routes_only() {
+    for path in [
+        "/api/clusters",
+        "/api/clusters/{cluster_id}",
+        "/api/clusters/{cluster_id}/my-role",
+        "/api/clusters/{cluster_id}/members/{user_id}",
+        "/api/clusters/{cluster_id}/invitations/{invitation_id}",
+        "/api/clusters/{cluster_id}/servers",
+        "/api/clusters/{cluster_id}/servers/generate-otp",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+        "/api/clusters/{cluster_id}/stats",
+        "/api/clusters/{cluster_id}/audit",
+    ] {
+        assert!(in_scope(path), "{path}");
+    }
+    for path in [
+        "/api/clusters/{cluster_id}/incidents",
+        "/api/clusters/{cluster_id}/alert-rules",
+        "/api/clusters/{cluster_id}/process-favorites/{favorite_id}",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers",
+        "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream",
+        "/api/clusters/{cluster_id}/servers/{server_id}/terminal",
+        "/api/alert-rules",
+        "/api/platform-admin/users",
+        "/api/auth/me",
+        "/healthz",
+        "",
+    ] {
+        assert!(!in_scope(path), "{path}");
+    }
+}
+
+#[test]
+fn in_scope_routes_are_covered_or_listed() {
+    assert_in_scope_routes_covered_or_listed(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_success_and_denial() {
+    assert_every_route_has_a_success_and_a_denial(&SUITE);
+}
+
+#[test]
+fn case_names_are_unique_and_snapshot_safe() {
+    assert_case_names_unique_and_snapshot_safe(&SUITE);
+}
+
+#[test]
+fn every_recorded_snapshot_belongs_to_a_case_or_matrix() {
+    assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn every_case_and_matrix_has_a_recorded_snapshot() {
+    assert_every_case_has_a_recorded_snapshot(&SUITE);
+}
+
+#[test]
+fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
+    assert_reasons_documented(&SUITE);
+}
+
+#[tokio::test]
+async fn in_memory_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Memory).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Database).await;
+}
+
+// ---------------------------------------------------------------------------
+// Routes, bodies and probes
+// ---------------------------------------------------------------------------
+
+const CLUSTERS: &str = "/api/clusters";
+const CLUSTER: &str = "/api/clusters/{cluster_id}";
+const MY_ROLE: &str = "/api/clusters/{cluster_id}/my-role";
+const MEMBERS: &str = "/api/clusters/{cluster_id}/members";
+const MEMBER: &str = "/api/clusters/{cluster_id}/members/{user_id}";
+const INVITATIONS: &str = "/api/clusters/{cluster_id}/invitations";
+const INVITATION: &str = "/api/clusters/{cluster_id}/invitations/{invitation_id}";
+const SERVERS: &str = "/api/clusters/{cluster_id}/servers";
+const GENERATE_OTP: &str = "/api/clusters/{cluster_id}/servers/generate-otp";
+const SERVER: &str = "/api/clusters/{cluster_id}/servers/{server_id}";
+const PAUSE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/pause";
+const UPGRADE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/upgrade";
+const RECONNECT_OTP: &str = "/api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp";
+const ASSIGNMENTS: &str = "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments";
+const LICENSE_LOG: &str = "/api/clusters/{cluster_id}/servers/{server_id}/license-log";
+const METRICS_RANGE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/metrics-range";
+const HISTORICAL: &str = "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics";
+const STATS: &str = "/api/clusters/{cluster_id}/stats";
+const AUDIT: &str = "/api/clusters/{cluster_id}/audit";
+
+const NEW_CLUSTER: &str = r#"{"name":"New cluster","offlineThresholdSeconds":300}"#;
+const RENAME: &str = r#"{"name":"Renamed"}"#;
+const ADD_VIEWER: &str = r#"{"email":"outsider@vezha.test","role":"Viewer"}"#;
+const ROLE_MANAGER: &str = r#"{"role":"Manager"}"#;
+const ROLE_VIEWER: &str = r#"{"role":"Viewer"}"#;
+const RENAME_SERVER: &str = r#"{"name":"web-renamed"}"#;
+const PAUSE_ON: &str = r#"{"platformPaused":true}"#;
+const ASSIGN_SPARE: &str = r#"{"licenseId":"{spare_license_id}"}"#;
+
+const P_CLUSTERS: (&str, &str) = ("clusters", "SELECT count(*) FROM clusters");
+const P_MEMBERS_A: (&str, &str) = (
+    "members of cluster A",
+    "SELECT count(*) FROM cluster_members WHERE cluster_id = '{cluster_id}'",
+);
+const P_INVITATIONS_A: (&str, &str) = (
+    "invitations of cluster A",
+    "SELECT count(*) FROM cluster_invitations WHERE cluster_id = '{cluster_id}'",
+);
+const P_AUDIT_A: (&str, &str) = (
+    "audit rows of cluster A",
+    "SELECT count(*) FROM audit_log WHERE cluster_id = '{cluster_id}'",
+);
+const P_SERVERS_A: (&str, &str) = (
+    "servers of cluster A",
+    "SELECT count(*) FROM servers WHERE cluster_id = '{cluster_id}'",
+);
+
+/// Everything a server deletion can touch.
+const SERVER_DEPENDENTS: &[(&str, &str)] = &[
+    P_SERVERS_A,
+    (
+        "incidents of server web",
+        "SELECT count(*) FROM incidents WHERE server_id = '{server_id}'",
+    ),
+    (
+        "incidents of cluster A",
+        "SELECT count(*) FROM incidents WHERE cluster_id = '{cluster_id}'",
+    ),
+    (
+        "incident events",
+        "SELECT count(*) FROM incident_events WHERE incident_id = '{incident_id}'",
+    ),
+    (
+        "incident metric snapshots",
+        "SELECT count(*) FROM incident_metric_snapshots WHERE incident_id = '{incident_id}'",
+    ),
+    (
+        "reconnect OTPs",
+        "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{server_id}'",
+    ),
+    (
+        "reconnect OTPs (unified otps table)",
+        "SELECT count(*) FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'",
+    ),
+    (
+        "license assignments",
+        "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
+    ),
+    (
+        "licenses of the owner",
+        "SELECT count(*) FROM licenses WHERE customer_id = '{owner_user_id}'",
+    ),
+    P_AUDIT_A,
+];
+
+/// Everything a cluster deletion can touch (cluster C: no servers).
+const CLUSTER_DEPENDENTS: &[(&str, &str)] = &[
+    P_CLUSTERS,
+    (
+        "members of cluster C",
+        "SELECT count(*) FROM cluster_members WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "invitations of cluster C",
+        "SELECT count(*) FROM cluster_invitations WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "join OTPs of cluster C",
+        "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "join OTPs (unified otps table)",
+        "SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{empty_cluster_id}'",
+    ),
+    (
+        "alert rules of cluster C",
+        "SELECT count(*) FROM alert_rules WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "process favorites of cluster C",
+        "SELECT count(*) FROM process_favorites WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "incidents of cluster C",
+        "SELECT count(*) FROM incidents WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+    (
+        "audit rows of cluster C",
+        "SELECT count(*) FROM audit_log WHERE cluster_id = '{empty_cluster_id}'",
+    ),
+];
+
+const DB_ACTORS: &[Actor] = &[
+    Actor::Anonymous,
+    Actor::As(Who::Admin),
+    Actor::As(Who::Owner),
+    Actor::As(Who::ClusterAdmin),
+    Actor::As(Who::Manager),
+    Actor::As(Who::Viewer),
+    Actor::As(Who::Outsider),
+    Actor::As(Who::Blocked),
+    Actor::As(Who::Deleted),
+];
+
+const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
+const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
+
+/// Every in-scope route with a body that gets past the extractor, for the two
+/// in-memory sweeps.
+const ALL_ROUTES: &[(&str, &str, Option<&str>)] = &[
+    ("POST", CLUSTERS, Some(NEW_CLUSTER)),
+    ("GET", CLUSTERS, None),
+    ("GET", CLUSTER, None),
+    ("PUT", CLUSTER, Some(RENAME)),
+    ("DELETE", CLUSTER, None),
+    ("GET", MY_ROLE, None),
+    ("GET", STATS, None),
+    ("GET", AUDIT, None),
+    ("GET", MEMBERS, None),
+    ("POST", MEMBERS, Some(ADD_VIEWER)),
+    ("PUT", MEMBER, Some(ROLE_MANAGER)),
+    ("DELETE", MEMBER, None),
+    ("GET", INVITATIONS, None),
+    ("PUT", INVITATION, Some(ROLE_MANAGER)),
+    ("DELETE", INVITATION, None),
+    ("GET", SERVERS, None),
+    ("POST", GENERATE_OTP, None),
+    ("GET", SERVER, None),
+    ("PUT", SERVER, Some(RENAME_SERVER)),
+    ("DELETE", SERVER, None),
+    ("PUT", PAUSE, Some(PAUSE_ON)),
+    ("POST", UPGRADE, None),
+    ("POST", RECONNECT_OTP, None),
+    ("GET", ASSIGNMENTS, None),
+    (
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"00000000-0000-0000-0000-000000000000"}"#),
+    ),
+    ("GET", LICENSE_LOG, None),
+    ("GET", METRICS_RANGE, None),
+    ("GET", HISTORICAL, None),
+];
+
+// ---------------------------------------------------------------------------
+// The case table
+// ---------------------------------------------------------------------------
+
+fn cases() -> Vec<Case> {
+    let mut all = memory_cases();
+    all.extend(database_cases());
+    all
+}
+
+/// Cases that need no database: they run in every `cargo test`.
+fn memory_cases() -> Vec<Case> {
+    let user = Who::User;
+    vec![
+        case("create_cluster_in_memory", "POST", CLUSTERS)
+            .bearer_of(user)
+            .json(NEW_CLUSTER),
+        case("create_cluster_without_token", "POST", CLUSTERS).json(NEW_CLUSTER),
+        case(
+            "create_cluster_bad_body_is_rejected_before_authentication",
+            "POST",
+            CLUSTERS,
+        )
+        .json("{}"),
+        case("list_clusters_in_memory", "GET", CLUSTERS).bearer_of(user),
+        case(
+            "get_cluster_in_memory_unknown_id_is_forbidden",
+            "GET",
+            CLUSTER,
+        )
+        .bearer_of(user),
+        case(
+            "get_cluster_invalid_uuid",
+            "GET",
+            "/api/clusters/not-a-uuid",
+        )
+        .bearer_of(user),
+        case("update_cluster_invalid_chart_ids", "PUT", CLUSTER)
+            .bearer_of(user)
+            .json(r#"{"selectedCharts":["cpu","no-such-chart"]}"#),
+        case("members_in_memory_unknown_cluster", "GET", MEMBERS).bearer_of(user),
+        case("add_member_invalid_role", "POST", MEMBERS)
+            .bearer_of(user)
+            .json(r#"{"email":"x@vezha.test","role":"Owner"}"#),
+        case("invitations_in_memory_list_is_empty", "GET", INVITATIONS).bearer_of(user),
+        case("invitations_in_memory_are_not_supported", "PUT", INVITATION)
+            .bearer_of(user)
+            .json(ROLE_MANAGER),
+        case("stats_in_memory_needs_a_database", "GET", STATS).bearer_of(user),
+        case(
+            "license_assignment_in_memory_needs_a_database",
+            "POST",
+            ASSIGNMENTS,
+        )
+        .bearer_of(user)
+        .json(r#"{"licenseId":"00000000-0000-0000-0000-000000000000"}"#),
+        case("upgrade_in_memory_unknown_server", "POST", UPGRADE).bearer_of(user),
+    ]
+}
+
+/// Cases that need the disposable Postgres. A case that changes the database
+/// has its own copy (`own_db`); the others share one.
+fn database_cases() -> Vec<Case> {
+    let mut all = Vec::new();
+    all.extend(cluster_cases());
+    all.extend(member_cases());
+    all.extend(invitation_cases());
+    all.extend(server_cases());
+    all.extend(otp_and_upgrade_cases());
+    all.extend(license_cases());
+    all.extend(read_model_cases());
+    // A request that can write never shares a database, even when it is
+    // EXPECTED to be denied: if a regression let it through, the damage must
+    // stay in its own copy instead of cascading into the cases that share.
+    for case in &mut all {
+        if case.method != "GET" && case.db == Db::Shared {
+            case.db = Db::Own;
+        }
+    }
+    all
+}
+
+/// `GET /api/clusters/{unknown}`-style path with an id no row has.
+const UNKNOWN_CLUSTER: &str = "/api/clusters/00000000-0000-4000-8000-00000000dead";
+
+fn cluster_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- POST /api/clusters ----------------------------------------
+        case("create_cluster_ok", "POST", CLUSTERS)
+            .bearer_of(Outsider)
+            .json(NEW_CLUSTER)
+            .own_db()
+            .probes(&[
+                P_CLUSTERS,
+                (
+                    "cluster_members rows (the creator is NOT stored as a member)",
+                    "SELECT count(*) FROM cluster_members",
+                ),
+            ]),
+        case("create_cluster_default_threshold", "POST", CLUSTERS)
+            .bearer_of(Outsider)
+            .json(r#"{"name":"Plain"}"#)
+            .own_db(),
+        case(
+            "create_cluster_empty_name_and_negative_threshold_are_accepted",
+            "POST",
+            CLUSTERS,
+        )
+        .bearer_of(Outsider)
+        .json(r#"{"name":"","offlineThresholdSeconds":-5}"#)
+        .own_db()
+        .probe(P_CLUSTERS.0, P_CLUSTERS.1),
+        case("create_cluster_missing_name", "POST", CLUSTERS)
+            .bearer_of(Outsider)
+            .json(r#"{"offlineThresholdSeconds":5}"#)
+            .shared_db()
+            .probe(P_CLUSTERS.0, P_CLUSTERS.1),
+        case("create_cluster_blocked_user", "POST", CLUSTERS)
+            .bearer_of(Blocked)
+            .json(NEW_CLUSTER)
+            .shared_db()
+            .probe(P_CLUSTERS.0, P_CLUSTERS.1),
+        // ---- GET /api/clusters -----------------------------------------
+        case("list_clusters_as_owner", "GET", CLUSTERS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_clusters_as_member", "GET", CLUSTERS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_clusters_as_outsider_is_empty", "GET", CLUSTERS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case("list_clusters_as_platform_admin_sees_only_its_own", "GET", CLUSTERS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_clusters_search_by_name", "GET", "/api/clusters?search=EMPTY")
+            .bearer_of(Owner)
+            .shared_db(),
+        case(
+            "list_clusters_search_treats_percent_literally",
+            "GET",
+            "/api/clusters?search=%25",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- GET /api/clusters/{id} ------------------------------------
+        case("get_cluster_as_owner", "GET", CLUSTER)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_cluster_as_member", "GET", CLUSTER)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("get_cluster_as_platform_admin_not_a_member", "GET", CLUSTER)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("get_cluster_as_outsider", "GET", CLUSTER)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case("get_cluster_unknown_id_is_forbidden_not_404", "GET", UNKNOWN_CLUSTER)
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- GET .../my-role -------------------------------------------
+        case("my_role_of_the_owner", "GET", MY_ROLE)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("my_role_of_a_manager", "GET", MY_ROLE)
+            .bearer_of(Manager)
+            .shared_db(),
+        case("my_role_of_a_platform_admin_who_is_not_a_member", "GET", MY_ROLE)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("my_role_of_an_outsider_is_denied", "GET", MY_ROLE)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "my_role_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/my-role",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- PUT /api/clusters/{id} ------------------------------------
+        case("update_cluster_as_owner", "PUT", CLUSTER)
+            .bearer_of(Owner)
+            .json(
+                r#"{"name":"Renamed","offlineThresholdSeconds":600,"selectedCharts":["cpu","mem"],"enabledCollectors":["docker"]}"#,
+            )
+            .own_db(),
+        case("update_cluster_as_cluster_admin", "PUT", CLUSTER)
+            .bearer_of(ClusterAdmin)
+            .json(RENAME)
+            .own_db(),
+        case("update_cluster_as_manager_is_denied", "PUT", CLUSTER)
+            .bearer_of(Manager)
+            .json(RENAME)
+            .shared_db(),
+        case("update_cluster_as_outsider_is_denied", "PUT", CLUSTER)
+            .bearer_of(Outsider)
+            .json(RENAME)
+            .shared_db(),
+        case("update_cluster_unknown_is_not_found", "PUT", UNKNOWN_CLUSTER)
+            .bearer_of(Owner)
+            .json(RENAME)
+            .shared_db(),
+        case("update_cluster_empty_body_changes_nothing", "PUT", CLUSTER)
+            .bearer_of(Owner)
+            .json("{}")
+            .own_db(),
+        case("update_cluster_invalid_chart_ids_in_database_mode", "PUT", CLUSTER)
+            .bearer_of(Owner)
+            .json(r#"{"selectedCharts":["nope"]}"#)
+            .shared_db(),
+        // ---- DELETE /api/clusters/{id} ---------------------------------
+        case("delete_cluster_as_owner_cascades_to_its_dependents", "DELETE", "/api/clusters/{empty_cluster_id}")
+            .bearer_of(Owner)
+            .own_db()
+            .probes(CLUSTER_DEPENDENTS),
+        case("delete_cluster_with_servers_is_a_conflict", "DELETE", CLUSTER)
+            .bearer_of(Owner)
+            .shared_db()
+            .probes(&[P_CLUSTERS, P_SERVERS_A, P_MEMBERS_A]),
+        case(
+            "delete_cluster_as_platform_admin_is_denied",
+            "DELETE",
+            "/api/clusters/{empty_cluster_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db()
+        .probe(P_CLUSTERS.0, P_CLUSTERS.1),
+        case(
+            "delete_cluster_as_cluster_admin_is_denied",
+            "DELETE",
+            "/api/clusters/{empty_cluster_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .shared_db()
+        .probe(P_CLUSTERS.0, P_CLUSTERS.1),
+        case("delete_cluster_unknown_is_not_found", "DELETE", UNKNOWN_CLUSTER)
+            .bearer_of(Owner)
+            .shared_db(),
+    ]
+}
+
+fn member_cases() -> Vec<Case> {
+    use Who::*;
+    let membership_probes = &[P_MEMBERS_A, P_INVITATIONS_A, P_AUDIT_A];
+    vec![
+        // ---- GET members -----------------------------------------------
+        case("list_members_as_viewer", "GET", MEMBERS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_members_as_outsider_is_denied", "GET", MEMBERS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "list_members_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/members",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- POST members ----------------------------------------------
+        case("add_member_existing_user", "POST", MEMBERS)
+            .bearer_of(Owner)
+            .json(ADD_VIEWER)
+            .own_db()
+            .probes(membership_probes),
+        case("add_member_email_is_trimmed_and_lowercased", "POST", MEMBERS)
+            .bearer_of(ClusterAdmin)
+            .json(r#"{"email":"  Outsider@Vezha.Test ","role":"Manager"}"#)
+            .own_db()
+            .probes(membership_probes),
+        case("add_member_unknown_email_creates_an_invitation", "POST", MEMBERS)
+            .bearer_of(Owner)
+            .json(r#"{"email":"new.person@vezha.test","role":"Viewer"}"#)
+            .own_db()
+            .probes(membership_probes),
+        case("add_member_duplicate_member_is_a_conflict", "POST", MEMBERS)
+            .bearer_of(Owner)
+            .json(r#"{"email":"viewer@vezha.test","role":"Viewer"}"#)
+            .shared_db()
+            .probes(membership_probes),
+        case("add_member_duplicate_invitation_is_accepted", "POST", MEMBERS)
+            .bearer_of(Owner)
+            .json(r#"{"email":"pending@vezha.test","role":"Viewer"}"#)
+            .own_db()
+            .probes(membership_probes),
+        case("add_member_role_names_are_case_sensitive", "POST", MEMBERS)
+            .bearer_of(Owner)
+            .json(r#"{"email":"outsider@vezha.test","role":"admin"}"#)
+            .shared_db(),
+        case("add_member_as_manager_is_denied", "POST", MEMBERS)
+            .bearer_of(Manager)
+            .json(ADD_VIEWER)
+            .shared_db()
+            .probes(membership_probes),
+        case("add_member_as_outsider_is_not_found", "POST", MEMBERS)
+            .bearer_of(Outsider)
+            .json(ADD_VIEWER)
+            .shared_db()
+            .probes(membership_probes),
+        case(
+            "add_member_unknown_cluster",
+            "POST",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/members",
+        )
+        .bearer_of(Owner)
+        .json(ADD_VIEWER)
+        .shared_db(),
+        // ---- PUT members/{user_id} -------------------------------------
+        case("update_member_role_as_owner", "PUT", MEMBER)
+            .bearer_of(Owner)
+            .json(ROLE_MANAGER)
+            .own_db()
+            .probes(&[(
+                "Manager members of cluster A",
+                "SELECT count(*) FROM cluster_members WHERE cluster_id = '{cluster_id}' AND role = 'Manager'",
+            )]),
+        case(
+            "update_member_role_admin_demotes_another_admin",
+            "PUT",
+            "/api/clusters/{cluster_id}/members/{blocked_user_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .json(ROLE_VIEWER)
+        .own_db()
+        .probes(&[(
+            "Admin members of cluster A",
+            "SELECT count(*) FROM cluster_members WHERE cluster_id = '{cluster_id}' AND role = 'Admin'",
+        )]),
+        case(
+            "update_member_role_of_the_owner_is_denied",
+            "PUT",
+            "/api/clusters/{cluster_id}/members/{owner_user_id}",
+        )
+        .bearer_of(Owner)
+        .json(ROLE_VIEWER)
+        .shared_db(),
+        case(
+            "update_member_role_of_a_non_member_is_not_found",
+            "PUT",
+            "/api/clusters/{cluster_id}/members/{outsider_user_id}",
+        )
+        .bearer_of(Owner)
+        .json(ROLE_VIEWER)
+        .shared_db(),
+        case("update_member_role_invalid_role", "PUT", MEMBER)
+            .bearer_of(Owner)
+            .json(r#"{"role":"Owner"}"#)
+            .shared_db(),
+        case("update_member_role_as_manager_is_denied", "PUT", MEMBER)
+            .bearer_of(Manager)
+            .json(ROLE_MANAGER)
+            .shared_db(),
+        // ---- DELETE members/{user_id} ----------------------------------
+        case("remove_member_as_owner", "DELETE", MEMBER)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(membership_probes),
+        case("remove_member_as_platform_admin_removes_an_admin", "DELETE", "/api/clusters/{cluster_id}/members/{admin_user_id}")
+            .bearer_of(Admin)
+            .own_db()
+            .probes(membership_probes),
+        case(
+            "remove_member_the_owner_cannot_be_removed",
+            "DELETE",
+            "/api/clusters/{cluster_id}/members/{owner_user_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db()
+        .probes(membership_probes),
+        case(
+            "remove_member_equal_rank_is_denied",
+            "DELETE",
+            "/api/clusters/{cluster_id}/members/{blocked_user_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .shared_db()
+        .probes(membership_probes),
+        case(
+            "remove_member_an_admin_can_remove_itself",
+            "DELETE",
+            "/api/clusters/{cluster_id}/members/{admin_user_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .own_db()
+        .probes(membership_probes),
+        case("remove_member_a_viewer_cannot_leave", "DELETE", MEMBER)
+            .bearer_of(Viewer)
+            .shared_db()
+            .probes(membership_probes),
+        case(
+            "remove_member_a_non_member_is_not_found",
+            "DELETE",
+            "/api/clusters/{cluster_id}/members/{outsider_user_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "remove_member_unknown_cluster",
+            "DELETE",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/members/{user_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+    ]
+}
+
+fn invitation_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        case("list_invitations_as_owner", "GET", INVITATIONS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_invitations_as_manager_is_denied", "GET", INVITATIONS)
+            .bearer_of(Manager)
+            .shared_db(),
+        case(
+            "list_invitations_as_outsider_is_not_found",
+            "GET",
+            INVITATIONS,
+        )
+        .bearer_of(Outsider)
+        .shared_db(),
+        case("update_invitation_role_as_owner", "PUT", INVITATION)
+            .bearer_of(Owner)
+            .json(ROLE_MANAGER)
+            .own_db()
+            .probes(&[P_INVITATIONS_A]),
+        case("update_invitation_role_invalid_role", "PUT", INVITATION)
+            .bearer_of(Owner)
+            .json(r#"{"role":"Owner"}"#)
+            .shared_db(),
+        case(
+            "update_invitation_of_another_cluster_is_not_found",
+            "PUT",
+            "/api/clusters/{empty_cluster_id}/invitations/{invitation_id}",
+        )
+        .bearer_of(Owner)
+        .json(ROLE_MANAGER)
+        .shared_db(),
+        case("update_invitation_as_manager_is_denied", "PUT", INVITATION)
+            .bearer_of(Manager)
+            .json(ROLE_MANAGER)
+            .shared_db(),
+        case("cancel_invitation_as_owner", "DELETE", INVITATION)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_INVITATIONS_A, P_AUDIT_A]),
+        case(
+            "cancel_invitation_unknown_is_not_found",
+            "DELETE",
+            "/api/clusters/{cluster_id}/invitations/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "cancel_invitation_as_manager_is_denied",
+            "DELETE",
+            INVITATION,
+        )
+        .bearer_of(Manager)
+        .shared_db()
+        .probes(&[P_INVITATIONS_A]),
+    ]
+}
+
+fn server_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET servers -------------------------------------------------
+        case("list_servers_as_viewer", "GET", SERVERS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_servers_as_outsider_is_denied", "GET", SERVERS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "list_servers_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/servers",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- GET servers/{id} --------------------------------------------
+        case("get_server_as_viewer", "GET", SERVER)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("get_server_as_outsider_is_denied", "GET", SERVER)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "get_server_unknown_is_not_found",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "get_server_access_follows_the_servers_cluster_not_the_path",
+            "GET",
+            "/api/clusters/{other_cluster_id}/servers/{server_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "get_server_of_a_cluster_the_caller_cannot_access_is_denied",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{other_server_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- PUT servers/{id} --------------------------------------------
+        case("update_server_as_owner", "PUT", SERVER)
+            .bearer_of(Owner)
+            .json(r#"{"name":"web-renamed","alias":"frontend","ingestMode":"Ignore"}"#)
+            .own_db(),
+        case(
+            "update_server_empty_alias_clears_it",
+            "PUT",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .json(r#"{"alias":""}"#)
+        .own_db(),
+        case("update_server_empty_body_changes_nothing", "PUT", SERVER)
+            .bearer_of(Owner)
+            .json("{}")
+            .own_db(),
+        case("update_server_invalid_ingest_mode", "PUT", SERVER)
+            .bearer_of(Owner)
+            .json(r#"{"ingestMode":"Pause"}"#)
+            .shared_db(),
+        case("update_server_as_manager_is_denied", "PUT", SERVER)
+            .bearer_of(Manager)
+            .json(RENAME_SERVER)
+            .shared_db(),
+        case("update_server_as_outsider_is_denied", "PUT", SERVER)
+            .bearer_of(Outsider)
+            .json(RENAME_SERVER)
+            .shared_db(),
+        case(
+            "update_server_unknown_is_not_found",
+            "PUT",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Owner)
+        .json(RENAME_SERVER)
+        .shared_db(),
+        // ---- PUT servers/{id}/pause --------------------------------------
+        case("pause_server_as_owner", "PUT", PAUSE)
+            .bearer_of(Owner)
+            .json(PAUSE_ON)
+            .own_db()
+            .probe(
+                "paused servers of cluster A",
+                "SELECT count(*) FROM servers WHERE cluster_id = '{cluster_id}' AND platform_paused",
+            ),
+        case(
+            "unpause_server_as_cluster_admin",
+            "PUT",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/pause",
+        )
+        .bearer_of(ClusterAdmin)
+        .json(r#"{"platformPaused":false}"#)
+        .own_db()
+        .probe(
+            "paused servers of cluster A",
+            "SELECT count(*) FROM servers WHERE cluster_id = '{cluster_id}' AND platform_paused",
+        ),
+        case("pause_server_as_manager_is_denied", "PUT", PAUSE)
+            .bearer_of(Manager)
+            .json(PAUSE_ON)
+            .shared_db(),
+        case(
+            "pause_server_unknown_is_not_found",
+            "PUT",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/pause",
+        )
+        .bearer_of(Owner)
+        .json(PAUSE_ON)
+        .shared_db(),
+        // ---- DELETE servers/{id} -----------------------------------------
+        case("delete_server_as_owner_cascades_to_its_dependents", "DELETE", SERVER)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(SERVER_DEPENDENTS),
+        case(
+            "delete_a_bare_server",
+            "DELETE",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}",
+        )
+        .bearer_of(ClusterAdmin)
+        .own_db()
+        .probes(SERVER_DEPENDENTS),
+        case(
+            "delete_server_through_another_clusters_path_works_if_the_servers_cluster_allows_it",
+            "DELETE",
+            "/api/clusters/{other_cluster_id}/servers/{db_server_id}",
+        )
+        .bearer_of(Owner)
+        .own_db()
+        .probes(SERVER_DEPENDENTS),
+        case("delete_server_as_manager_is_denied", "DELETE", SERVER)
+            .bearer_of(Manager)
+            .shared_db()
+            .probes(SERVER_DEPENDENTS),
+        case(
+            "delete_server_unknown_is_not_found",
+            "DELETE",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+    ]
+}
+
+fn otp_and_upgrade_cases() -> Vec<Case> {
+    use Who::*;
+    let join_otps = &[
+        (
+            "join OTPs of cluster A",
+            "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
+        ),
+        (
+            "join OTPs (unified otps table)",
+            "SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+        ),
+    ];
+    let reconnect_otps = &[
+        (
+            "reconnect OTPs",
+            "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{server_id}'",
+        ),
+        (
+            "reconnect OTPs (unified otps table)",
+            "SELECT count(*) FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'",
+        ),
+    ];
+    let forwarded = |c: Case| {
+        c.header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "app.vezha.test")
+    };
+    vec![
+        case("generate_join_otp_as_owner", "POST", GENERATE_OTP)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(join_otps),
+        case(
+            "generate_join_otp_as_viewer_is_allowed",
+            "POST",
+            GENERATE_OTP,
+        )
+        .bearer_of(Viewer)
+        .own_db()
+        .probes(join_otps),
+        case(
+            "generate_join_otp_as_outsider_is_denied",
+            "POST",
+            GENERATE_OTP,
+        )
+        .bearer_of(Outsider)
+        .shared_db()
+        .probes(join_otps),
+        case(
+            "generate_join_otp_unknown_cluster",
+            "POST",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/servers/generate-otp",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("generate_reconnect_otp_as_owner", "POST", RECONNECT_OTP)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(reconnect_otps),
+        case(
+            "generate_reconnect_otp_as_viewer_is_allowed",
+            "POST",
+            RECONNECT_OTP,
+        )
+        .bearer_of(Viewer)
+        .own_db()
+        .probes(reconnect_otps),
+        case(
+            "generate_reconnect_otp_as_outsider_is_denied",
+            "POST",
+            RECONNECT_OTP,
+        )
+        .bearer_of(Outsider)
+        .shared_db()
+        .probes(reconnect_otps),
+        case(
+            "generate_reconnect_otp_unknown_server",
+            "POST",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/reconnect-otp",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- upgrade ------------------------------------------------------
+        forwarded(
+            case("upgrade_agent_as_owner", "POST", UPGRADE)
+                .bearer_of(Owner)
+                .env(Env::AgentOnline)
+                .shared_db(),
+        ),
+        case(
+            "upgrade_agent_download_url_follows_the_request_host_header",
+            "POST",
+            UPGRADE,
+        )
+        .bearer_of(Owner)
+        .header("host", "attacker.example")
+        .env(Env::AgentOnline)
+        .shared_db(),
+        case("upgrade_agent_not_connected", "POST", UPGRADE)
+            .bearer_of(Owner)
+            .env(Env::AgentOffline)
+            .shared_db(),
+        case("upgrade_agent_binary_not_installed", "POST", UPGRADE)
+            .bearer_of(Owner)
+            .shared_db(),
+        case(
+            "upgrade_agent_unsupported_os",
+            "POST",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/upgrade",
+        )
+        .bearer_of(Owner)
+        .env(Env::AgentOffline)
+        .shared_db(),
+        case("upgrade_agent_as_manager_is_denied", "POST", UPGRADE)
+            .bearer_of(Manager)
+            .env(Env::AgentOnline)
+            .shared_db(),
+        case(
+            "upgrade_agent_unknown_server",
+            "POST",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/upgrade",
+        )
+        .bearer_of(Owner)
+        .env(Env::AgentOnline)
+        .shared_db(),
+    ]
+}
+
+fn license_cases() -> Vec<Case> {
+    use Who::*;
+    let assignments = &[
+        (
+            "license assignments of server web",
+            "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
+        ),
+        (
+            "ACTIVE assignments of server web",
+            "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL",
+        ),
+    ];
+    vec![
+        case("list_license_assignments_as_owner", "GET", ASSIGNMENTS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_license_assignments_as_manager_is_denied", "GET", ASSIGNMENTS)
+            .bearer_of(Manager)
+            .shared_db(),
+        case("list_license_assignments_as_outsider_is_denied", "GET", ASSIGNMENTS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "list_license_assignments_unknown_server",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-4000-8000-00000000dead/license-assignments",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("assign_license_as_owner", "POST", ASSIGNMENTS)
+            .bearer_of(Owner)
+            .json(ASSIGN_SPARE)
+            .own_db()
+            .probes(assignments),
+        case("assign_a_licence_of_another_customer_is_accepted", "POST", ASSIGNMENTS)
+            .bearer_of(ClusterAdmin)
+            .json(r#"{"licenseId":"{foreign_license_id}"}"#)
+            .own_db()
+            .probes(assignments),
+        case(
+            "assign_unknown_license_fails_after_deactivating_the_current_one",
+            "POST",
+            ASSIGNMENTS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#)
+        .own_db()
+        .probes(assignments),
+        case("assign_license_invalid_id", "POST", ASSIGNMENTS)
+            .bearer_of(Owner)
+            .json(r#"{"licenseId":"not-a-uuid"}"#)
+            .shared_db()
+            .probes(assignments),
+        case("assign_license_as_manager_is_denied", "POST", ASSIGNMENTS)
+            .bearer_of(Manager)
+            .json(ASSIGN_SPARE)
+            .shared_db()
+            .probes(assignments),
+        case("license_log_as_owner_is_empty_without_the_table", "GET", LICENSE_LOG)
+            .bearer_of(Owner)
+            .shared_db(),
+        case(
+            "license_log_with_a_date_range",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/license-log?from=2026-01-01&to=2026-01-31",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("license_log_as_manager_is_denied", "GET", LICENSE_LOG)
+            .bearer_of(Manager)
+            .shared_db(),
+    ]
+}
+
+fn read_model_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- stats -------------------------------------------------------
+        case("stats_as_viewer", "GET", STATS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case(
+            "stats_counts_servers_online_from_the_metrics_database",
+            "GET",
+            STATS,
+        )
+        .bearer_of(Viewer)
+        .env(Env::Metrics)
+        .shared_db(),
+        case("stats_as_outsider_is_denied", "GET", STATS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "stats_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/stats",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- audit -------------------------------------------------------
+        case("audit_as_viewer", "GET", AUDIT)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case(
+            "audit_second_page_of_one",
+            "GET",
+            "/api/clusters/{cluster_id}/audit?page=2&pageSize=1",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "audit_page_size_zero_is_clamped_to_one",
+            "GET",
+            "/api/clusters/{cluster_id}/audit?pageSize=0",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "audit_from_filter_after_every_row",
+            "GET",
+            "/api/clusters/{cluster_id}/audit?from=2099-01-01T00:00:00Z",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "audit_invalid_from",
+            "GET",
+            "/api/clusters/{cluster_id}/audit?from=yesterday",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("audit_as_outsider_is_denied", "GET", AUDIT)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "audit_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-4000-8000-00000000dead/audit",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- metrics (no metrics database) -------------------------------
+        case(
+            "metrics_range_without_a_metrics_database",
+            "GET",
+            METRICS_RANGE,
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("metrics_range_with_samples", "GET", METRICS_RANGE)
+            .bearer_of(Owner)
+            .env(Env::Metrics)
+            .shared_db(),
+        case("metrics_range_as_viewer_is_denied", "GET", METRICS_RANGE)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case(
+            "historical_metrics_without_a_metrics_database",
+            "GET",
+            HISTORICAL,
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("historical_metrics_five_minute_buckets", "GET", HISTORICAL)
+            .bearer_of(Owner)
+            .env(Env::Metrics)
+            .shared_db(),
+        case(
+            "historical_metrics_one_minute_buckets",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics?intervalMinutes=1",
+        )
+        .bearer_of(Owner)
+        .env(Env::Metrics)
+        .shared_db(),
+        case(
+            "historical_metrics_interval_is_clamped_to_sixty",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics?intervalMinutes=500",
+        )
+        .bearer_of(Owner)
+        .env(Env::Metrics)
+        .shared_db(),
+        case(
+            "historical_metrics_invalid_from",
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics?from=yesterday",
+        )
+        .bearer_of(Owner)
+        .env(Env::Metrics)
+        .shared_db(),
+        case("historical_metrics_as_manager_is_denied", "GET", HISTORICAL)
+            .bearer_of(Manager)
+            .shared_db(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// The matrices
+// ---------------------------------------------------------------------------
+
+fn matrices() -> Vec<Matrix> {
+    let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
+    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
+    for (method, path, body) in ALL_ROUTES {
+        match body {
+            Some(body) => {
+                sweep_anonymous = sweep_anonymous.route_with(method, path, body);
+                sweep_user = sweep_user.route_with(method, path, body);
+            }
+            None => {
+                sweep_anonymous = sweep_anonymous.route(method, path);
+                sweep_user = sweep_user.route(method, path);
+            }
+        }
+    }
+    let mut all = vec![sweep_anonymous, sweep_user];
+    all.extend(read_matrices());
+    all.extend(write_matrices());
+    all
+}
+
+/// One shared database per matrix: the routes only read.
+fn read_matrix(name: &'static str, path: &'static str) -> Matrix {
+    matrix(name, DB_ACTORS, Db::Shared).route("GET", path)
+}
+
+fn read_matrices() -> Vec<Matrix> {
+    vec![
+        read_matrix("get_clusters", CLUSTERS),
+        read_matrix("get_cluster", CLUSTER),
+        read_matrix("get_my_role", MY_ROLE),
+        read_matrix("get_stats", STATS),
+        read_matrix("get_audit", AUDIT),
+        read_matrix("get_members", MEMBERS),
+        read_matrix("get_invitations", INVITATIONS),
+        read_matrix("get_servers", SERVERS),
+        read_matrix("get_server", SERVER),
+        read_matrix("get_license_assignments", ASSIGNMENTS),
+        read_matrix("get_license_log", LICENSE_LOG),
+        read_matrix("get_metrics_range", METRICS_RANGE).env(Env::Metrics),
+        read_matrix("get_historical_metrics", HISTORICAL).env(Env::Metrics),
+    ]
+}
+
+/// Own database per cell: the routes write, and the row shows which cells did.
+fn write_matrix(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+) -> Matrix {
+    let m = matrix(name, DB_ACTORS, Db::Own);
+    match body {
+        Some(body) => m.route_with(method, path, body),
+        None => m.route(method, path),
+    }
+}
+
+fn with_probes(mut m: Matrix, probes: &[(&'static str, &'static str)]) -> Matrix {
+    for (label, sql) in probes {
+        m = m.probe(label, sql);
+    }
+    m
+}
+
+fn write_matrices() -> Vec<Matrix> {
+    vec![
+        with_probes(
+            write_matrix("post_cluster", "POST", CLUSTERS, Some(NEW_CLUSTER)),
+            &[P_CLUSTERS],
+        ),
+        with_probes(
+            write_matrix("put_cluster", "PUT", CLUSTER, Some(RENAME)),
+            &[(
+                "clusters named Renamed",
+                "SELECT count(*) FROM clusters WHERE name = 'Renamed'",
+            )],
+        ),
+        with_probes(
+            write_matrix("delete_cluster", "DELETE", "/api/clusters/{empty_cluster_id}", None),
+            &[P_CLUSTERS],
+        ),
+        with_probes(
+            write_matrix("post_member", "POST", MEMBERS, Some(ADD_VIEWER)),
+            &[P_MEMBERS_A],
+        ),
+        with_probes(
+            write_matrix("put_member", "PUT", MEMBER, Some(ROLE_MANAGER)),
+            &[(
+                "Manager members of cluster A",
+                "SELECT count(*) FROM cluster_members WHERE cluster_id = '{cluster_id}' AND role = 'Manager'",
+            )],
+        ),
+        with_probes(
+            write_matrix("delete_member", "DELETE", MEMBER, None),
+            &[P_MEMBERS_A],
+        ),
+        with_probes(
+            write_matrix("put_invitation", "PUT", INVITATION, Some(ROLE_MANAGER)),
+            &[(
+                "Manager invitations of cluster A",
+                "SELECT count(*) FROM cluster_invitations WHERE cluster_id = '{cluster_id}' AND role = 'Manager'",
+            )],
+        ),
+        with_probes(
+            write_matrix("delete_invitation", "DELETE", INVITATION, None),
+            &[P_INVITATIONS_A],
+        ),
+        with_probes(
+            write_matrix("put_server", "PUT", SERVER, Some(RENAME_SERVER)),
+            &[(
+                "servers named web-renamed",
+                "SELECT count(*) FROM servers WHERE name = 'web-renamed'",
+            )],
+        ),
+        with_probes(
+            write_matrix("put_server_pause", "PUT", PAUSE, Some(PAUSE_ON)),
+            &[(
+                "paused servers of cluster A",
+                "SELECT count(*) FROM servers WHERE cluster_id = '{cluster_id}' AND platform_paused",
+            )],
+        ),
+        with_probes(
+            write_matrix("delete_server", "DELETE", SERVER, None),
+            &[P_SERVERS_A, SERVER_DEPENDENTS[1], SERVER_DEPENDENTS[6]],
+        ),
+        with_probes(
+            write_matrix("post_generate_otp", "POST", GENERATE_OTP, None),
+            &[(
+                "seeded join OTP still stored",
+                "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{cluster_id}' AND otp = '222222'",
+            )],
+        ),
+        with_probes(
+            write_matrix("post_reconnect_otp", "POST", RECONNECT_OTP, None),
+            &[(
+                "seeded reconnect OTP still stored",
+                "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{server_id}' AND otp = '111111'",
+            )],
+        ),
+        write_matrix("post_upgrade", "POST", UPGRADE, None).env(Env::AgentOnline),
+        with_probes(
+            write_matrix("post_license_assignment", "POST", ASSIGNMENTS, Some(ASSIGN_SPARE)),
+            &[(
+                "license assignments of server web",
+                "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
+            )],
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Behaviour that a snapshot cannot express (database tier, each on its own
+// fixture database)
+// ---------------------------------------------------------------------------
+
+/// A request as `who` (`None` = no token) against the app of `built`.
+async fn call(
+    built: &Built,
+    who: Option<Who>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> HttpResponse {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let mut request = TestRequest::new(method, &fixture.resolve(path)).client_ip(&next_client_ip());
+    if let Some(who) = who {
+        request = request.bearer(&built.app.stub.mint(&token_spec(who, Some(fixture))));
+    }
+    if let Some(body) = body {
+        request = request.json_body(&fixture.resolve(body));
+    }
+    built.app.fetch(request).await
+}
+
+/// `SELECT` of one text column, one row, on a probe connection.
+async fn scalar(built: &Built, sql: &str) -> String {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "cluster-suite-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .query_one(fixture.resolve(sql).as_str(), &[])
+        .await
+        .expect("probe query")
+        .get::<_, String>(0)
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_join_otp_is_a_fresh_six_digit_code_stored_in_both_tables_for_ten_minutes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for _ in 0..2 {
+        let response = call(&built, Some(Who::Owner), "POST", GENERATE_OTP, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        let body = response.json();
+        let otp = body["otp"].as_str().expect("otp").to_string();
+        assert_eq!(otp.len(), 6, "{otp}");
+        assert!(otp.chars().all(|c| c.is_ascii_digit()), "{otp}");
+        assert_ne!(otp, "222222", "the seeded code is replaced");
+        let stored = scalar(
+            &built,
+            "SELECT otp FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
+        )
+        .await;
+        let unified = scalar(
+            &built,
+            "SELECT otp FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+        )
+        .await;
+        assert_eq!(
+            (stored.as_str(), unified.as_str()),
+            (otp.as_str(), otp.as_str())
+        );
+        let minutes_left =
+            chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().unwrap())
+                .expect("expiresAt is RFC 3339")
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds();
+        assert!((9 * 60..=10 * 60).contains(&minutes_left), "{minutes_left}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnect_otp_replaces_the_stored_code_in_both_tables() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let response = call(&built, Some(Who::Owner), "POST", RECONNECT_OTP, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let otp = response.json()["otp"].as_str().unwrap().to_string();
+    assert_ne!(otp, "111111");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT otp FROM server_reconnect_otps WHERE server_id = '{server_id}'"
+        )
+        .await,
+        otp
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT otp FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'"
+        )
+        .await,
+        otp
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn upgrade_hands_the_connected_agent_command_19_with_the_checksum_of_the_installed_binary() {
+    assert_clean_environment();
+    let mut built = build_database_app(&SUITE, Env::AgentOnline, &TestDirs::create()).await;
+    let response = call(&built, Some(Who::Owner), "POST", UPGRADE, None).await;
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.text());
+    let body = response.json();
+    let sha = format!("{:x}", Sha256::digest(FAKE_AGENT_BINARY));
+    assert_eq!(body["expectedSha256"], sha.as_str());
+    assert_eq!(body["fileSize"], FAKE_AGENT_BINARY.len());
+
+    let rx = built.agent_rx.as_mut().expect("the fake agent connection");
+    let message = rx.try_recv().expect("the hub sent the agent a message");
+    let Ok(crate::proto::v1::ServerToAgent {
+        payload: Some(crate::proto::v1::server_to_agent::Payload::Command(command)),
+    }) = message
+    else {
+        panic!("expected a command payload, got {message:?}");
+    };
+    assert_eq!(command.command_type, 19, "COMMAND_TYPE_UPGRADE_AGENT");
+    assert_eq!(command.params["expected_sha256"], sha);
+    assert_eq!(command.params["target_version"], "0.8.35");
+    assert!(
+        command.params["download_url"].ends_with(&format!("/api/downloads/{LINUX_AGENT_FILE}")),
+        "{:?}",
+        command.params
+    );
+    assert_eq!(
+        command.params["signature_b64"], "",
+        "no .sig sidecar installed"
+    );
+    assert!(rx.try_recv().is_err(), "exactly one message");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_removed_member_loses_access_on_the_next_request() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = call(&built, Some(Who::Viewer), "GET", CLUSTER, None).await;
+    assert_eq!(before.status, StatusCode::OK);
+    let removed = call(&built, Some(Who::Owner), "DELETE", MEMBER, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let after = call(&built, Some(Who::Viewer), "GET", CLUSTER, None).await;
+    assert_eq!(
+        (
+            after.status,
+            after.json()["code"].as_str().map(str::to_string)
+        ),
+        (StatusCode::FORBIDDEN, Some("0x00020001".to_string()))
+    );
+    let servers = call(&built, Some(Who::Viewer), "GET", SERVERS, None).await;
+    assert_eq!(servers.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_creator_of_a_cluster_is_its_owner_without_a_member_row() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let members_before = scalar(&built, "SELECT count(*)::text FROM cluster_members").await;
+    let created = call(
+        &built,
+        Some(Who::Outsider),
+        "POST",
+        CLUSTERS,
+        Some(NEW_CLUSTER),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let id = created.json()["id"].as_str().unwrap().to_string();
+    let role = call(
+        &built,
+        Some(Who::Outsider),
+        "GET",
+        &format!("/api/clusters/{id}/my-role"),
+        None,
+    )
+    .await;
+    assert_eq!(role.json()["role"], "Owner");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM cluster_members").await,
+        members_before,
+        "ownership lives in clusters.owner_id only"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_invitation_is_never_accepted_when_the_invited_person_signs_in() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let invited = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        MEMBERS,
+        Some(r#"{"email":"new.person@vezha.test","role":"Admin"}"#),
+    )
+    .await;
+    assert_eq!(invited.json()["invited"], true);
+
+    // The invited person signs in for the first time (the API creates the
+    // app_users row from the token) and looks for the cluster.
+    let token = built
+        .app
+        .stub
+        .mint(&TokenSpec::user("new.person@vezha.test"));
+    let clusters = built
+        .app
+        .fetch(
+            TestRequest::new("GET", "/api/clusters")
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(clusters.status, StatusCode::OK, "{}", clusters.text());
+    assert_eq!(
+        clusters.json(),
+        serde_json::json!([]),
+        "no membership appeared"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM cluster_invitations WHERE email = 'new.person@vezha.test'"
+        )
+        .await,
+        "1",
+        "the invitation is still pending"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM app_users WHERE email = 'new.person@vezha.test'"
+        )
+        .await,
+        "1",
+        "the user exists now"
+    );
+}

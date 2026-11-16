@@ -1,0 +1,11 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> auth: bearer token of a valid user
+> body: {"licenseId":"<uuid-1>"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00080037",
+  "error": "license assignments require database"
+}

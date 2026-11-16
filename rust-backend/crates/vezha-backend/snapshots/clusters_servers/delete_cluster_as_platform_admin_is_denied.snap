@@ -1,0 +1,14 @@
+DELETE /api/clusters/{empty_cluster_id}
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x0002000C",
+  "error": "cluster delete denied"
+}
+
+database rows, before -> after the call:
+  clusters: 3 -> 3

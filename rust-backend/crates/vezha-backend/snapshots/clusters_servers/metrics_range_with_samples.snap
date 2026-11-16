@@ -1,0 +1,12 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/metrics-range
+> auth: bearer token of a cluster owner
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples for both servers of cluster A
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "earliest": "<ts>",
+  "latest": "<ts>"
+}

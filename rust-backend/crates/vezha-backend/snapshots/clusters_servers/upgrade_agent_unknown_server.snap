@@ -1,0 +1,12 @@
+POST /api/clusters/{cluster_id}/servers/<uuid-1>/upgrade
+> auth: bearer token of a cluster owner
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00FF0003",
+  "error": "server not found"
+}

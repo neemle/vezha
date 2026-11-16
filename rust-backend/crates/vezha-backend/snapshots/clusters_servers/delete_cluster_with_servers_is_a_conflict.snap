@@ -1,0 +1,16 @@
+DELETE /api/clusters/{cluster_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+409 Conflict
+content-type: application/json
+
+{
+  "code": "0x0002000D",
+  "error": "Cannot delete cluster with existing servers. Remove all servers first."
+}
+
+database rows, before -> after the call:
+  clusters: 3 -> 3
+  servers of cluster A: 2 -> 2
+  members of cluster A: 5 -> 5

@@ -1,0 +1,12 @@
+POST /api/clusters
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"offlineThresholdSeconds":5}
+
+422 Unprocessable Entity
+content-type: text/plain; charset=utf-8
+
+Failed to deserialize the JSON body into the target type: missing field `name` at line 1 column 29
+
+database rows, before -> after the call:
+  clusters: 3 -> 3

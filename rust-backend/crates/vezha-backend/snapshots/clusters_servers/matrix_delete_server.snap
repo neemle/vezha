@@ -1,0 +1,14 @@
+matrix: delete_server
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  204 | db: servers of cluster A 2->1, incidents of server web 1->0
+  owner           204 | db: servers of cluster A 2->1, incidents of server web 1->0
+  Admin           204 | db: servers of cluster A 2->1, incidents of server web 1->0
+  Manager         403 0x00FF0005 server access denied | db: unchanged
+  Viewer          403 0x00FF0005 server access denied | db: unchanged
+  outsider        403 0x00FF0004 server access denied | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

@@ -1,0 +1,12 @@
+PUT /api/clusters/{cluster_id}/servers/{db_server_id}
+> auth: bearer token of a cluster Admin member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"alias":""}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00FF0002",
+  "error": "failed to update server"
+}

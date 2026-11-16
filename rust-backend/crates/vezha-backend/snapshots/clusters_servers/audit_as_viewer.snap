@@ -1,0 +1,38 @@
+GET /api/clusters/{cluster_id}/audit
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "items": [
+    {
+      "action": "AcknowledgeIncident",
+      "actorId": "cluster-admin@vezha.test",
+      "actorType": "User",
+      "createdAt": "<ts>",
+      "id": "<uuid-1>",
+      "ip": null,
+      "metadata": {},
+      "resourceId": "<incident-web>",
+      "resourceType": "Incident"
+    },
+    {
+      "action": "CreateAlertRule",
+      "actorId": "owner@vezha.test",
+      "actorType": "User",
+      "createdAt": "<ts>",
+      "id": "<uuid-2>",
+      "ip": "203.0.113.7",
+      "metadata": {
+        "rule": "cpu"
+      },
+      "resourceId": null,
+      "resourceType": "AlertRule"
+    }
+  ],
+  "page": 1,
+  "pageSize": 50,
+  "total": 2
+}

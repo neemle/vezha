@@ -1,0 +1,20 @@
+POST /api/clusters
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"name":"","offlineThresholdSeconds":-5}
+
+201 Created
+content-type: application/json
+
+{
+  "createdAt": "<ts>",
+  "enabledCollectors": null,
+  "id": "<uuid-1>",
+  "name": "",
+  "offlineThresholdSeconds": -5,
+  "ownerId": "<outsider>",
+  "selectedCharts": null
+}
+
+database rows, before -> after the call:
+  clusters: 3 -> 4

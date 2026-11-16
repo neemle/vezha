@@ -1,0 +1,11 @@
+POST /api/clusters/<uuid-1>/servers/generate-otp
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x0003000B",
+  "error": "cluster not found"
+}

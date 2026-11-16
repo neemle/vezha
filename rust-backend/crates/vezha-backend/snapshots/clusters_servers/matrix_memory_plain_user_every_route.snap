@@ -1,0 +1,94 @@
+matrix: memory_plain_user_every_route
+> every cell runs on a fresh in-memory app (no database)
+
+POST /api/clusters
+> body: {"name":"New cluster","offlineThresholdSeconds":300}
+  plain user      201
+
+GET /api/clusters
+  plain user      200
+
+GET /api/clusters/{cluster_id}
+  plain user      403 0x00020002 cluster access denied
+
+PUT /api/clusters/{cluster_id}
+> body: {"name":"Renamed"}
+  plain user      404 0x00020009 cluster not found
+
+DELETE /api/clusters/{cluster_id}
+  plain user      404 0x0002000E cluster not found
+
+GET /api/clusters/{cluster_id}/my-role
+  plain user      404 0x00020037 cluster not found
+
+GET /api/clusters/{cluster_id}/stats
+  plain user      500 0x0004001B no database
+
+GET /api/clusters/{cluster_id}/audit
+  plain user      404 0x00070003 cluster not found
+
+GET /api/clusters/{cluster_id}/members
+  plain user      404 0x0002003B cluster not found
+
+POST /api/clusters/{cluster_id}/members
+> body: {"email":"outsider@vezha.test","role":"Viewer"}
+  plain user      404 0x00020017 cluster not found
+
+PUT /api/clusters/{cluster_id}/members/{user_id}
+> body: {"role":"Manager"}
+  plain user      404 0x0002002E cluster not found
+
+DELETE /api/clusters/{cluster_id}/members/{user_id}
+  plain user      404 0x00020021 cluster not found
+
+GET /api/clusters/{cluster_id}/invitations
+  plain user      200
+
+PUT /api/clusters/{cluster_id}/invitations/{invitation_id}
+> body: {"role":"Manager"}
+  plain user      404 0x00020040 invitations not supported
+
+DELETE /api/clusters/{cluster_id}/invitations/{invitation_id}
+  plain user      404 0x00020045 invitations not supported
+
+GET /api/clusters/{cluster_id}/servers
+  plain user      404 0x00030003 cluster not found
+
+POST /api/clusters/{cluster_id}/servers/generate-otp
+  plain user      404 0x0003000D cluster not found
+
+GET /api/clusters/{cluster_id}/servers/{server_id}
+  plain user      404 0x00030008 server not found
+
+PUT /api/clusters/{cluster_id}/servers/{server_id}
+> body: {"name":"web-renamed"}
+  plain user      404 0x00030016 server not found
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}
+  plain user      404 0x0003001C server not found
+
+PUT /api/clusters/{cluster_id}/servers/{server_id}/pause
+> body: {"platformPaused":true}
+  plain user      404 0x00030019 server not found
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+  plain user      404 0x000D0002 server not found
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
+  plain user      404 0x00030012 server not found
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+  plain user      200
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> body: {"licenseId":"00000000-0000-0000-0000-000000000000"}
+  plain user      400 0x00080037 license assignments require database
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/license-log
+  plain user      200
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/metrics-range
+  plain user      200
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics
+  plain user      200

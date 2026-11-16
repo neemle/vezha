@@ -1,0 +1,17 @@
+PUT /api/clusters/{cluster_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {}
+
+200 OK
+content-type: application/json
+
+{
+  "createdAt": "<ts>",
+  "enabledCollectors": null,
+  "id": "<cluster-a>",
+  "name": "fixture-cluster",
+  "offlineThresholdSeconds": 120,
+  "ownerId": "<owner>",
+  "selectedCharts": null
+}

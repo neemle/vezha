@@ -1,0 +1,16 @@
+POST /api/clusters/{cluster_id}/members
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"email":"pending@vezha.test","role":"Viewer"}
+
+200 OK
+content-type: application/json
+
+{
+  "invited": true
+}
+
+database rows, before -> after the call:
+  members of cluster A: 5 -> 5
+  invitations of cluster A: 1 -> 2
+  audit rows of cluster A: 2 -> 2

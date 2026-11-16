@@ -1,0 +1,10 @@
+GET /api/clusters/{cluster_id}
+> auth: bearer token of a valid user
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00020002",
+  "error": "cluster access denied"
+}
