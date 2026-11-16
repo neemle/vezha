@@ -4,7 +4,7 @@
 //! the router-assembly source text between the two stable markers
 //!
 //!   start: `let mut app = Router::new()`
-//!   end:   the first `.with_state(state);` after it
+//!   end:   the first `.with_state(state)` after it
 //!
 //! and records, in textual order, every `.route(path, method(handler)...)`,
 //! the `.fallback(..)`, every `.layer(..)`, the `if expose_swagger` guard and
@@ -24,7 +24,7 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/route_inve
 const SNAPSHOT: &str = include_str!("route_inventory.snap");
 
 const START_MARKER: &str = "let mut app = Router::new()";
-const END_MARKER: &str = ".with_state(state);";
+const END_MARKER: &str = ".with_state(state)";
 
 /// Index just past the `)` that closes the `(` at `open_idx`, skipping
 /// string literals so parentheses inside them do not count.
@@ -72,7 +72,8 @@ fn method_handlers(args: &str) -> String {
             let abs = from + pos;
             // must be a whole word: previous char is not an identifier char
             let prev_ok = abs == 0
-                || !args.as_bytes()[abs - 1].is_ascii_alphanumeric() && args.as_bytes()[abs - 1] != b'_';
+                || !args.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    && args.as_bytes()[abs - 1] != b'_';
             let open = abs + method.len();
             if let (true, Some(close)) = (prev_ok, matching_paren(args, open)) {
                 let handler = collapse_ws(&args[open + 1..close - 1]);
@@ -84,7 +85,10 @@ fn method_handlers(args: &str) -> String {
         }
     }
     out.sort_by_key(|(pos, _)| *pos);
-    out.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(",")
+    out.into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn router_region() -> &'static str {
@@ -112,7 +116,11 @@ fn inventory() -> String {
             let _ = rest;
             // path = first string literal
             let q1 = inner.find('"').expect("route without path literal");
-            let q2 = q1 + 1 + inner[q1 + 1..].find('"').expect("unterminated path literal");
+            let q2 = q1
+                + 1
+                + inner[q1 + 1..]
+                    .find('"')
+                    .expect("unterminated path literal");
             let path = &inner[q1 + 1..q2];
             let handlers = method_handlers(&inner[q2 + 1..]);
             lines.push(format!("route {path} => {handlers}"));
@@ -120,17 +128,26 @@ fn inventory() -> String {
         } else if tail.starts_with(".fallback(") {
             let open = i + ".fallback".len();
             let close = matching_paren(region, open).expect("unbalanced .fallback(");
-            lines.push(format!("fallback {}", collapse_ws(&region[open + 1..close - 1])));
+            lines.push(format!(
+                "fallback {}",
+                collapse_ws(&region[open + 1..close - 1])
+            ));
             i = close;
         } else if tail.starts_with(".layer(") {
             let open = i + ".layer".len();
             let close = matching_paren(region, open).expect("unbalanced .layer(");
-            lines.push(format!("layer {}", collapse_ws(&region[open + 1..close - 1])));
+            lines.push(format!(
+                "layer {}",
+                collapse_ws(&region[open + 1..close - 1])
+            ));
             i = close;
         } else if tail.starts_with(".with_state(") {
             let open = i + ".with_state".len();
             let close = matching_paren(region, open).expect("unbalanced .with_state(");
-            lines.push(format!("with_state {}", collapse_ws(&region[open + 1..close - 1])));
+            lines.push(format!(
+                "with_state {}",
+                collapse_ws(&region[open + 1..close - 1])
+            ));
             i = close;
         } else if tail.starts_with("if expose_swagger") {
             lines.push("cond expose_swagger".to_string());

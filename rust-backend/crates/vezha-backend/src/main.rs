@@ -2994,11 +2994,8 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
 
     // CSRF guard layered globally — it self-bypasses on safe methods,
     // bearer-auth requests, and the auth-flow exempt list.
-    let app = app
-        .layer(axum::middleware::from_fn(csrf_guard))
-        .with_state(state);
-
-    app
+    app.layer(axum::middleware::from_fn(csrf_guard))
+        .with_state(state)
 }
 
 async fn build_app_state(
