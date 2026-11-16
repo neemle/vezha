@@ -221,6 +221,9 @@ pub(crate) enum TokenMode {
 struct StubState {
     issuer: String,
     addr: std::net::SocketAddr,
+    /// (VEZHA-45) When set, the listener accepts a connection and closes it
+    /// at once, without reading a request. See [`OidcStub::drop_connections`].
+    dropping: std::sync::atomic::AtomicBool,
     /// Published JWKS entries: `(kid, key)`.
     published: Mutex<Vec<(String, &'static TestKey)>>,
     userinfo_mode: Mutex<UserinfoMode>,
@@ -243,6 +246,33 @@ pub(crate) struct OidcStub {
 impl Drop for OidcStub {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// The stub's listener: a plain `TcpListener` that can be told to accept
+/// connections and drop them immediately (`StubState::dropping`).
+struct StubListener {
+    inner: TcpListener,
+    state: Arc<StubState>,
+}
+
+impl axum::serve::Listener for StubListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+            if self.state.dropping.load(Ordering::SeqCst) {
+                drop(io);
+                continue;
+            }
+            return (io, addr);
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -359,6 +389,7 @@ impl OidcStub {
         let state = Arc::new(StubState {
             issuer,
             addr,
+            dropping: std::sync::atomic::AtomicBool::new(false),
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
             userinfo_mode: Mutex::new(UserinfoMode::Strict),
             token_mode: Mutex::new(TokenMode::Fixed {
@@ -384,6 +415,10 @@ impl OidcStub {
                 post(serve_token),
             )
             .with_state(state.clone());
+        let listener = StubListener {
+            inner: listener,
+            state: state.clone(),
+        };
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
@@ -423,9 +458,24 @@ impl OidcStub {
         *self.state.token_mode.lock().unwrap() = mode;
     }
 
+    /// (VEZHA-45) "Identity provider unreachable", cheaply: from now on every
+    /// NEW connection is accepted and closed at once, without a response, so
+    /// the backend's HTTP client fails with a transport error (as it does for
+    /// a refused connection). A refused connection is the more literal model
+    /// but takes about 2 seconds per attempt on Windows (the stack retries a
+    /// reset connect), which made two cases cost 4 seconds. Only new
+    /// connections are affected: a keep-alive connection the client already
+    /// holds keeps being served, so switch the mode before the first request
+    /// of an app (the suites build a fresh app per in-memory case).
+    pub(crate) fn drop_connections(&self) {
+        self.state.dropping.store(true, Ordering::SeqCst);
+    }
+
     /// (VEZHA-44) Stops serving: afterwards connections to the stub's port are
     /// refused, which is what "identity provider unreachable" looks like to
-    /// the backend. Returns once the port refuses connections.
+    /// the backend. Returns once the port refuses connections. Slow on
+    /// Windows (see [`OidcStub::drop_connections`]).
+    #[allow(dead_code)] // the suites use drop_connections; kept for a literal "refused" test
     pub(crate) async fn stop(&self) {
         self.task.abort();
         for _ in 0..200 {
@@ -770,5 +820,42 @@ impl AuthFixture {
                 .expect("seed cluster member");
         }
         fixture
+    }
+}
+
+#[cfg(test)]
+mod stub_tests {
+    use super::*;
+
+    /// (VEZHA-45) The drop mode makes the identity provider "unreachable"
+    /// without the ~2 s a refused connect costs on Windows, and does not
+    /// reach any handler.
+    #[tokio::test]
+    async fn drop_mode_fails_new_connections_fast_and_serves_nothing() {
+        let stub = OidcStub::start().await;
+        let url = format!("{}/protocol/openid-connect/certs", stub.issuer());
+
+        let ok = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect("served before the drop");
+        assert!(ok.status().is_success());
+        assert_eq!(stub.jwks_hits(), 1);
+
+        stub.drop_connections();
+        let started = Instant::now();
+        // a new client: no pooled connection from before the switch
+        let failed = reqwest::Client::new().get(&url).send().await;
+        assert!(
+            failed.is_err(),
+            "the connection must be dropped: {failed:?}"
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_secs(1),
+            "dropping is meant to be fast: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stub.jwks_hits(), 1, "no request reached a handler");
     }
 }

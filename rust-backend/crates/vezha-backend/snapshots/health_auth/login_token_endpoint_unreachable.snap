@@ -1,5 +1,5 @@
 POST /api/auth/login
-> idp: unreachable (connection refused)
+> idp: unreachable (connections are accepted, then closed without a response)
 > body: {"email":"User@Vezha.Test","password":"<secret>"}
 
 500 Internal Server Error

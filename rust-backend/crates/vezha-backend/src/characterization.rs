@@ -212,7 +212,7 @@ pub(crate) enum Idp {
     UserinfoFixed(u16, &'static str),
     /// `/token` issues tokens, but userinfo answers this status and body.
     IssueTokensUserinfoFixed(u16, &'static str),
-    /// The stub is stopped: connections are refused.
+    /// The stub drops every connection it accepts (`OidcStub::drop_connections`).
     Down,
 }
 
@@ -474,7 +474,8 @@ fn describe_idp(case: &Case) -> Option<String> {
         Idp::IssueTokensUserinfoFixed(status, body) => {
             format!("idp: /token issues tokens for a {who}, userinfo answers {status} {body:?}")
         }
-        Idp::Down => "idp: unreachable (connection refused)".to_string(),
+        Idp::Down => "idp: unreachable (connections are accepted, then closed without a response)"
+            .to_string(),
     })
 }
 
@@ -522,7 +523,7 @@ async fn configure_idp(app: &TestApp, case: &Case, fixture: Option<&Fixture>) {
             app.stub
                 .set_userinfo_mode(UserinfoMode::Fixed { status, body });
         }
-        Idp::Down => app.stub.stop().await,
+        Idp::Down => app.stub.drop_connections(),
     }
 }
 

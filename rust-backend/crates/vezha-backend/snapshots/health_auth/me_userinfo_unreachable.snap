@@ -1,6 +1,6 @@
 GET /api/auth/me
 > auth: bearer token of a valid user
-> idp: unreachable (connection refused)
+> idp: unreachable (connections are accepted, then closed without a response)
 
 401 Unauthorized
 content-type: application/json
