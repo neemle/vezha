@@ -37,6 +37,10 @@ mod proto;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
+mod oidc_stub;
+#[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
 mod route_inventory_tests;

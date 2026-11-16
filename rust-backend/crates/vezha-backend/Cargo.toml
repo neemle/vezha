@@ -41,3 +41,8 @@ time = { workspace = true }
 [build-dependencies]
 protoc-bin-vendored = "3.1.0"
 tonic-build = "0.12.3"
+
+[dev-dependencies]
+# TEST ONLY (VEZHA-43): `ServiceExt::oneshot` drives the real axum Router in
+# process. Already in Cargo.lock (axum depends on it with `util`).
+tower = { version = "0.5", features = ["util"] }

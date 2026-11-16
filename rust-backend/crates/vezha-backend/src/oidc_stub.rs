@@ -1,0 +1,758 @@
+//! TEST-ONLY OIDC stub and auth fixtures (VEZHA-43).
+//!
+//! Everything in this module is `#[cfg(test)]` (declared that way in
+//! `main.rs`); the production auth code has no test branches, flags or
+//! alternate constructors. The tests drive the REAL verifier: the stub is
+//! only the identity provider on the other end of two HTTP URLs, and the
+//! `OidcConfig` under test is built by the PRODUCTION
+//! `build_oidc_config_from` (through `OidcSettings::from_lookup`, exactly as
+//! `main` does), pointing at the stub.
+//!
+//! # What the production auth path actually checks (read from the code)
+//!
+//! A request reaches a handler through `require_user` / `require_admin`
+//! (`main.rs`). The chain is:
+//!
+//! 1. `extract_bearer_token` - `Authorization: Bearer <t>` or the
+//!    `auth_token` cookie. Absent -> **401 0x00010023**. (header only)
+//! 2. `fetch_oidc_profile` - `GET <userinfo_url>` with the bearer token. THE
+//!    IDENTITY PROVIDER decides whether the token is valid here: 401/403 from
+//!    it -> **401 0x0001001E**; any other non-2xx -> 401 0x0001001F; an
+//!    unparsable body -> 401 0x00010020; an empty `email` -> 401 0x00010021.
+//!    The backend itself does NOT verify signature, expiry or issuer at this
+//!    step - it trusts the userinfo answer. (reads: the IdP's response)
+//! 3. `ensure_oidc_user_db` / `ensure_oidc_user_in_memory` - finds the
+//!    `app_users` row by **email** (DB; created on first login with
+//!    `id = sub` when it parses as a UUID) and calls `verify_admin_role`.
+//!    (reads: DB row by email; and the token claims through step 4)
+//! 4. `verify_admin_role` - the local, claim-based check, and the only place
+//!    the JWT is verified by this code base: `decode_header` (needs `kid`),
+//!    `get_jwks_key` (JWKS fetched from `jwks_url`, cached 1 h, refetched
+//!    when the `kid` is missing), `Validation::new(RS256)` with `exp`
+//!    checked (default leeway 60 s), `iss` must equal `issuer_url` OR
+//!    `external_issuer_url`, `aud` NOT validated, then
+//!    `realm_access.roles` must contain `platform-admin`. Every failure
+//!    yields `false` (= "not admin"), never an error: **this check can only
+//!    deny admin, it cannot reject the request**. (reads: claims only; the
+//!    JWKS is the only other input)
+//! 5. The result is written back: `app_users.is_admin` is overwritten with
+//!    the claim result when it differs (DB) - the token claim, not the
+//!    stored flag, is authoritative on every request. (writes DB)
+//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at FROM
+//!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
+//!    **403 0x00010017**. (reads: DB only; NO claim is involved. With no
+//!    business DB - the in-memory mode - nothing is checked and it passes.
+//!    A DB error also passes: the check fails open.)
+//! 7. `require_admin` only: `AuthContext.is_admin` (the claim result from
+//!    step 4) false -> **403 0x00080038**. Cluster roles
+//!    (`Owner`/`Admin`/`Manager`/`Viewer`) are never read from the token;
+//!    they come from `clusters.owner_id` and `cluster_members.role` (DB).
+//!
+//! Consequence for the test matrix, all of it exercised below:
+//!
+//! * "unknown signing key / expired / wrong issuer" are rejected by the IdP
+//!   at step 2 in production (here: the stub's `Strict` userinfo mode, which
+//!   mimics Keycloak). If the IdP were to accept them (`Lenient` mode) the
+//!   production verifier still denies ADMIN at step 4 but the caller stays
+//!   an authenticated ordinary user. Both layers are tested separately.
+//! * "blocked / deleted" is a DB decision at step 6, independent of the
+//!   token.
+//!
+//! # Keys
+//!
+//! `PRIMARY` and `ROGUE` below are fixed 2048-bit RSA keys generated once for
+//! these tests. TEST ONLY: they protect nothing, were never used anywhere
+//! else, and must not be reused. Embedding them avoids a slow debug-build
+//! key generation and an extra dependency; `n`/`e` are the matching JWK
+//! components. `PRIMARY` is what the stub publishes; `ROGUE` is the key a
+//! token can be signed with to represent "a key that is not in the JWKS".
+
+use super::pg_test_harness::TestDb;
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use tower::ServiceExt;
+
+/// Realm path segment of the stub issuer (`<origin>/realms/vezha-test`).
+pub(crate) const REALM: &str = "vezha-test";
+/// `kid` of the key the stub publishes.
+pub(crate) const PRIMARY_KID: &str = "vezha-test-key-1";
+/// `kid` of the rogue key when it impersonates the published key id.
+pub(crate) const ROGUE_KID: &str = "vezha-test-rogue-key";
+/// `client_id` the backend is configured with (also the `azp` claim).
+pub(crate) const CLIENT_ID: &str = "vezha";
+
+/// A fixed, TEST ONLY RSA key pair plus its JWK public components.
+pub(crate) struct TestKey {
+    private_pem: &'static str,
+    /// Base64url modulus, no padding (JWK `n`).
+    n: &'static str,
+    /// Base64url public exponent (JWK `e`).
+    e: &'static str,
+}
+
+/// TEST ONLY - the key the stub publishes in its JWKS.
+pub(crate) const PRIMARY: TestKey = TestKey {
+    private_pem: "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3EkJwlsWtt+/o
+m1Qub1k2YD0c5Mql0qcgTbuc3ie9LMzjVo0RxLCsF68GiKtfjx1Av3zW8gEc/0jO
+OBXCb2VgZhCDBgkhgLynAnCjUZ4QhILBeMjoLJG+hbxjOYjbG7aUqVzGTCdCXDnq
+lWA9cHICqBdJeqaumQV56mY+NE0/W7wrMoyLHyASMqcvX+lxuJxrAXSk8AZK33d+
+KZllQpNPCWpbPohYLU+929EwGhJsbQytWeRgxEGZoq7dHGBf1CCQzPQHg3DNZeZp
+qhAolCW20xYKzZJQYL6bjb/pOGElLeAa2NQcNIvhIaPjlW9zvc18d93dT8jjaHkm
+KkNA7E89AgMBAAECggEAEvHiyj/wCQAl5Y5dcci4FLZ03I6YofxgqykgJyWeOydt
+tID6bEJMfiKdTDHMekEXJ+IpCx1UHCoW4LBRICPi+8zUHJr9SuhFnYrVGTGTB+aO
+mXLkZ5JlKrAwRJxpmzMM++li3mp3DZj5rVrz8Ke4RKocbtAwe5T+ShWFqx5CeDHb
+N28/7akb8ZE9VqKytoTleClanxVqaULSrjccZkbF/tYm6y3HHIBpSB3DrXZuvYhS
+QNTSiE0xWqGWDuK7FmQGiwmOw69Hgi5Sc2x8p1oVVlwpIYkQuFeA75XwLbQwPLTp
+EnmHz4X29K9EdcYH+F/kMf/WzYySE0SRGzoi2ymswQKBgQDiUq2kV8rsh701YesI
+/vQpLHIEIhfBqnv4ayz7/8BSRoR5mY6O1Zd6+MNk//bCWjVNNs+SymIftgyvRkY0
+GOIdJ2n1etei7a1OAixMWe3jgUsuaFST/ZYlSDXbDDQUPZqSuyvdzA6oikQQk8l7
+TqFCQ9cnVAaQWA35313i64Xj1QKBgQDPE7BXERdK6x8yPcpI9iRAn51NAy7g8u61
+nfqg98WVmepDOKO70iyGdnd6LwBZ9lIHI4gnRLWQ8n+M+Lj1Mx+6N8iKizwt2NuG
+ckBipxATPDF7w+i3AQXjkgu6wFCz2DTxcf93XjLHiHTlyYzGYVxj5JoKDkEoPmaj
+OC5dQ8o5yQKBgCyyZWayi/oAqMZ1KyTgrTnAdFgKn6R41fjuubie/s2A7cLSJ8xf
+tIXtwTEeOA6UIDi6nW4BGDXpD0JCX7UEQQu+7/cyJoof5H0mgrclf4zRyRZGNoXv
+rAp641/6XgKtU+ysmHI6TZ7Nh7m6Zi07Dy/2E/TJbG5vZXs2uOUK3KttAoGBAKLe
+n4G7hZB9YaoIg4PjZRwW7ofWCxcOu8XJHYlhl9xUlLaOY+mkIzUXFF3bffFEFbxb
+rAkGt6/rq3rbXc4tibTTjz24yXpd6DvUvONa9v/KBjmMGwtlGJanFeaqwE7TrMCC
+oyXlxxa9MwRRBBI8HYjMEoP6NjFK8ztJQt5EJVhRAoGAML81GBEVl2Wdyv/EpXEZ
+vu11ox87oyAfKf6Y0AF9They1vrAAQLtMR4x2vqo1EAE8WTJvOBvV5a05AtyeBTU
+XpX8NniPRo9TNPMJVqDPhbqsMFYUqNrRl0DnvCMzf/NfyzAMdO6nBrOcn6JxyH4i
+tIh0A8vyqnbgAgT8QxVqTXg=
+-----END PRIVATE KEY-----
+",
+    n: "txJCcJbFrbfv6JtULm9ZNmA9HOTKpdKnIE27nN4nvSzM41aNEcSwrBevBoirX48dQL981vIBHP9IzjgVwm9lYGYQgwYJIYC8pwJwo1GeEISCwXjI6CyRvoW8YzmI2xu2lKlcxkwnQlw56pVgPXByAqgXSXqmrpkFeepmPjRNP1u8KzKMix8gEjKnL1_pcbicawF0pPAGSt93fimZZUKTTwlqWz6IWC1PvdvRMBoSbG0MrVnkYMRBmaKu3RxgX9QgkMz0B4NwzWXmaaoQKJQlttMWCs2SUGC-m42_6ThhJS3gGtjUHDSL4SGj45Vvc73NfHfd3U_I42h5JipDQOxPPQ",
+    e: "AQAB",
+};
+
+/// TEST ONLY - a second key that is never published unless a test says so.
+pub(crate) const ROGUE: TestKey = TestKey {
+    private_pem: "-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCsK+1Rz4zpbbw7
+FhtQp5rL+Vp+gp7PJ/G1DxLN84rEdJWiaCFG4A0ErOqOoPYEyCNGHGKv6uIuqqHB
+qvHLQcJX5iKrbjrPEFm4V2moYOCtxIhfOkSoPaYE+Kt6VkdqKiRHLpruA3CTraZT
+qHRRsvWXa0VS5C9vUVaZZWONoerfcGoaCCn9YWIQEX9Mp+8FfJROfLy8/PhxU1ow
+NEwRpyvJsHAotKQEmCqvpXPhqNyjQO7PqM0xBO576ibD6mD+Omm8IiakJZYvs32I
+12f+LREmhI16PC41JsXkR6lBISQ/ocZ1YCV3BFmJWU6SoHmtC8hgPAove0jXWB+M
+PJCwiFLHAgMBAAECggEAPZ1MxUnW/lSgl66eINuSSKvYaEzbg3wigm6+BolBIHQu
+dpv4SLJ2xjURjfBpiqWLBhSzdoxC3HuA/ttrw5cpcyZvQtVkY2TRDujtbW4aCeW6
+/gVOu7ywNLg/Ob01uncRW44AsOv3NkpfKzIuSmyWelVPzk3N8fL0YFoJ6g5HjSVJ
+W4v71clL6MbC+GO5dB4nFQYtJNPk+CkjeKjJUwZyEkYqKnYGp94lJce3a6PTbQCt
+PaZBhC1W7xK/daXnKaQRXvBw3T7qaYBjoqXvrjY+cghM46AX2xazjCl+2qQzbNly
+kvWOt990BERbZpREXpEVCOmn/LjaFGZLkqOkEmK2KQKBgQDltRlagUSdAoEfedpv
+8WbejmO8cxU0PJoJbOTzPae0WuN1blJ6RCi4Z97P0iPb+sU5rhM712zOky44yyhD
+Ta8wlnTkLSNjO5UoSnhSBRmNohTHTr/KunFSNZGbOVoyCij4ENd4mIYkzBRZW7UC
+vQQA4qjNspdA6XsWniYcOTw8SQKBgQC/4OjbhtzIWTy+pGv+FCYtyHeA04NWdrod
+xlM/1Zat7hou8fCWyPIn69l3qLpv8jKxaTcjcKB9bRnWmRDqPB07AK/rbMcpkUGP
+cth1naxMOSmg2f+gvS6Mm92VhmBsmyjQnW73zuuqPT2gYHB+jYQBFEpURf/4ezuy
+iAcy2VF2jwKBgQCkfzAM1A2isqxtMgHvsFwOfMGHrpI8ujlFDqpWVozGZ2AENGD0
+FeNjS18QTFhJrCeYysQTUo4k0NmE6leG+xa+IMDMtlZlNcH2/H11nxlRiASBRi+q
+qiGE0b/X/RZOR2BXZRgo0HEf4NWhuD7EGz/GsopX49DVN15iMBbylzo/oQKBgQC6
+nghb2mLJCOGnmUrfJsGrLZns1cqbQYXqh4VYRGf0aetVVUHlpTK/2Qb89kG9txXO
+rsJN2bB9zKqgqOZmqmjTheuTUYyyxO+6kLwuSFfXGpF+PAf/UYAAiWeNkdAeURn1
+K+lNYxaZ0E4ruSAwNXr5gb55EEvQZCq/jMVTk0FDyQKBgBzVtAHp8+MrxIXJ3N+1
+g2Wielpz0iX0iOfW5aF6eWfP8lyR6LYKsljHBsrg4OvfqRezPslUsT/7K0rYgwwZ
+Bqc6vGvwYzY/jx/hMDoV2SuyfkI1BquSqFSnZfTxwBIZUF6YTdtYwYma7BPQsWvb
+Ftpb0uQO8CVTxL13M5iSN+4q
+-----END PRIVATE KEY-----
+",
+    n: "rCvtUc-M6W28OxYbUKeay_lafoKezyfxtQ8SzfOKxHSVomghRuANBKzqjqD2BMgjRhxir-riLqqhwarxy0HCV-Yiq246zxBZuFdpqGDgrcSIXzpEqD2mBPirelZHaiokRy6a7gNwk62mU6h0UbL1l2tFUuQvb1FWmWVjjaHq33BqGggp_WFiEBF_TKfvBXyUTny8vPz4cVNaMDRMEacrybBwKLSkBJgqr6Vz4ajco0Duz6jNMQTue-omw-pg_jppvCImpCWWL7N9iNdn_i0RJoSNejwuNSbF5EepQSEkP6HGdWAldwRZiVlOkqB5rQvIYDwKL3tI11gfjDyQsIhSxw",
+    e: "AQAB",
+};
+
+impl TestKey {
+    fn encoding_key(&self) -> jsonwebtoken::EncodingKey {
+        jsonwebtoken::EncodingKey::from_rsa_pem(self.private_pem.as_bytes())
+            .expect("embedded test key is valid PKCS#8 PEM")
+    }
+
+    fn decoding_key(&self) -> jsonwebtoken::DecodingKey {
+        jsonwebtoken::DecodingKey::from_rsa_components(self.n, self.e)
+            .expect("embedded test key has valid JWK components")
+    }
+
+    fn jwk(&self, kid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kid": kid, "kty": "RSA", "alg": "RS256", "use": "sig",
+            "n": self.n, "e": self.e,
+        })
+    }
+}
+
+/// Which key signs a minted token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Signer {
+    Primary,
+    Rogue,
+}
+
+/// How the stub's `userinfo` endpoint behaves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UserinfoMode {
+    /// Like Keycloak: the bearer token must verify (signature against the
+    /// published keys, `exp`, `iss`), else 401.
+    Strict,
+    /// An identity provider that vouches for any decodable token without
+    /// verifying it. Used to prove the production verifier denies admin on
+    /// its own, whatever the IdP says.
+    Lenient,
+}
+
+struct StubState {
+    issuer: String,
+    /// Published JWKS entries: `(kid, key)`.
+    published: Mutex<Vec<(String, &'static TestKey)>>,
+    userinfo_mode: Mutex<UserinfoMode>,
+    jwks_hits: AtomicUsize,
+    userinfo_hits: AtomicUsize,
+}
+
+/// The stub identity provider: serves the JWKS and `userinfo` on an
+/// ephemeral loopback port and mints tokens. The server task stops when the
+/// stub is dropped.
+pub(crate) struct OidcStub {
+    state: Arc<StubState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OidcStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_jwks(State(state): State<Arc<StubState>>) -> Json<serde_json::Value> {
+    state.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    let keys: Vec<serde_json::Value> = state
+        .published
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(kid, key)| key.jwk(kid))
+        .collect();
+    Json(serde_json::json!({ "keys": keys }))
+}
+
+/// Claims as the stub reads them back; superset of what the backend needs.
+#[derive(serde::Deserialize)]
+struct StubClaims {
+    sub: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    preferred_username: String,
+}
+
+async fn serve_userinfo(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.userinfo_hits.fetch_add(1, Ordering::SeqCst);
+    let token = extract_bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let mode = *state.userinfo_mode.lock().unwrap();
+
+    let claims: StubClaims = match mode {
+        UserinfoMode::Lenient => {
+            jsonwebtoken::dangerous::insecure_decode::<StubClaims>(token)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?
+                .claims
+        }
+        UserinfoMode::Strict => {
+            let kid = jsonwebtoken::decode_header(token)
+                .ok()
+                .and_then(|h| h.kid)
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            let key = state
+                .published
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| *k == kid)
+                .map(|(_, key)| key.decoding_key())
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+            validation.set_issuer(&[state.issuer.as_str()]);
+            validation.validate_aud = false;
+            jsonwebtoken::decode::<StubClaims>(token, &key, &validation)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?
+                .claims
+        }
+    };
+    Ok(Json(serde_json::json!({
+        "sub": claims.sub,
+        "email": claims.email,
+        "name": claims.name,
+        "preferred_username": claims.preferred_username,
+    })))
+}
+
+impl OidcStub {
+    /// Starts the stub on `127.0.0.1:0`, publishing `PRIMARY` as
+    /// [`PRIMARY_KID`], in `Strict` userinfo mode.
+    pub(crate) async fn start() -> OidcStub {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the OIDC stub on a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let issuer = format!("http://127.0.0.1:{port}/realms/{REALM}");
+        let state = Arc::new(StubState {
+            issuer,
+            published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
+            userinfo_mode: Mutex::new(UserinfoMode::Strict),
+            jwks_hits: AtomicUsize::new(0),
+            userinfo_hits: AtomicUsize::new(0),
+        });
+        let router = Router::new()
+            .route(
+                &format!("/realms/{REALM}/protocol/openid-connect/certs"),
+                get(serve_jwks),
+            )
+            .route(
+                &format!("/realms/{REALM}/protocol/openid-connect/userinfo"),
+                get(serve_userinfo),
+            )
+            .with_state(state.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        OidcStub { state, task }
+    }
+
+    /// The `iss` value of correctly minted tokens (also the configured issuer).
+    pub(crate) fn issuer(&self) -> &str {
+        &self.state.issuer
+    }
+
+    /// Number of times the JWKS endpoint was fetched.
+    pub(crate) fn jwks_hits(&self) -> usize {
+        self.state.jwks_hits.load(Ordering::SeqCst)
+    }
+
+    /// Number of times the userinfo endpoint was called.
+    pub(crate) fn userinfo_hits(&self) -> usize {
+        self.state.userinfo_hits.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_userinfo_mode(&self, mode: UserinfoMode) {
+        *self.state.userinfo_mode.lock().unwrap() = mode;
+    }
+
+    /// Replaces the published key set (e.g. to model a key rotation).
+    pub(crate) fn publish_only(&self, keys: Vec<(&str, &'static TestKey)>) {
+        *self.state.published.lock().unwrap() = keys
+            .into_iter()
+            .map(|(kid, key)| (kid.to_string(), key))
+            .collect();
+    }
+
+    /// Settings for the PRODUCTION `OidcSettings::from_lookup`, pointing the
+    /// issuer (and therefore the derived JWKS and userinfo URLs) at the stub.
+    /// `extra` entries override or add lookup keys.
+    pub(crate) fn settings(&self, extra: &[(&str, &str)]) -> OidcSettings {
+        let mut map: HashMap<String, String> = HashMap::from([
+            ("OIDC_ISSUER_URL".to_string(), self.issuer().to_string()),
+            ("OIDC_CLIENT_ID".to_string(), CLIENT_ID.to_string()),
+            ("KEYCLOAK_ADMIN".to_string(), "stub-admin".to_string()),
+        ]);
+        for (key, value) in extra {
+            map.insert((*key).to_string(), (*value).to_string());
+        }
+        OidcSettings::from_lookup(&move |key: &str| map.get(key).cloned())
+            .expect("stub settings are complete")
+    }
+
+    /// A fresh production `OidcConfig` (empty JWKS cache) for the stub. Use
+    /// one per test: the config caches the JWKS for an hour.
+    pub(crate) fn oidc_config(&self) -> Arc<OidcConfig> {
+        build_oidc_config_from(self.settings(&[])).expect("production OIDC config builds")
+    }
+
+    /// Mints a token according to `spec`.
+    pub(crate) fn mint(&self, spec: &TokenSpec) -> String {
+        let now = Utc::now().timestamp();
+        let issuer = spec
+            .issuer
+            .clone()
+            .unwrap_or_else(|| self.issuer().to_string());
+        let mut claims = serde_json::json!({
+            "iss": issuer,
+            "aud": "account",
+            "azp": CLIENT_ID,
+            "sub": spec.sub,
+            "email": spec.email,
+            "name": spec.name,
+            "preferred_username": spec.email,
+            "iat": now + spec.issued_at_offset,
+            "exp": now + spec.expires_in,
+        });
+        if let Some(roles) = &spec.realm_roles {
+            claims["realm_access"] = serde_json::json!({ "roles": roles });
+        }
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = spec.kid.clone();
+        let key = match spec.signer {
+            Signer::Primary => PRIMARY.encoding_key(),
+            Signer::Rogue => ROGUE.encoding_key(),
+        };
+        jsonwebtoken::encode(&header, &claims, &key).expect("mint token")
+    }
+
+    /// A syntactically valid token whose header says HS256 and whose
+    /// signature is an HMAC over a secret the attacker picked: the classic
+    /// algorithm-confusion probe. Carries admin claims and the published kid.
+    pub(crate) fn mint_hs256_confusion(&self, email: &str) -> String {
+        let now = Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": self.issuer(), "sub": Uuid::new_v4().to_string(), "email": email,
+            "iat": now, "exp": now + 3600,
+            "realm_access": { "roles": ["platform-admin"] },
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        header.kid = Some(PRIMARY_KID.to_string());
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"attacker"),
+        )
+        .expect("mint hs256 token")
+    }
+}
+
+/// What to put in a minted token. Start from [`TokenSpec::user`] and adjust.
+#[derive(Clone, Debug)]
+pub(crate) struct TokenSpec {
+    pub(crate) sub: String,
+    pub(crate) email: String,
+    pub(crate) name: String,
+    /// `Some(roles)` -> `realm_access.roles`; `None` -> no `realm_access`.
+    pub(crate) realm_roles: Option<Vec<String>>,
+    /// Header `kid`; `None` omits it.
+    pub(crate) kid: Option<String>,
+    pub(crate) signer: Signer,
+    /// `None` -> the stub's own issuer.
+    pub(crate) issuer: Option<String>,
+    /// Seconds from now; negative = already expired (mind the 60 s leeway).
+    pub(crate) expires_in: i64,
+    pub(crate) issued_at_offset: i64,
+}
+
+impl TokenSpec {
+    /// A valid token for `email` with an empty role list (a non-admin).
+    pub(crate) fn user(email: &str) -> Self {
+        Self {
+            sub: Uuid::new_v4().to_string(),
+            email: email.to_string(),
+            name: email.to_string(),
+            realm_roles: Some(vec!["default-roles-vezha".to_string()]),
+            kid: Some(PRIMARY_KID.to_string()),
+            signer: Signer::Primary,
+            issuer: None,
+            expires_in: 3600,
+            issued_at_offset: 0,
+        }
+    }
+
+    pub(crate) fn sub(mut self, sub: Uuid) -> Self {
+        self.sub = sub.to_string();
+        self
+    }
+
+    pub(crate) fn admin(self) -> Self {
+        self.roles(&["default-roles-vezha", "platform-admin"])
+    }
+
+    pub(crate) fn roles(mut self, roles: &[&str]) -> Self {
+        self.realm_roles = Some(roles.iter().map(|r| (*r).to_string()).collect());
+        self
+    }
+
+    pub(crate) fn no_realm_access(mut self) -> Self {
+        self.realm_roles = None;
+        self
+    }
+
+    /// Expired one hour ago, well outside the verifier's 60 s leeway.
+    pub(crate) fn expired(mut self) -> Self {
+        self.expires_in = -3600;
+        self.issued_at_offset = -7200;
+        self
+    }
+
+    /// Signed by the rogue key while claiming the PUBLISHED `kid`.
+    pub(crate) fn signed_by_rogue_key(mut self) -> Self {
+        self.signer = Signer::Rogue;
+        self
+    }
+
+    /// Signed by the rogue key under a `kid` the JWKS does not contain.
+    pub(crate) fn rogue_key_unknown_kid(mut self) -> Self {
+        self.signer = Signer::Rogue;
+        self.kid = Some(ROGUE_KID.to_string());
+        self
+    }
+
+    /// Signed by the rogue key under [`ROGUE_KID`], for tests that publish it.
+    pub(crate) fn rogue_key_with_its_own_kid(self) -> Self {
+        self.rogue_key_unknown_kid()
+    }
+
+    pub(crate) fn wrong_issuer(mut self) -> Self {
+        self.issuer = Some("http://127.0.0.1:1/realms/some-other-realm".to_string());
+        self
+    }
+
+    pub(crate) fn issuer(mut self, issuer: &str) -> Self {
+        self.issuer = Some(issuer.to_string());
+        self
+    }
+
+    pub(crate) fn without_kid(mut self) -> Self {
+        self.kid = None;
+        self
+    }
+}
+
+/// One in-process instance of the real HTTP stack under test: the production
+/// `build_app_state_from` + `build_router`, with the OIDC stub behind it.
+/// Requests go through `Router::oneshot` - no socket, the whole handler stack
+/// (CSRF layer, extractors, handlers) runs for real.
+///
+/// Kept deliberately small and reusable (it is the seed of VEZHA-44).
+pub(crate) struct TestApp {
+    pub(crate) router: Router,
+    pub(crate) state: Arc<AppState>,
+    pub(crate) stub: OidcStub,
+    /// Held so the disposable database lives as long as the app; declared
+    /// last so it is dropped after the state (and its pool).
+    pub(crate) db: Option<TestDb>,
+}
+
+impl TestApp {
+    /// No business database: users live in the in-memory `Store`.
+    pub(crate) async fn in_memory() -> TestApp {
+        Self::build(OidcStub::start().await, None).await
+    }
+
+    /// Backed by `db` (already seeded by the caller if needed).
+    pub(crate) async fn with_database(db: TestDb) -> TestApp {
+        Self::build(OidcStub::start().await, Some(db)).await
+    }
+
+    async fn build(stub: OidcStub, db: Option<TestDb>) -> TestApp {
+        let mut config = AppConfig::from_lookup(&|key: &str| match key {
+            "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
+            "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
+            "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
+            _ => None,
+        })
+        .expect("test app config");
+        config.business_db_url = db.as_ref().map(|db| db.url().to_string());
+        // The production assembly path, same as `run_business_api`.
+        let state = build_app_state_from(config, PathBuf::from("."), grpc_modes::AgentHub::new())
+            .await
+            .expect("build the real AppState");
+        let router = build_router(state.clone(), false);
+        TestApp {
+            router,
+            state,
+            stub,
+            db,
+        }
+    }
+
+    /// `method path` with an optional bearer token; returns status and the
+    /// body (parsed JSON, or a JSON string when the body is not JSON).
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let authorization = token.map(|t| format!("Bearer {t}"));
+        let headers: Vec<(&str, &str)> = authorization
+            .as_deref()
+            .map(|value| vec![("authorization", value)])
+            .unwrap_or_default();
+        self.request_with_headers(method, path, &headers).await
+    }
+
+    /// Like [`TestApp::request`] with arbitrary raw request headers.
+    pub(crate) async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router is infallible");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("read response body");
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database fixtures
+// ---------------------------------------------------------------------------
+
+/// A row for `app_users` (columns from `BUSINESS_SCHEMA_SQL`; the license /
+/// pause / ip-policy columns keep their schema defaults).
+pub(crate) struct SeedUser {
+    pub(crate) id: Uuid,
+    pub(crate) email: String,
+    pub(crate) name: String,
+    /// The stored flag. The token claim overwrites it on every request.
+    pub(crate) is_admin: bool,
+    pub(crate) blocked: bool,
+    pub(crate) deleted: bool,
+}
+
+impl SeedUser {
+    pub(crate) fn new(email: &str) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            email: email.to_string(),
+            name: email.to_string(),
+            is_admin: false,
+            blocked: false,
+            deleted: false,
+        }
+    }
+
+    pub(crate) fn platform_admin(mut self) -> Self {
+        self.is_admin = true;
+        self
+    }
+
+    pub(crate) fn blocked(mut self) -> Self {
+        self.blocked = true;
+        self
+    }
+
+    pub(crate) fn deleted(mut self) -> Self {
+        self.deleted = true;
+        self
+    }
+
+    /// A token for this user with the matching `sub`.
+    pub(crate) fn token_spec(&self) -> TokenSpec {
+        TokenSpec::user(&self.email).sub(self.id)
+    }
+
+    async fn insert(&self, client: &tokio_postgres::Client) {
+        let now = Utc::now();
+        let blocked_at: Option<DateTime<Utc>> = self.blocked.then_some(now);
+        let deleted_at: Option<DateTime<Utc>> = self.deleted.then_some(now);
+        client
+            .execute(
+                "INSERT INTO app_users \
+                 (id, email, password, name, is_admin, blocked_at, deleted_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &self.id,
+                    &self.email,
+                    &format!("oidc:{}", self.id),
+                    &self.name,
+                    &self.is_admin,
+                    &blocked_at,
+                    &deleted_at,
+                ],
+            )
+            .await
+            .expect("seed app_users row");
+    }
+}
+
+/// The standard cast, seeded into one disposable database.
+pub(crate) struct AuthFixture {
+    /// `app_users.is_admin = TRUE`.
+    pub(crate) platform_admin: SeedUser,
+    /// `clusters.owner_id` of `cluster_id`.
+    pub(crate) owner: SeedUser,
+    /// `cluster_members.role = 'Admin'`.
+    pub(crate) cluster_admin: SeedUser,
+    /// `cluster_members.role = 'Manager'`.
+    pub(crate) manager: SeedUser,
+    /// `cluster_members.role = 'Viewer'`.
+    pub(crate) viewer: SeedUser,
+    /// A plain user with no cluster membership.
+    pub(crate) outsider: SeedUser,
+    /// `blocked_at` set.
+    pub(crate) blocked: SeedUser,
+    /// `deleted_at` set.
+    pub(crate) deleted: SeedUser,
+    pub(crate) cluster_id: Uuid,
+}
+
+impl AuthFixture {
+    /// Inserts the users and one cluster with its members into `db`.
+    pub(crate) async fn seed(db: &TestDb) -> AuthFixture {
+        let fixture = AuthFixture {
+            platform_admin: SeedUser::new("root@vezha.test").platform_admin(),
+            owner: SeedUser::new("owner@vezha.test"),
+            cluster_admin: SeedUser::new("cluster-admin@vezha.test"),
+            manager: SeedUser::new("manager@vezha.test"),
+            viewer: SeedUser::new("viewer@vezha.test"),
+            outsider: SeedUser::new("outsider@vezha.test"),
+            blocked: SeedUser::new("blocked@vezha.test").blocked(),
+            deleted: SeedUser::new("deleted@vezha.test").deleted(),
+            cluster_id: Uuid::new_v4(),
+        };
+        let client = connect_postgres(db.url(), "auth-fixture")
+            .await
+            .expect("connect to the test database");
+        for user in [
+            &fixture.platform_admin,
+            &fixture.owner,
+            &fixture.cluster_admin,
+            &fixture.manager,
+            &fixture.viewer,
+            &fixture.outsider,
+            &fixture.blocked,
+            &fixture.deleted,
+        ] {
+            user.insert(&client).await;
+        }
+        client
+            .execute(
+                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+                 VALUES ($1, $2, 'fixture-cluster', 120)",
+                &[&fixture.cluster_id, &fixture.owner.id],
+            )
+            .await
+            .expect("seed cluster");
+        for (user, role) in [
+            (&fixture.cluster_admin, "Admin"),
+            (&fixture.manager, "Manager"),
+            (&fixture.viewer, "Viewer"),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ($1, $2, $3)",
+                    &[&fixture.cluster_id, &user.id, &role],
+                )
+                .await
+                .expect("seed cluster member");
+        }
+        fixture
+    }
+}

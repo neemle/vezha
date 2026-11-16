@@ -1,0 +1,666 @@
+//! Authentication tests against the real verifier (VEZHA-43).
+//!
+//! Three layers, all using the production `build_oidc_config_from`,
+//! `verify_admin_role`, `build_app_state_from` and `build_router` with the
+//! test-only OIDC stub from `oidc_stub` (read its module comment first: it
+//! lists which checks read the token claims and which read the database).
+//!
+//! 1. `verifier_*` - `verify_admin_role` against the stub's JWKS. No
+//!    database, no router; runs in every plain `cargo test`.
+//! 2. `app_*` - the full handler stack through `Router::oneshot`, with the
+//!    in-memory store (no business database). Also runs in plain
+//!    `cargo test`.
+//! 3. `db_*` - the same stack over a disposable Postgres seeded with users:
+//!    blocked / deleted accounts, cluster roles, claim-vs-stored-flag. These
+//!    are `#[ignore]` (see `rust-backend/TESTING.md`).
+
+use super::oidc_stub::*;
+use super::pg_test_harness::TestDb;
+use super::*;
+
+/// A platform-admin-only route (`require_admin`).
+const ADMIN_ROUTE: &str = "/api/platform-admin/users";
+/// A route any authenticated user may call (`require_user`).
+const USER_ROUTE: &str = "/api/clusters";
+
+const ERR_MISSING_TOKEN: &str = "0x00010023";
+const ERR_IDP_REJECTED: &str = "0x0001001E";
+const ERR_DELETED: &str = "0x00010016";
+const ERR_BLOCKED: &str = "0x00010017";
+const ERR_NOT_ADMIN: &str = "0x00080038";
+const ERR_CLUSTER_DENIED: &str = "0x00020036";
+
+fn assert_error(response: &(StatusCode, serde_json::Value), status: StatusCode, code: &str) {
+    assert_eq!(
+        (response.0, response.1["code"].as_str()),
+        (status, Some(code)),
+        "unexpected response: {:?}",
+        response.1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. The verifier itself (no database, no router)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verifier_accepts_a_valid_admin_token() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(verify_admin_role(&oidc, &token).await);
+    assert_eq!(stub.jwks_hits(), 1, "the JWKS was fetched from the stub");
+}
+
+#[tokio::test]
+async fn verifier_denies_admin_without_the_platform_admin_role() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let cases: [(&str, TokenSpec); 5] = [
+        ("ordinary role list", TokenSpec::user("a@vezha.test")),
+        (
+            "empty role list",
+            TokenSpec::user("a@vezha.test").roles(&[]),
+        ),
+        (
+            "no realm_access claim",
+            TokenSpec::user("a@vezha.test").no_realm_access(),
+        ),
+        (
+            "role name differs in case",
+            TokenSpec::user("a@vezha.test").roles(&["Platform-Admin"]),
+        ),
+        (
+            "role name merely contains the string",
+            TokenSpec::user("a@vezha.test").roles(&["platform-admin-readonly"]),
+        ),
+    ];
+    for (label, spec) in cases {
+        let token = stub.mint(&spec);
+        assert!(!verify_admin_role(&oidc, &token).await, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn verifier_rejects_a_token_signed_by_an_unknown_key() {
+    let stub = OidcStub::start().await;
+    // Same `kid` as the published key, different private key.
+    let forged_kid = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .signed_by_rogue_key(),
+    );
+    // A `kid` that is not in the JWKS at all.
+    let unknown_kid = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_unknown_kid(),
+    );
+    for (label, token) in [
+        ("published kid, wrong key", forged_kid),
+        ("unknown kid", unknown_kid),
+    ] {
+        let oidc = stub.oidc_config(); // cold cache each time
+        assert!(!verify_admin_role(&oidc, &token).await, "{label}");
+    }
+}
+
+/// The negative control for the test above: the very same forged token is
+/// accepted once the stub publishes the rogue key. So the rejection comes
+/// from the key set, not from a broken minter, a bad kid or the cache; and
+/// a cache that is already warm with the primary key does not hide a
+/// rotation either.
+#[tokio::test]
+async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let rogue = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_with_its_own_kid(),
+    );
+
+    // Warm the cache with a legitimate token: one JWKS fetch, key cached.
+    let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(verify_admin_role(&oidc, &valid).await);
+    assert_eq!(stub.jwks_hits(), 1);
+
+    // Cache fresh, `kid` missing -> the verifier must go back to the JWKS
+    // (fetch #2) and still say no: a real lookup, not a stale-cache miss.
+    assert!(!verify_admin_role(&oidc, &rogue).await);
+    assert_eq!(stub.jwks_hits(), 2, "an unknown kid forces a JWKS refresh");
+
+    // Control: publish the rogue key too; the same token now verifies.
+    stub.publish_only(vec![(PRIMARY_KID, &PRIMARY), (ROGUE_KID, &ROGUE)]);
+    assert!(verify_admin_role(&oidc, &rogue).await);
+    assert_eq!(stub.jwks_hits(), 3);
+
+    // Withdraw it again: a cold config rejects the very same token.
+    stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
+    let cold = stub.oidc_config();
+    assert!(!verify_admin_role(&cold, &rogue).await);
+}
+
+/// Documents current behaviour (not an endorsement): a key that is already
+/// in the cache keeps verifying after the IdP withdraws it, until
+/// `JWKS_CACHE_TTL` (1 h) expires. Key revocation therefore lags by up to an
+/// hour.
+#[tokio::test]
+async fn verifier_keeps_trusting_a_cached_key_after_it_is_withdrawn() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(verify_admin_role(&oidc, &token).await);
+    stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
+    assert!(
+        verify_admin_role(&oidc, &token).await,
+        "cache hit: no refetch while the cache is fresh and the kid is present"
+    );
+    assert_eq!(stub.jwks_hits(), 1);
+    assert!(!verify_admin_role(&stub.oidc_config(), &token).await);
+}
+
+#[tokio::test]
+async fn verifier_rejects_expired_and_malformed_tokens() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let expired = stub.mint(&TokenSpec::user("a@vezha.test").admin().expired());
+    assert!(!verify_admin_role(&oidc, &expired).await, "expired");
+
+    let no_kid = stub.mint(&TokenSpec::user("a@vezha.test").admin().without_kid());
+    assert!(!verify_admin_role(&oidc, &no_kid).await, "no kid header");
+
+    let hs256 = stub.mint_hs256_confusion("a@vezha.test");
+    assert!(!verify_admin_role(&oidc, &hs256).await, "HS256 confusion");
+
+    for junk in ["", "not-a-jwt", "a.b.c"] {
+        assert!(!verify_admin_role(&oidc, junk).await, "junk {junk:?}");
+    }
+
+    // Control: the same minter with no knob set is accepted, so the above
+    // failures are the knobs' doing.
+    let good = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(verify_admin_role(&oidc, &good).await);
+}
+
+#[tokio::test]
+async fn verifier_checks_the_issuer_against_the_configured_urls() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let wrong = stub.mint(&TokenSpec::user("a@vezha.test").admin().wrong_issuer());
+    assert!(!verify_admin_role(&oidc, &wrong).await, "wrong issuer");
+
+    // The external issuer URL is accepted as well as the internal one.
+    let external = "https://auth.vezha.test/realms/vezha-test";
+    let oidc = build_oidc_config_from(stub.settings(&[("OIDC_EXTERNAL_ISSUER_URL", external)]))
+        .expect("config");
+    let via_external = stub.mint(&TokenSpec::user("a@vezha.test").admin().issuer(external));
+    assert!(
+        verify_admin_role(&oidc, &via_external).await,
+        "external issuer"
+    );
+    let via_internal = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(
+        verify_admin_role(&oidc, &via_internal).await,
+        "internal issuer"
+    );
+    assert!(
+        !verify_admin_role(&oidc, &wrong).await,
+        "wrong issuer still denied"
+    );
+}
+
+#[tokio::test]
+async fn verifier_fails_closed_when_the_jwks_endpoint_is_unreachable() {
+    let stub = OidcStub::start().await;
+    // Nothing listens on port 1.
+    let oidc =
+        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_URL", "http://127.0.0.1:1/certs")]))
+            .expect("config");
+    let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert!(!verify_admin_role(&oidc, &token).await);
+}
+
+// ---------------------------------------------------------------------------
+// 2. The handler stack, in-memory store (no database)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn app_admin_token_reaches_the_admin_route() {
+    let app = TestApp::in_memory().await;
+    assert!(app.state.business_db.is_none(), "in-memory mode");
+    let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
+    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let emails: Vec<&str> = body
+        .as_array()
+        .expect("a JSON array")
+        .iter()
+        .filter_map(|u| u["email"].as_str())
+        .collect();
+    assert_eq!(emails, vec!["root@vezha.test"]);
+
+    let (status, me) = app.request("GET", "/api/auth/me", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["isPlatformAdmin"], true);
+}
+
+#[tokio::test]
+async fn app_non_admin_token_is_forbidden_on_the_admin_route() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("user@vezha.test"));
+    let response = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+
+    // ... but is authenticated, and not a platform admin.
+    let (status, me) = app.request("GET", "/api/auth/me", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["isPlatformAdmin"], false);
+    let (status, _) = app.request("GET", USER_ROUTE, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn app_without_a_token_is_unauthorized() {
+    let app = TestApp::in_memory().await;
+    for route in [ADMIN_ROUTE, USER_ROUTE, "/api/auth/me"] {
+        let response = app.request("GET", route, None).await;
+        assert_error(&response, StatusCode::UNAUTHORIZED, ERR_MISSING_TOKEN);
+    }
+    // A non-Bearer scheme is "no token" too.
+    let response = app
+        .request_with_headers("GET", ADMIN_ROUTE, &[("authorization", "Basic dTpw")])
+        .await;
+    assert_error(&response, StatusCode::UNAUTHORIZED, ERR_MISSING_TOKEN);
+    assert_eq!(app.stub.userinfo_hits(), 0, "the IdP is never asked");
+}
+
+/// Every bad token, with the stub behaving like Keycloak (userinfo verifies
+/// the token), is rejected with 401 on both an admin and an ordinary route.
+#[tokio::test]
+async fn app_rejects_bad_tokens_the_idp_refuses() {
+    let app = TestApp::in_memory().await;
+    let stub = &app.stub;
+    let tokens: Vec<(&str, String)> = vec![
+        (
+            "signed by an unknown key",
+            stub.mint(
+                &TokenSpec::user("x@vezha.test")
+                    .admin()
+                    .signed_by_rogue_key(),
+            ),
+        ),
+        (
+            "unknown kid",
+            stub.mint(
+                &TokenSpec::user("x@vezha.test")
+                    .admin()
+                    .rogue_key_unknown_kid(),
+            ),
+        ),
+        (
+            "expired",
+            stub.mint(&TokenSpec::user("x@vezha.test").admin().expired()),
+        ),
+        (
+            "wrong issuer",
+            stub.mint(&TokenSpec::user("x@vezha.test").admin().wrong_issuer()),
+        ),
+        (
+            "no kid",
+            stub.mint(&TokenSpec::user("x@vezha.test").admin().without_kid()),
+        ),
+        ("HS256 confusion", stub.mint_hs256_confusion("x@vezha.test")),
+        ("not a jwt", "not-a-jwt".to_string()),
+    ];
+    for (label, token) in &tokens {
+        for route in [ADMIN_ROUTE, USER_ROUTE] {
+            let response = app.request("GET", route, Some(token)).await;
+            assert_eq!(
+                (response.0, response.1["code"].as_str()),
+                (StatusCode::UNAUTHORIZED, Some(ERR_IDP_REJECTED)),
+                "{label} on {route}: {:?}",
+                response.1
+            );
+        }
+    }
+    assert!(app.stub.userinfo_hits() >= tokens.len() * 2);
+
+    // Control: a clean admin token is accepted by the same stub and app.
+    let ok = app.stub.mint(&TokenSpec::user("x@vezha.test").admin());
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&ok)).await.0,
+        StatusCode::OK
+    );
+}
+
+/// The production verifier on its own: an identity provider that vouches for
+/// everything (`Lenient`) does not make a forged token an admin. The caller is
+/// still authenticated as an ordinary user, because `fetch_oidc_profile`
+/// trusts the IdP's answer - that is how production is built (TASK-039-H adds
+/// the local check only for the admin claim).
+#[tokio::test]
+async fn app_verifier_denies_admin_even_if_the_idp_vouches_for_a_forged_token() {
+    let app = TestApp::in_memory().await;
+    app.stub.set_userinfo_mode(UserinfoMode::Lenient);
+    let stub = &app.stub;
+    let forged: Vec<(&str, String)> = vec![
+        (
+            "signed by an unknown key",
+            stub.mint(
+                &TokenSpec::user("f@vezha.test")
+                    .admin()
+                    .signed_by_rogue_key(),
+            ),
+        ),
+        (
+            "unknown kid",
+            stub.mint(
+                &TokenSpec::user("f@vezha.test")
+                    .admin()
+                    .rogue_key_unknown_kid(),
+            ),
+        ),
+        (
+            "expired",
+            stub.mint(&TokenSpec::user("f@vezha.test").admin().expired()),
+        ),
+        (
+            "wrong issuer",
+            stub.mint(&TokenSpec::user("f@vezha.test").admin().wrong_issuer()),
+        ),
+        (
+            "no kid",
+            stub.mint(&TokenSpec::user("f@vezha.test").admin().without_kid()),
+        ),
+        ("HS256 confusion", stub.mint_hs256_confusion("f@vezha.test")),
+    ];
+    for (label, token) in &forged {
+        let response = app.request("GET", ADMIN_ROUTE, Some(token)).await;
+        assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+        let (status, me) = app.request("GET", "/api/auth/me", Some(token)).await;
+        assert_eq!(
+            (status, me["isPlatformAdmin"].clone()),
+            (StatusCode::OK, serde_json::json!(false)),
+            "{label}"
+        );
+    }
+
+    // Control (same lenient stub, same app): a genuinely signed admin token
+    // IS admin, so the 403s above are the verifier's doing.
+    let genuine = app.stub.mint(&TokenSpec::user("f@vezha.test").admin());
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&genuine)).await.0,
+        StatusCode::OK
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. The handler stack over a seeded disposable Postgres
+// ---------------------------------------------------------------------------
+
+const NEEDS_DB: &str =
+    "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)";
+
+async fn seeded_app() -> (TestApp, AuthFixture) {
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = AuthFixture::seed(&db).await;
+    (TestApp::with_database(db).await, fixture)
+}
+
+async fn stored_admin_flag(app: &TestApp, id: Uuid) -> bool {
+    let db = app.db.as_ref().expect("database-backed app");
+    let client = connect_postgres(db.url(), "probe").await.unwrap();
+    client
+        .query_one("SELECT is_admin FROM app_users WHERE id = $1", &[&id])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_platform_admin_reaches_the_admin_route() {
+    let _ = NEEDS_DB;
+    let (app, fx) = seeded_app().await;
+    assert!(app.state.business_db.is_some(), "database-backed mode");
+    let token = app.stub.mint(&fx.platform_admin.token_spec().admin());
+    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut emails: Vec<String> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["email"].as_str().unwrap().to_string())
+        .collect();
+    emails.sort();
+    // The deleted user is filtered out by the handler; the blocked one is not.
+    let mut expected: Vec<String> = [
+        &fx.platform_admin,
+        &fx.owner,
+        &fx.cluster_admin,
+        &fx.manager,
+        &fx.viewer,
+        &fx.outsider,
+        &fx.blocked,
+    ]
+    .iter()
+    .map(|u| u.email.clone())
+    .collect();
+    expected.sort();
+    assert_eq!(emails, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_cluster_roles_do_not_grant_platform_admin() {
+    let (app, fx) = seeded_app().await;
+    for user in [
+        &fx.owner,
+        &fx.cluster_admin,
+        &fx.manager,
+        &fx.viewer,
+        &fx.outsider,
+    ] {
+        let token = app.stub.mint(&user.token_spec());
+        let response = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+        assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+    }
+    // Claiming cluster-ish role names in the token changes nothing.
+    let token =
+        app.stub.mint(
+            &fx.outsider
+                .token_spec()
+                .roles(&["Owner", "Admin", "cluster-admin"]),
+        );
+    let response = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+}
+
+/// Cluster roles are read from `clusters.owner_id` / `cluster_members.role`
+/// in the database, never from the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_cluster_role_comes_from_the_database() {
+    let (app, fx) = seeded_app().await;
+    let path = format!("/api/clusters/{}/my-role", fx.cluster_id);
+    for (user, role) in [
+        (&fx.owner, "Owner"),
+        (&fx.cluster_admin, "Admin"),
+        (&fx.manager, "Manager"),
+        (&fx.viewer, "Viewer"),
+    ] {
+        let token = app.stub.mint(&user.token_spec());
+        let (status, body) = app.request("GET", &path, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{}: {body}", user.email);
+        assert_eq!(body["role"], role, "{}", user.email);
+        assert_eq!(body["isPlatformAdmin"], false);
+    }
+    let token = app.stub.mint(&fx.outsider.token_spec());
+    let response = app.request("GET", &path, Some(&token)).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_CLUSTER_DENIED);
+
+    // A platform admin who is not a member sees the cluster, with no role.
+    let token = app.stub.mint(&fx.platform_admin.token_spec().admin());
+    let (status, body) = app.request("GET", &path, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (body["role"].clone(), body["isPlatformAdmin"].clone()),
+        (serde_json::Value::Null, serde_json::json!(true))
+    );
+
+    // The list route is scoped to the caller's clusters.
+    let token = app.stub.mint(&fx.viewer.token_spec());
+    let (_, list) = app.request("GET", USER_ROUTE, Some(&token)).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let token = app.stub.mint(&fx.outsider.token_spec());
+    let (_, list) = app.request("GET", USER_ROUTE, Some(&token)).await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+/// Blocked and deleted are DB decisions (step 6 in the `oidc_stub` module
+/// comment): a perfectly valid, correctly signed token is still refused with
+/// 403 on every authenticated route, admin claim or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_blocked_and_deleted_users_are_rejected() {
+    let (app, fx) = seeded_app().await;
+    for (user, code) in [(&fx.blocked, ERR_BLOCKED), (&fx.deleted, ERR_DELETED)] {
+        for spec in [user.token_spec(), user.token_spec().admin()] {
+            let token = app.stub.mint(&spec);
+            for route in [USER_ROUTE, "/api/auth/me", ADMIN_ROUTE] {
+                let response = app.request("GET", route, Some(&token)).await;
+                assert_error(&response, StatusCode::FORBIDDEN, code);
+            }
+        }
+    }
+    // Control: an active user with the same shape of token passes.
+    let token = app.stub.mint(&fx.outsider.token_spec());
+    assert_eq!(
+        app.request("GET", USER_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+}
+
+/// The block is live: flipping `blocked_at` in the database changes the very
+/// next request, with the same token (there is no token-side state).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_block_and_unblock_take_effect_on_the_next_request() {
+    let (app, fx) = seeded_app().await;
+    let token = app.stub.mint(&fx.outsider.token_spec());
+    assert_eq!(
+        app.request("GET", USER_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+
+    let url = app.db.as_ref().unwrap().url().to_string();
+    let client = connect_postgres(&url, "flip").await.unwrap();
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = $1",
+            &[&fx.outsider.id],
+        )
+        .await
+        .unwrap();
+    let response = app.request("GET", USER_ROUTE, Some(&token)).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_BLOCKED);
+
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NULL WHERE id = $1",
+            &[&fx.outsider.id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        app.request("GET", USER_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+}
+
+/// The token claim, not the stored `is_admin` flag, is authoritative - and
+/// the flag is rewritten to match on each request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_admin_claim_overrides_the_stored_flag() {
+    let (app, fx) = seeded_app().await;
+
+    // Stored admin, token without the role: demoted.
+    assert!(stored_admin_flag(&app, fx.platform_admin.id).await);
+    let token = app.stub.mint(&fx.platform_admin.token_spec());
+    let response = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+    assert!(!stored_admin_flag(&app, fx.platform_admin.id).await);
+
+    // Stored non-admin, token with the role: promoted.
+    assert!(!stored_admin_flag(&app, fx.outsider.id).await);
+    let token = app.stub.mint(&fx.outsider.token_spec().admin());
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+    assert!(stored_admin_flag(&app, fx.outsider.id).await);
+}
+
+/// A stored admin flag cannot be used to keep admin rights with a forged
+/// token: the IdP (Keycloak-like stub) refuses it outright, and a vouching
+/// IdP still gets the production verifier's denial plus a demotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_forged_tokens_do_not_keep_a_stored_admin_flag() {
+    let (app, fx) = seeded_app().await;
+    let admin = &fx.platform_admin;
+    let forged = [
+        app.stub
+            .mint(&admin.token_spec().admin().signed_by_rogue_key()),
+        app.stub
+            .mint(&admin.token_spec().admin().rogue_key_unknown_kid()),
+        app.stub.mint(&admin.token_spec().admin().expired()),
+        app.stub.mint(&admin.token_spec().admin().wrong_issuer()),
+    ];
+    // Keycloak-like IdP: refused before any user lookup.
+    for token in &forged {
+        let response = app.request("GET", ADMIN_ROUTE, Some(token)).await;
+        assert_error(&response, StatusCode::UNAUTHORIZED, ERR_IDP_REJECTED);
+    }
+    assert!(
+        stored_admin_flag(&app, admin.id).await,
+        "refused tokens touch nothing"
+    );
+
+    // Vouching IdP: authenticated, but not admin; the stored flag follows.
+    app.stub.set_userinfo_mode(UserinfoMode::Lenient);
+    let response = app.request("GET", ADMIN_ROUTE, Some(&forged[0])).await;
+    assert_error(&response, StatusCode::FORBIDDEN, ERR_NOT_ADMIN);
+    assert!(!stored_admin_flag(&app, admin.id).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_first_login_provisions_the_user_from_the_token() {
+    let (app, _fx) = seeded_app().await;
+    let sub = Uuid::new_v4();
+    let token = app
+        .stub
+        .mint(&TokenSpec::user("newcomer@vezha.test").sub(sub).admin());
+    let (status, _) = app.request("GET", USER_ROUTE, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let db = app.db.as_ref().unwrap();
+    let client = connect_postgres(db.url(), "probe").await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT id, is_admin, blocked_at IS NULL AND deleted_at IS NULL AS active \
+             FROM app_users WHERE email = 'newcomer@vezha.test'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row.get::<_, Uuid>("id"),
+        sub,
+        "app_users.id is the Keycloak sub"
+    );
+    assert!(row.get::<_, bool>("is_admin"));
+    assert!(row.get::<_, bool>("active"));
+}
