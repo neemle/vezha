@@ -1,0 +1,10 @@
+POST /api/auth/refresh-cookie
+> auth: auth_token cookie of a valid user, no CSRF token
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010026",
+  "error": "missing refresh cookie"
+}

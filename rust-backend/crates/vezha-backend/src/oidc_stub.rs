@@ -203,10 +203,7 @@ pub(crate) enum UserinfoMode {
     /// (VEZHA-44) Ignores the token and answers `status` with `body`
     /// verbatim (JSON content type): a 5xx, an unparsable body, a profile
     /// without an email, ...
-    Fixed {
-        status: u16,
-        body: &'static str,
-    },
+    Fixed { status: u16, body: &'static str },
 }
 
 /// (VEZHA-44) How the stub's `/token` endpoint behaves. The login, refresh
@@ -432,7 +429,10 @@ impl OidcStub {
     pub(crate) async fn stop(&self) {
         self.task.abort();
         for _ in 0..200 {
-            if tokio::net::TcpStream::connect(self.state.addr).await.is_err() {
+            if tokio::net::TcpStream::connect(self.state.addr)
+                .await
+                .is_err()
+            {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

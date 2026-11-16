@@ -1,0 +1,10 @@
+PUT /api/does-not-exist
+> auth: auth_token cookie of a valid user, no CSRF token
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00010027",
+  "error": "missing or invalid X-CSRF-Token header"
+}

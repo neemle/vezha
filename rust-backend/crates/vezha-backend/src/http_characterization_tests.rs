@@ -81,6 +81,11 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
          only the 404 paths are pinned, and the known-name case is skipped when /app/downloads exists",
     ),
     (
+        "auth rate limiter: window length, sweep and entry cap",
+        "the 5 s window needs a clock seam (or a 5 s wait) and the over-cap eviction needs thousands of \
+         distinct client IPs; only the one-request-per-window behaviour and the first-XFF-entry keying are pinned",
+    ),
+    (
         "auth cookies without Secure",
         "INSECURE_DEV_COOKIES is process-global; only the production default (Secure) is pinned",
     ),
@@ -531,6 +536,58 @@ fn mem_cases() -> Vec<Case> {
         )
         .creds(Cookie),
         case("csrf_guard_ignores_paths_outside_api", "POST", "/some-page").creds(Cookie),
+        // The other unsafe methods are guarded too (QA finding on VEZHA-44).
+        case(
+            "csrf_put_with_cookie_auth_without_token_is_forbidden",
+            "PUT",
+            "/api/does-not-exist",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_patch_with_cookie_auth_without_token_is_forbidden",
+            "PATCH",
+            "/api/does-not-exist",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_delete_with_cookie_auth_without_token_is_forbidden",
+            "DELETE",
+            "/api/does-not-exist",
+        )
+        .creds(Cookie),
+        // The exempt /api/auth/* routes must NOT demand a CSRF token even when
+        // an auth_token cookie is present (each would answer 403 0x00010027
+        // if it lost its exemption).
+        case(
+            "csrf_exempt_register_ignores_the_cookie",
+            "POST",
+            "/api/auth/register",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_exempt_refresh_ignores_the_cookie",
+            "POST",
+            "/api/auth/refresh",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_exempt_refresh_cookie_ignores_the_cookie",
+            "POST",
+            "/api/auth/refresh-cookie",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_exempt_oidc_exchange_ignores_the_cookie",
+            "POST",
+            "/api/auth/oidc-exchange",
+        )
+        .creds(Cookie),
+        case(
+            "csrf_exempt_oidc_config_ignores_the_cookie",
+            "POST",
+            "/api/auth/oidc-config",
+        )
+        .creds(Cookie),
         // ---- auth: oidc-config, me, logout ----------------------------
         case("oidc_config", "GET", "/api/auth/oidc-config").covers(&["GET /api/auth/oidc-config"]),
         case("oidc_config_rejects_post", "POST", "/api/auth/oidc-config"),

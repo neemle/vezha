@@ -1,0 +1,7 @@
+POST /api/auth/oidc-config
+> auth: auth_token cookie of a valid user, no CSRF token
+
+405 Method Not Allowed
+allow: GET,HEAD
+
+<empty body>

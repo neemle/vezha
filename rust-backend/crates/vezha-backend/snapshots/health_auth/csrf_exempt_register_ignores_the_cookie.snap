@@ -1,0 +1,7 @@
+POST /api/auth/register
+> auth: auth_token cookie of a valid user, no CSRF token
+
+415 Unsupported Media Type
+content-type: text/plain; charset=utf-8
+
+Expected request with `Content-Type: application/json`
