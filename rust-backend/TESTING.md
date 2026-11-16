@@ -117,7 +117,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
-| `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences), 211 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -142,10 +142,10 @@ How the runner behaves (details in the `characterization.rs` header):
   A write request never shares a database, even when it is expected to be denied.
   Cases are order-independent and run concurrently (6 at a time; the runtime is
   single-threaded, this only overlaps database waits). The suite 2 database tier
-  takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 40-45 s
+  takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own), so the whole
   `--ignored` run (all suites and the other database tests, `--test-threads 8`)
-  is about 60-75 s (34 tests); the plain `cargo test` suite about 2 s.
+  is about 70-85 s (36 tests); the plain `cargo test` suite about 2 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -192,6 +192,15 @@ How the runner behaves (details in the `characterization.rs` header):
   features; the full list is `UNCOVERED_BEHAVIOURS`. No in-scope handler calls
   Keycloak, SMTP or Redis (an invitation only inserts a row), so no stub for
   them was needed; the metrics database is a plain-Postgres stand-in.
+- Suite 3 extras (QA round): a second guard requires, per route, a recorded
+  401/403 from the DATABASE tier and from an authenticated caller (a case with a
+  token or a non-anonymous matrix cell), because the anonymous in-memory sweep
+  alone proves nothing about role checks; `assert_clean_environment` also rejects
+  `VEZHA_TIMESCALE_RETENTION_DAYS` (the one variable the admin handlers read at
+  request time) and is unit-tested through the pure `environment_problems`;
+  `TestApp::builder().config_value(key, value)` feeds the production config
+  reader one more setting (used to assert that `KEYCLOAK_ADMIN_PASSWORD` reaches
+  the admin token request, with a placeholder asserted in code, never snapshotted).
 - Suite 3 (`platform_admin`): every route has a recorded success and denial
   (anonymous 401, plain user / cluster roles / blocked / deleted 403, in
   matrices and cases) and `matrix_memory_*` sweeps run in the plain `cargo test`.

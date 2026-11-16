@@ -1,6 +1,6 @@
 matrix: post_server_clear_metrics
 > every cell runs on its own fresh copy of the fixture database
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > metrics database: a plain-Postgres stand-in for TimescaleDB with recent samples (and two 1-minute buckets) for server web-01 only: with one server the disk-usage rows cannot change order between runs
 
 POST /api/platform-admin/servers/{server_id}/clear-metrics

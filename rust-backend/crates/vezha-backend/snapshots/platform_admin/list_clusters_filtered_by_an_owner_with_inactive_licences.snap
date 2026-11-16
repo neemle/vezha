@@ -1,0 +1,72 @@
+GET /api/platform-admin/clusters?ownerId={owner_user_id}
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "activeLicenseCount": 3,
+    "alertCount": 1,
+    "createdAt": "<ts>",
+    "customerId": "<owner>",
+    "customerName": "Sorting Charlie",
+    "id": "<cluster-c>",
+    "lastIncidentEndedAt": null,
+    "lastIncidentStartedAt": "<ts>",
+    "lastIncidentTitle": "Old incident",
+    "name": "empty-cluster",
+    "ownerEmail": "owner@vezha.test",
+    "ownerId": "<owner>",
+    "selectedCharts": [],
+    "serverCount": 1,
+    "servers": [
+      {
+        "activeLicenseId": null,
+        "activeLicenseLevel": null,
+        "hostname": "app-01.example.test",
+        "id": "<server-pending>",
+        "lastSeenAt": null,
+        "name": "app-01",
+        "os": "linux"
+      }
+    ]
+  },
+  {
+    "activeLicenseCount": 3,
+    "alertCount": 0,
+    "createdAt": "<ts>",
+    "customerId": "<owner>",
+    "customerName": "Sorting Charlie",
+    "id": "<cluster-a>",
+    "lastIncidentEndedAt": null,
+    "lastIncidentStartedAt": "<ts>",
+    "lastIncidentTitle": "Cluster-wide maintenance",
+    "name": "fixture-cluster",
+    "ownerEmail": "owner@vezha.test",
+    "ownerId": "<owner>",
+    "selectedCharts": [],
+    "serverCount": 2,
+    "servers": [
+      {
+        "activeLicenseId": null,
+        "activeLicenseLevel": null,
+        "hostname": "db-01.example.test",
+        "id": "<server-db>",
+        "lastSeenAt": null,
+        "name": "db-01",
+        "os": "freebsd"
+      },
+      {
+        "activeLicenseId": null,
+        "activeLicenseLevel": null,
+        "hostname": "web-01.example.test",
+        "id": "<server-web>",
+        "lastSeenAt": null,
+        "name": "web-01",
+        "os": "linux"
+      }
+    ]
+  }
+]

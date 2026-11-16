@@ -1,6 +1,6 @@
 GET /api/platform-admin/customers?sortField=email&sortOrder=ASC
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 200 OK
 content-type: application/json
@@ -60,7 +60,7 @@ content-type: application/json
       "id": "<other-owner>",
       "isPlatformAdmin": false,
       "licenseCount": 1,
-      "name": "other-owner@vezha.test",
+      "name": "Sorting Bravo",
       "serverCount": 1
     },
     {
@@ -88,8 +88,8 @@ content-type: application/json
       "id": "<owner>",
       "isPlatformAdmin": false,
       "licenseCount": 4,
-      "name": "owner@vezha.test",
-      "serverCount": 2
+      "name": "Sorting Charlie",
+      "serverCount": 3
     },
     {
       "activeSshSessions": 0,
@@ -123,14 +123,14 @@ content-type: application/json
       "activeSshSessions": 0,
       "activeVncSessions": 0,
       "blockedAt": null,
-      "clusterCount": 0,
+      "clusterCount": 3,
       "createdAt": "<ts>",
       "deletedAt": null,
       "email": "viewer@vezha.test",
       "id": "<viewer>",
       "isPlatformAdmin": false,
-      "licenseCount": 0,
-      "name": "viewer@vezha.test",
+      "licenseCount": 2,
+      "name": "Sorting Alpha",
       "serverCount": 0
     }
   ],

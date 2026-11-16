@@ -1,13 +1,13 @@
 DELETE /api/platform-admin/licenses/{license_id}
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 204 No Content
 
 <empty body>
 
 database rows, before -> after the call:
-  licenses not deleted: 5 -> 4
-  licenses rows: 6 -> 6
-  active license assignments of server web: 1 -> 1
-  license assignments of server web: 1 -> 1
+  licenses not deleted: 7 -> 6
+  licenses rows: 8 -> 8
+  active license assignments of server web: 2 -> 2
+  license assignments of server web: 2 -> 2

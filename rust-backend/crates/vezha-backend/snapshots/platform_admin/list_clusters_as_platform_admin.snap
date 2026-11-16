@@ -1,6 +1,6 @@
 GET /api/platform-admin/clusters
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 200 OK
 content-type: application/json
@@ -11,7 +11,7 @@ content-type: application/json
     "alertCount": 1,
     "createdAt": "<ts>",
     "customerId": "<owner>",
-    "customerName": "owner@vezha.test",
+    "customerName": "Sorting Charlie",
     "id": "<cluster-c>",
     "lastIncidentEndedAt": null,
     "lastIncidentStartedAt": "<ts>",
@@ -20,15 +20,25 @@ content-type: application/json
     "ownerEmail": "owner@vezha.test",
     "ownerId": "<owner>",
     "selectedCharts": [],
-    "serverCount": 0,
-    "servers": []
+    "serverCount": 1,
+    "servers": [
+      {
+        "activeLicenseId": null,
+        "activeLicenseLevel": null,
+        "hostname": "app-01.example.test",
+        "id": "<server-pending>",
+        "lastSeenAt": null,
+        "name": "app-01",
+        "os": "linux"
+      }
+    ]
   },
   {
     "activeLicenseCount": 3,
     "alertCount": 0,
     "createdAt": "<ts>",
     "customerId": "<owner>",
-    "customerName": "owner@vezha.test",
+    "customerName": "Sorting Charlie",
     "id": "<cluster-a>",
     "lastIncidentEndedAt": null,
     "lastIncidentStartedAt": "<ts>",
@@ -64,7 +74,7 @@ content-type: application/json
     "alertCount": 0,
     "createdAt": "<ts>",
     "customerId": "<other-owner>",
-    "customerName": "other-owner@vezha.test",
+    "customerName": "Sorting Bravo",
     "id": "<cluster-b>",
     "lastIncidentEndedAt": null,
     "lastIncidentStartedAt": null,
@@ -85,5 +95,56 @@ content-type: application/json
         "os": "macos"
       }
     ]
+  },
+  {
+    "activeLicenseCount": 2,
+    "alertCount": 0,
+    "createdAt": "<ts>",
+    "customerId": "<viewer>",
+    "customerName": "Sorting Alpha",
+    "id": "<viewer-cluster-1>",
+    "lastIncidentEndedAt": null,
+    "lastIncidentStartedAt": null,
+    "lastIncidentTitle": null,
+    "name": "viewer-cluster-1",
+    "ownerEmail": "viewer@vezha.test",
+    "ownerId": "<viewer>",
+    "selectedCharts": [],
+    "serverCount": 0,
+    "servers": []
+  },
+  {
+    "activeLicenseCount": 2,
+    "alertCount": 0,
+    "createdAt": "<ts>",
+    "customerId": "<viewer>",
+    "customerName": "Sorting Alpha",
+    "id": "<viewer-cluster-2>",
+    "lastIncidentEndedAt": null,
+    "lastIncidentStartedAt": null,
+    "lastIncidentTitle": null,
+    "name": "viewer-cluster-2",
+    "ownerEmail": "viewer@vezha.test",
+    "ownerId": "<viewer>",
+    "selectedCharts": [],
+    "serverCount": 0,
+    "servers": []
+  },
+  {
+    "activeLicenseCount": 2,
+    "alertCount": 0,
+    "createdAt": "<ts>",
+    "customerId": "<viewer>",
+    "customerName": "Sorting Alpha",
+    "id": "<viewer-cluster-3>",
+    "lastIncidentEndedAt": null,
+    "lastIncidentStartedAt": null,
+    "lastIncidentTitle": null,
+    "name": "viewer-cluster-3",
+    "ownerEmail": "viewer@vezha.test",
+    "ownerId": "<viewer>",
+    "selectedCharts": [],
+    "serverCount": 0,
+    "servers": []
   }
 ]

@@ -1,6 +1,6 @@
 matrix: put_server_unblock
 > every cell runs on its own fresh copy of the fixture database
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 PUT /api/platform-admin/servers/{db_server_id}/unblock
   anonymous       401 0x00010023 missing bearer token | db: unchanged

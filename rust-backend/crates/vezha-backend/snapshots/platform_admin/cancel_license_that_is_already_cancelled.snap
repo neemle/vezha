@@ -1,6 +1,6 @@
 PUT /api/platform-admin/licenses/{cancelled_license_id}/cancel
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"comment":"moved to another provider","reason":"requested by the customer"}
 
 409 Conflict
@@ -13,3 +13,5 @@ content-type: application/json
 
 database rows, before -> after the call:
   cancelled licenses: 1 -> 1
+  the cancelled licence keeps its first reason and comment: 1 -> 1
+  assignments of the cancelled licence still active: 1 -> 1

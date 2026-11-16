@@ -1,6 +1,6 @@
 POST /api/platform-admin/servers/{db_server_id}/issue-license
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"endDate":"<date>","level":"Level720","startDate":"<date>"}
 
 201 Created
@@ -25,5 +25,5 @@ content-type: application/json
 }
 
 database rows, before -> after the call:
-  licenses rows: 6 -> 7
-  servers with ingest_mode Active: 2 -> 3
+  licenses rows: 8 -> 9
+  servers with ingest_mode Active: 3 -> 4

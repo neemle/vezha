@@ -1,7 +1,7 @@
 DELETE /api/platform-admin/customers/{owner_user_id}
 > auth: bearer token of a valid platform admin
 > keycloak admin API: answers normally (token 200, user calls 204)
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 204 No Content
 
@@ -10,10 +10,10 @@ DELETE /api/platform-admin/customers/{owner_user_id}
 database rows, before -> after the call:
   deleted users: 1 -> 2
   app_users rows: 10 -> 10
-  clusters: 3 -> 3
-  servers: 3 -> 3
-  licenses not deleted: 5 -> 5
-  active license assignments of server web: 1 -> 1
+  clusters: 6 -> 6
+  servers: 4 -> 4
+  licenses not deleted: 7 -> 7
+  active license assignments of server web: 2 -> 2
   otps rows: 3 -> 3
   cluster members (all clusters): 10 -> 10
 

@@ -243,9 +243,19 @@ pub(crate) struct TestAppBuilder {
     web_root: PathBuf,
     expose_swagger: bool,
     agent_binary_dir: Option<PathBuf>,
+    /// (VEZHA-46) extra `AppConfig` lookup entries; they win over the defaults.
+    config_values: Vec<(String, String)>,
 }
 
 impl TestAppBuilder {
+    /// (VEZHA-46) Gives the production configuration reader one more setting
+    /// (e.g. `KEYCLOAK_ADMIN_PASSWORD`), as the process environment would.
+    pub(crate) fn config_value(mut self, key: &str, value: &str) -> Self {
+        self.config_values
+            .push((key.to_string(), value.to_string()));
+        self
+    }
+
     /// Back the app with `db` (already seeded by the caller if needed).
     pub(crate) fn database(mut self, db: TestDb) -> Self {
         self.db = Some(db);
@@ -285,11 +295,17 @@ impl TestAppBuilder {
 
     pub(crate) async fn build(self) -> TestApp {
         let stub = OidcStub::start().await;
-        let mut config = AppConfig::from_lookup(&|key: &str| match key {
-            "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
-            "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
-            "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
-            _ => None,
+        let extra = self.config_values;
+        let mut config = AppConfig::from_lookup(&|key: &str| {
+            if let Some((_, value)) = extra.iter().find(|(name, _)| name == key) {
+                return Some(value.clone());
+            }
+            match key {
+                "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
+                "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
+                "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
+                _ => None,
+            }
         })
         .expect("test app config");
         config.business_db_url = self.db.as_ref().map(|db| db.url().to_string());
@@ -321,6 +337,7 @@ impl TestApp {
             web_root: PathBuf::from("."),
             expose_swagger: false,
             agent_binary_dir: None,
+            config_values: Vec::new(),
         }
     }
 

@@ -1,6 +1,6 @@
 PUT /api/platform-admin/servers/{server_id}/ip-stick-mode
 > auth: bearer token of a user outside the cluster
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 > body: {"enabled":false}
 
 403 Forbidden
@@ -12,4 +12,4 @@ content-type: application/json
 }
 
 database rows, before -> after the call:
-  servers with ip_stick_mode: 3 -> 3
+  servers with ip_stick_mode: 4 -> 4

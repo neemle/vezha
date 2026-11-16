@@ -1,11 +1,11 @@
 matrix: post_server_issue_license
 > every cell runs on its own fresh copy of the fixture database
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 POST /api/platform-admin/servers/{server_id}/issue-license
 > body: {"level":"Level720","startDate":"2020-01-01","endDate":"2120-01-01"}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
-  platform admin  201 | db: licenses rows 6->7, license assignments of server web 1->2
+  platform admin  201 | db: licenses rows 8->9, license assignments of server web 2->3
   owner           403 0x00080038 platform admin role is required | db: unchanged
   Admin           403 0x00080038 platform admin role is required | db: unchanged
   Viewer          403 0x00080038 platform admin role is required | db: unchanged

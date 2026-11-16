@@ -1,6 +1,6 @@
 GET /api/platform-admin/users
 > auth: bearer token of a valid platform admin
-> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)
 
 200 OK
 content-type: application/json
@@ -29,7 +29,7 @@ content-type: application/json
     "isPlatformAdmin": false,
     "licenseExpiresAt": null,
     "licenseLevel": "Total",
-    "name": "owner@vezha.test",
+    "name": "Sorting Charlie",
     "platformPaused": false
   },
   {
@@ -68,7 +68,7 @@ content-type: application/json
     "isPlatformAdmin": false,
     "licenseExpiresAt": null,
     "licenseLevel": "Total",
-    "name": "viewer@vezha.test",
+    "name": "Sorting Alpha",
     "platformPaused": false
   },
   {
@@ -107,7 +107,7 @@ content-type: application/json
     "isPlatformAdmin": false,
     "licenseExpiresAt": null,
     "licenseLevel": "Total",
-    "name": "other-owner@vezha.test",
+    "name": "Sorting Bravo",
     "platformPaused": false
   },
   {

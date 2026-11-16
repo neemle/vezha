@@ -619,28 +619,80 @@ impl Matrix {
 /// (see the `http_harness` module comment); otherwise the snapshots would
 /// silently describe a developer's shell.
 pub(crate) fn assert_clean_environment() {
-    // The two boolean flags are parsed by production with `is_truthy_env_flag`
-    // (1/true/yes/on), so `0`/`false` leave the defaults in place and are
-    // accepted here too; the bearer token matters whenever it is non-empty.
+    let problems = environment_problems(&|name| std::env::var(name).ok());
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// What is wrong with the environment `lookup` describes (one message per
+/// offending variable); pure, so it is unit-tested without touching the
+/// process environment.
+///
+/// The two boolean flags are parsed by production with `is_truthy_env_flag`
+/// (1/true/yes/on), so `0`/`false` leave the defaults in place and are accepted
+/// too; the bearer token and the retention override matter whenever they are
+/// non-blank. `VEZHA_TIMESCALE_RETENTION_DAYS` (VEZHA-46) is the one variable the
+/// platform admin handlers read at request time (`disk-usage` reports it as
+/// `retentionDays`; the snapshots assume the default 7); every other
+/// `env::var` in `main.rs` is read at start-up, by code these suites do not
+/// run, or by routes of other suites.
+fn environment_problems(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut problems = Vec::new();
     for var in ["INSECURE_DEV_COOKIES", "ALLOW_SELF_SERVE_REGISTRATION"] {
-        let value = std::env::var(var).unwrap_or_default();
-        assert!(
-            !is_truthy_env_flag(&value),
-            "{var} is enabled in the test process environment; the HTTP snapshots describe the \
-             production defaults - unset it (or set it to 0/false) before running these tests"
-        );
+        let value = lookup(var).unwrap_or_default();
+        if is_truthy_env_flag(&value) {
+            problems.push(format!(
+                "{var} is enabled in the test process environment; the HTTP snapshots describe the \
+                 production defaults - unset it (or set it to 0/false) before running these tests"
+            ));
+        }
     }
-    let token = std::env::var("PROMETHEUS_BEARER_TOKEN").unwrap_or_default();
-    assert!(
-        token.trim().is_empty(),
-        "PROMETHEUS_BEARER_TOKEN is set in the test process environment; the HTTP snapshots \
-         describe the production defaults - unset it before running these tests"
-    );
+    for var in ["PROMETHEUS_BEARER_TOKEN", "VEZHA_TIMESCALE_RETENTION_DAYS"] {
+        if !lookup(var).unwrap_or_default().trim().is_empty() {
+            problems.push(format!(
+                "{var} is set in the test process environment; the HTTP snapshots describe the \
+                 production defaults - unset it before running these tests"
+            ));
+        }
+    }
+    problems
 }
 
 #[test]
 fn the_environment_switches_that_change_responses_are_unset() {
     assert_clean_environment();
+}
+
+#[test]
+fn the_environment_check_names_every_variable_that_changes_a_response() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    };
+    assert!(environment_problems(&env(&[])).is_empty());
+    // false-ish and blank values leave the defaults in place
+    assert!(
+        environment_problems(&env(&[
+            ("INSECURE_DEV_COOKIES", "0"),
+            ("ALLOW_SELF_SERVE_REGISTRATION", "false"),
+            ("PROMETHEUS_BEARER_TOKEN", "  "),
+            ("VEZHA_TIMESCALE_RETENTION_DAYS", ""),
+        ]))
+        .is_empty()
+    );
+    for (name, value) in [
+        ("INSECURE_DEV_COOKIES", "1"),
+        ("ALLOW_SELF_SERVE_REGISTRATION", "true"),
+        ("PROMETHEUS_BEARER_TOKEN", "t"),
+        ("VEZHA_TIMESCALE_RETENTION_DAYS", "30"),
+    ] {
+        let problems = environment_problems(&|key| (key == name).then(|| value.to_string()));
+        assert_eq!(problems.len(), 1, "{name}: {problems:?}");
+        assert!(problems[0].starts_with(name), "{problems:?}");
+    }
 }
 
 /// The `VEZHA_CASE` substring filter, read from the environment once.
@@ -1768,6 +1820,78 @@ pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
     );
 }
 
+/// `(actor label, status)` of one row of a matrix snapshot
+/// (`  <label padded to 15> <status> ...`, see [`row`]).
+fn matrix_row_outcome(line: &str) -> Option<(&str, u16)> {
+    let body = line.strip_prefix("  ")?;
+    let label = body.get(..15)?.trim();
+    let status = body
+        .get(15..)?
+        .split_whitespace()
+        .next()?
+        .parse::<u16>()
+        .ok()
+        .filter(|s| (100..600).contains(s))?;
+    (!label.is_empty()).then_some((label, status))
+}
+
+/// With a database tier (VEZHA-46, a hole QA found): every in-scope route (not
+/// listed as uncovered) has a recorded denial (401 / 403) that comes from the
+/// DATABASE tier and from an authenticated caller - a database case that sends
+/// a token, or a non-anonymous cell of a matrix that runs on a database. The
+/// anonymous in-memory sweep alone proves nothing about the role checks that
+/// run against real users, so it does not satisfy this guard.
+pub(crate) fn assert_every_route_has_a_database_tier_denial(suite: &Suite) {
+    let inventory = inventory_routes();
+    let mut denied: Vec<String> = Vec::new();
+    for case in (suite.cases)() {
+        if case.tier() == Tier::Database && case.creds != Creds::None {
+            for (key, status) in case_outcomes(suite, &case, &inventory) {
+                if status == 401 || status == 403 {
+                    denied.push(key);
+                }
+            }
+        }
+    }
+    for matrix in (suite.matrices)() {
+        if matrix.tier() != Tier::Database {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(
+            snapshots_dir()
+                .join(suite.name)
+                .join(format!("{}.snap", matrix.snapshot_name())),
+        ) else {
+            continue;
+        };
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if let Some((method, path)) = route_header(line) {
+                current = inventory_key_for(&inventory, method, path);
+            } else if let (Some(key), Some((label, status))) = (&current, matrix_row_outcome(line))
+            {
+                if label != Actor::Anonymous.label() && (status == 401 || status == 403) {
+                    denied.push(key.clone());
+                }
+            }
+        }
+    }
+    let listed: Vec<&str> = suite.uncovered_routes.iter().map(|(k, _)| *k).collect();
+    let mut problems = Vec::new();
+    for (method, path) in &inventory {
+        let key = route_key(method, path);
+        if (suite.in_scope)(path) && !listed.contains(&key.as_str()) && !denied.contains(&key) {
+            problems.push(key);
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "routes with no recorded database-tier denial of an authenticated caller (a 401/403 from a \
+         database case with a token or a non-anonymous matrix cell):\n{}",
+        problems.join("\n")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Ownership of the route inventory across suites
 // ---------------------------------------------------------------------------
@@ -1878,6 +2002,26 @@ mod tests {
             "every route must belong to exactly one suite or deferred group:\n{}",
             problems.join("\n")
         );
+    }
+
+    #[test]
+    fn matrix_rows_are_read_by_their_fixed_width_label() {
+        assert_eq!(
+            matrix_row_outcome("  platform admin  204 | db: blocked users 1->2"),
+            Some(("platform admin", 204))
+        );
+        assert_eq!(
+            matrix_row_outcome("  anonymous       401 0x00010023 missing bearer token"),
+            Some(("anonymous", 401))
+        );
+        assert_eq!(
+            matrix_row_outcome("  Viewer          403 0x00080038 platform admin role is required"),
+            Some(("Viewer", 403))
+        );
+        // headers, notes and body lines are not rows
+        assert_eq!(matrix_row_outcome("POST /api/x"), None);
+        assert_eq!(matrix_row_outcome("> body: {\"a\":1}"), None);
+        assert_eq!(matrix_row_outcome("  outsider        no status here"), None);
     }
 
     #[test]

@@ -68,7 +68,8 @@
 //! database. Bodies of licence creation always give `startDate`: without it the
 //! start is "tomorrow" (still normalised to `<date>`, but the case would
 //! describe a moving target). `VEZHA_TIMESCALE_RETENTION_DAYS` is read by the
-//! disk-usage handler at request time; the suite assumes it is unset.
+//! disk-usage handler at request time; `assert_clean_environment` fails the
+//! run when it is set.
 //!
 //! # TimescaleDB
 //!
@@ -86,13 +87,14 @@ use uuid::Uuid;
 use super::characterization::{
     Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
-    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
-    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
-    assert_reasons_documented, build_database_app, case, matrix, run_suite, token_spec,
+    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
+    assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, case, matrix,
+    run_suite, token_spec,
 };
 use super::cluster_fixture;
 use super::connect_postgres;
-use super::http_harness::{HttpResponse, TestRequest, next_client_ip};
+use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::TestDb;
 
@@ -110,7 +112,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",
-        "needs the timescaledb extension (VEZHA-31); on the plain-Postgres stand-in `hypertable_size('metric_samples')` does not exist, the handler falls back to 0 and every actualBytes / estimatedBytes is 0 - that fallback is what is pinned, real storage sizes are not",
+        "needs the timescaledb extension (VEZHA-31); on the plain-Postgres stand-in `hypertable_size('metric_samples')` does not exist, the handler falls back to 0 and every actualBytes / estimatedBytes is 0 - that fallback is what is pinned, real storage sizes are not. The size arithmetic that follows (actualBytes = table size x the server's share of the rows; estimatedBytes = rows per second x retention seconds x bytes per row, with the span clamped to 1 s) multiplies by that 0, so a mutation of it cannot be seen; faking `hypertable_size` in the stand-in would fake the extension. The VEZHA_TIMESCALE_RETENTION_DAYS override is process-global and rejected by assert_clean_environment, so only the default 7 is pinned",
     ),
     (
         "POST servers/{id}/clear-metrics: background `VACUUM metric_samples`, hypertable chunk deletes, the 1-minute continuous aggregate",
@@ -171,6 +173,10 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "POST servers/{id}/issue-license runs three writes without a transaction (licence, assignment, ingest_mode) and does not validate level ('Platinum' is stored; create_license does validate it) or the date order (end before start is accepted as a 0-month licence); it does not deactivate the server's current assignment, so the server ends up with TWO active assignments; the licence belongs to the cluster owner as customer",
     ),
     (
+        "list_servers_as_platform_admin / server_license_assignments_with_a_pending_assignment",
+        "GET servers takes a server's active licence from the newest assignment that is not deactivated (and whose licence is active and not deleted) WITHOUT looking at its start date: app-01, whose only assignment starts in 2099 (isPending true in the assignment list), is shown with that licence's level, id and days remaining as if it were in force today",
+    ),
+    (
         "delete_license_ok_leaves_its_server_assignment_active / pause_license_that_is_cancelled_is_accepted / cancel_license_ok / list_clusters_as_platform_admin",
         "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active",
     ),
@@ -189,7 +195,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "block_customer_refreshes_blocked_at_of_a_blocked_customer",
-        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost",
+        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost: the case's probe shows the fixture user's original 2025-01-01 blocked_at gone after the call (1 -> 0)",
     ),
     (
         "a_paused_user_can_still_use_the_api (dedicated test, no snapshot) / pause_user_ok",
@@ -201,7 +207,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "vacuum_metrics_is_accepted",
-        "POST vacuum-metrics answers 202 and spawns `VACUUM FULL metric_samples` whose failure is dropped (`let _ =`); every call spawns another one (no single-flight, no rate limit). From the code: VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31)",
+        "only the immediate 202 (and the 500 without a metrics database) is proven by snapshots. The rest is CODE READING ONLY, nothing observable through the API or on the stand-in backs it: the handler spawns `VACUUM FULL metric_samples` and drops its failure (`let _ =`); every call spawns another one (no single-flight, no rate limit); VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31)",
     ),
     // ---- validation and shape ----------------------------------------------
     (
@@ -249,7 +255,7 @@ pub(crate) static SUITE: Suite = Suite {
     seed,
     seed_metrics: Some(seed_metrics),
     metrics_note: "recent samples (and two 1-minute buckets) for server web-01 only: with one server the disk-usage rows cannot change order between runs",
-    db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus a second platform admin, geo blocks and more licences",
+    db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the platform admin additions (second admin, geo blocks, more licences, server app-01, extra assignments, three clusters for the viewer)",
     strict_coverage: true,
     uncovered_routes: UNCOVERED_ROUTES,
     uncovered_behaviours: UNCOVERED_BEHAVIOURS,
@@ -293,6 +299,11 @@ fn in_scope_routes_are_covered_or_listed() {
 #[test]
 fn every_route_has_a_recorded_success_and_denial() {
     assert_every_route_has_a_success_and_a_denial(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_database_tier_denial_of_an_authenticated_caller() {
+    assert_every_route_has_a_database_tier_denial(&SUITE);
 }
 
 #[test]
@@ -342,6 +353,16 @@ const NAMED: &[(&str, &str)] = &[
     ("paused_license_id", "license-paused"),
     ("cancelled_license_id", "license-cancelled"),
     ("deleted_license_id", "license-deleted"),
+    ("pending_server_id", "server-pending"),
+    ("viewer_cluster_1_id", "viewer-cluster-1"),
+    ("viewer_cluster_2_id", "viewer-cluster-2"),
+    ("viewer_cluster_3_id", "viewer-cluster-3"),
+    ("viewer_license_1_id", "license-viewer-1"),
+    ("viewer_license_2_id", "license-viewer-2"),
+    ("deleted_assignment_id", "assignment-deleted-license"),
+    ("cancelled_assignment_id", "assignment-cancelled-license"),
+    ("deactivated_assignment_id", "assignment-deactivated"),
+    ("pending_assignment_id", "assignment-pending"),
 ];
 
 /// The extra rows; `@name@` is replaced by the id of that name. Ordering
@@ -365,8 +386,43 @@ INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_d
    NOW() - interval '7 hours', NOW() - interval '1 day', 'invoice overdue', true, NULL, NULL, NULL, NULL),
   ('@cancelled_license_id@', '@owner_user_id@', 'Free', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
    NOW() - interval '6 hours', NULL, NULL, false, NOW() - interval '2 days', 'Cancelled by admin', 'duplicate order', NULL),
-  ('@deleted_license_id@', '@owner_user_id@', 'Total', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
+  ('@deleted_license_id@', '@owner_user_id@', 'Level360', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@',
    NOW() - interval '5 hours', NULL, NULL, true, NULL, NULL, NULL, NOW() - interval '1 day');
+
+-- A blocked user whose blocked_at is a fixed, old instant, so that a second block
+-- (which overwrites it with now()) shows in a probe.
+UPDATE app_users SET blocked_at = TIMESTAMPTZ '2025-01-01 00:00:00+00' WHERE id = '@blocked_user_id@';
+
+-- Customer list orderings that differ per column (search `Sorting` finds exactly
+-- these three): clusters viewer 3 > owner 2 > other-owner 1, servers owner 3 >
+-- other-owner 1 > viewer 0, licences owner 4 > viewer 2 > other-owner 1, names
+-- viewer < other-owner < owner, emails other-owner < owner < viewer.
+UPDATE app_users SET name = 'Sorting Alpha' WHERE id = '@user_id@';
+UPDATE app_users SET name = 'Sorting Bravo' WHERE id = '@other_owner_user_id@';
+UPDATE app_users SET name = 'Sorting Charlie' WHERE id = '@owner_user_id@';
+INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds, created_at) VALUES
+  ('@viewer_cluster_1_id@', '@user_id@', 'viewer-cluster-1', 300, NOW() + interval '3 minutes'),
+  ('@viewer_cluster_2_id@', '@user_id@', 'viewer-cluster-2', 300, NOW() + interval '4 minutes'),
+  ('@viewer_cluster_3_id@', '@user_id@', 'viewer-cluster-3', 300, NOW() + interval '5 minutes');
+INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, created_at) VALUES
+  ('@viewer_license_1_id@', '@user_id@', 'Level360', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@', NOW() - interval '4 hours'),
+  ('@viewer_license_2_id@', '@user_id@', 'Free', '2020-01-01', 12, '2099-12-31', '@platform_admin_user_id@', NOW() - interval '3 hours');
+
+-- A fourth server (cluster C) and assignments that exercise every filter of the
+-- licence subqueries of GET servers, and the order of GET license-assignments:
+--   web-01  A1 Total (active, 2020) + A2 deleted licence (active, newer)  -> shows Total
+--   db-01   assignment to the cancelled licence (is_active = false)       -> shows none
+--   b-01    deactivated assignment to a valid licence                     -> shows none
+--   app-01  assignment that starts in 2099 (pending)                      -> shows Level360
+INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode,
+                     ip_stick_mode, agent_version, arch, created_at) VALUES
+  ('@pending_server_id@', '@empty_cluster_id@', 'app-01', 'app-01.example.test', 'linux', '', false, 'Active',
+   true, '0.8.30', 'x86_64', NOW() - interval '3 days');
+INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at) VALUES
+  ('@deleted_assignment_id@', '@server_id@', '@deleted_license_id@', '2021-01-01', NULL),
+  ('@cancelled_assignment_id@', '@db_server_id@', '@cancelled_license_id@', '2020-06-01', NULL),
+  ('@deactivated_assignment_id@', '@other_server_id@', '@foreign_license_id@', '2020-06-01', '2021-01-01'),
+  ('@pending_assignment_id@', '@pending_server_id@', '@spare_license_id@', '2099-01-01', NULL);
 
 INSERT INTO geo_blocks (id, customer_id, level, code, created_at) VALUES
   ('@geo_block_id@', '@owner_user_id@', 'Country', 'DE', NOW() - interval '2 hours'),
@@ -489,6 +545,12 @@ const P_BLOCKED: (&str, &str) = (
 const P_DELETED: (&str, &str) = (
     "deleted users",
     "SELECT count(*) FROM app_users WHERE deleted_at IS NOT NULL",
+);
+/// The blocked fixture user's blocked_at is a fixed 2025-01-01 instant: 1 while
+/// it is untouched, 0 once a block has overwritten it with now().
+const P_BLOCKED_AT_KEPT: (&str, &str) = (
+    "blocked user's blocked_at is still the original 2025-01-01",
+    "SELECT count(*) FROM app_users WHERE id = '{blocked_user_id}' AND blocked_at = TIMESTAMPTZ '2025-01-01 00:00:00+00'",
 );
 const P_USERS: (&str, &str) = ("app_users rows", "SELECT count(*) FROM app_users");
 const P_PAUSED_USERS: (&str, &str) = (
@@ -874,6 +936,16 @@ fn cluster_and_server_cases() -> Vec<Case> {
         )
         .bearer_of(Admin)
         .shared_db(),
+        // the owner has a cancelled, a paused and a deleted licence next to two
+        // active ones: only the is_active, not-deleted ones are counted (the
+        // owner-filtered query is a second copy of the SQL)
+        case(
+            "list_clusters_filtered_by_an_owner_with_inactive_licences",
+            "GET",
+            "/api/platform-admin/clusters?ownerId={owner_user_id}",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
         case(
             "list_clusters_of_an_owner_without_clusters",
             "GET",
@@ -934,10 +1006,27 @@ fn cluster_and_server_cases() -> Vec<Case> {
         )
         .bearer_of(Admin)
         .shared_db(),
+        // web-01 (above) has two assignments, the newer one pointing at a deleted
+        // licence; db-01 an active assignment of a cancelled licence; app-01 one
+        // that starts in 2099; b-01 one that was deactivated
         case(
-            "server_license_assignments_of_a_server_without_any",
+            "server_license_assignments_of_a_server_with_a_cancelled_licence",
             "GET",
             "/api/platform-admin/servers/{db_server_id}/license-assignments",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_with_a_pending_assignment",
+            "GET",
+            "/api/platform-admin/servers/{pending_server_id}/license-assignments",
+        )
+        .bearer_of(Admin)
+        .shared_db(),
+        case(
+            "server_license_assignments_with_a_deactivated_assignment",
+            "GET",
+            "/api/platform-admin/servers/{other_server_id}/license-assignments",
         )
         .bearer_of(Admin)
         .shared_db(),
@@ -1097,6 +1186,53 @@ fn server_action_cases() -> Vec<Case> {
         .json(r#"{"level":"Total","startDate":"2021-01-01","endDate":"2020-01-01"}"#)
         .own_db()
         .probe(P_LICENSES.0, P_LICENSES.1),
+        // duration_months = year difference * 12 + month difference, days ignored
+        case(
+            "issue_license_partial_year_duration_counts_calendar_months",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Total","startDate":"2026-01-15","endDate":"2026-04-20"}"#)
+        .own_db()
+        .probes(&[
+            (
+                "licences stored with duration_months = 3",
+                "SELECT count(*) FROM licenses WHERE duration_months = 3",
+            ),
+            (
+                "licences stored for 2026-01-15 .. 2026-04-20",
+                "SELECT count(*) FROM licenses WHERE start_date = '2026-01-15' AND end_date = '2026-04-20'",
+            ),
+            (
+                "assignments starting 2026-01-15 on server web",
+                "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}' AND activates_at = '2026-01-15'",
+            ),
+        ]),
+        case(
+            "issue_license_end_day_before_start_day_still_counts_the_month",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Total","startDate":"2026-01-20","endDate":"2026-04-15"}"#)
+        .own_db()
+        .probe(
+            "licences stored with duration_months = 3",
+            "SELECT count(*) FROM licenses WHERE duration_months = 3",
+        ),
+        case(
+            "issue_license_across_a_year_boundary",
+            "POST",
+            ISSUE_LICENSE,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"level":"Total","startDate":"2025-11-30","endDate":"2026-02-01"}"#)
+        .own_db()
+        .probe(
+            "licences stored with duration_months = 3",
+            "SELECT count(*) FROM licenses WHERE duration_months = 3",
+        ),
         case("issue_license_invalid_start_date", "POST", ISSUE_LICENSE)
             .bearer_of(Admin)
             .json(r#"{"level":"Total","startDate":"01/01/2020","endDate":"2021-01-01"}"#)
@@ -1153,6 +1289,26 @@ fn customer_cases() -> Vec<Case> {
         case("list_customers_sorted_by_email_ascending", "GET", "/api/platform-admin/customers?sortField=email&sortOrder=ASC")
             .bearer_of(Admin)
             .shared_db(),
+        // search `Sorting` finds the three customers whose names were set so that
+        // every column below orders them differently (see ADMIN_WORLD_SQL)
+        case("list_customers_sorted_by_name_ascending", "GET", "/api/platform-admin/customers?search=Sorting&sortField=name&sortOrder=asc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_sorted_by_cluster_count_descending", "GET", "/api/platform-admin/customers?search=Sorting&sortField=clusterCount&sortOrder=desc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_sorted_by_server_count_descending", "GET", "/api/platform-admin/customers?search=Sorting&sortField=serverCount&sortOrder=desc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_sorted_by_license_count_descending", "GET", "/api/platform-admin/customers?search=Sorting&sortField=licenseCount&sortOrder=desc")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_sorted_by_license_count_ascending_snake_case_field", "GET", "/api/platform-admin/customers?search=Sorting&sortField=license_count&sortOrder=ASCEND")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_customers_search_matches_the_name_but_not_the_email", "GET", "/api/platform-admin/customers?search=charlie")
+            .bearer_of(Admin)
+            .shared_db(),
         case("list_customers_unknown_sort_field_falls_back_to_creation_time", "GET", "/api/platform-admin/customers?sortField=password&sortOrder=sideways")
             .bearer_of(Admin)
             .shared_db(),
@@ -1192,12 +1348,24 @@ fn customer_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db()
-            .probes(&[P_BLOCKED, P_DELETED, P_AUDIT]),
+            .probes(&[
+                P_BLOCKED,
+                P_DELETED,
+                P_AUDIT,
+                (
+                    "the outsider (the target) is blocked",
+                    "SELECT count(*) FROM app_users WHERE id = '{outsider_user_id}' AND blocked_at IS NOT NULL",
+                ),
+                (
+                    "users other than the target that got blocked (the blocked fixture user excepted)",
+                    "SELECT count(*) FROM app_users WHERE blocked_at IS NOT NULL AND id NOT IN ('{outsider_user_id}', '{blocked_user_id}')",
+                ),
+            ]),
         case("block_customer_refreshes_blocked_at_of_a_blocked_customer", "POST", "/api/platform-admin/customers/{blocked_user_id}/block")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
             .own_db()
-            .probes(CUSTOMER_PROBES),
+            .probes(&[P_BLOCKED, P_DELETED, P_BLOCKED_AT_KEPT]),
         case("block_customer_that_owns_clusters", "POST", "/api/platform-admin/customers/{owner_user_id}/block")
             .bearer_of(Admin)
             .kc(AdminMode::Ok)
@@ -1470,17 +1638,61 @@ fn license_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(CANCEL_BODY)
             .own_db()
-            .probes(&[P_CANCELLED_LICENSES, P_ACTIVE_ASSIGNMENTS, P_ASSIGNMENTS]),
+            .probes(&[
+                P_CANCELLED_LICENSES,
+                P_ACTIVE_ASSIGNMENTS,
+                P_ASSIGNMENTS,
+                (
+                    "licence-total: cancelled_at set",
+                    "SELECT count(*) FROM licenses WHERE id = '{license_id}' AND cancelled_at IS NOT NULL",
+                ),
+                (
+                    "licence-total: reason and comment as sent",
+                    "SELECT count(*) FROM licenses WHERE id = '{license_id}' AND cancel_reason = 'requested by the customer' AND cancel_comment = 'moved to another provider'",
+                ),
+                (
+                    "licence-total: is_active column",
+                    "SELECT count(*) FROM licenses WHERE id = '{license_id}' AND is_active",
+                ),
+                (
+                    "assignments of licence-total deactivated today",
+                    "SELECT count(*) FROM server_license_assignments WHERE license_id = '{license_id}' AND deactivated_at = CURRENT_DATE",
+                ),
+                (
+                    "assignments of OTHER licences deactivated today",
+                    "SELECT count(*) FROM server_license_assignments WHERE license_id <> '{license_id}' AND deactivated_at = CURRENT_DATE",
+                ),
+                (
+                    "licences other than licence-total cancelled by this call",
+                    "SELECT count(*) FROM licenses WHERE id <> '{license_id}' AND cancel_reason = 'requested by the customer'",
+                ),
+            ]),
         case("cancel_license_default_reason", "PUT", LICENSE_CANCEL)
             .bearer_of(Admin)
             .json("{}")
             .own_db()
-            .probe(P_CANCELLED_LICENSES.0, P_CANCELLED_LICENSES.1),
+            .probes(&[
+                P_CANCELLED_LICENSES,
+                (
+                    "licence-total: reason defaulted, no comment",
+                    "SELECT count(*) FROM licenses WHERE id = '{license_id}' AND cancel_reason = 'Cancelled by admin' AND cancel_comment IS NULL",
+                ),
+            ]),
         case("cancel_license_that_is_already_cancelled", "PUT", "/api/platform-admin/licenses/{cancelled_license_id}/cancel")
             .bearer_of(Admin)
             .json(CANCEL_BODY)
             .own_db()
-            .probe(P_CANCELLED_LICENSES.0, P_CANCELLED_LICENSES.1),
+            .probes(&[
+                P_CANCELLED_LICENSES,
+                (
+                    "the cancelled licence keeps its first reason and comment",
+                    "SELECT count(*) FROM licenses WHERE id = '{cancelled_license_id}' AND cancel_reason = 'Cancelled by admin' AND cancel_comment = 'duplicate order'",
+                ),
+                (
+                    "assignments of the cancelled licence still active",
+                    "SELECT count(*) FROM server_license_assignments WHERE license_id = '{cancelled_license_id}' AND deactivated_at IS NULL",
+                ),
+            ]),
         case("cancel_license_that_is_deleted_is_not_found", "PUT", "/api/platform-admin/licenses/{deleted_license_id}/cancel")
             .bearer_of(Admin)
             .json(CANCEL_BODY)
@@ -2372,6 +2584,93 @@ async fn a_deleted_licence_is_no_longer_the_servers_active_licence_in_the_admin_
     );
 }
 
+/// The administrator password of the configuration (`KEYCLOAK_ADMIN_PASSWORD`)
+/// must end up in the password-grant form the backend POSTs to the identity
+/// provider's master realm. The value is a made-up placeholder asserted here in
+/// code; the snapshots show the form with the (empty, unconfigured) password
+/// only, so no password-shaped literal is ever recorded.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_configured_keycloak_admin_password_reaches_the_admin_token_request() {
+    assert_clean_environment();
+    const PLACEHOLDER: &str = "placeholder-admin-pw-0123";
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = seed(&db).await;
+    let app = TestApp::builder()
+        .database(db)
+        .config_value("KEYCLOAK_ADMIN_PASSWORD", PLACEHOLDER)
+        .build()
+        .await;
+    let token = app.stub.mint(&token_spec(Who::Admin, Some(&fixture)));
+    let response = app
+        .fetch(
+            TestRequest::new("POST", &fixture.resolve(CUSTOMER_BLOCK))
+                .bearer(&token)
+                .client_ip(&next_client_ip()),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text()
+    );
+    let calls = app.stub.admin_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let form = &calls[0].body;
+    for expected in [
+        "grant_type=password".to_string(),
+        "client_id=admin-cli".to_string(),
+        "username=stub-admin".to_string(),
+        format!("password={PLACEHOLDER}"),
+    ] {
+        assert!(
+            form.split('&').any(|field| field == expected),
+            "the token form lacks `{expected}`: {}",
+            form.replace(PLACEHOLDER, "<placeholder>")
+        );
+    }
+}
+
+/// A deleted customer is dropped from the in-memory user cache (`users` and
+/// `users_by_email`) AFTER the identity provider confirmed the deletion; when
+/// Keycloak fails the cache keeps the tombstoned customer.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keycloak_agrees() {
+    assert_clean_environment();
+    for (mode, evicted) in [
+        (AdminMode::Ok, true),
+        (AdminMode::UsersStatus(404), true),
+        (AdminMode::UsersStatus(500), false),
+        (AdminMode::TokenStatus(500), false),
+    ] {
+        let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+        let outsider = built.fixture.as_ref().unwrap().id("outsider_user_id");
+        // the outsider's own request puts it into the cache
+        let own = call(&built, Some(Who::Outsider), "GET", "/api/clusters", None).await;
+        assert_eq!(own.status, StatusCode::OK);
+        {
+            let store = built.app.state.store.read().await;
+            assert!(
+                store.users.contains_key(&outsider),
+                "cached before the delete"
+            );
+        }
+        built.app.stub.set_admin_mode(mode);
+        let deleted = call(&built, Some(Who::Admin), "DELETE", CUSTOMER, None).await;
+        let store = built.app.state.store.read().await;
+        let email_cached = store.users_by_email.contains_key("outsider@vezha.test");
+        assert_eq!(
+            (store.users.contains_key(&outsider), email_cached),
+            (!evicted, !evicted),
+            "{mode:?}: the delete answered {} {}",
+            deleted.status,
+            deleted.text()
+        );
+    }
+}
+
 /// `stream_admin_dashboard` is deferred (VEZHA-48): it is a WebSocket upgrade,
 /// and its authentication (401 / 403) runs in the handler body, after the
 /// `WebSocketUpgrade` extractor. The in-process router has no socket, so no
@@ -2379,7 +2678,7 @@ async fn a_deleted_licence_is_no_longer_the_servers_active_licence_in_the_admin_
 #[tokio::test]
 async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token() {
     assert_clean_environment();
-    let app = crate::http_harness::TestApp::in_memory().await;
+    let app = TestApp::in_memory().await;
     let token = app.stub.mint(&TokenSpec::user("admin@vezha.test").admin());
     let plain = app
         .fetch(
