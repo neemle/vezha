@@ -16,7 +16,7 @@ scripts\test-db.ps1 start
 ```
 
 ```bash
-# Linux / macOS / Git Bash
+# Linux / Git Bash (macOS: works, but the readiness read is unbounded without `timeout`)
 scripts/test-db.sh start
 ```
 
@@ -73,6 +73,16 @@ gets `permission denied` on the cloned tables.
 Two smoke tests (`parallel_isolation_a` / `_b`) wait up to 2.5 s for each other so
 they overlap; with `--test-threads 1` they cannot overlap and still pass. The
 deterministic isolation proof is `two_simultaneous_databases_are_independent`.
+
+The admin URL must be a direct, session-level connection and always name the same
+database (the scripts use `/postgres`): the template is built under a session
+advisory lock, which is per database and would not survive a transaction-mode
+pooler such as pgbouncer.
+
+The template name hashes `BUSINESS_SCHEMA_SQL` only. If schema management moves to
+a port or ORM migrations (the hexagonal refactor), repoint `business_template_name`
+and the `apply_migration` call in `TestDb::create` at the new fingerprint and apply
+function; until then, DDL added outside that constant would not change the hash.
 
 A test process that is killed (not just failing) leaves its `vezha_t_*` clones
 behind; nothing sweeps them automatically. See the stale-database section below.

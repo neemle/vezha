@@ -67,6 +67,12 @@ port_open() {
 # user postgres and expect AuthenticationOk ('R', length 8, code 0). While the
 # server is still initialising or starting up it answers with an error ('E')
 # or drops the connection instead.
+# macOS has no `timeout` by default: without it the read is unbounded, but a
+# Postgres server always answers or closes the connection.
+with_timeout() {
+  if command -v timeout >/dev/null 2>&1; then timeout 2 "$@"; else "$@"; fi
+}
+
 pg_ready() {
   local reply
   reply=$(
@@ -74,7 +80,7 @@ pg_ready() {
       exec 3<>"/dev/tcp/${HOST_ADDR}/${PORT}" || exit 1
       # length 41 = 4 + 4 (protocol 3.0) + "user\0postgres\0database\0postgres\0\0"
       printf '\x00\x00\x00\x29\x00\x03\x00\x00user\x00postgres\x00database\x00postgres\x00\x00' >&3
-      timeout 2 head -c 9 <&3 | od -An -v -tx1 | tr -d ' \n'
+      with_timeout head -c 9 <&3 | od -An -v -tx1 | tr -d ' \n'
       printf '\x58\x00\x00\x00\x04' >&3 # Terminate
     } 2>/dev/null
   ) || return 1
@@ -160,6 +166,8 @@ case "$1" in
     exit 3
     ;;
   url)
+    # Same as start/status: an existing container's own port wins.
+    if [ -n "$(container_state)" ]; then adopt_container_port; fi
     echo "$URL"
     ;;
   *)

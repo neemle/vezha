@@ -100,6 +100,15 @@ pub(crate) struct DatabaseGuard {
 
 impl DatabaseGuard {
     pub(crate) fn new(admin_url: &str, name: &str, is_template: bool) -> Self {
+        // Names are interpolated into DDL unquoted: only generated,
+        // lowercase identifiers are allowed.
+        debug_assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "unsafe database name {name:?}"
+        );
         Self {
             admin_url: admin_url.to_string(),
             name: name.to_string(),
