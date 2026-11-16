@@ -37,7 +37,11 @@
 //!    JWKS is the only other input)
 //! 5. The result is written back: `app_users.is_admin` is overwritten with
 //!    the claim result when it differs (DB) - the token claim, not the
-//!    stored flag, is authoritative on every request. (writes DB)
+//!    stored flag, is authoritative. Exception (read from the code, not
+//!    reachable by these tests): a user found only in the legacy `users`
+//!    table is returned by `ensure_oidc_user_db` with the legacy
+//!    `is_platform_admin` flag before any claim sync, so on that first
+//!    request the claim has not taken over yet. (writes DB)
 //! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at FROM
 //!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
 //!    **403 0x00010017**. (reads: DB only; NO claim is involved. With no

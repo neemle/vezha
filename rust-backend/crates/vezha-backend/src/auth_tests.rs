@@ -96,9 +96,16 @@ async fn verifier_rejects_a_token_signed_by_an_unknown_key() {
             .admin()
             .rogue_key_unknown_kid(),
     );
+    // The REAL key, but under a `kid` the JWKS does not publish: a verifier
+    // that fell back to "any published key" for an unknown kid would accept
+    // this (the signature is valid), so it pins the kid lookup itself.
+    let mut real_key_spec = TokenSpec::user("a@vezha.test").admin();
+    real_key_spec.kid = Some("kid-that-is-not-published".to_string());
+    let real_key_unknown_kid = stub.mint(&real_key_spec);
     for (label, token) in [
         ("published kid, wrong key", forged_kid),
         ("unknown kid", unknown_kid),
+        ("real key, unpublished kid", real_key_unknown_kid),
     ] {
         let oidc = stub.oidc_config(); // cold cache each time
         assert!(!verify_admin_role(&oidc, &token).await, "{label}");

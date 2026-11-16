@@ -87,6 +87,16 @@ function; until then, DDL added outside that constant would not change the hash.
 A test process that is killed (not just failing) leaves its `vezha_t_*` clones
 behind; nothing sweeps them automatically. See the stale-database section below.
 
+### Auth tests (VEZHA-43)
+
+`src/oidc_stub.rs` (test-only) is an in-process OIDC stub - JWKS plus userinfo on
+`127.0.0.1:0`, a token minter and a `TestApp` that drives the real `build_router`
+with `tower::ServiceExt::oneshot` - and `src/auth_tests.rs` uses it. Tests that need
+no database (the verifier, and the router in in-memory mode) run in every
+`cargo test`; the ones that seed users run under `--ignored` like the rest. The
+header of `oidc_stub.rs` states which checks read token claims and which read the
+database. The embedded RSA keys are TEST ONLY, generated for this purpose.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
