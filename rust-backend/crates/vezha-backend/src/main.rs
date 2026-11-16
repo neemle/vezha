@@ -1396,8 +1396,14 @@ fn validate_migrate_args(args: &[String]) -> Result<()> {
     );
 }
 
+/// Environment keys for the two database connection strings, in
+/// precedence order. Shared by the `*_connection_string` helpers and by
+/// `AppConfig::from_lookup` so the lists cannot drift apart.
+const BUSINESS_DB_KEYS: &[&str] = &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"];
+const METRICS_DB_KEYS: &[&str] = &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"];
+
 fn required_business_connection_string() -> Result<String> {
-    first_present_env(&["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"]).ok_or_else(|| {
+    first_present_env(BUSINESS_DB_KEYS).ok_or_else(|| {
         anyhow!(
             "missing business DB connection string; set ConnectionStrings__BusinessDb or BUSINESS_DB_CONNECTION"
         )
@@ -1405,7 +1411,7 @@ fn required_business_connection_string() -> Result<String> {
 }
 
 fn required_metrics_connection_string() -> Result<String> {
-    first_present_env(&["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"]).ok_or_else(|| {
+    first_present_env(METRICS_DB_KEYS).ok_or_else(|| {
         anyhow!(
             "missing metrics DB connection string; set ConnectionStrings__MetricsDb or METRICS_DB_CONNECTION"
         )
@@ -1413,7 +1419,7 @@ fn required_metrics_connection_string() -> Result<String> {
 }
 
 fn optional_metrics_connection_string() -> Option<String> {
-    first_present_env(&["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"])
+    first_present_env(METRICS_DB_KEYS)
 }
 
 fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
@@ -3094,14 +3100,8 @@ impl AppConfig {
         };
         Ok(Self {
             oidc,
-            business_db_url: first_present(
-                lookup,
-                &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"],
-            ),
-            metrics_db_url: first_present(
-                lookup,
-                &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"],
-            ),
+            business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
+            metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
             nats_url: lookup("NATS_URL"),
             smtp,

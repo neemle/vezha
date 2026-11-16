@@ -177,6 +177,82 @@ fn agent_binary_checksums_read_the_supplied_directory() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Every configuration key is wired to the field it belongs to. Each key
+/// gets a distinct value, so a swapped or renamed key shows up here.
+#[test]
+fn every_environment_key_reaches_its_own_field() {
+    let l = lookup_from(&[
+        ("OIDC_ISSUER_URL", "http://idp.test/realms/vz"),
+        ("OIDC_CLIENT_ID", "cid"),
+        ("OIDC_CLIENT_SECRET", "csecret"),
+        ("OIDC_SCOPE", "openid custom"),
+        ("OIDC_EXTERNAL_ISSUER_URL", "https://ext.test/realms/vz"),
+        ("OIDC_TOKEN_URL", "http://t.test/token"),
+        ("OIDC_USERINFO_URL", "http://t.test/userinfo"),
+        ("OIDC_JWKS_URL", "http://t.test/jwks"),
+        ("KEYCLOAK_SERVICE_CLIENT_ID", "svc-id"),
+        ("KEYCLOAK_SERVICE_CLIENT_SECRET", "svc-secret"),
+        ("KEYCLOAK_ADMIN", "kc-admin"),
+        ("KEYCLOAK_ADMIN_PASSWORD", "kc-pass"),
+        ("ConnectionStrings__BusinessDb", "business-primary"),
+        ("BUSINESS_DB_CONNECTION", "business-secondary"),
+        ("ConnectionStrings__MetricsDb", "metrics-primary"),
+        ("METRICS_DB_CONNECTION", "metrics-secondary"),
+        ("REDIS_CONNECTION", "redis.test:6379"),
+        ("NATS_URL", "nats://nats.test:4222"),
+        ("SMTP_HOST", "smtp.test"),
+        ("SMTP_FROM", "from@test"),
+        ("SMTP_PORT", "2525"),
+        ("SMTP_USER", "smtp-user"),
+        ("SMTP_PASS", "smtp-pass"),
+        ("GEOIP_DB_PATH", "/geo/db.mmdb"),
+    ]);
+    let cfg = AppConfig::from_lookup(&l).unwrap();
+    let o = &cfg.oidc;
+    assert_eq!(o.issuer_url, "http://idp.test/realms/vz");
+    assert_eq!(o.client_id, "cid");
+    assert_eq!(o.client_secret.as_deref(), Some("csecret"));
+    assert_eq!(o.scope, "openid custom");
+    assert_eq!(
+        o.external_issuer_url.as_deref(),
+        Some("https://ext.test/realms/vz")
+    );
+    assert_eq!(o.token_url.as_deref(), Some("http://t.test/token"));
+    assert_eq!(o.userinfo_url.as_deref(), Some("http://t.test/userinfo"));
+    assert_eq!(o.jwks_url.as_deref(), Some("http://t.test/jwks"));
+    assert_eq!(o.service_client_id.as_deref(), Some("svc-id"));
+    assert_eq!(o.service_client_secret.as_deref(), Some("svc-secret"));
+    assert_eq!(o.admin_username, "kc-admin");
+    assert_eq!(o.admin_password, "kc-pass");
+    // The first key of each pair wins when both are set.
+    assert_eq!(cfg.business_db_url.as_deref(), Some("business-primary"));
+    assert_eq!(cfg.metrics_db_url.as_deref(), Some("metrics-primary"));
+    assert_eq!(cfg.redis_addr.as_deref(), Some("redis.test:6379"));
+    assert_eq!(cfg.nats_url.as_deref(), Some("nats://nats.test:4222"));
+    assert_eq!(cfg.geoip_path.as_deref(), Some("/geo/db.mmdb"));
+    let smtp = cfg.smtp.unwrap();
+    assert_eq!(
+        (smtp.host.as_str(), smtp.from.as_str(), smtp.port),
+        ("smtp.test", "from@test", 2525)
+    );
+    assert_eq!(
+        (smtp.user.as_str(), smtp.pass.as_str()),
+        ("smtp-user", "smtp-pass")
+    );
+
+    // Second keys alone are honoured too.
+    let l = lookup_from(&[
+        ("OIDC_ISSUER_URL", "http://idp.test/realms/vz"),
+        ("OIDC_CLIENT_ID", "cid"),
+        ("KEYCLOAK_ADMIN", "a"),
+        ("BUSINESS_DB_CONNECTION", "business-secondary"),
+        ("METRICS_DB_CONNECTION", "metrics-secondary"),
+    ]);
+    let cfg = AppConfig::from_lookup(&l).unwrap();
+    assert_eq!(cfg.business_db_url.as_deref(), Some("business-secondary"));
+    assert_eq!(cfg.metrics_db_url.as_deref(), Some("metrics-secondary"));
+}
+
 /// Builds the real `AppState` against a supplied Postgres and no other
 /// service, with no environment access. Run with a disposable server:
 /// `VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54329/postgres
@@ -198,9 +274,14 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
             .await
             .unwrap();
 
-        // Same server, fresh database: swap the path segment of the URL.
-        let base = admin_url.rsplit_once('/').expect("URL with database").0;
-        let db_url = format!("{base}/{db_name}");
+        // Same server, fresh database: swap the path segment of the URL
+        // (any `?query` part is kept after the new database name).
+        let (without_query, query) = match admin_url.split_once('?') {
+            Some((head, q)) => (head, format!("?{q}")),
+            None => (admin_url.as_str(), String::new()),
+        };
+        let base = without_query.rsplit_once('/').expect("URL with database").0;
+        let db_url = format!("{base}/{db_name}{query}");
 
         let mut cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
         cfg.business_db_url = Some(db_url.clone());
@@ -217,7 +298,10 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
                 "Redis/NATS must be unset"
             );
             anyhow::ensure!(state.smtp_config.is_none(), "SMTP must be unset");
-            let pool = state.business_db.as_ref().expect("business DB attached");
+            let pool = state
+                .business_db
+                .as_ref()
+                .ok_or_else(|| anyhow!("business DB not attached"))?;
             let client = pool.get().await.map_err(|_| anyhow!("pool get failed"))?;
             let row = client
                 .query_one(
