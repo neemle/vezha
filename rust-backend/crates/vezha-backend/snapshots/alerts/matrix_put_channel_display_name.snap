@@ -1,0 +1,15 @@
+matrix: put_channel_display_name
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+PUT /api/notifications/channels/{owner_channel_id}/display-name
+> body: {"displayName":"Renamed"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  404 0x00060015 channel not found | db: unchanged
+  owner           200 | db: channels named Renamed 0->1
+  Admin           404 0x00060015 channel not found | db: unchanged
+  Manager         404 0x00060015 channel not found | db: unchanged
+  Viewer          404 0x00060015 channel not found | db: unchanged
+  outsider        404 0x00060015 channel not found | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

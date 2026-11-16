@@ -1,0 +1,22 @@
+GET /api/clusters/{cluster_id}/incidents/{meta_incident_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+{
+  "acknowledgedAt": null,
+  "acknowledgedBy": null,
+  "clusterId": "<cluster-a>",
+  "createdAt": "<ts>",
+  "endedAt": null,
+  "id": "<incident-cpu>",
+  "isGlobal": false,
+  "metadataJson": "{\"rule_id\":\"<rule-owner>\",\"metric_key\":\"cpu.total\",\"avg_value\":97.5,\"threshold\":95}",
+  "serverId": "<server-web>",
+  "serverName": "web-01",
+  "severity": "Critical",
+  "startedAt": "<ts>",
+  "type": "MetricAlert"
+}

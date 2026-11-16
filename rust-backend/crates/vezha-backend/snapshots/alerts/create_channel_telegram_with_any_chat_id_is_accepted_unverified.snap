@@ -1,0 +1,21 @@
+POST /api/notifications/channels
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"configJson":"{\"chat_id\":1}","type":"Telegram"}
+
+200 OK
+content-type: application/json
+
+{
+  "configJson": "{\"chat_id\":1}",
+  "createdAt": "<ts>",
+  "displayName": null,
+  "id": "<uuid-1>",
+  "type": "Telegram",
+  "userId": "<owner>",
+  "verified": false
+}
+
+database rows, before -> after the call:
+  notification channels: 7 -> 8
+  verified channels: 3 -> 3

@@ -1,0 +1,15 @@
+matrix: put_alert_rule_group
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+PUT /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
+> body: {"name":"renamed group","cooldownSeconds":45}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: groups renamed 0->1
+  owner           200 | db: groups renamed 0->1
+  Admin           403 0x0005001B group update denied | db: unchanged
+  Manager         200 | db: groups renamed 0->1
+  Viewer          403 0x0005001B group update denied | db: unchanged
+  outsider        403 0x0005001B group update denied | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

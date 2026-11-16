@@ -1,0 +1,15 @@
+POST /api/notifications/channels/{owner_telegram_channel_id}/send-otp
+> auth: bearer token of a cluster owner
+> smtp: SMTP_HOST / SMTP_PORT point at an in-process SMTP server that accepts the message
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x0006000D",
+  "error": "OTP verification only for Email channels"
+}
+
+smtp messages the backend delivered:
+  (none)

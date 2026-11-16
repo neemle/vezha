@@ -1,0 +1,16 @@
+POST /api/notifications/channels/{viewer_channel_id}/verify-otp
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"otp":"<secret>"}
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00060013",
+  "error": "channel access denied"
+}
+
+database rows, before -> after the call:
+  verified channels: 3 -> 3
+  stored email verification codes: 2 -> 2

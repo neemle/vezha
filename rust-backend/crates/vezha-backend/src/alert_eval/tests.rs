@@ -1,0 +1,1688 @@
+//! Characterization of the alert evaluator (VEZHA-47): what `alert_eval` does
+//! TODAY, so that moving it (VEZHA-30/37) cannot change it unnoticed.
+//!
+//! Three layers:
+//!
+//! * pure logic, in every `cargo test`: `evaluate_threshold`,
+//!   `matches_dimension_filter`, `compute_dim_hash`, the severity text, the
+//!   incident metadata JSON;
+//! * the sliding window (`update_window_and_get_avg`) against the Redis stub
+//!   (`redis_stub`), also in every `cargo test`;
+//! * the database layer (`fire_incident`, `fire_group_incident`,
+//!   `evaluate_groups`, `resolve_stale_incidents`, `inject_license_metric`,
+//!   `write_metrics`, `load_rules_cached`, the whole `evaluate`), against a
+//!   disposable business database, a plain-Postgres stand-in for the metrics
+//!   database, the Redis stub and the NATS stub (`nats_stub`), under
+//!   `--ignored`. The NATS stub records what the evaluator publishes
+//!   (`vezha.incident.started`, `vezha.incident.resolved`,
+//!   `vezha.notification.request`). The loop of `run` is covered end to end by
+//!   `alert_pipeline` (see the lifecycle test of suite 4).
+//!
+//! What looks wrong is pinned, not fixed; each such test says so in its name
+//! or comment and the entry is listed in suite 4's `PINNED_QUESTIONABLE`.
+
+use std::collections::HashMap;
+
+use chrono::Utc;
+use uuid::Uuid;
+
+use super::*;
+use crate::alert_pipeline::create_metric_tables;
+use crate::characterization::Fixture;
+use crate::cluster_fixture;
+use crate::nats_stub::{NatsStub, Published};
+use crate::pg_test_harness::TestDb;
+use crate::redis_stub::RedisStub;
+use crate::{connect_postgres, connect_redis_at};
+
+// ---------------------------------------------------------------------------
+// Pure logic
+// ---------------------------------------------------------------------------
+
+fn rule_with(comparator: &str, warn: Option<i32>, crit: Option<i32>) -> AlertRule {
+    AlertRule {
+        id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        cluster_id: Uuid::new_v4(),
+        metric_key: "cpu.total".to_string(),
+        dimension_filter_json: None,
+        comparator: comparator.to_string(),
+        warn_enabled: warn.is_some(),
+        warn_threshold: warn.unwrap_or(0),
+        crit_enabled: crit.is_some(),
+        crit_threshold: crit.unwrap_or(0),
+        cooldown_seconds: 300,
+        channels_json: None,
+        group_id: None,
+    }
+}
+
+#[test]
+fn above_is_critical_at_and_over_the_critical_threshold_and_not_below_it() {
+    let rule = rule_with("Above", Some(80), Some(95));
+    assert_eq!(evaluate_threshold(&rule, 94.999), Some(Severity::Warn));
+    assert_eq!(
+        evaluate_threshold(&rule, 95.0),
+        Some(Severity::Crit),
+        ">= is inclusive"
+    );
+    assert_eq!(evaluate_threshold(&rule, 95.001), Some(Severity::Crit));
+    assert_eq!(evaluate_threshold(&rule, 1.0e12), Some(Severity::Crit));
+}
+
+#[test]
+fn above_is_a_warning_between_the_two_thresholds_and_quiet_under_the_warning_one() {
+    let rule = rule_with("Above", Some(80), Some(95));
+    assert_eq!(evaluate_threshold(&rule, 79.999), None);
+    assert_eq!(
+        evaluate_threshold(&rule, 80.0),
+        Some(Severity::Warn),
+        ">= is inclusive"
+    );
+    assert_eq!(evaluate_threshold(&rule, 90.0), Some(Severity::Warn));
+    assert_eq!(evaluate_threshold(&rule, -5.0), None);
+}
+
+#[test]
+fn below_is_critical_at_and_under_the_critical_threshold_and_not_above_it() {
+    let rule = rule_with("Below", Some(20), Some(10));
+    assert_eq!(evaluate_threshold(&rule, 10.001), Some(Severity::Warn));
+    assert_eq!(
+        evaluate_threshold(&rule, 10.0),
+        Some(Severity::Crit),
+        "<= is inclusive"
+    );
+    assert_eq!(evaluate_threshold(&rule, -3.0), Some(Severity::Crit));
+    assert_eq!(
+        evaluate_threshold(&rule, 20.0),
+        Some(Severity::Warn),
+        "<= is inclusive"
+    );
+    assert_eq!(evaluate_threshold(&rule, 20.001), None);
+}
+
+#[test]
+fn a_disabled_level_is_skipped_whatever_its_threshold() {
+    // critical off: the warning level reports even when the value is far past
+    // the (ignored) critical threshold
+    let warn_only = rule_with("Above", Some(80), None);
+    assert_eq!(evaluate_threshold(&warn_only, 99.0), Some(Severity::Warn));
+    // warning off: only critical can fire
+    let crit_only = rule_with("Above", None, Some(95));
+    assert_eq!(evaluate_threshold(&crit_only, 90.0), None);
+    assert_eq!(evaluate_threshold(&crit_only, 96.0), Some(Severity::Crit));
+    // both off: never
+    let none = rule_with("Above", None, None);
+    assert_eq!(evaluate_threshold(&none, 1.0e9), None);
+    // a disabled level keeps its stored threshold; it is not consulted
+    let mut stale = rule_with("Above", Some(80), Some(95));
+    stale.crit_enabled = false;
+    assert_eq!(evaluate_threshold(&stale, 99.0), Some(Severity::Warn));
+}
+
+#[test]
+fn the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered() {
+    // PINNED: nothing validates warn < crit for Above (nor warn > crit for
+    // Below). With the pair reversed, the critical level (checked first) fires
+    // for values that the warning level alone would not report.
+    let reversed = rule_with("Above", Some(80), Some(50));
+    assert_eq!(evaluate_threshold(&reversed, 60.0), Some(Severity::Crit));
+    assert_eq!(evaluate_threshold(&reversed, 40.0), None);
+    let reversed_below = rule_with("Below", Some(10), Some(20));
+    assert_eq!(
+        evaluate_threshold(&reversed_below, 15.0),
+        Some(Severity::Crit)
+    );
+}
+
+#[test]
+fn only_four_spellings_of_the_comparator_mean_anything() {
+    for spelling in ["Above", "above"] {
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(1), None), 5.0),
+            Some(Severity::Warn),
+            "{spelling}"
+        );
+    }
+    for spelling in ["Below", "below"] {
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(10), None), 5.0),
+            Some(Severity::Warn),
+            "{spelling}"
+        );
+    }
+    // PINNED: the API stores any comparator text; every other spelling (the
+    // fixture's own '>' included) silently never fires.
+    for spelling in [
+        "ABOVE", "BELOW", ">", ">=", "<", "gt", "", " Above", "Above ",
+    ] {
+        assert_eq!(
+            evaluate_threshold(&rule_with(spelling, Some(1), Some(1)), 1000.0),
+            None,
+            "{spelling:?}"
+        );
+        assert_eq!(
+            evaluate_threshold(
+                &rule_with(spelling, Some(1_000_000), Some(1_000_000)),
+                -1000.0
+            ),
+            None,
+            "{spelling:?}"
+        );
+    }
+}
+
+#[test]
+fn nan_never_breaches_and_infinities_follow_the_comparison() {
+    let above = rule_with("Above", Some(80), Some(95));
+    assert_eq!(evaluate_threshold(&above, f64::NAN), None);
+    assert_eq!(
+        evaluate_threshold(&above, f64::INFINITY),
+        Some(Severity::Crit)
+    );
+    assert_eq!(evaluate_threshold(&above, f64::NEG_INFINITY), None);
+    let below = rule_with("Below", Some(20), Some(10));
+    assert_eq!(evaluate_threshold(&below, f64::NAN), None);
+    assert_eq!(
+        evaluate_threshold(&below, f64::NEG_INFINITY),
+        Some(Severity::Crit)
+    );
+    assert_eq!(evaluate_threshold(&below, f64::INFINITY), None);
+}
+
+#[test]
+fn thresholds_are_integers_compared_with_the_fractional_average() {
+    let rule = rule_with("Above", Some(80), None);
+    assert_eq!(evaluate_threshold(&rule, 79.999_999_9), None);
+    assert_eq!(
+        evaluate_threshold(&rule, 80.000_000_1),
+        Some(Severity::Warn)
+    );
+    let negative = rule_with("Below", Some(-5), None);
+    assert_eq!(evaluate_threshold(&negative, -5.0), Some(Severity::Warn));
+    assert_eq!(evaluate_threshold(&negative, -4.9), None);
+}
+
+#[test]
+fn the_severity_is_shown_as_warning_or_critical() {
+    assert_eq!(Severity::Warn.to_string(), "Warning");
+    assert_eq!(Severity::Crit.to_string(), "Critical");
+}
+
+#[test]
+fn the_incident_metadata_json_has_four_fields_in_a_fixed_order() {
+    let json = serde_json::to_string(&IncidentMetadata {
+        rule_id: "r".to_string(),
+        metric_key: "cpu.total".to_string(),
+        avg_value: 97.25,
+        threshold: 95,
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        r#"{"rule_id":"r","metric_key":"cpu.total","avg_value":97.25,"threshold":95}"#
+    );
+}
+
+fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+#[test]
+fn without_a_filter_every_label_set_matches() {
+    assert!(matches_dimension_filter(None, &labels(&[])));
+    assert!(matches_dimension_filter(None, &labels(&[("mount", "/")])));
+}
+
+#[test]
+fn a_filter_needs_every_one_of_its_keys_to_match_exactly() {
+    let both = Some(r#"{"mount":"/","fstype":"ext4"}"#);
+    assert!(matches_dimension_filter(
+        both,
+        &labels(&[("mount", "/"), ("fstype", "ext4")])
+    ));
+    // extra labels on the metric are ignored
+    assert!(matches_dimension_filter(
+        both,
+        &labels(&[("mount", "/"), ("fstype", "ext4"), ("device", "sda1")])
+    ));
+    // a missing key, a different value, or no labels at all do not match
+    assert!(!matches_dimension_filter(both, &labels(&[("mount", "/")])));
+    assert!(!matches_dimension_filter(
+        both,
+        &labels(&[("mount", "/data"), ("fstype", "ext4")])
+    ));
+    assert!(!matches_dimension_filter(both, &labels(&[])));
+    // exact, case-sensitive, no wildcard
+    assert!(!matches_dimension_filter(
+        Some(r#"{"mount":"/"}"#),
+        &labels(&[("Mount", "/")])
+    ));
+    assert!(!matches_dimension_filter(
+        Some(r#"{"mount":"/da*"}"#),
+        &labels(&[("mount", "/data")])
+    ));
+}
+
+#[test]
+fn an_empty_filter_object_matches_everything() {
+    assert!(matches_dimension_filter(Some("{}"), &labels(&[])));
+    assert!(matches_dimension_filter(Some("{}"), &labels(&[("a", "b")])));
+}
+
+#[test]
+fn a_filter_that_is_not_a_string_map_matches_everything() {
+    // PINNED: the filter fails OPEN. Invalid JSON, a non-object, and an object
+    // with a non-string value all deserialize to an error and the rule then
+    // applies to every label set instead of none.
+    for broken in [
+        "not json",
+        "",
+        "[]",
+        r#"["mount","/"]"#,
+        "null",
+        r#"{"core": 1}"#,
+        r#"{"core": null}"#,
+        r#"{"core": ["a"]}"#,
+        r#"{"mount":"/"#,
+    ] {
+        assert!(
+            matches_dimension_filter(Some(broken), &labels(&[("mount", "/data")])),
+            "{broken:?} must fail open"
+        );
+    }
+}
+
+#[test]
+fn the_dimension_hash_is_default_for_no_labels_and_a_stable_sha256_prefix_otherwise() {
+    assert_eq!(compute_dim_hash(&labels(&[])), "default");
+    // first 8 bytes of sha256("mount=/") and sha256("a=1,b=2"): Redis window
+    // keys depend on them, so a change would orphan every running window
+    assert_eq!(
+        compute_dim_hash(&labels(&[("mount", "/")])),
+        "ad5c8b8f9b354048"
+    );
+    assert_eq!(
+        compute_dim_hash(&labels(&[("b", "2"), ("a", "1")])),
+        "06beefe2b477ff1d",
+        "keys are sorted before hashing"
+    );
+    assert_ne!(
+        compute_dim_hash(&labels(&[("mount", "/")])),
+        compute_dim_hash(&labels(&[("mount", "/data")]))
+    );
+}
+
+#[test]
+fn crafted_label_values_can_collide_in_the_dimension_hash() {
+    // PINNED: the hash input is `k=v,k=v` with no escaping, so {a: "1,b=2"}
+    // and {a: "1", b: "2"} are the same series as far as the window goes.
+    assert_eq!(
+        compute_dim_hash(&labels(&[("a", "1,b=2")])),
+        compute_dim_hash(&labels(&[("a", "1"), ("b", "2")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The sliding window (Redis stub)
+// ---------------------------------------------------------------------------
+
+async fn redis_connection(stub: &RedisStub) -> redis::aio::ConnectionManager {
+    connect_redis_at(stub.url())
+        .await
+        .expect("connect to the Redis stub")
+}
+
+#[tokio::test]
+async fn the_window_needs_three_samples_before_it_reports_an_average() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let first = update_window_and_get_avg(&mut redis, "w", 10.0, 10, "s1", 1)
+        .await
+        .unwrap();
+    let second = update_window_and_get_avg(&mut redis, "w", 20.0, 10, "s1", 2)
+        .await
+        .unwrap();
+    let third = update_window_and_get_avg(&mut redis, "w", 60.0, 10, "s1", 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        (first, second),
+        (None, None),
+        "warm-up: fewer than 3 samples"
+    );
+    assert_eq!(third, Some(30.0), "(10 + 20 + 60) / 3");
+}
+
+#[tokio::test]
+async fn the_window_averages_the_last_ten_samples_only() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let mut last = None;
+    // 1, 2, ... 12: after 12 samples the window holds 3..=12, mean 7.5
+    for n in 1..=12u64 {
+        last = update_window_and_get_avg(&mut redis, "w", n as f64, 10, "s1", n)
+            .await
+            .unwrap();
+    }
+    assert_eq!(last, Some(7.5));
+    // exactly ten samples: 1..=10, mean 5.5
+    let stub2 = RedisStub::start().await;
+    let mut redis2 = redis_connection(&stub2).await;
+    let mut ten = None;
+    for n in 1..=10u64 {
+        ten = update_window_and_get_avg(&mut redis2, "w", n as f64, 10, "s1", n)
+            .await
+            .unwrap();
+    }
+    assert_eq!(ten, Some(5.5));
+}
+
+#[tokio::test]
+async fn a_new_session_starts_the_window_over() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    for n in 1..=5u64 {
+        update_window_and_get_avg(&mut redis, "w", 100.0, 10, "s1", n)
+            .await
+            .unwrap();
+    }
+    // the agent reconnected: new session, sequence starts again
+    let a = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s2", 1)
+        .await
+        .unwrap();
+    let b = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s2", 2)
+        .await
+        .unwrap();
+    let c = update_window_and_get_avg(&mut redis, "w", 4.0, 10, "s2", 3)
+        .await
+        .unwrap();
+    assert_eq!((a, b), (None, None), "the old session's samples are gone");
+    assert_eq!(c, Some(2.0));
+}
+
+#[tokio::test]
+async fn a_gap_a_repeat_or_a_step_back_in_the_sequence_starts_the_window_over() {
+    for (name, next_seq) in [("gap", 5u64), ("repeat", 3), ("step back", 1)] {
+        let stub = RedisStub::start().await;
+        let mut redis = redis_connection(&stub).await;
+        for n in 1..=3u64 {
+            update_window_and_get_avg(&mut redis, "w", 100.0, 10, "s1", n)
+                .await
+                .unwrap();
+        }
+        let after = update_window_and_get_avg(&mut redis, "w", 1.0, 10, "s1", next_seq)
+            .await
+            .unwrap();
+        assert_eq!(
+            after, None,
+            "{name}: the window restarted, so it is warming up again"
+        );
+        let hash = stub.hash("w").unwrap();
+        assert_eq!(hash["count"], "1", "{name}");
+        assert_eq!(hash["last_seq"], next_seq.to_string(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn sequence_zero_never_counts_as_a_gap() {
+    // PINNED: `stored_seq > 0 && seq != stored_seq + 1`: while the stored
+    // sequence is 0 nothing is detected, so a stream that keeps sending seq 0
+    // fills the window with duplicates instead of restarting it.
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let a = update_window_and_get_avg(&mut redis, "w", 10.0, 10, "s1", 0)
+        .await
+        .unwrap();
+    let b = update_window_and_get_avg(&mut redis, "w", 20.0, 10, "s1", 0)
+        .await
+        .unwrap();
+    let c = update_window_and_get_avg(&mut redis, "w", 30.0, 10, "s1", 0)
+        .await
+        .unwrap();
+    assert_eq!((a, b, c), (None, None, Some(20.0)));
+}
+
+#[tokio::test]
+async fn the_window_state_is_a_redis_hash_that_expires_after_ten_minutes() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    for (n, value) in [(1u64, 1.5), (2, 2.5), (3, 3.5)] {
+        update_window_and_get_avg(&mut redis, "win:key", value, 4, "sess", n)
+            .await
+            .unwrap();
+    }
+    let hash = stub.hash("win:key").expect("the hash exists");
+    let mut fields: Vec<&str> = hash.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["count", "idx", "last_seq", "last_session_id", "ring", "sum"]
+    );
+    assert_eq!(hash["count"], "3");
+    assert_eq!(hash["idx"], "3", "the next slot of a ring of 4");
+    assert_eq!(hash["last_seq"], "3");
+    assert_eq!(hash["last_session_id"], "sess");
+    assert_eq!(hash["ring"], "[1.5,2.5,3.5,0.0]");
+    assert_eq!(hash["sum"], format!("{:.17}", 7.5), "17 decimals");
+    assert_eq!(stub.expiry("win:key"), Some(600));
+}
+
+#[tokio::test]
+async fn a_stored_ring_of_another_size_is_discarded() {
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    for n in 1..=4u64 {
+        update_window_and_get_avg(&mut redis, "w", 50.0, 10, "s1", n)
+            .await
+            .unwrap();
+    }
+    // the same key read with a window of 5 (a changed setting): start over
+    let again = update_window_and_get_avg(&mut redis, "w", 2.0, 5, "s1", 5)
+        .await
+        .unwrap();
+    assert_eq!(again, None);
+    assert_eq!(stub.hash("w").unwrap()["count"], "1");
+}
+
+// ---------------------------------------------------------------------------
+// The database layer
+// ---------------------------------------------------------------------------
+
+struct World {
+    // held for their Drop (the databases) and the server tasks
+    _db: TestDb,
+    _metrics: TestDb,
+    fixture: Fixture,
+    biz: tokio_postgres::Client,
+    met: tokio_postgres::Client,
+    nats: NatsStub,
+    client: async_nats::Client,
+}
+
+/// The cluster fixture of suite 2 with its incidents and alert rules removed
+/// (the tests make their own), a metrics stand-in with its tables, and the
+/// NATS stub with a connected client.
+async fn world() -> World {
+    let db = TestDb::create()
+        .await
+        .expect("create the business database");
+    let fixture = cluster_fixture::seed(&db).await;
+    let metrics = TestDb::create_empty()
+        .await
+        .expect("create the metrics database");
+    create_metric_tables(&metrics).await;
+    let biz = connect_postgres(db.url(), "evaluator-tests-business")
+        .await
+        .unwrap();
+    let met = connect_postgres(metrics.url(), "evaluator-tests-metrics")
+        .await
+        .unwrap();
+    biz.batch_execute(
+        "DELETE FROM incident_metric_snapshots; DELETE FROM incident_events;
+         DELETE FROM incidents; DELETE FROM alert_rules;",
+    )
+    .await
+    .unwrap();
+    let nats = NatsStub::start().await;
+    let client = async_nats::connect(nats.url())
+        .await
+        .expect("connect to the NATS stub");
+    World {
+        _db: db,
+        _metrics: metrics,
+        fixture,
+        biz,
+        met,
+        nats,
+        client,
+    }
+}
+
+impl World {
+    fn id(&self, name: &str) -> Uuid {
+        self.fixture.id(name)
+    }
+
+    /// What the evaluator published to NATS on subjects starting with `prefix`.
+    /// `flush` only empties the client's buffer, so a marker message is
+    /// published and waited for: TCP keeps the order, so everything published
+    /// before the marker has been recorded when the marker has.
+    async fn published(&self, prefix: &str) -> Vec<Published> {
+        let marker = format!("sync.{}", Uuid::new_v4());
+        self.client
+            .publish(marker.clone(), "x".into())
+            .await
+            .expect("publish the marker");
+        self.client.flush().await.expect("flush the NATS client");
+        crate::alert_pipeline::wait_until("the marker to arrive", || {
+            !self.nats.published_on(&marker).is_empty()
+        })
+        .await;
+        self.nats.published_on(prefix)
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        self.biz.query_one(sql, &[]).await.unwrap().get(0)
+    }
+
+    /// A stored rule of the fixture's owner in cluster A.
+    async fn rule(
+        &self,
+        metric_key: &str,
+        comparator: &str,
+        warn: Option<i32>,
+        crit: Option<i32>,
+        cooldown: i32,
+        group_id: Option<Uuid>,
+    ) -> AlertRule {
+        let rule = AlertRule {
+            id: Uuid::new_v4(),
+            user_id: self.id("owner_user_id"),
+            cluster_id: self.id("cluster_id"),
+            metric_key: metric_key.to_string(),
+            dimension_filter_json: None,
+            comparator: comparator.to_string(),
+            warn_enabled: warn.is_some(),
+            warn_threshold: warn.unwrap_or(0),
+            crit_enabled: crit.is_some(),
+            crit_threshold: crit.unwrap_or(0),
+            cooldown_seconds: cooldown,
+            channels_json: None,
+            group_id,
+        };
+        self.biz
+            .execute(
+                "INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, comparator, warn_enabled,
+                     warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, group_id)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &rule.id, &rule.user_id, &rule.cluster_id, &rule.metric_key, &rule.comparator,
+                    &rule.warn_enabled, &rule.warn_threshold, &rule.crit_enabled,
+                    &rule.crit_threshold, &rule.cooldown_seconds, &rule.group_id,
+                ],
+            )
+            .await
+            .unwrap();
+        rule
+    }
+
+    /// The owner's notification channels: a verified email, an unverified
+    /// email and a verified Telegram chat.
+    async fn channels(&self) {
+        let owner = self.id("owner_user_id");
+        self.biz
+            .execute(
+                "INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES
+                   (gen_random_uuid(), $1, 'Email', '{\"email\":\"owner@vezha.test\"}', true),
+                   (gen_random_uuid(), $1, 'Email', '{\"email\":\"unverified@vezha.test\"}', false),
+                   (gen_random_uuid(), $1, 'Telegram', '{\"chat_id\":424242}', true)",
+                &[&owner],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Samples in the metrics stand-in: `(server, key, value, seconds ago)`.
+    async fn samples(&self, rows: &[(Uuid, &str, f64, f64)]) {
+        for (server, key, value, ago) in rows {
+            self.met
+                .execute(
+                    "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at)
+                     VALUES ($1, $2, $3, NOW() - make_interval(secs => $4))",
+                    &[&server.to_string(), key, value, ago],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    fn telemetry(
+        &self,
+        server: &str,
+        seq: u64,
+        metrics: &[(&str, &[(&str, &str)], f64)],
+    ) -> TelemetryAccepted {
+        TelemetryAccepted {
+            server_id: self.id(server),
+            cluster_id: Some(self.id("cluster_id")),
+            session_id: "session-1".to_string(),
+            seq,
+            metrics: metrics
+                .iter()
+                .map(|(key, pairs, value)| MetricPoint {
+                    metric_key: (*key).to_string(),
+                    labels: labels(pairs),
+                    value: *value,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn trigger(rule: &AlertRule, severity: Severity, avg_value: f64) -> RuleTrigger {
+    RuleTrigger {
+        rule: rule.clone(),
+        severity,
+        avg_value,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages() {
+    let w = world().await;
+    w.channels().await;
+    let web = w.id("server_id");
+    // in the 300 s window: two cpu samples of web; outside it or elsewhere: an
+    // old cpu sample, another metric, another server
+    w.samples(&[
+        (web, "cpu.total", 91.0, 100.0),
+        (web, "cpu.total", 99.0, 10.0),
+        (web, "cpu.total", 12.0, 3600.0),
+        (web, "mem.used_pct", 50.0, 10.0),
+        (w.id("db_server_id"), "cpu.total", 77.0, 10.0),
+    ])
+    .await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
+        .await;
+
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        w.id("cluster_id"),
+        Severity::Crit,
+        97.25,
+    )
+    .await;
+
+    let row = w
+        .biz
+        .query_one(
+            "SELECT id, title, type, severity, is_global, server_id, metadata_json,
+                    started_at IS NOT NULL AS started, ended_at IS NULL AS open,
+                    acknowledged_at IS NULL AS unacked
+             FROM incidents",
+            &[],
+        )
+        .await
+        .unwrap();
+    let incident_id: Uuid = row.get("id");
+    assert_eq!(
+        row.get::<_, String>("title"),
+        "cpu.total Critical threshold breached"
+    );
+    assert_eq!(row.get::<_, String>("type"), "MetricAlert");
+    assert_eq!(row.get::<_, String>("severity"), "Critical");
+    assert!(!row.get::<_, bool>("is_global"));
+    assert_eq!(row.get::<_, Uuid>("server_id"), web);
+    assert!(
+        row.get::<_, bool>("started")
+            && row.get::<_, bool>("open")
+            && row.get::<_, bool>("unacked")
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
+    assert_eq!(
+        metadata,
+        serde_json::json!({
+            "rule_id": rule.id.to_string(), "metric_key": "cpu.total",
+            "avg_value": 97.25, "threshold": 95
+        })
+    );
+
+    let events = w
+        .biz
+        .query("SELECT event_type, message FROM incident_events", &[])
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].get::<_, String>("event_type"), "AlertTriggered");
+    assert_eq!(
+        events[0].get::<_, String>("message"),
+        "Metric cpu.total Critical threshold breached: avg=97.25, threshold=95"
+    );
+
+    // only web's cpu samples inside the window were copied (cooldown 300 s)
+    let copied = w
+        .biz
+        .query(
+            "SELECT metric_key, metric_value FROM incident_metric_snapshots
+             WHERE incident_id = $1 ORDER BY metric_value",
+            &[&incident_id],
+        )
+        .await
+        .unwrap();
+    let copied: Vec<(String, f64)> = copied
+        .iter()
+        .map(|r| (r.get("metric_key"), r.get("metric_value")))
+        .collect();
+    assert_eq!(
+        copied,
+        [
+            ("cpu.total".to_string(), 91.0),
+            ("cpu.total".to_string(), 99.0)
+        ]
+    );
+
+    let started = w.published("vezha.incident.started").await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(
+        started[0].json(),
+        serde_json::json!({
+            "incident_id": incident_id, "cluster_id": w.id("cluster_id"), "server_id": web,
+            "user_id": rule.user_id, "metric_key": "cpu.total", "severity": "Critical",
+            "avg_value": 97.25, "threshold": 95
+        })
+    );
+
+    // one notification request per VERIFIED channel of the rule's owner
+    let requests = w.published("vezha.notification.request").await;
+    assert_eq!(requests.len(), 2, "the unverified email gets nothing");
+    let mut kinds: Vec<(String, String)> = requests
+        .iter()
+        .map(|p| {
+            let json = p.json();
+            (
+                json["channel_type"].as_str().unwrap().to_string(),
+                json["config_json"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            (
+                "Email".to_string(),
+                r#"{"email":"owner@vezha.test"}"#.to_string()
+            ),
+            ("Telegram".to_string(), r#"{"chat_id":424242}"#.to_string()),
+        ]
+    );
+    let body = requests[0].json();
+    assert_eq!(body["user_id"], serde_json::json!(rule.user_id));
+    assert_eq!(body["subject"], "Alert: cpu.total Critical threshold");
+    assert_eq!(
+        body["body"],
+        format!(
+            "Server web-01: cpu.total avg=97.25, threshold=95\nIncident ID: {incident_id}\n\n\
+             View incident: https://app.vezha.io/clusters/{}/incidents/{incident_id}",
+            w.id("cluster_id")
+        ),
+        "the server is named by its name (alias first), the link host is fixed in code"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server() {
+    let w = world().await;
+    w.channels().await;
+    let db_server = w.id("db_server_id"); // alias "primary db"
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
+        .await;
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        db_server,
+        w.id("cluster_id"),
+        Severity::Warn,
+        82.0,
+    )
+    .await;
+    let row = w
+        .biz
+        .query_one("SELECT title, severity, metadata_json FROM incidents", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        row.get::<_, String>("title"),
+        "cpu.total Warning threshold breached"
+    );
+    assert_eq!(row.get::<_, String>("severity"), "Warning");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
+    assert_eq!(metadata["threshold"], 80);
+    let requests = w.published("vezha.notification.request").await;
+    assert!(
+        requests[0].json()["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Server primary db: cpu.total avg=82.00, threshold=80\n"),
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown() {
+    // PINNED: the cooldown guard looks for ANY MetricAlert incident of the
+    // (cluster, server) started inside the window; it is not per rule, and the
+    // window is the cooldown of the rule that is about to fire (at least 60 s).
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let mem = w
+        .rule("mem.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &cpu,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &mem,
+        web,
+        cluster,
+        Severity::Crit,
+        99.0,
+    )
+    .await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        1,
+        "the memory rule was silenced"
+    );
+    assert_eq!(w.published("vezha.incident.started").await.len(), 1);
+
+    // the same rule, 299 s later: still inside its 300 s window
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '299 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &cpu,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+
+    // 301 s later: outside it
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &cpu,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+
+    // another server is not affected
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &cpu,
+        w.id("db_server_id"),
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count() {
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    // a maintenance incident started a second ago does not silence anything
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at)
+             VALUES (gen_random_uuid(), $1, $2, 'maintenance', 'Maintenance', 'Info', false, NOW())",
+            &[&cluster, &web],
+        )
+        .await
+        .unwrap();
+    let rule = w.rule("cpu.total", "Above", Some(80), None, 5, None).await;
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
+            .await,
+        1
+    );
+
+    w.biz
+        .execute("UPDATE incidents SET started_at = NOW() - interval '59 seconds' WHERE type = 'MetricAlert'", &[])
+        .await
+        .unwrap();
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
+            .await,
+        1,
+        "59 s < 60 s"
+    );
+
+    w.biz
+        .execute("UPDATE incidents SET started_at = NOW() - interval '61 seconds' WHERE type = 'MetricAlert'", &[])
+        .await
+        .unwrap();
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
+            .await,
+        2,
+        "61 s > 60 s"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity() {
+    let w = world().await;
+    w.channels().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let group = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+             VALUES ($1, $2, $3, 'cpu and memory', 300)",
+            &[&group, &w.id("owner_user_id"), &cluster],
+        )
+        .await
+        .unwrap();
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, Some(group))
+        .await;
+    let mem = w
+        .rule(
+            "mem.used_pct",
+            "Above",
+            Some(80),
+            Some(95),
+            300,
+            Some(group),
+        )
+        .await;
+    let all = [cpu.clone(), mem.clone()];
+    let telemetry = w.telemetry("server_id", 1, &[]);
+
+    // only one of the two triggered: nothing
+    let mut triggers = HashMap::new();
+    triggers.insert(cpu.id, trigger(&cpu, Severity::Crit, 99.0));
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
+
+    // both triggered: one incident, the worst severity
+    triggers.insert(mem.id, trigger(&mem, Severity::Warn, 85.0));
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    let row = w
+        .biz
+        .query_one(
+            "SELECT id, title, type, severity, server_id, metadata_json FROM incidents",
+            &[],
+        )
+        .await
+        .unwrap();
+    let incident_id: Uuid = row.get("id");
+    assert_eq!(
+        row.get::<_, String>("title"),
+        "Alert group 'cpu and memory' triggered"
+    );
+    assert_eq!(row.get::<_, String>("type"), "MetricAlert");
+    assert_eq!(row.get::<_, String>("severity"), "Critical");
+    assert_eq!(row.get::<_, Uuid>("server_id"), web);
+    assert_eq!(
+        row.get::<_, Option<String>>("metadata_json"),
+        None,
+        "PINNED: a group incident carries no metadata (no rule id, no metric key)"
+    );
+    let event = w
+        .biz
+        .query_one("SELECT event_type, message FROM incident_events", &[])
+        .await
+        .unwrap();
+    assert_eq!(event.get::<_, String>("event_type"), "GroupAlertTriggered");
+    assert_eq!(
+        event.get::<_, String>("message"),
+        "Alert group 'cpu and memory' triggered"
+    );
+
+    // its notifications name the SERVER BY ID (a single incident does by name)
+    let requests = w.published("vezha.notification.request").await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].json()["subject"], "Alert Group: cpu and memory");
+    assert_eq!(
+        requests[0].json()["body"],
+        format!(
+            "Server {web}: all conditions in 'cpu and memory' met (Critical)\nIncident ID: {incident_id}\n\n\
+             View incident: https://app.vezha.io/clusters/{cluster}/incidents/{incident_id}"
+        )
+    );
+    // and no `vezha.incident.started` is published for a group incident
+    assert!(w.published("vezha.incident.started").await.is_empty());
+
+    // the group cooldown applies: a second evaluation adds nothing
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers()
+{
+    // PINNED: a group incident has no rule id in its metadata, so the
+    // auto-resolve query joins no rule (cooldown defaults to 300 s) and
+    // `still_triggering` is always false: 300 s after it started it is closed
+    // although every rule of the group keeps breaching.
+    let w = world().await;
+    let cluster = w.id("cluster_id");
+    let group = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+             VALUES ($1, $2, $3, 'g', 300)",
+            &[&group, &w.id("owner_user_id"), &cluster],
+        )
+        .await
+        .unwrap();
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(group))
+        .await;
+    let all = [cpu.clone()];
+    let telemetry = w.telemetry("server_id", 1, &[]);
+    let mut triggers = HashMap::new();
+    triggers.insert(cpu.id, trigger(&cpu, Severity::Warn, 90.0));
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
+            .await,
+        1
+    );
+
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    // the group is still triggering (`triggers` holds its rule) ...
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+    // ... and the incident is closed anyway
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
+            .await,
+        1
+    );
+    // the next evaluation fires a NEW incident (the old one left the cooldown window)
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
+    // PINNED: a rule with a `group_id` is skipped by the standalone path
+    // whether or not the group exists; the group path needs the group row.
+    // The API stores any group id, so such a rule is silently dead.
+    let w = world().await;
+    let ghost_group = Uuid::new_v4(); // no row in alert_rule_groups
+    let ghost = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(ghost_group))
+        .await;
+    let control = w.rule("load.1m", "Above", Some(1), None, 300, None).await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = [ghost, control];
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[("cpu.total", &[], 99.0), ("load.1m", &[], 5.0)],
+        );
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            .await
+            .unwrap();
+    }
+    let titles = w
+        .biz
+        .query("SELECT title FROM incidents", &[])
+        .await
+        .unwrap();
+    let titles: Vec<String> = titles.iter().map(|r| r.get("title")).collect();
+    assert_eq!(
+        titles,
+        ["load.1m Warning threshold breached"],
+        "only the standalone control fired"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst() {
+    // PINNED: `triggers` is keyed by rule id and each breaching metric point
+    // overwrites the previous one, so with `/` at 99 (critical) and `/data` at
+    // 85 (warning) the incident is a WARNING at 85.
+    let w = world().await;
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 85.0),
+            ],
+        );
+        evaluate(
+            &w.biz,
+            &w.met,
+            &mut redis,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&rule),
+        )
+        .await
+        .unwrap();
+    }
+    let row = w
+        .biz
+        .query_one("SELECT severity, metadata_json FROM incidents", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>("severity"), "Warning");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
+    assert_eq!(metadata["avg_value"], 85.0);
+    // each label set has its own window in Redis
+    assert_eq!(
+        stub.hash_keys().len(),
+        2,
+        "one window per (cluster, server, metric, dimension hash): {:?}",
+        stub.hash_keys()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all() {
+    let w = world().await;
+    let mut filtered = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    filtered.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[("disk.used_pct", &[("mount", "/")], 99.0)],
+        );
+        evaluate(
+            &w.biz,
+            &w.met,
+            &mut redis,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&filtered),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        0,
+        "`/` is not `/data`"
+    );
+
+    // the same data against a filter that does not parse: the rule fires
+    filtered.dimension_filter_json = Some("{broken".to_string());
+    for seq in 4..=6u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[("disk.used_pct", &[("mount", "/")], 99.0)],
+        );
+        evaluate(
+            &w.biz,
+            &w.met,
+            &mut redis,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&filtered),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering() {
+    let w = world().await;
+    w.channels().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let busy = w
+        .rule("mem.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let quick = w.rule("load.1m", "Above", Some(1), None, 30, None).await;
+    let gone = Uuid::new_v4(); // a rule that was deleted
+    w.samples(&[(web, "cpu.total", 91.0, 30.0)]).await;
+
+    let metadata = |rule: Uuid, key: &str| {
+        format!(r#"{{"rule_id":"{rule}","metric_key":"{key}","avg_value":90.0,"threshold":80}}"#)
+    };
+    let insert = |server: Uuid, kind: &'static str, age: i32, metadata: Option<String>| {
+        let id = Uuid::new_v4();
+        let biz = &w.biz;
+        async move {
+            biz.execute(
+                "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
+                                        started_at, metadata_json)
+                 VALUES ($1, $2, $3, 't', $4, 'Warning', false, NOW() - make_interval(secs => $5), $6)",
+                &[&id, &cluster, &server, &kind, &f64::from(age), &metadata],
+            )
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let old_clear = insert(
+        web,
+        "MetricAlert",
+        400,
+        Some(metadata(rule.id, "cpu.total")),
+    )
+    .await;
+    let young = insert(
+        web,
+        "MetricAlert",
+        100,
+        Some(metadata(rule.id, "cpu.total")),
+    )
+    .await;
+    let still_triggering = insert(
+        web,
+        "MetricAlert",
+        400,
+        Some(metadata(busy.id, "mem.used_pct")),
+    )
+    .await;
+    let rule_deleted = insert(web, "MetricAlert", 3600, Some(metadata(gone, "cpu.total"))).await;
+    let no_metadata = insert(web, "MetricAlert", 3600, None).await;
+    let other_server = insert(w.id("db_server_id"), "MetricAlert", 3600, None).await;
+    let other_type = insert(web, "Maintenance", 3600, None).await;
+    let short_cooldown = insert(web, "MetricAlert", 40, Some(metadata(quick.id, "load.1m"))).await;
+
+    let telemetry = w.telemetry("server_id", 1, &[]);
+    let mut triggers = HashMap::new();
+    triggers.insert(busy.id, trigger(&busy, Severity::Warn, 90.0));
+    resolve_stale_incidents(&w.biz, &w.met, &w.client, &telemetry, &triggers).await;
+
+    let ended: Vec<Uuid> = w
+        .biz
+        .query("SELECT id FROM incidents WHERE ended_at IS NOT NULL", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get("id"))
+        .collect();
+    let mut expected = vec![old_clear, rule_deleted, no_metadata, short_cooldown];
+    expected.sort();
+    let mut ended_sorted = ended.clone();
+    ended_sorted.sort();
+    assert_eq!(
+        ended_sorted, expected,
+        "closed: old and clear, rule deleted (300 s default), no metadata (300 s default), and a \
+         40 s old incident of a rule whose raw cooldown is 30 s (firing clamps to 60 s, resolving does not)"
+    );
+    for untouched in [young, still_triggering, other_server, other_type] {
+        assert!(!ended.contains(&untouched), "{untouched} must stay open");
+    }
+
+    // every closed incident got an AutoResolved event and a resolved message
+    let events = w
+        .biz
+        .query_one(
+            "SELECT count(*) FILTER (WHERE event_type = 'AutoResolved'),
+                    count(DISTINCT message) FILTER (WHERE event_type = 'AutoResolved')
+             FROM incident_events",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((events.get::<_, i64>(0), events.get::<_, i64>(1)), (4, 1));
+    let resolved = w.published("vezha.incident.resolved").await;
+    assert_eq!(resolved.len(), 4);
+    let first = resolved
+        .iter()
+        .find(|p| p.json()["incident_id"] == serde_json::json!(old_clear))
+        .unwrap();
+    assert_eq!(
+        first.json(),
+        serde_json::json!({"incident_id": old_clear, "cluster_id": cluster, "server_id": web})
+    );
+    // "Resolved" notifications exist only for the two incidents whose rule still exists
+    let requests = w.published("vezha.notification.request").await;
+    assert_eq!(
+        requests.len(),
+        2 * 2,
+        "2 incidents with a rule x 2 verified channels"
+    );
+    let subjects: Vec<String> = requests
+        .iter()
+        .map(|p| p.json()["subject"].as_str().unwrap().to_string())
+        .collect();
+    assert!(subjects.contains(&"Resolved: cpu.total".to_string()));
+    assert!(subjects.contains(&"Resolved: load.1m".to_string()));
+    assert!(requests.iter().any(|p| {
+        p.json()["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Server web-01: cpu.total returned to normal range\nIncident ID: ")
+    }),);
+    // the post-incident samples of the rule's metric were copied for the closed incident
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) FROM incident_metric_snapshots WHERE incident_id = '{old_clear}'"
+        ))
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one() {
+    let w = world().await;
+    let today = Utc::now().date_naive();
+    let days_to = |end: chrono::NaiveDate| (end - today).num_days() as f64;
+    async fn probe(w: &World, server: &str) -> TelemetryAccepted {
+        let mut telemetry = w.telemetry(server, 1, &[("cpu.total", &[], 1.0)]);
+        inject_license_metric(&w.biz, &mut telemetry).await;
+        telemetry
+    }
+    // web has a Total licence ending 2099-12-31; the injected point is appended
+    let telemetry = probe(&w, "server_id").await;
+    let injected = telemetry.metrics.last().unwrap();
+    assert_eq!(injected.metric_key, "license.days_until_expiry");
+    assert!(injected.labels.is_empty());
+    assert_eq!(
+        injected.value,
+        days_to(chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap())
+    );
+    assert_eq!(telemetry.metrics.len(), 2, "the original metric is kept");
+
+    // a server with no assignment: -1
+    assert_eq!(
+        probe(&w, "db_server_id")
+            .await
+            .metrics
+            .last()
+            .unwrap()
+            .value,
+        -1.0
+    );
+
+    // a second, nearer licence wins (MIN end date)
+    let near = today + chrono::Duration::days(10);
+    let licence = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+             VALUES ($1, $2, 'Level360', '2020-01-01', 12, $3, $2)",
+            &[&licence, &w.id("owner_user_id"), &near],
+        )
+        .await
+        .unwrap();
+    w.biz
+        .execute(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at)
+             VALUES (gen_random_uuid(), $1, $2, '2020-01-01')",
+            &[&w.id("server_id"), &licence],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        probe(&w, "server_id").await.metrics.last().unwrap().value,
+        10.0
+    );
+
+    // an inactive licence and one that ended yesterday do not count: back to the far one
+    w.biz
+        .execute(
+            "UPDATE licenses SET is_active = false WHERE id = $1",
+            &[&licence],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        probe(&w, "server_id").await.metrics.last().unwrap().value,
+        days_to(chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap())
+    );
+    w.biz
+        .execute(
+            "UPDATE licenses SET end_date = '2000-01-01' WHERE level = 'Total'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        probe(&w, "server_id").await.metrics.last().unwrap().value,
+        -1.0,
+        "ended licences are not 'days left'"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn metrics_are_written_in_one_batch_with_empty_text_for_no_labels() {
+    let w = world().await;
+    let telemetry = w.telemetry(
+        "server_id",
+        1,
+        &[
+            ("cpu.total", &[], 42.5),
+            ("disk.used_pct", &[("mount", "/")], 71.0),
+        ],
+    );
+    write_metrics(&w.met, &telemetry).await.unwrap();
+    let rows = w
+        .met
+        .query(
+            "SELECT server_id, metric_key, metric_value, labels_json
+             FROM metric_samples ORDER BY metric_key",
+            &[],
+        )
+        .await
+        .unwrap();
+    let rows: Vec<(String, String, f64, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect();
+    let server = w.id("server_id").to_string();
+    assert_eq!(
+        rows,
+        [
+            (server.clone(), "cpu.total".to_string(), 42.5, String::new()),
+            (
+                server,
+                "disk.used_pct".to_string(),
+                71.0,
+                r#"{"mount":"/"}"#.to_string()
+            ),
+        ]
+    );
+    // nothing to write is not an error and writes nothing
+    let empty = w.telemetry("server_id", 2, &[]);
+    write_metrics(&w.met, &empty).await.unwrap();
+    let total: i64 = w
+        .met
+        .query_one("SELECT count(*) FROM metric_samples", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
+    let w = world().await;
+    let cluster = w.id("cluster_id");
+    let first = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let mut cache = None;
+    let loaded = load_rules_cached(&w.biz, cluster, &mut cache).await;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, first.id);
+    assert_eq!(loaded[0].cooldown_seconds, 300);
+
+    // a rule added or removed inside the window is not seen (PINNED: up to 30 s of stale rules)
+    w.rule("mem.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    assert_eq!(
+        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
+        1
+    );
+
+    // the cache holds ONE cluster: asking for another replaces it ...
+    let other = w.id("other_cluster_id");
+    assert!(
+        load_rules_cached(&w.biz, other, &mut cache)
+            .await
+            .is_empty()
+    );
+    // ... so going back reloads, and now sees both rules
+    assert_eq!(
+        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
+        2
+    );
+
+    // an entry older than 30 s is refetched
+    if let Some((_, fetched_at, _)) = cache.as_mut() {
+        *fetched_at = Utc::now() - chrono::Duration::seconds(31);
+    }
+    w.rule("net.rx", "Above", Some(80), None, 300, None).await;
+    assert_eq!(
+        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
+        3
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cluster_of_a_server_is_looked_up_and_an_unknown_server_has_none() {
+    let w = world().await;
+    assert_eq!(
+        resolve_server_cluster(&w.biz, w.id("server_id")).await,
+        Some(w.id("cluster_id"))
+    );
+    assert_eq!(
+        resolve_server_cluster(&w.biz, w.id("other_server_id")).await,
+        Some(w.id("other_cluster_id"))
+    );
+    assert_eq!(resolve_server_cluster(&w.biz, Uuid::new_v4()).await, None);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing() {
+    let w = world().await;
+    let off = w.rule("cpu.total", "Above", None, None, 300, None).await;
+    let other_metric = w
+        .rule("mem.used_pct", "Above", Some(1), None, 300, None)
+        .await;
+    let unknown_comparator = w.rule("cpu.total", ">", Some(1), Some(1), 300, None).await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = [off, other_metric, unknown_comparator];
+    for seq in 1..=4u64 {
+        let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
+    assert!(w.published("vezha.incident.started").await.is_empty());
+}

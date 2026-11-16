@@ -1,0 +1,208 @@
+//! TEST-ONLY in-process Redis stub (VEZHA-47).
+//!
+//! The alert evaluator keeps its sliding window per (cluster, server, metric,
+//! dimensions) in a Redis hash (`HMGET` / `HSET` / `EXPIRE`, see
+//! `alert_eval::update_window_and_get_avg`). This stub speaks RESP2 on
+//! `127.0.0.1:0` well enough for the real `redis` client's `ConnectionManager`
+//! and implements exactly the commands the evaluator (and the live telemetry
+//! read, `GET`) uses; everything else answers `+OK` for the client's own
+//! handshake commands (`CLIENT`, `SELECT`, `PING`) or `-ERR unknown command`.
+//! The hashes are kept in memory and readable by the test
+//! ([`RedisStub::hash`], [`RedisStub::hash_keys`], [`RedisStub::expiry`]).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Default)]
+struct Data {
+    hashes: HashMap<String, HashMap<String, String>>,
+    /// `EXPIRE key seconds` as received (the stub never expires anything).
+    expiries: HashMap<String, u64>,
+}
+
+pub(crate) struct RedisStub {
+    data: Arc<Mutex<Data>>,
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RedisStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bulk(value: Option<&str>) -> Vec<u8> {
+    match value {
+        Some(v) => format!("${}\r\n{v}\r\n", v.len()).into_bytes(),
+        None => b"$-1\r\n".to_vec(),
+    }
+}
+
+fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
+    let name = args
+        .first()
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+    match name.as_str() {
+        "HMGET" if args.len() >= 3 => {
+            let hash = data.hashes.get(&args[1]);
+            let mut out = format!("*{}\r\n", args.len() - 2).into_bytes();
+            for field in &args[2..] {
+                out.extend(bulk(hash.and_then(|h| h.get(field)).map(String::as_str)));
+            }
+            out
+        }
+        "HSET" if args.len() >= 4 && args.len() % 2 == 0 => {
+            let hash = data.hashes.entry(args[1].clone()).or_default();
+            let mut added = 0;
+            for pair in args[2..].chunks(2) {
+                if hash.insert(pair[0].clone(), pair[1].clone()).is_none() {
+                    added += 1;
+                }
+            }
+            format!(":{added}\r\n").into_bytes()
+        }
+        "EXPIRE" if args.len() >= 3 => {
+            data.expiries
+                .insert(args[1].clone(), args[2].parse().unwrap_or(0));
+            b":1\r\n".to_vec()
+        }
+        // `redis::cmd("GET")` of a telemetry key: nothing stored.
+        "GET" => bulk(None),
+        "PING" => b"+PONG\r\n".to_vec(),
+        "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
+        other => format!("-ERR unknown command '{other}'\r\n").into_bytes(),
+    }
+}
+
+async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let header = line.trim_end();
+        let Some(count) = header
+            .strip_prefix('*')
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            line.clear();
+            if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let Some(len) = line
+                .trim_end()
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                return;
+            };
+            let mut buf = vec![0u8; len + 2];
+            if read.read_exact(&mut buf).await.is_err() {
+                return;
+            }
+            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        let reply = execute(&mut data.lock().unwrap(), &args);
+        if write.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+impl RedisStub {
+    pub(crate) async fn start() -> RedisStub {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the Redis stub on a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let data = Arc::new(Mutex::new(Data::default()));
+        let accept_data = data.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(accept_data.clone(), stream));
+            }
+        });
+        RedisStub { data, port, task }
+    }
+
+    /// `redis://127.0.0.1:<port>`.
+    pub(crate) fn url(&self) -> String {
+        format!("redis://127.0.0.1:{}", self.port)
+    }
+
+    /// The fields of the hash `key`, if it exists.
+    pub(crate) fn hash(&self, key: &str) -> Option<HashMap<String, String>> {
+        self.data.lock().unwrap().hashes.get(key).cloned()
+    }
+
+    /// The keys of every hash written so far, sorted.
+    pub(crate) fn hash_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.data.lock().unwrap().hashes.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// The `EXPIRE` seconds recorded for `key`.
+    pub(crate) fn expiry(&self, key: &str) -> Option<u64> {
+        self.data.lock().unwrap().expiries.get(key).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_real_connection_manager_can_use_the_hash_commands() {
+        let stub = RedisStub::start().await;
+        let client = redis::Client::open(stub.url()).unwrap();
+        let mut conn = redis::aio::ConnectionManager::new(client)
+            .await
+            .expect("connect to the stub");
+        let empty: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg("k")
+            .arg("a")
+            .arg("b")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(empty, vec![None, None]);
+        redis::cmd("HSET")
+            .arg("k")
+            .arg("a")
+            .arg("1")
+            .arg("b")
+            .arg("2")
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        redis::cmd("EXPIRE")
+            .arg("k")
+            .arg(600_u32)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        let both: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg("k")
+            .arg("b")
+            .arg("missing")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(both, vec![Some("2".to_string()), None]);
+        assert_eq!(stub.hash("k").unwrap()["a"], "1");
+        assert_eq!(stub.expiry("k"), Some(600));
+    }
+}

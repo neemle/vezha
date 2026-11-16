@@ -1,0 +1,9 @@
+GET /api/alert-rules
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010023",
+  "error": "missing bearer token"
+}

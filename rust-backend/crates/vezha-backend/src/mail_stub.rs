@@ -1,0 +1,355 @@
+//! TEST-ONLY in-process SMTP server stub (VEZHA-47).
+//!
+//! `send_email` (the only mail path: the email verification code of
+//! `POST /api/notifications/channels/{id}/send-otp`, and the notification
+//! worker) builds a `lettre` message and sends it through
+//! `AsyncSmtpTransport::starttls_relay(host)` on `SMTP_HOST` / `SMTP_PORT`.
+//! Both are read by the production configuration (`AppConfig::from_lookup`),
+//! so the tests point them at this stub with
+//! `TestApp::builder().config_value("SMTP_HOST", "127.0.0.1")`.
+//!
+//! One thing cannot be reached by configuration: `starttls_relay` REQUIRES a
+//! TLS upgrade validated against the system roots, and no test CA can be
+//! trusted from inside a test. So `send_email` has ONE `#[cfg(test)]` seam
+//! (`mail_stub::test_transport_builder`): in a test build the transport is
+//! `builder_dangerous(host)` (the same lettre transport without TLS) and a
+//! non-loopback host is refused, so nothing can leave the process. Everything
+//! else is production code: message building, credentials, the SMTP dialogue,
+//! the error mapping. What this therefore does NOT cover: the STARTTLS
+//! handshake, certificate validation and the `SMTP relay error` (0x00FF000B)
+//! branch.
+//!
+//! The stub answers the dialogue `EHLO` (advertising `AUTH PLAIN LOGIN`),
+//! `AUTH` (PLAIN with or without an initial response, LOGIN), `MAIL FROM`,
+//! `RCPT TO`, `DATA` (until `<CRLF>.<CRLF>`), `RSET`, `NOOP` and `QUIT`, and
+//! records every delivered message ([`SmtpStub::messages`]) and every
+//! connection ([`SmtpStub::connections`]). [`MailMode`] makes it refuse the
+//! recipient, refuse the message body, refuse the login, or drop the
+//! connection right after the greeting.
+
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::ApiError;
+
+/// How the stub answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MailMode {
+    /// Accepts the message (250).
+    Accept,
+    /// Answers `550` to `RCPT TO` (an unknown mailbox).
+    RefuseRecipient,
+    /// Answers `554` after `DATA` (a transaction failure).
+    RefuseMessage,
+    /// Answers `535` to `AUTH`.
+    RefuseLogin,
+    /// Accepts the TCP connection and closes it without a greeting.
+    Drop,
+}
+
+/// One delivered message, as the server received it.
+#[derive(Clone, Debug)]
+pub(crate) struct MailMessage {
+    pub(crate) mail_from: String,
+    pub(crate) rcpt_to: Vec<String>,
+    /// Raw RFC 5322 text (headers, blank line, body), CRLF line ends.
+    pub(crate) data: String,
+}
+
+impl MailMessage {
+    /// The value of header `name` (first occurrence), unfolded.
+    pub(crate) fn header(&self, name: &str) -> Option<String> {
+        let head = self.data.split("\r\n\r\n").next().unwrap_or("");
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        let mut value: Option<String> = None;
+        for line in head.split("\r\n") {
+            match value.as_mut() {
+                Some(v) if line.starts_with(' ') || line.starts_with('\t') => {
+                    v.push(' ');
+                    v.push_str(line.trim());
+                }
+                Some(_) => break,
+                None => {
+                    if line.to_ascii_lowercase().starts_with(&prefix) {
+                        value = Some(line[prefix.len()..].trim().to_string());
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    /// The text after the header block, CRLF turned into LF.
+    pub(crate) fn body(&self) -> String {
+        self.data
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.replace("\r\n", "\n"))
+            .unwrap_or_default()
+    }
+}
+
+/// What one client connection did.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MailConnection {
+    /// `(user, password)` of the AUTH exchange, if the client logged in.
+    pub(crate) login: Option<(String, String)>,
+    /// The command verbs received, in order (`EHLO`, `AUTH`, `MAIL`, ...).
+    pub(crate) verbs: Vec<String>,
+}
+
+struct Inner {
+    mode: Mutex<MailMode>,
+    messages: Mutex<Vec<MailMessage>>,
+    connections: Mutex<Vec<MailConnection>>,
+}
+
+pub(crate) struct SmtpStub {
+    inner: Arc<Inner>,
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SmtpStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The `#[cfg(test)]` seam of `send_email` (see the module comment): `host`
+/// when it is a loopback host, an error otherwise, so a misconfigured test
+/// cannot send real mail.
+pub(crate) fn checked_host(host: &str) -> Result<&str, ApiError> {
+    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+        Ok(host)
+    } else {
+        Err(ApiError::internal(
+            0x00FF000B,
+            format!("test build: refusing to send mail to non-loopback host {host:?}"),
+        ))
+    }
+}
+
+async fn line(read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Option<String> {
+    let mut buf = String::new();
+    match read.read_line(&mut buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
+    }
+}
+
+fn decode_b64(text: &str) -> String {
+    base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+async fn serve(inner: Arc<Inner>, stream: TcpStream) {
+    let mode = *inner.mode.lock().unwrap();
+    let index = {
+        let mut connections = inner.connections.lock().unwrap();
+        connections.push(MailConnection::default());
+        connections.len() - 1
+    };
+    if mode == MailMode::Drop {
+        return;
+    }
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    if write.write_all(b"220 stub ESMTP ready\r\n").await.is_err() {
+        return;
+    }
+    let mut mail_from = String::new();
+    let mut rcpt_to: Vec<String> = Vec::new();
+    while let Some(command) = line(&mut read).await {
+        let verb = command
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        inner.connections.lock().unwrap()[index]
+            .verbs
+            .push(verb.clone());
+        let reply: String = match verb.as_str() {
+            "EHLO" | "HELO" => "250-stub\r\n250-AUTH PLAIN LOGIN\r\n250 8BITMIME\r\n".to_string(),
+            "AUTH" => {
+                if mode == MailMode::RefuseLogin {
+                    "535 5.7.8 authentication failed\r\n".to_string()
+                } else {
+                    let mut words = command.split_whitespace().skip(1);
+                    let mechanism = words.next().unwrap_or("").to_ascii_uppercase();
+                    let login = if mechanism == "PLAIN" {
+                        let blob = match words.next() {
+                            Some(blob) => blob.to_string(),
+                            None => {
+                                let _ = write.write_all(b"334 \r\n").await;
+                                line(&mut read).await.unwrap_or_default()
+                            }
+                        };
+                        let decoded = decode_b64(&blob);
+                        let mut fields = decoded.split('\0');
+                        let _authzid = fields.next();
+                        let user = fields.next().unwrap_or("").to_string();
+                        let pass = fields.next().unwrap_or("").to_string();
+                        Some((user, pass))
+                    } else if mechanism == "LOGIN" {
+                        let user = match words.next() {
+                            Some(blob) => decode_b64(blob),
+                            None => {
+                                let _ = write.write_all(b"334 VXNlcm5hbWU6\r\n").await;
+                                decode_b64(&line(&mut read).await.unwrap_or_default())
+                            }
+                        };
+                        let _ = write.write_all(b"334 UGFzc3dvcmQ6\r\n").await;
+                        let pass = decode_b64(&line(&mut read).await.unwrap_or_default());
+                        Some((user, pass))
+                    } else {
+                        None
+                    };
+                    match login {
+                        Some(login) => {
+                            inner.connections.lock().unwrap()[index].login = Some(login);
+                            "235 2.7.0 authenticated\r\n".to_string()
+                        }
+                        None => "504 5.5.4 unrecognized authentication type\r\n".to_string(),
+                    }
+                }
+            }
+            "MAIL" => {
+                mail_from = command
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                    .unwrap_or_default();
+                rcpt_to.clear();
+                "250 ok\r\n".to_string()
+            }
+            "RCPT" => {
+                if mode == MailMode::RefuseRecipient {
+                    "550 5.1.1 no such mailbox\r\n".to_string()
+                } else {
+                    rcpt_to.push(
+                        command
+                            .split_once(':')
+                            .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                            .unwrap_or_default(),
+                    );
+                    "250 ok\r\n".to_string()
+                }
+            }
+            "DATA" => {
+                if write
+                    .write_all(b"354 end with <CRLF>.<CRLF>\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut data = String::new();
+                while let Some(text) = line(&mut read).await {
+                    if text == "." {
+                        break;
+                    }
+                    // dot-unstuffing (RFC 5321 4.5.2)
+                    data.push_str(if text.starts_with("..") {
+                        &text[1..]
+                    } else {
+                        &text
+                    });
+                    data.push_str("\r\n");
+                }
+                if mode == MailMode::RefuseMessage {
+                    "554 5.3.0 transaction failed\r\n".to_string()
+                } else {
+                    inner.messages.lock().unwrap().push(MailMessage {
+                        mail_from: mail_from.clone(),
+                        rcpt_to: rcpt_to.clone(),
+                        data: data.trim_end_matches("\r\n").to_string(),
+                    });
+                    "250 2.0.0 queued\r\n".to_string()
+                }
+            }
+            "RSET" | "NOOP" => "250 ok\r\n".to_string(),
+            "QUIT" => {
+                let _ = write.write_all(b"221 bye\r\n").await;
+                return;
+            }
+            _ => "502 5.5.2 command not recognised\r\n".to_string(),
+        };
+        if write.write_all(reply.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+impl SmtpStub {
+    pub(crate) async fn start() -> SmtpStub {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the SMTP stub on a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let inner = Arc::new(Inner {
+            mode: Mutex::new(MailMode::Accept),
+            messages: Mutex::new(Vec::new()),
+            connections: Mutex::new(Vec::new()),
+        });
+        let accept_inner = inner.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(accept_inner.clone(), stream));
+            }
+        });
+        SmtpStub { inner, port, task }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// `SMTP_HOST` / `SMTP_PORT` for `TestAppBuilder::config_value`.
+    pub(crate) fn host(&self) -> &'static str {
+        "127.0.0.1"
+    }
+
+    pub(crate) fn set_mode(&self, mode: MailMode) {
+        *self.inner.mode.lock().unwrap() = mode;
+    }
+
+    pub(crate) fn messages(&self) -> Vec<MailMessage> {
+        self.inner.messages.lock().unwrap().clone()
+    }
+
+    pub(crate) fn connections(&self) -> Vec<MailConnection> {
+        self.inner.connections.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_hosts_are_allowed_by_the_test_seam() {
+        assert!(checked_host("127.0.0.1").is_ok());
+        assert!(checked_host("localhost").is_ok());
+        let refused = checked_host("smtp.example.com").unwrap_err();
+        assert_eq!(refused.code, 0x00FF000B);
+        assert!(refused.message.contains("non-loopback"));
+    }
+
+    #[test]
+    fn message_helpers_read_headers_and_body() {
+        let message = MailMessage {
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@y".into()],
+            data: "From: A <a@x>\r\nSubject: Hello\r\n there\r\nTo: b@y\r\n\r\nline1\r\nline2"
+                .into(),
+        };
+        assert_eq!(message.header("subject").as_deref(), Some("Hello there"));
+        assert_eq!(message.header("TO").as_deref(), Some("b@y"));
+        assert_eq!(message.header("cc"), None);
+        assert_eq!(message.body(), "line1\nline2");
+    }
+}

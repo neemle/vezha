@@ -1,0 +1,25 @@
+GET /api/clusters/{cluster_id}/process-favorites
+> auth: bearer token of a cluster Viewer member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "clusterId": "<cluster-a>",
+    "cmdlinePattern": "nginx: master",
+    "createdAt": "<ts>",
+    "displayName": "nginx",
+    "id": "<favorite-owner>",
+    "userId": "<owner>"
+  },
+  {
+    "clusterId": "<cluster-a>",
+    "cmdlinePattern": "postgres",
+    "createdAt": "<ts>",
+    "displayName": "postgres",
+    "id": "<favorite-viewer>",
+    "userId": "<viewer>"
+  }
+]

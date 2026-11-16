@@ -1,0 +1,22 @@
+POST /api/notifications/channels/{owner_unverified_channel_id}/send-otp
+> auth: bearer token of a cluster owner
+> smtp: SMTP_HOST / SMTP_PORT point at an in-process SMTP server that accepts the message
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+{
+  "message": "Verification code sent"
+}
+
+database rows, before -> after the call:
+  stored email verification codes: 2 -> 3
+
+smtp messages the backend delivered:
+  1. from <vezha@alerts.test> to ["owner-alt@vezha.test"]
+       From: Vezha <vezha@alerts.test>
+       To: owner-alt@vezha.test
+       Subject: Vezha Email Verification
+       body: "Your Vezha verification code is: <6-digit code>\n\nThis code expires in 10 minutes."
+  smtp connections: logged in as <configured user>/<configured password>

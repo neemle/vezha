@@ -1,0 +1,10 @@
+DELETE /api/clusters/{cluster_id}/alert-rules/{rule_id}
+> auth: bearer token of a valid user
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x0005000B",
+  "error": "alert rule not found"
+}

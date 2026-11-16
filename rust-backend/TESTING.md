@@ -118,6 +118,10 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 266 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
+| `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
+| `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
+| `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -143,9 +147,12 @@ How the runner behaves (details in the `characterization.rs` header):
   Cases are order-independent and run concurrently (6 at a time; the runtime is
   single-threaded, this only overlaps database waits). The suite 2 database tier
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
-  (about 300 database clones: every write matrix cell has its own), so the whole
-  `--ignored` run (all suites and the other database tests, `--test-threads 8`)
-  is about 70-85 s (36 tests); the plain `cargo test` suite about 2 s.
+  (about 300 database clones: every write matrix cell has its own); suite 4 adds
+  about 40 s alone (about 450 clones, plus the stubs). The whole `--ignored` run
+  (all suites and the other database tests, `--test-threads 8`) is about 105-115 s
+  on the Windows development machine (69 tests: suite 4's dedicated tests, the
+  evaluator tests and the notification worker tests run beside the suites' tiers);
+  the plain `cargo test` suite (185 tests) about 3-4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -217,6 +224,7 @@ How the runner behaves (details in the `characterization.rs` header):
   test. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
   `PINNED_QUESTIONABLE`.
+- Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
   when `VEZHA_UPDATE_SNAPSHOTS` is exactly `1`. A mismatch prints a line diff
@@ -248,12 +256,80 @@ How the runner behaves (details in the `characterization.rs` header):
   are done in VEZHA-45: the case runner is its own module, the 4 s Windows
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and
-  `VEZHA_CASE` exists. Suite 3 (platform admin, VEZHA-46) is done; the next
-  suites (alerts and incidents, notifications, prometheus, the agent-facing
-  server sub-resources and the dashboard / streaming routes) add a `Suite` and
-  move their routes out of `DEFERRED_GROUPS`.
+  `VEZHA_CASE` exists. Suites 3 (platform admin, VEZHA-46) and 4 (alerts,
+  incidents, notifications, integrity, forensic; VEZHA-47) are done; the next
+  suites (prometheus, the agent-facing server sub-resources and the dashboard /
+  streaming routes) add a `Suite` and move their routes out of `DEFERRED_GROUPS`.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
+
+### Suite 4: alerts, incidents, notifications, integrity, forensic (VEZHA-47)
+
+`src/http_characterization_alerts_tests.rs`, snapshots under `snapshots/alerts/`
+(266 cases, 43 matrices; the memory tier is 31 cases and the two "every route"
+sweeps, the rest needs the database). It follows the suite 3 conventions
+(a named database world, probes with `rows before -> after`, one matrix per
+route over anonymous / platform admin / owner / Admin / Manager / Viewer /
+outsider / blocked / deleted, the route-coverage and success-and-denial guards,
+`UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` without tracker ids).
+
+- **Route ownership.** The suite owns `/api/alert-rules`, the cluster alert
+  rules / groups / process favorites / incidents, `/api/notifications/*`, and
+  the `web-stats/forensic-report*` and `integrity/*` routes of a server. The
+  `deferred_alerts` group and the notifications group are gone from
+  `DEFERRED_GROUPS`, and `deferred_agent_facing` no longer matches `web-stats`
+  or `integrity` (the route-owner guard keeps exactly one owner per route).
+  What stays deferred for VEZHA-48/49 is the agent connected to THIS node
+  through the hub (see `UNCOVERED_BEHAVIOURS`).
+- **The agent proxies.** With no agent and no NATS they answer 502 (`Env::Plain`
+  cases). `Env::Nats(reply)` points `NATS_URL` at the NATS stub, which answers
+  every `vezha.cmd.*` request like an agent on another node would (success with
+  JSON, failure, non-JSON output, empty output); the snapshot lists the command
+  type and parameters each route relayed, and matrix rows show
+  `agent commands relayed: N` (a denied caller relays 0).
+- **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
+  `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
+  `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the
+  snapshot lists the messages delivered (envelope, `From` / `To` / `Subject`, the
+  body with the six-digit code masked) and whether the backend logged in with the
+  configured credentials.
+- **Evaluator and notification worker** (`src/alert_eval/tests.rs`,
+  `src/notify/tests.rs`): the pure rules (`evaluate_threshold`, dimension filters,
+  the dimension hash, the Redis window against the Redis stub) run in every
+  `cargo test`; `fire_incident`, groups, auto-resolve, the license metric, rule
+  caching, the whole `evaluate`, the dispatcher and the Telegram poller run under
+  `--ignored`. An end-to-end test in the suite file
+  (`an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path`)
+  creates a rule through the API, plays telemetry into the real `alert_eval::run`
+  (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
+  acknowledges it, and lets the evaluator resolve it.
+- **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
+  builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
+  snapshots are byte-identical); the suites keep thin wrappers only where they
+  fix an actor set.
+- Run just the suite: `cargo test -p vezha-backend -- --ignored
+  http_characterization_alerts` (add `--include-ignored` for both tiers);
+  `VEZHA_CASE=send_otp` re-runs the cases whose name contains it.
+
+### Outbound stubs (VEZHA-47)
+
+Nothing may leave the test process. Each outbound dependency reachable from the
+HTTP routes or the workers has an in-process stand-in on `127.0.0.1:0`:
+
+| Stub | Replaces | How the backend reaches it | What the tests assert |
+|------|----------|----------------------------|-----------------------|
+| `mail_stub::SmtpStub` | the SMTP relay of `send_email` | `SMTP_HOST` / `SMTP_PORT` through `TestApp::builder().config_value(..)` (production configuration) plus ONE `#[cfg(test)]` seam in `send_email`: lettre's `builder_dangerous` (no TLS) for loopback hosts only, instead of `starttls_relay` | envelope, headers and body of every message, the AUTH exchange, and the failure answers (550, 554, 535, a dropped connection) as lettre reports them |
+| `nats_stub::NatsStub` | NATS | `NATS_URL` (production configuration) | every `PUB` (the relayed `vezha.cmd.*` command, `vezha.incident.*`, `vezha.notification.request`), request / reply for the agent relay, injected telemetry |
+| `redis_stub::RedisStub` | Redis | `connect_redis_at(url)` | the evaluator's window hash (`HMGET` / `HSET` / `EXPIRE`) |
+| `telegram_stub::TelegramStub` | `api.telegram.org` | the host is hard-coded: ONE `#[cfg(test)]` seam in `notify.rs` (`telegram_api_base`) maps a bot token to the stub, an unregistered token to a closed loopback port | method, path, query and JSON body of `sendMessage` / `deleteWebhook` / `getUpdates`, 4xx / 5xx / dropped connections |
+
+The two seams change nothing in a production build (`cargo check` without
+`cfg(test)` compiles the original calls). What they leave untested is listed in
+`UNCOVERED_BEHAVIOURS`: the STARTTLS handshake and certificate validation of the
+real SMTP transport, and the real Telegram API. The NATS stub never times a
+request out (the backend waits 30 s), so a test must register a responder for a
+request it provokes. `flush` on a NATS client only empties the client's buffer;
+tests that read what the evaluator published publish a marker and wait for it.
 
 ## 3. Writing a test that needs a database
 

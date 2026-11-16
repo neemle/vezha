@@ -1,0 +1,15 @@
+matrix: get_incident_metrics
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01)
+
+GET /api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  200
+  owner           200
+  Admin           200
+  Manager         200
+  Viewer          200
+  outsider        403 0x00040014 incident access denied
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

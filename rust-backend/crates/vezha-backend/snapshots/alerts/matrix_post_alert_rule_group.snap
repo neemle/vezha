@@ -1,0 +1,15 @@
+matrix: post_alert_rule_group
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+POST /api/clusters/{cluster_id}/alert-rule-groups
+> body: {"clusterId":"{cluster_id}","name":"disk and load","cooldownSeconds":120,"channelsJson":"[\"email\"]"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  201 | db: alert rule groups 3->4
+  owner           201 | db: alert rule groups 3->4
+  Admin           201 | db: alert rule groups 3->4
+  Manager         201 | db: alert rule groups 3->4
+  Viewer          201 | db: alert rule groups 3->4
+  outsider        403 0x00050018 cluster access denied | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

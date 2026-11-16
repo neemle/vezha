@@ -1,0 +1,662 @@
+//! Characterization of the notification worker and the Telegram poller
+//! (VEZHA-47): the outbound side of alerting.
+//!
+//! The mail goes through the production `send_email` to the in-process SMTP
+//! server (`mail_stub`), the Telegram calls to the in-process Bot API
+//! (`telegram_stub`, reached through the `#[cfg(test)]` seam
+//! `telegram_api_base`), and the NATS requests the worker consumes are
+//! published by a NATS stub (`nats_stub`). Nothing leaves the process. Tests
+//! that need a database (`PgPool`, the link tokens) run under `--ignored`.
+
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::alert_pipeline::wait_until;
+use crate::mail_stub::{MailMode, SmtpStub};
+use crate::nats_stub::NatsStub;
+use crate::pg_test_harness::TestDb;
+use crate::telegram_stub::{TelegramMode, TelegramStub};
+use crate::{PgPool, SmtpConfig, connect_postgres};
+
+// ---------------------------------------------------------------------------
+// Pure logic
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_icon_follows_the_subject() {
+    let icon = |subject: &str| format_telegram_html(subject, "").chars().next().unwrap();
+    assert_eq!(icon("Resolved: cpu.total"), '✅');
+    assert_eq!(icon("Alert: cpu.total Critical threshold"), '🔴');
+    assert_eq!(icon("Alert: cpu.total Warning threshold"), '🟡');
+    assert_eq!(
+        icon("Alert Group: cpu and memory"),
+        '🔔',
+        "a group alert has neither word"
+    );
+    // precedence: Resolved (prefix) first, then Critical, then Warning
+    assert_eq!(icon("Resolved: a Critical thing"), '✅');
+    assert_eq!(icon("Warning and Critical"), '🔴');
+    // case-sensitive and not a prefix test for the two severity words
+    assert_eq!(icon("critical"), '🔔');
+    assert_eq!(icon("Re-Resolved: x"), '🔔');
+}
+
+#[test]
+fn an_alert_body_becomes_server_metric_values_and_incident_lines() {
+    let html = format_telegram_html(
+        "Alert: cpu.total Critical threshold",
+        "Server web-01: cpu.total avg=97.25, threshold=95\nIncident ID: 7f2c\n\nView incident: https://app.vezha.io/x",
+    );
+    assert_eq!(
+        html,
+        "🔴 <b>Alert: cpu.total Critical threshold</b>\n\
+         ━━━━━━━━━━━━━━━━━━\n\
+         🖥 <b>Server:</b> <code>web-01</code>\n\
+         📊 <b>Metric:</b> <code>cpu.total</code>\n\
+         📈 <b>Values:</b> avg=97.25, threshold=95\n\
+         🔗 <b>Incident:</b> <code>7f2c</code>\n\
+         View incident: https://app.vezha.io/x\n\
+         \n\
+         <i>— Vezha Monitoring</i>"
+    );
+}
+
+#[test]
+fn a_resolution_body_is_shown_as_a_plain_server_line_not_as_a_returned_to_normal_line() {
+    // the `Server ` branch wins over the `returned to normal` branch, and the
+    // details have no `avg=`, so they are printed under a chart icon
+    let html = format_telegram_html(
+        "Resolved: cpu.total",
+        "Server web-01: cpu.total returned to normal range\nIncident ID: abc",
+    );
+    assert!(html.starts_with("✅ <b>Resolved: cpu.total</b>\n"));
+    assert!(
+        html.contains(
+            "🖥 <b>Server:</b> <code>web-01</code>\n📊 cpu.total returned to normal range\n"
+        )
+    );
+    // a body line of that sentence that is NOT a server line gets the chart icon
+    let direct = format_telegram_html("Resolved: x", "cpu returned to normal range");
+    assert!(direct.contains("📊 cpu returned to normal range\n"));
+    // a server line without a colon-space is printed whole; other lines are copied
+    let odd = format_telegram_html("S", "Server web-01 is down\nsomething else");
+    assert!(odd.contains("🖥 Server web-01 is down\nsomething else\n"));
+}
+
+#[test]
+fn html_special_characters_are_escaped_in_the_subject_and_every_line_but_quotes_are_not() {
+    let html = format_telegram_html(
+        "a <b> & \"c\"",
+        "Server <x>: m avg=1, threshold=<2>\n<i>raw</i>",
+    );
+    assert!(
+        html.starts_with("🔔 <b>a &lt;b&gt; &amp; \"c\"</b>\n"),
+        "{html}"
+    );
+    assert!(html.contains("<code>&lt;x&gt;</code>"));
+    assert!(html.contains("📈 <b>Values:</b> avg=1, threshold=&lt;2&gt;\n"));
+    assert!(html.contains("&lt;i&gt;raw&lt;/i&gt;\n"));
+}
+
+#[test]
+fn an_email_address_and_a_chat_id_are_read_from_the_channel_config() {
+    assert_eq!(
+        resolve_email(r#"{"email":"a@b.test"}"#).as_deref(),
+        Some("a@b.test")
+    );
+    assert_eq!(resolve_email(r#"{"mail":"a@b.test"}"#), None);
+    assert_eq!(resolve_email(r#"{"email":5}"#), None);
+    assert_eq!(resolve_email("not json"), None);
+    assert_eq!(resolve_email(""), None);
+    assert_eq!(
+        resolve_telegram_chat_id(r#"{"chat_id":424242}"#),
+        Some(424242)
+    );
+    assert_eq!(
+        resolve_telegram_chat_id(r#"{"chat_id":-100123}"#),
+        Some(-100123),
+        "group chats are negative"
+    );
+    assert_eq!(
+        resolve_telegram_chat_id(r#"{"chat_id":"424242"}"#),
+        None,
+        "a string is not a number"
+    );
+    assert_eq!(resolve_telegram_chat_id(r#"{"chat_id":1.5}"#), None);
+    assert_eq!(resolve_telegram_chat_id("{}"), None);
+}
+
+// ---------------------------------------------------------------------------
+// send_telegram against the Bot API stub
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_telegram_message_is_one_post_with_chat_id_text_and_html_parse_mode() {
+    let stub = TelegramStub::start().await;
+    let http = reqwest::Client::new();
+    send_telegram(&http, &stub.token, 424242, "<b>hi</b>")
+        .await
+        .expect("sent");
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, format!("/bot{}/sendMessage", stub.token));
+    assert_eq!(calls[0].query, "");
+    assert_eq!(
+        calls[0].json(),
+        serde_json::json!({"chat_id": 424242, "text": "<b>hi</b>", "parse_mode": "HTML"})
+    );
+}
+
+#[tokio::test]
+async fn a_telegram_error_status_becomes_an_error_that_carries_the_response_body() {
+    let stub = TelegramStub::start().await;
+    let http = reqwest::Client::new();
+    for (status, body) in [
+        (
+            401,
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
+        ),
+        (
+            400,
+            r#"{"ok":false,"error_code":400,"description":"chat not found"}"#,
+        ),
+        (
+            429,
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":3}}"#,
+        ),
+        (500, "upstream broke"),
+    ] {
+        stub.set_mode(TelegramMode::Fixed(status, body.to_string()));
+        let error = send_telegram(&http, &stub.token, 1, "x").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Telegram API error: {body}"),
+            "{status}"
+        );
+    }
+    // a 200 whose body says ok:false is NOT an error: only the status is checked
+    stub.set_mode(TelegramMode::Fixed(
+        200,
+        r#"{"ok":false,"description":"nope"}"#.to_string(),
+    ));
+    send_telegram(&http, &stub.token, 1, "x")
+        .await
+        .expect("any 2xx counts as sent");
+}
+
+#[tokio::test]
+async fn a_telegram_connection_that_drops_is_a_transport_error_and_an_unknown_bot_never_leaves() {
+    let stub = TelegramStub::start().await;
+    let http = reqwest::Client::new();
+    stub.set_mode(TelegramMode::Drop);
+    assert!(send_telegram(&http, &stub.token, 1, "x").await.is_err());
+    // a token no stub is registered for goes to a closed loopback port
+    assert!(
+        send_telegram(&http, "999999:UNREGISTERED", 1, "x")
+            .await
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The dispatcher (`run`) and the poller (`telegram_poll`)
+// ---------------------------------------------------------------------------
+
+async fn pool() -> (TestDb, PgPool) {
+    let db = TestDb::create().await.expect("create the database");
+    let pool = PgPool::new(db.url(), "notify-tests").await.expect("pool");
+    (db, pool)
+}
+
+fn smtp_config(stub: &SmtpStub) -> SmtpConfig {
+    SmtpConfig {
+        host: stub.host().to_string(),
+        port: stub.port(),
+        user: "worker-user".to_string(),
+        pass: "worker-pass".to_string(),
+        from: "Vezha <alerts@vezha.test>".to_string(),
+    }
+}
+
+fn request(channel_type: &str, config_json: &str, subject: &str, body: &str) -> Vec<u8> {
+    serde_json::json!({
+        "user_id": Uuid::new_v4(),
+        "channel_type": channel_type,
+        "config_json": config_json,
+        "subject": subject,
+        "body": body,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+const SUBJECT: &str = "vezha.notification.request";
+
+struct Worker {
+    nats: NatsStub,
+    task: tokio::task::JoinHandle<()>,
+    _db: TestDb,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_worker(smtp: Option<SmtpConfig>, bot_token: Option<String>) -> Worker {
+    let (db, pool) = pool().await;
+    let nats = NatsStub::start().await;
+    let client = async_nats::connect(nats.url())
+        .await
+        .expect("connect to the NATS stub");
+    let task = tokio::spawn(run(pool, client, smtp, bot_token));
+    wait_until("the worker to subscribe", || {
+        nats.subscriptions().iter().any(|s| s == SUBJECT)
+    })
+    .await;
+    Worker {
+        nats,
+        task,
+        _db: db,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dispatcher_mails_an_email_request_to_the_address_in_its_config() {
+    let mail = SmtpStub::start().await;
+    let worker = start_worker(Some(smtp_config(&mail)), None).await;
+    worker.nats.inject(
+        SUBJECT,
+        &request(
+            "Email",
+            r#"{"email":"ops@vezha.test"}"#,
+            "Alert: cpu.total Critical threshold",
+            "Server web-01: cpu.total avg=97.25, threshold=95\nIncident ID: 1",
+        ),
+    );
+    wait_until("the mail", || !mail.messages().is_empty()).await;
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].mail_from, "alerts@vezha.test");
+    assert_eq!(messages[0].rcpt_to, ["ops@vezha.test"]);
+    assert_eq!(
+        messages[0].header("subject").as_deref(),
+        Some("Alert: cpu.total Critical threshold")
+    );
+    assert_eq!(
+        messages[0].body(),
+        "Server web-01: cpu.total avg=97.25, threshold=95\nIncident ID: 1",
+        "the email body is the request body as it is (the Telegram formatting is not applied)"
+    );
+    let login = mail.connections().iter().find_map(|c| c.login.clone());
+    assert_eq!(
+        login,
+        Some(("worker-user".to_string(), "worker-pass".to_string()))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dispatcher_sends_a_telegram_request_formatted_as_html_to_the_chat() {
+    let bot = TelegramStub::start().await;
+    let worker = start_worker(None, Some(bot.token.clone())).await;
+    worker.nats.inject(
+        SUBJECT,
+        &request(
+            "Telegram",
+            r#"{"chat_id":424242}"#,
+            "Resolved: cpu.total",
+            "Server web-01: cpu.total returned to normal range\nIncident ID: 9",
+        ),
+    );
+    wait_until("the Telegram call", || {
+        !bot.calls_of("sendMessage").is_empty()
+    })
+    .await;
+    let calls = bot.calls_of("sendMessage");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "POST");
+    let body = calls[0].json();
+    assert_eq!(body["chat_id"], 424242);
+    assert_eq!(body["parse_mode"], "HTML");
+    assert_eq!(
+        body["text"],
+        format_telegram_html(
+            "Resolved: cpu.total",
+            "Server web-01: cpu.total returned to normal range\nIncident ID: 9"
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn requests_the_worker_cannot_use_are_skipped_and_the_loop_goes_on() {
+    let mail = SmtpStub::start().await;
+    let bot = TelegramStub::start().await;
+    let worker = start_worker(Some(smtp_config(&mail)), Some(bot.token.clone())).await;
+    for bad in [
+        b"this is not json".to_vec(),
+        br#"{"user_id":"not-a-uuid"}"#.to_vec(),
+        request("Webhook", r#"{"url":"http://x"}"#, "s", "b"),
+        request("Email", r#"{"mail":"typo@vezha.test"}"#, "s", "b"),
+        request("Email", "not json", "s", "b"),
+        request("Telegram", r#"{"chat_id":"424242"}"#, "s", "b"),
+        request("Telegram", "{}", "s", "b"),
+        request("email", r#"{"email":"lower@vezha.test"}"#, "s", "b"),
+    ] {
+        worker.nats.inject(SUBJECT, &bad);
+    }
+    // a good request after all of them proves the loop survived and that none
+    // of the bad ones produced a side effect before it
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"last@vezha.test"}"#, "sentinel", "b"),
+    );
+    wait_until("the sentinel mail", || !mail.messages().is_empty()).await;
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(mail.messages()[0].rcpt_to, ["last@vezha.test"]);
+    assert!(bot.calls().is_empty(), "no Telegram call for a bad config");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_smtp_or_a_bot_token_the_matching_requests_are_dropped_silently() {
+    let bot = TelegramStub::start().await;
+    // no SMTP config, but a bot: the email is dropped, the Telegram message goes
+    let worker = start_worker(None, Some(bot.token.clone())).await;
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"a@vezha.test"}"#, "s", "b"),
+    );
+    worker
+        .nats
+        .inject(SUBJECT, &request("Telegram", r#"{"chat_id":7}"#, "s", "b"));
+    wait_until("the Telegram call", || {
+        !bot.calls_of("sendMessage").is_empty()
+    })
+    .await;
+    assert_eq!(bot.calls_of("sendMessage").len(), 1);
+    drop(worker);
+
+    // SMTP but no bot token: the reverse
+    let mail = SmtpStub::start().await;
+    let worker = start_worker(Some(smtp_config(&mail)), None).await;
+    worker
+        .nats
+        .inject(SUBJECT, &request("Telegram", r#"{"chat_id":7}"#, "s", "b"));
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"b@vezha.test"}"#, "s", "b"),
+    );
+    wait_until("the mail", || !mail.messages().is_empty()).await;
+    assert_eq!(mail.messages().len(), 1);
+    assert_eq!(mail.messages()[0].rcpt_to, ["b@vezha.test"]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_delivery_that_fails_is_logged_and_never_retried() {
+    // PINNED: the worker has no retry, no dead-letter and no feedback to the
+    // incident: a refused mail or a Telegram 500 loses the notification.
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::RefuseRecipient);
+    let bot = TelegramStub::start().await;
+    bot.set_mode(TelegramMode::Fixed(500, "boom".to_string()));
+    let worker = start_worker(Some(smtp_config(&mail)), Some(bot.token.clone())).await;
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"a@vezha.test"}"#, "s", "b"),
+    );
+    worker
+        .nats
+        .inject(SUBJECT, &request("Telegram", r#"{"chat_id":7}"#, "s", "b"));
+    wait_until("both attempts", || {
+        !bot.calls_of("sendMessage").is_empty() && !mail.connections().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        bot.calls_of("sendMessage").len(),
+        1,
+        "one attempt, no retry"
+    );
+    assert_eq!(mail.connections().len(), 1, "one attempt, no retry");
+    assert!(mail.messages().is_empty());
+    // and the worker is still alive: the next request is served
+    mail.set_mode(MailMode::Accept);
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"next@vezha.test"}"#, "s", "b"),
+    );
+    wait_until("the next mail", || !mail.messages().is_empty()).await;
+    assert_eq!(mail.messages()[0].rcpt_to, ["next@vezha.test"]);
+}
+
+// ---- the link flow --------------------------------------------------------
+
+async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {
+    let db = TestDb::create().await.expect("create the database");
+    let client = connect_postgres(db.url(), "notify-link-tests")
+        .await
+        .unwrap();
+    let user = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO app_users (id, email, password, name) VALUES ($1, 'link@vezha.test', 'x', 'Link')",
+            &[&user],
+        )
+        .await
+        .unwrap();
+    (db, client, user)
+}
+
+async fn insert_token(client: &tokio_postgres::Client, user: Uuid, token: &str, minutes: i32) {
+    client
+        .execute(
+            "INSERT INTO telegram_link_tokens (id, user_id, token, expires_at)
+             VALUES (gen_random_uuid(), $1, $2, NOW() + make_interval(mins => $3))",
+            &[&user, &token, &minutes],
+        )
+        .await
+        .unwrap();
+}
+
+fn link_update(text: &str, chat_id: i64) -> serde_json::Value {
+    serde_json::json!({"update_id": 1, "message": {"text": text, "chat": {"id": chat_id}}})
+}
+
+async fn channels(client: &tokio_postgres::Client) -> Vec<(String, String, bool)> {
+    client
+        .query(
+            "SELECT type, config_json, verified FROM notification_channels ORDER BY created_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_link_command_with_a_valid_token_creates_a_verified_telegram_channel_once() {
+    let (_db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-valid", 15).await;
+
+    handle_telegram_update(&client, &link_update("/link tok-valid", 424242))
+        .await
+        .unwrap();
+    assert_eq!(
+        channels(&client).await,
+        [(
+            "Telegram".to_string(),
+            r#"{"chat_id":424242}"#.to_string(),
+            true
+        )]
+    );
+    let owner: Uuid = client
+        .query_one("SELECT user_id FROM notification_channels", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        owner, user,
+        "the channel belongs to the user who made the token"
+    );
+    let used: i64 = client
+        .query_one(
+            "SELECT count(*) FROM telegram_link_tokens WHERE used_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(used, 1);
+
+    // the token is single use
+    handle_telegram_update(&client, &link_update("/link tok-valid", 999))
+        .await
+        .unwrap();
+    assert_eq!(channels(&client).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_link_command_that_names_no_usable_token_does_nothing_and_is_not_an_error() {
+    let (_db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-expired", -1).await;
+    insert_token(&client, user, "tok-ok", 15).await;
+    for text in [
+        "/link tok-expired", // expired
+        "/link unknown",     // no such token
+        "/link ",            // empty token
+        "/link    ",         // blanks only
+        "hello",             // not a command
+        "/linktok-ok",       // no space after the command
+        "/LINK tok-ok",      // commands are case-sensitive
+        "/start",            // another command
+    ] {
+        handle_telegram_update(&client, &link_update(text, 1))
+            .await
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+    assert!(channels(&client).await.is_empty());
+    // the token is trimmed, and extra text after it makes it a different token
+    handle_telegram_update(&client, &link_update("/link   tok-ok  ", 5))
+        .await
+        .unwrap();
+    assert_eq!(channels(&client).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_update_without_a_message_text_or_chat_is_an_error() {
+    let (_db, client, _user) = link_world().await;
+    let error = |update: serde_json::Value| {
+        let client = &client;
+        async move {
+            handle_telegram_update(client, &update)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    assert_eq!(
+        error(serde_json::json!({"update_id": 1})).await,
+        "no message"
+    );
+    assert_eq!(
+        error(serde_json::json!({"message": {"chat": {"id": 1}}})).await,
+        "no text"
+    );
+    assert_eq!(
+        error(serde_json::json!({"message": {"text": "/link x"}})).await,
+        "no chat id"
+    );
+    assert_eq!(
+        error(serde_json::json!({"message": {"text": "/link x", "chat": {"id": "1"}}})).await,
+        "no chat id",
+        "a string chat id is not an integer"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_poller_clears_the_webhook_then_long_polls_and_links_the_chat_it_hears_from() {
+    let (db, client, user) = link_world().await;
+    insert_token(&client, user, "tok-poll", 15).await;
+    let bot = TelegramStub::start().await;
+    bot.push_update(serde_json::json!({
+        "update_id": 41,
+        "message": {"text": "/link tok-poll", "chat": {"id": 777}}
+    }));
+    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let task = tokio::spawn(telegram_poll(pool, Some(bot.token.clone())));
+
+    // the second getUpdates is only sent after the first update was handled
+    wait_until("the second long poll", || {
+        bot.calls_of("getUpdates").len() >= 2
+    })
+    .await;
+    let linked = channels(&client).await;
+    task.abort();
+
+    assert_eq!(
+        linked,
+        [(
+            "Telegram".to_string(),
+            r#"{"chat_id":777}"#.to_string(),
+            true
+        )]
+    );
+    let calls = bot.calls();
+    let shapes: Vec<(String, String, String)> = calls
+        .iter()
+        .map(|c| {
+            (
+                c.method.clone(),
+                c.path.replace(&bot.token, "<token>"),
+                c.query.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (
+                "GET".to_string(),
+                "/bot<token>/deleteWebhook".to_string(),
+                String::new()
+            ),
+            (
+                "GET".to_string(),
+                "/bot<token>/getUpdates".to_string(),
+                "timeout=30&offset=0".to_string()
+            ),
+            (
+                "GET".to_string(),
+                "/bot<token>/getUpdates".to_string(),
+                "timeout=30&offset=42".to_string()
+            ),
+        ],
+        "deleteWebhook once, then getUpdates; the offset moves to update_id + 1"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_poller_returns_at_once_without_a_token_or_with_an_empty_one() {
+    let (db, _client, _user) = link_world().await;
+    for token in [None, Some(String::new())] {
+        let pool = PgPool::new(db.url(), "poller").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), telegram_poll(pool, token))
+            .await
+            .expect("returns without polling");
+    }
+}

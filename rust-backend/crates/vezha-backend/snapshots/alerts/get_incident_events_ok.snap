@@ -1,0 +1,15 @@
+GET /api/clusters/{cluster_id}/incidents/{incident_id}/events
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "createdAt": "<ts>",
+    "eventType": "Opened",
+    "id": "<uuid-1>",
+    "message": "CPU above 90%"
+  }
+]

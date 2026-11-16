@@ -1,0 +1,11 @@
+POST /api/notifications/channels/{viewer_channel_id}/verify-otp
+> auth: bearer token of a valid user
+> body: {"otp":"<secret>"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x00060011",
+  "error": "database not available"
+}

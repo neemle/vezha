@@ -1,0 +1,15 @@
+matrix: post_notification_channel
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+POST /api/notifications/channels
+> body: {"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: notification channels 7->8
+  owner           200 | db: notification channels 7->8
+  Admin           200 | db: notification channels 7->8
+  Manager         200 | db: notification channels 7->8
+  Viewer          200 | db: notification channels 7->8
+  outsider        200 | db: notification channels 7->8
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

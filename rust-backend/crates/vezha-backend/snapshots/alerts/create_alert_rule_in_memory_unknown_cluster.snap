@@ -1,0 +1,11 @@
+POST /api/clusters/{cluster_id}/alert-rules
+> auth: bearer token of a valid user
+> body: {"channelsJson":"[\"email\"]","clusterId":"{cluster_id}","comparator":"Above","cooldownSeconds":600,"critEnabled":true,"critThreshold":90,"dimensionFilterJson":"{\"core\":\"all\"}","metricKey":"cpu.total","warnEnabled":true,"warnThreshold":70}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00050003",
+  "error": "cluster not found"
+}

@@ -1,0 +1,11 @@
+POST /api/clusters/{cluster_id}/process-favorites
+> auth: bearer token of a valid user
+> body: {"clusterId":"{cluster_id}","cmdlinePattern":"redis-server","displayName":"redis"}
+
+500 Internal Server Error
+content-type: application/json
+
+{
+  "code": "0x000F0003",
+  "error": "DB required for favorites"
+}

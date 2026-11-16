@@ -99,6 +99,19 @@ pub async fn run(
     info!("Notification dispatcher NATS subscription ended");
 }
 
+/// The Telegram Bot API origin. The host is fixed in production; a test build
+/// asks the in-process stub registered for the bot token instead and never
+/// reaches the real API (VEZHA-47, `telegram_stub`).
+#[cfg(not(test))]
+fn telegram_api_base(_bot_token: &str) -> String {
+    "https://api.telegram.org".to_string()
+}
+
+#[cfg(test)]
+fn telegram_api_base(bot_token: &str) -> String {
+    crate::telegram_stub::base_for(bot_token)
+}
+
 fn resolve_email(config_json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(config_json).ok()?;
     v.get("email")?.as_str().map(String::from)
@@ -194,7 +207,8 @@ async fn send_telegram(
     text: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let url = format!(
-        "https://api.telegram.org/bot{bot_token}/sendMessage"
+        "{}/bot{bot_token}/sendMessage",
+        telegram_api_base(bot_token)
     );
     let resp = http
         .post(&url)
@@ -233,7 +247,8 @@ pub async fn telegram_poll(
     // Delete any stale webhook
     let _ = http
         .get(format!(
-            "https://api.telegram.org/bot{bot_token}/deleteWebhook"
+            "{}/bot{bot_token}/deleteWebhook",
+            telegram_api_base(&bot_token)
         ))
         .send()
         .await;
@@ -242,7 +257,8 @@ pub async fn telegram_poll(
 
     loop {
         let url = format!(
-            "https://api.telegram.org/bot{bot_token}/getUpdates?timeout=30&offset={offset}"
+            "{}/bot{bot_token}/getUpdates?timeout=30&offset={offset}",
+            telegram_api_base(&bot_token)
         );
         let resp = match http.get(&url).send().await {
             Ok(r) => r,
@@ -294,6 +310,9 @@ pub async fn telegram_poll(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 async fn handle_telegram_update(
     db: &PgClient,

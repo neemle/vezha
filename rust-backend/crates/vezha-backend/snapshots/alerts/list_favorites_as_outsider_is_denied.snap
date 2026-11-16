@@ -1,0 +1,11 @@
+GET /api/clusters/{cluster_id}/process-favorites
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x000F0002",
+  "error": "cluster access denied"
+}

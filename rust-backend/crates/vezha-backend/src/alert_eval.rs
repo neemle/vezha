@@ -1192,6 +1192,9 @@ fn matches_dimension_filter(
         .all(|(k, v)| labels.get(k).map(|lv| lv == v).unwrap_or(false))
 }
 
+#[cfg(test)]
+mod tests;
+
 // hex encoding helper (avoid adding hex crate dependency)
 mod hex {
     pub fn encode(data: &[u8]) -> String {

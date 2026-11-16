@@ -1,0 +1,346 @@
+//! TEST-ONLY in-process NATS server stub (VEZHA-47).
+//!
+//! The backend talks to NATS in three places that the alerts suite reaches:
+//! the agent command relay (`execute_command_via_nats`: a request on
+//! `vezha.cmd.<server id>` answered on an inbox), the evaluator's subscription
+//! to `vezha.telemetry.accepted`, and its publishes (`vezha.incident.started`,
+//! `vezha.incident.resolved`, `vezha.notification.request`). This stub speaks
+//! just enough of the NATS text protocol on `127.0.0.1:0` for the REAL
+//! `async_nats` client to connect, subscribe, publish and request:
+//!
+//! * `INFO` on connect, `PONG` for every `PING`, `SUB` / `UNSUB`, `PUB` and
+//!   `HPUB` (headers are skipped), and `MSG` delivery to every matching
+//!   subscription (`*` and `>` wildcards), so a request's reply subject (the
+//!   client's inbox) is delivered like on a real server.
+//! * every `PUB` is RECORDED ([`NatsStub::published`]); a responder registered
+//!   with [`NatsStub::respond`] answers requests (a `PUB` that carries a reply
+//!   subject) on a subject prefix, and [`NatsStub::inject`] pushes a message
+//!   to the subscribers (how a test plays "Ingress published telemetry").
+//!
+//! Not modelled (and not needed): queue groups, authentication, JetStream,
+//! flow control, slow-consumer handling. The server never sends a request
+//! timeout, so a test must always register a responder for a request it
+//! provokes (the backend waits 30 s for an answer).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+/// One message a client published to the stub.
+#[derive(Clone, Debug)]
+pub(crate) struct Published {
+    pub(crate) subject: String,
+    pub(crate) reply: Option<String>,
+    pub(crate) payload: Vec<u8>,
+}
+
+impl Published {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.payload).into_owned()
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.payload).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+type Responder = Arc<dyn Fn(&Published) -> Option<Vec<u8>> + Send + Sync>;
+
+struct Sub {
+    conn: u64,
+    sid: String,
+    subject: String,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+struct Shared {
+    published: Mutex<Vec<Published>>,
+    subs: Mutex<Vec<Sub>>,
+    responders: Mutex<Vec<(String, Responder)>>,
+    next_conn: AtomicU64,
+    dropping: AtomicBool,
+    port: u16,
+}
+
+pub(crate) struct NatsStub {
+    shared: Arc<Shared>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for NatsStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// NATS subject match: tokens split by `.`, `*` = exactly one token, `>` =
+/// one or more trailing tokens.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut p = pattern.split('.');
+    let mut s = subject.split('.');
+    loop {
+        match (p.next(), s.next()) {
+            (Some(">"), Some(_)) => return true,
+            (Some("*"), Some(_)) => {}
+            (Some(a), Some(b)) if a == b => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+impl Shared {
+    fn deliver(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        for sub in self.subs.lock().unwrap().iter() {
+            if subject_matches(&sub.subject, subject) {
+                let mut msg = format!("MSG {subject} {}", sub.sid);
+                if let Some(reply) = reply {
+                    msg.push(' ');
+                    msg.push_str(reply);
+                }
+                msg.push_str(&format!(" {}\r\n", payload.len()));
+                let mut bytes = msg.into_bytes();
+                bytes.extend_from_slice(payload);
+                bytes.extend_from_slice(b"\r\n");
+                let _ = sub.tx.send(bytes);
+            }
+        }
+    }
+
+    fn on_publish(&self, published: Published) {
+        self.published.lock().unwrap().push(published.clone());
+        self.deliver(
+            &published.subject,
+            published.reply.as_deref(),
+            &published.payload,
+        );
+        if let Some(reply) = published.reply.as_deref() {
+            let responder = self
+                .responders
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(prefix, _)| published.subject.starts_with(prefix.as_str()))
+                .map(|(_, responder)| responder.clone());
+            if let Some(answer) = responder.and_then(|responder| responder(&published)) {
+                self.deliver(reply, None, &answer);
+            }
+        }
+    }
+}
+
+async fn serve(shared: Arc<Shared>, stream: TcpStream) {
+    let conn = shared.next_conn.fetch_add(1, Ordering::SeqCst);
+    let (read, mut write) = stream.into_split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            if write.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    });
+    let info = format!(
+        "INFO {{\"server_id\":\"STUB\",\"server_name\":\"stub\",\"version\":\"2.10.20\",\
+         \"proto\":1,\"go\":\"go1.22\",\"host\":\"127.0.0.1\",\"port\":{},\"headers\":true,\
+         \"max_payload\":1048576,\"client_id\":{conn},\"client_ip\":\"127.0.0.1\"}}\r\n",
+        shared.port
+    );
+    let _ = tx.send(info.into_bytes());
+
+    let mut read = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some(op) = parts.first() else { continue };
+        match op.to_ascii_uppercase().as_str() {
+            "PING" => {
+                let _ = tx.send(b"PONG\r\n".to_vec());
+            }
+            "SUB" if parts.len() >= 3 => {
+                // SUB <subject> [queue] <sid>
+                shared.subs.lock().unwrap().push(Sub {
+                    conn,
+                    sid: parts[parts.len() - 1].to_string(),
+                    subject: parts[1].to_string(),
+                    tx: tx.clone(),
+                });
+            }
+            "UNSUB" if parts.len() >= 2 => {
+                let sid = parts[1];
+                shared
+                    .subs
+                    .lock()
+                    .unwrap()
+                    .retain(|sub| !(sub.conn == conn && sub.sid == sid));
+            }
+            op @ ("PUB" | "HPUB") => {
+                // PUB <subject> [reply] <len>; HPUB <subject> [reply] <hdr len> <total len>
+                let header_fields = if op == "HPUB" { 2 } else { 1 };
+                if parts.len() < 2 + header_fields {
+                    continue;
+                }
+                let reply = (parts.len() == 2 + header_fields + 1).then(|| parts[2].to_string());
+                let total: usize = parts[parts.len() - 1].parse().unwrap_or(0);
+                let header_len: usize = if op == "HPUB" {
+                    parts[parts.len() - 2].parse().unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut buf = vec![0u8; total + 2];
+                if read.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let payload = buf[header_len.min(total)..total].to_vec();
+                shared.on_publish(Published {
+                    subject: parts[1].to_string(),
+                    reply,
+                    payload,
+                });
+            }
+            _ => {}
+        }
+    }
+    shared.subs.lock().unwrap().retain(|sub| sub.conn != conn);
+    writer.abort();
+}
+
+impl NatsStub {
+    pub(crate) async fn start() -> NatsStub {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the NATS stub on a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(Shared {
+            published: Mutex::new(Vec::new()),
+            subs: Mutex::new(Vec::new()),
+            responders: Mutex::new(Vec::new()),
+            next_conn: AtomicU64::new(1),
+            dropping: AtomicBool::new(false),
+            port,
+        });
+        let accept_shared = shared.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                if accept_shared.dropping.load(Ordering::SeqCst) {
+                    drop(stream);
+                    continue;
+                }
+                tokio::spawn(serve(accept_shared.clone(), stream));
+            }
+        });
+        NatsStub { shared, task }
+    }
+
+    /// `nats://127.0.0.1:<port>`, the value of the backend's `NATS_URL`.
+    pub(crate) fn url(&self) -> String {
+        format!("nats://127.0.0.1:{}", self.shared.port)
+    }
+
+    /// Every message clients published, in order.
+    pub(crate) fn published(&self) -> Vec<Published> {
+        self.shared.published.lock().unwrap().clone()
+    }
+
+    /// The published messages whose subject starts with `prefix`.
+    pub(crate) fn published_on(&self, prefix: &str) -> Vec<Published> {
+        self.published()
+            .into_iter()
+            .filter(|p| p.subject.starts_with(prefix))
+            .collect()
+    }
+
+    /// Answers requests on subjects starting with `prefix`: `Some(bytes)` is
+    /// delivered to the request's reply subject, `None` leaves it unanswered.
+    pub(crate) fn respond(
+        &self,
+        prefix: &str,
+        responder: impl Fn(&Published) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) {
+        self.shared
+            .responders
+            .lock()
+            .unwrap()
+            .push((prefix.to_string(), Arc::new(responder)));
+    }
+
+    /// Delivers a message to every matching subscription, as if a client had
+    /// published it (it is not recorded in [`NatsStub::published`]).
+    pub(crate) fn inject(&self, subject: &str, payload: &[u8]) {
+        self.shared.deliver(subject, None, payload);
+    }
+
+    /// The subjects the clients are subscribed to right now.
+    pub(crate) fn subscriptions(&self) -> Vec<String> {
+        self.shared
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sub| sub.subject.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[test]
+    fn subject_wildcards_follow_nats_rules() {
+        assert!(subject_matches("a.b", "a.b"));
+        assert!(!subject_matches("a.b", "a.c"));
+        assert!(!subject_matches("a.b", "a.b.c"));
+        assert!(subject_matches("a.*", "a.b"));
+        assert!(!subject_matches("a.*", "a.b.c"));
+        assert!(subject_matches("a.>", "a.b.c"));
+        assert!(!subject_matches("a.>", "a"));
+    }
+
+    #[tokio::test]
+    async fn the_real_client_can_subscribe_publish_and_request_through_the_stub() {
+        let stub = NatsStub::start().await;
+        stub.respond("svc.", |p| Some(format!("echo:{}", p.text()).into_bytes()));
+        let client = async_nats::connect(stub.url()).await.expect("connect");
+
+        let mut sub = client.subscribe("news.>").await.unwrap();
+        // `flush` only empties the client's own buffer, it is not a round trip
+        crate::alert_pipeline::wait_until("the SUB to reach the stub", || {
+            stub.subscriptions() == ["news.>"]
+        })
+        .await;
+        stub.inject("news.sport", b"goal");
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next())
+            .await
+            .expect("delivered")
+            .expect("open");
+        assert_eq!(msg.subject.as_str(), "news.sport");
+        assert_eq!(&msg.payload[..], b"goal");
+
+        client.publish("log.line", "hello".into()).await.unwrap();
+        client.flush().await.unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.request("svc.echo", "ping".into()),
+        )
+        .await
+        .expect("answered")
+        .expect("request ok");
+        assert_eq!(&reply.payload[..], b"echo:ping");
+
+        let logged = stub.published_on("log.");
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].text(), "hello");
+    }
+}

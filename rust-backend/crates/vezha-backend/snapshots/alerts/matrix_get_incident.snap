@@ -1,0 +1,14 @@
+matrix: get_incident
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+GET /api/clusters/{cluster_id}/incidents/{incident_id}
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  200
+  owner           200
+  Admin           200
+  Manager         200
+  Viewer          200
+  outsider        403 0x00040007 incident access denied
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

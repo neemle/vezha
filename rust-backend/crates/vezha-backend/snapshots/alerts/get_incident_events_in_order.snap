@@ -1,0 +1,21 @@
+GET /api/clusters/{cluster_id}/incidents/{acked_incident_id}/events
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "createdAt": "<ts>",
+    "eventType": "AlertTriggered",
+    "id": "<uuid-1>",
+    "message": "Metric mem.used_pct Warning threshold breached: avg=91.00, threshold=90"
+  },
+  {
+    "createdAt": "<ts>",
+    "eventType": "AutoResolved",
+    "id": "<uuid-2>",
+    "message": "Metric returned to normal range"
+  }
+]

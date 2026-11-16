@@ -81,6 +81,8 @@ use uuid::Uuid;
 
 use crate::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use crate::is_truthy_env_flag;
+use crate::mail_stub::{MailMode, SmtpStub};
+use crate::nats_stub::NatsStub;
 use crate::oidc_stub::{
     AdminCall, AdminMode, AuthFixture, TokenMode, TokenSpec, UserinfoMode, ADMIN_ACCESS_TOKEN,
 };
@@ -364,6 +366,30 @@ pub(crate) enum Env {
     /// The metrics pool points at a plain-Postgres stand-in for TimescaleDB,
     /// filled by the suite's `seed_metrics`.
     Metrics,
+    /// (VEZHA-47) SMTP is configured (`SMTP_HOST` / `SMTP_PORT` /
+    /// `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM`) and points at an in-process
+    /// SMTP server in this mode (`mail_stub`). The snapshot lists the
+    /// messages the backend delivered.
+    Mail(MailMode),
+    /// (VEZHA-47) `NATS_URL` points at an in-process NATS server (`nats_stub`)
+    /// that answers every agent command (`vezha.cmd.*`) the way `AgentReply`
+    /// says, while NO agent is connected to the hub: the backend's NATS relay
+    /// (the path an agent on the ingress node takes). The snapshot lists the
+    /// commands the backend relayed.
+    Nats(AgentReply),
+}
+
+/// How the NATS stub answers an agent command (`Env::Nats`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AgentReply {
+    /// `success` with the JSON output `{"stub":true,"commandType":<n>}`.
+    Json,
+    /// `success: false`, error `watch not found on the agent`.
+    Failure,
+    /// `success` with the output `this is not json`.
+    NotJson,
+    /// `success` with an empty output.
+    Empty,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -778,9 +804,60 @@ pub(crate) struct Built {
     pub(crate) fixture: Option<Fixture>,
     /// What the hub sends to the fake agent (`Env::AgentOnline`).
     pub(crate) agent_rx: Option<AgentRx>,
+    /// (VEZHA-47) The SMTP server of `Env::Mail`.
+    pub(crate) mail: Option<SmtpStub>,
+    /// (VEZHA-47) The NATS server of `Env::Nats`.
+    pub(crate) nats: Option<NatsStub>,
 }
 
-fn builder_for(env: Env, dirs: &TestDirs) -> crate::http_harness::TestAppBuilder {
+/// The in-process servers an environment needs, started before the app so
+/// that their addresses can go into its configuration.
+#[derive(Default)]
+struct Stubs {
+    mail: Option<SmtpStub>,
+    nats: Option<NatsStub>,
+}
+
+async fn start_stubs(env: Env) -> Stubs {
+    let mut stubs = Stubs::default();
+    match env {
+        Env::Mail(mode) => {
+            let mail = SmtpStub::start().await;
+            mail.set_mode(mode);
+            stubs.mail = Some(mail);
+        }
+        Env::Nats(reply) => {
+            let nats = NatsStub::start().await;
+            nats.respond("vezha.cmd.", move |request| {
+                let command_type = request.json()["command_type"].clone();
+                let (success, output, error) = match reply {
+                    AgentReply::Json => (
+                        true,
+                        serde_json::json!({"stub": true, "commandType": command_type}).to_string(),
+                        "",
+                    ),
+                    AgentReply::Failure => (false, String::new(), "watch not found on the agent"),
+                    AgentReply::NotJson => (true, "this is not json".to_string(), ""),
+                    AgentReply::Empty => (true, String::new(), ""),
+                };
+                Some(
+                    serde_json::json!({"success": success, "output": output, "error": error})
+                        .to_string()
+                        .into_bytes(),
+                )
+            });
+            stubs.nats = Some(nats);
+        }
+        _ => {}
+    }
+    stubs
+}
+
+fn builder_for(
+    env: Env,
+    dirs: &TestDirs,
+    stubs: &Stubs,
+) -> crate::http_harness::TestAppBuilder {
     let builder = TestApp::builder();
     match env {
         Env::Plain | Env::Metrics => builder,
@@ -788,14 +865,36 @@ fn builder_for(env: Env, dirs: &TestDirs) -> crate::http_harness::TestAppBuilder
         Env::SpaFiles => builder.web_root(&dirs.files),
         Env::SpaEmpty => builder.web_root(&dirs.empty),
         Env::AgentOffline | Env::AgentOnline => builder.agent_binary_dir(&dirs.agents),
+        Env::Mail(_) => {
+            let mail = stubs.mail.as_ref().expect("the mail stub was started");
+            builder
+                .config_value("SMTP_HOST", mail.host())
+                .config_value("SMTP_PORT", &mail.port().to_string())
+                .config_value("SMTP_USER", MAIL_USER)
+                .config_value("SMTP_PASS", MAIL_PASS)
+                .config_value("SMTP_FROM", MAIL_FROM)
+        }
+        Env::Nats(_) => {
+            let nats = stubs.nats.as_ref().expect("the NATS stub was started");
+            builder.config_value("NATS_URL", &nats.url())
+        }
     }
 }
 
+/// The SMTP identity the `Env::Mail` app is configured with (placeholders;
+/// the stub records what the backend logs in with).
+pub(crate) const MAIL_USER: &str = "smtp-user-placeholder";
+pub(crate) const MAIL_PASS: &str = "smtp-pass-placeholder";
+pub(crate) const MAIL_FROM: &str = "Vezha <vezha@alerts.test>";
+
 async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+    let stubs = start_stubs(env).await;
     Built {
-        app: builder_for(env, dirs).build().await,
+        app: builder_for(env, dirs, &stubs).build().await,
         fixture: None,
         agent_rx: None,
+        mail: stubs.mail,
+        nats: stubs.nats,
     }
 }
 
@@ -804,7 +903,8 @@ async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
 pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs) -> Built {
     let db = TestDb::create().await.expect("create the test database");
     let fixture = (suite.seed)(&db).await;
-    let mut builder = builder_for(env, dirs).database(db);
+    let stubs = start_stubs(env).await;
+    let mut builder = builder_for(env, dirs, &stubs).database(db);
     if env == Env::Metrics {
         let seed = suite
             .seed_metrics
@@ -829,6 +929,8 @@ pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs)
         app,
         fixture: Some(fixture),
         agent_rx,
+        mail: stubs.mail,
+        nats: stubs.nats,
     }
 }
 
@@ -961,7 +1063,135 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
             "metrics database: a plain-Postgres stand-in for TimescaleDB with {}",
             suite.metrics_note
         )],
+        Env::Mail(mode) => vec![format!(
+            "smtp: SMTP_HOST / SMTP_PORT point at an in-process SMTP server that {}",
+            match mode {
+                MailMode::Accept => "accepts the message",
+                MailMode::RefuseRecipient => "refuses the recipient (550)",
+                MailMode::RefuseMessage => "refuses the message after DATA (554)",
+                MailMode::RefuseLogin => "refuses the login (535)",
+                MailMode::Drop => "closes the connection without a greeting",
+            }
+        )],
+        Env::Nats(reply) => vec![format!(
+            "agent relay: NATS_URL points at an in-process NATS server that answers every agent command (vezha.cmd.*) with {}; no agent is connected to the hub",
+            match reply {
+                AgentReply::Json => "success and a JSON output",
+                AgentReply::Failure => "success=false and an error text",
+                AgentReply::NotJson => "success and an output that is not JSON",
+                AgentReply::Empty => "success and an empty output",
+            }
+        )],
     }
+}
+
+/// What the stubs of `built` have recorded so far: `(messages, relayed
+/// commands)`; a case renders the part made during its own call.
+fn stub_marks(built: &Built) -> StubMarks {
+    StubMarks {
+        messages: built.mail.as_ref().map_or(0, |m| m.messages().len()),
+        connections: built.mail.as_ref().map_or(0, |m| m.connections().len()),
+        commands: built
+            .nats
+            .as_ref()
+            .map_or(0, |n| n.published_on("vezha.cmd.").len()),
+    }
+}
+
+/// Positions in the stubs' logs, taken before a call.
+#[derive(Clone, Copy, Default)]
+struct StubMarks {
+    messages: usize,
+    connections: usize,
+    commands: usize,
+}
+
+/// Replaces every run of exactly six digits (a verification code, random per
+/// run) with a placeholder.
+fn mask_six_digit_codes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push_str(if i - start == 6 {
+                "<6-digit code>"
+            } else {
+                &text[start..i]
+            });
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// The stub effects of one call as snapshot text: the mail delivered and the
+/// agent commands relayed over NATS since `since`.
+fn render_stub_effects(
+    built: &Built,
+    since: StubMarks,
+    names: &[(String, String)],
+) -> String {
+    let mut n = Normalizer::with_names(names);
+    let mut out = String::new();
+    if let Some(mail) = &built.mail {
+        let messages = mail.messages();
+        out.push_str("\nsmtp messages the backend delivered:\n");
+        if messages.len() <= since.messages {
+            out.push_str("  (none)\n");
+        }
+        for (index, message) in messages.iter().skip(since.messages).enumerate() {
+            out.push_str(&format!(
+                "  {}. from <{}> to {:?}\n       From: {}\n       To: {}\n       Subject: {}\n       body: {:?}\n",
+                index + 1,
+                message.mail_from,
+                message.rcpt_to,
+                message.header("from").unwrap_or_default(),
+                message.header("to").unwrap_or_default(),
+                message.header("subject").unwrap_or_default(),
+                mask_six_digit_codes(&message.body()),
+            ));
+        }
+        let logins: Vec<String> = mail
+            .connections()
+            .iter()
+            .skip(since.connections)
+            .map(|c| match &c.login {
+                Some((user, pass)) => format!(
+                    "logged in as {}/{}",
+                    if user == MAIL_USER { "<configured user>" } else { "<other user>" },
+                    if pass == MAIL_PASS { "<configured password>" } else { "<other password>" },
+                ),
+                None => "no login".to_string(),
+            })
+            .collect();
+        if !logins.is_empty() {
+            out.push_str(&format!("  smtp connections: {}\n", logins.join("; ")));
+        }
+    }
+    if let Some(nats) = &built.nats {
+        let commands = nats.published_on("vezha.cmd.");
+        out.push_str("\nagent commands the backend relayed over NATS:\n");
+        if commands.len() <= since.commands {
+            out.push_str("  (none)\n");
+        }
+        for (index, command) in commands.iter().skip(since.commands).enumerate() {
+            out.push_str(&format!(
+                "  {}. subject {} {}\n",
+                index + 1,
+                n.text(&command.subject),
+                n.text(&command.text()),
+            ));
+        }
+    }
+    out
 }
 
 fn snap_notes(suite: &Suite, case: &Case) -> Vec<String> {
@@ -1104,9 +1334,12 @@ async fn probe_counts(app: &TestApp, fixture: Option<&Fixture>, probes: &[Probe]
 }
 
 /// Sends the case through `app` and returns the rendered snapshot text.
-async fn execute(suite: &Suite, case: &Case, app: &TestApp, fixture: Option<&Fixture>) -> String {
+async fn execute(suite: &Suite, case: &Case, built: &Built) -> String {
+    let app = &built.app;
+    let fixture = built.fixture.as_ref();
     configure_idp(app, case, fixture).await;
     let before = probe_counts(app, fixture, &case.probes).await;
+    let marks = stub_marks(built);
     let request = build_request(case, app, fixture);
     let response = app.fetch(request).await;
     let after = probe_counts(app, fixture, &case.probes).await;
@@ -1137,6 +1370,7 @@ async fn execute(suite: &Suite, case: &Case, app: &TestApp, fixture: Option<&Fix
     if case.kc.is_some() {
         rendered.push_str(&render_admin_calls(&app.stub.admin_calls(), &names));
     }
+    rendered.push_str(&render_stub_effects(built, marks, &names));
     rendered
 }
 
@@ -1184,28 +1418,37 @@ async fn run_cell(
     route: &MatrixRoute,
     actor: Actor,
     built: &Built,
-) -> (HttpResponse, Vec<(String, i64, i64)>) {
+) -> (HttpResponse, Vec<(String, i64, i64)>, (usize, usize)) {
     let fixture = built.fixture.as_ref();
     let cell = cell_case(route, actor);
     let before = probe_counts(&built.app, fixture, &route.probes).await;
+    let marks = stub_marks(built);
     configure_idp(&built.app, &cell, fixture).await;
     let response = built
         .app
         .fetch(build_request(&cell, &built.app, fixture))
         .await;
     let after = probe_counts(&built.app, fixture, &route.probes).await;
+    let after_marks = stub_marks(built);
     let deltas = route
         .probes
         .iter()
         .zip(before.into_iter().zip(after))
         .map(|((label, _), (b, a))| (label.to_string(), b, a))
         .collect();
-    (response, deltas)
+    (
+        response,
+        deltas,
+        (
+            after_marks.messages - marks.messages,
+            after_marks.commands - marks.commands,
+        ),
+    )
 }
 
 /// One matrix row for `actor` against the app of `built`.
 async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built, kc_calls: bool) -> String {
-    let (response, deltas) = run_cell(route, actor, built).await;
+    let (response, deltas, (mails, commands)) = run_cell(route, actor, built).await;
     // Every cell is normalised on its own, with ITS fixture's labels (an own
     // database has fresh ids per cell), so cells read alike.
     let names = built
@@ -1221,6 +1464,15 @@ async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built, kc_calls: 
             " | kc calls: {}\n",
             built.app.stub.admin_calls().len()
         ));
+    }
+    // (VEZHA-47) what the cell sent to the mail / agent stubs of its env
+    if built.mail.is_some() {
+        line.pop();
+        line.push_str(&format!(" | mails delivered: {mails}\n"));
+    }
+    if built.nats.is_some() {
+        line.pop();
+        line.push_str(&format!(" | agent commands relayed: {commands}\n"));
     }
     line
 }
@@ -1423,16 +1675,15 @@ async fn run_work(
                 match case.db {
                     Db::None => {
                         let built = build_memory_app(case.env, dirs).await;
-                        execute(suite, case, &built.app, None).await
+                        execute(suite, case, &built).await
                     }
                     Db::Shared => {
                         let built = shared.get(suite, case.env, dirs).await;
-                        execute(suite, case, &built.app, built.fixture.as_ref()).await
+                        execute(suite, case, &built).await
                     }
                     Db::Own => {
                         let built = build_database_app(suite, case.env, dirs).await;
-                        let rendered =
-                            execute(suite, case, &built.app, built.fixture.as_ref()).await;
+                        let rendered = execute(suite, case, &built).await;
                         retire(built).await;
                         rendered
                     }
@@ -1511,6 +1762,82 @@ pub(crate) async fn run_suite(suite: &Suite, tier: Tier) {
     // Concurrent completion order is not stable; report in a stable order.
     failures.sort();
     finish(suite, tier, failures, total);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for the dedicated (non-snapshot) tests of a suite
+// ---------------------------------------------------------------------------
+
+/// One read route against `actors`, every cell on one shared fixture
+/// database (the route only reads). (VEZHA-47: moved here from the suites.)
+pub(crate) fn read_matrix(
+    actors: &'static [Actor],
+    name: &'static str,
+    path: &'static str,
+) -> Matrix {
+    matrix(name, actors, Db::Shared).route("GET", path)
+}
+
+/// One write route against `actors`, every cell on its own copy of the
+/// fixture database; `probes` are the `before -> after` counts of the row.
+pub(crate) fn write_matrix(
+    actors: &'static [Actor],
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+    probes: &[Probe],
+) -> Matrix {
+    let mut m = matrix(name, actors, Db::Own);
+    m = match body {
+        Some(body) => m.route_with(method, path, body),
+        None => m.route(method, path),
+    };
+    for (label, sql) in probes {
+        m = m.probe(label, sql);
+    }
+    m
+}
+
+/// A request as `who` (`None` = no token) against the app of `built`; `{name}`
+/// in the path and body are fixture ids. (VEZHA-47: moved here from the suites.)
+pub(crate) async fn call(
+    built: &Built,
+    who: Option<Who>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> HttpResponse {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let mut request = TestRequest::new(method, &fixture.resolve(path)).client_ip(&next_client_ip());
+    if let Some(who) = who {
+        request = request.bearer(&built.app.stub.mint(&token_spec(who, Some(fixture))));
+    }
+    if let Some(body) = body {
+        request = request.json_body(&fixture.resolve(body));
+    }
+    built.app.fetch(request).await
+}
+
+/// `SELECT` of one text column, one row, on a probe connection.
+pub(crate) async fn scalar(built: &Built, sql: &str) -> String {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "characterization-scalar-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .query_one(fixture.resolve(sql).as_str(), &[])
+        .await
+        .expect("probe query")
+        .get::<_, String>(0)
+}
+
+/// The `code` of an error envelope, if the body has one.
+pub(crate) fn code_of(response: &HttpResponse) -> Option<String> {
+    response.json()["code"].as_str().map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------
@@ -1903,15 +2230,13 @@ pub(crate) type PathPredicate = fn(&str) -> bool;
 /// A route that matches none of these and no suite's scope fails
 /// `every_route_has_exactly_one_owner`, so a new route cannot slip through.
 pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
-    ("alert rules and groups, incidents, process favorites (alerts suite)", deferred_alerts),
-    ("notifications", |p| p.starts_with("/api/notifications/")),
     (
         "platform admin dashboard: a WebSocket upgrade, not a request/response route (the platform admin suite owns every other /api/platform-admin/* route)",
         deferred_admin_dashboard,
     ),
     ("prometheus scrape endpoints", |p| p.starts_with("/api/prometheus/")),
     (
-        "server sub-resources that talk to the agent or stream (live telemetry, historical stream, services, docker, web stats, integrity, terminal, vnc)",
+        "server sub-resources that talk to the agent or stream (live telemetry, historical stream, services, docker, terminal, vnc); the web forensic report and the directory integrity routes moved to the alerts suite (VEZHA-47), which records what they answer without a connected agent",
         deferred_agent_facing,
     ),
 ];
@@ -1933,19 +2258,11 @@ fn deferred_admin_dashboard(path: &str) -> bool {
     path == "/api/platform-admin/dashboard"
 }
 
-fn deferred_alerts(path: &str) -> bool {
-    if path == "/api/alert-rules" {
-        return true;
-    }
-    matches!(
-        cluster_sub_segments(path).as_deref(),
-        Some([
-            "alert-rules" | "alert-rule-groups" | "process-favorites" | "incidents",
-            ..
-        ])
-    )
-}
-
+/// Server sub-resources that stream or run an agent session and so wait for
+/// the streaming suites (VEZHA-48 / 49). `web-stats` (the forensic report) and
+/// `integrity` are NOT here any more: the alerts suite (VEZHA-47) owns them
+/// (their request/response routes are pure proxies whose HTTP layer can be
+/// recorded with no agent, or with the NATS relay answered by a stub).
 fn deferred_agent_facing(path: &str) -> bool {
     matches!(
         cluster_sub_segments(path).as_deref(),
@@ -1956,8 +2273,6 @@ fn deferred_agent_facing(path: &str) -> bool {
                 | "historical-metrics-stream"
                 | "services"
                 | "docker"
-                | "web-stats"
-                | "integrity"
                 | "terminal"
                 | "vnc",
             ..
@@ -1975,6 +2290,7 @@ mod tests {
             &crate::http_characterization_tests::SUITE,
             &crate::http_characterization_clusters_tests::SUITE,
             &crate::http_characterization_admin_tests::SUITE,
+            &crate::http_characterization_alerts_tests::SUITE,
         ]
     }
 
@@ -2085,13 +2401,18 @@ mod tests {
 
     #[test]
     fn deferred_group_predicates_pick_the_intended_routes() {
-        assert!(deferred_alerts(
-            "/api/clusters/{cluster_id}/incidents/{incident_id}"
-        ));
-        assert!(deferred_alerts("/api/alert-rules"));
-        assert!(!deferred_alerts("/api/clusters/{cluster_id}/servers"));
         assert!(deferred_agent_facing(
             "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers"
+        ));
+        // owned by the alerts suite since VEZHA-47
+        assert!(!deferred_agent_facing(
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches"
+        ));
+        assert!(!deferred_agent_facing(
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report"
+        ));
+        assert!(deferred_agent_facing(
+            "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry"
         ));
         assert!(!deferred_agent_facing(
             "/api/clusters/{cluster_id}/servers/{server_id}/pause"

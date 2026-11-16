@@ -35,6 +35,8 @@ mod metrics;
 mod notify;
 mod proto;
 #[cfg(test)]
+mod alert_pipeline;
+#[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
 mod auth_tests;
@@ -49,9 +51,19 @@ mod http_characterization_clusters_tests;
 #[cfg(test)]
 mod http_characterization_tests;
 #[cfg(test)]
+mod http_characterization_alerts_tests;
+#[cfg(test)]
 mod http_harness;
 #[cfg(test)]
+mod mail_stub;
+#[cfg(test)]
+mod nats_stub;
+#[cfg(test)]
 mod oidc_stub;
+#[cfg(test)]
+mod redis_stub;
+#[cfg(test)]
+mod telegram_stub;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
@@ -12667,14 +12679,21 @@ async fn send_email(
         config.user.clone(),
         config.pass.clone(),
     );
-    let mailer =
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-            .map_err(|e| {
-                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}"))
-            })?
-            .port(config.port)
-            .credentials(creds)
-            .build();
+    #[cfg(not(test))]
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
+        .map_err(|e| {
+            ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}"))
+        })?;
+    // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
+    // and for loopback hosts only; see `mail_stub`. Production is unchanged.
+    #[cfg(test)]
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+        mail_stub::checked_host(&config.host)?,
+    );
+    let mailer = relay
+        .port(config.port)
+        .credentials(creds)
+        .build();
     mailer.send(email).await.map_err(|e| {
         error!(%to, %subject, %e, "failed to send email");
         ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))

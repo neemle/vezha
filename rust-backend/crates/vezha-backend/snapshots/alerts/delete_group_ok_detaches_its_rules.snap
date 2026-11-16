@@ -1,0 +1,12 @@
+DELETE /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
+> auth: bearer token of a cluster Manager member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+204 No Content
+
+<empty body>
+
+database rows, before -> after the call:
+  alert rule groups: 3 -> 2
+  rules attached to a group: 3 -> 1
+  alert rules: 5 -> 5

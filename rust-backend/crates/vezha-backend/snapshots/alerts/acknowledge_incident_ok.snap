@@ -1,0 +1,27 @@
+POST /api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+{
+  "acknowledgedAt": "<ts>",
+  "acknowledgedBy": "<owner>",
+  "clusterId": "<cluster-a>",
+  "createdAt": "<ts>",
+  "endedAt": null,
+  "id": "<incident-web>",
+  "isGlobal": false,
+  "metadataJson": null,
+  "serverId": "<server-web>",
+  "serverName": null,
+  "severity": "Warning",
+  "startedAt": "<ts>",
+  "type": "MetricAlert"
+}
+
+database rows, before -> after the call:
+  acknowledged incidents: 1 -> 2
+  audit rows AcknowledgeIncident: 1 -> 2
+  audit_log rows: 3 -> 4

@@ -85,16 +85,17 @@ use futures_util::future::LocalBoxFuture;
 use uuid::Uuid;
 
 use super::characterization::{
-    Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
+    Actor, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, case, matrix,
-    run_suite, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case,
+    code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;
 use super::connect_postgres;
-use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
+use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::TestDb;
 
@@ -2068,7 +2069,7 @@ fn matrices() -> Vec<Matrix> {
 
 /// One shared database per matrix: the routes only read.
 fn read_matrix(name: &'static str, path: &'static str) -> Matrix {
-    matrix(name, ADMIN_ACTORS, Db::Shared).route("GET", path)
+    shared_read_matrix(ADMIN_ACTORS, name, path)
 }
 
 fn read_matrices() -> Vec<Matrix> {
@@ -2093,15 +2094,7 @@ fn write_matrix(
     body: Option<&'static str>,
     probes: &[(&'static str, &'static str)],
 ) -> Matrix {
-    let mut m = matrix(name, ADMIN_ACTORS, Db::Own);
-    m = match body {
-        Some(body) => m.route_with(method, path, body),
-        None => m.route(method, path),
-    };
-    for (label, sql) in probes {
-        m = m.probe(label, sql);
-    }
-    m
+    own_write_matrix(ADMIN_ACTORS, name, method, path, body, probes)
 }
 
 fn write_matrices() -> Vec<Matrix> {
@@ -2262,44 +2255,7 @@ fn write_matrices() -> Vec<Matrix> {
 // fixture database)
 // ---------------------------------------------------------------------------
 
-/// A request as `who` (`None` = no token) against the app of `built`.
-async fn call(
-    built: &Built,
-    who: Option<Who>,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> HttpResponse {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let mut request = TestRequest::new(method, &fixture.resolve(path)).client_ip(&next_client_ip());
-    if let Some(who) = who {
-        request = request.bearer(&built.app.stub.mint(&token_spec(who, Some(fixture))));
-    }
-    if let Some(body) = body {
-        request = request.json_body(&fixture.resolve(body));
-    }
-    built.app.fetch(request).await
-}
-
-/// `SELECT` of one text column, one row, on a probe connection.
-async fn scalar(built: &Built, sql: &str) -> String {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "admin-suite-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .query_one(fixture.resolve(sql).as_str(), &[])
-        .await
-        .expect("probe query")
-        .get::<_, String>(0)
-}
-
-fn code_of(response: &HttpResponse) -> Option<String> {
-    response.json()["code"].as_str().map(str::to_string)
-}
+// `call`, `scalar` and `code_of` are shared helpers of the runner (VEZHA-47).
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

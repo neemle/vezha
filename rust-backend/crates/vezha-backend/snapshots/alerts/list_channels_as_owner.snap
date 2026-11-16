@@ -1,0 +1,54 @@
+GET /api/notifications/channels
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+[
+  {
+    "configJson": "{\"email\":\"owner@vezha.test\"}",
+    "createdAt": "<ts>",
+    "displayName": "Primary",
+    "id": "<channel-owner-email>",
+    "type": "Email",
+    "userId": "<owner>",
+    "verified": true
+  },
+  {
+    "configJson": "{\"email\":\"owner-alt@vezha.test\"}",
+    "createdAt": "<ts>",
+    "displayName": null,
+    "id": "<channel-owner-unverified>",
+    "type": "Email",
+    "userId": "<owner>",
+    "verified": false
+  },
+  {
+    "configJson": "{\"chat_id\":424242}",
+    "createdAt": "<ts>",
+    "displayName": "Phone",
+    "id": "<channel-owner-telegram>",
+    "type": "Telegram",
+    "userId": "<owner>",
+    "verified": true
+  },
+  {
+    "configJson": "{\"mail\":\"typo@vezha.test\"}",
+    "createdAt": "<ts>",
+    "displayName": null,
+    "id": "<channel-owner-no-address>",
+    "type": "Email",
+    "userId": "<owner>",
+    "verified": false
+  },
+  {
+    "configJson": "{\"email\":\"not an address\"}",
+    "createdAt": "<ts>",
+    "displayName": null,
+    "id": "<channel-owner-bad-address>",
+    "type": "Email",
+    "userId": "<owner>",
+    "verified": false
+  }
+]

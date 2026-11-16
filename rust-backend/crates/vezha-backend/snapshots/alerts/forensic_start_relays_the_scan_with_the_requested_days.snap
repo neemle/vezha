@@ -1,0 +1,19 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report
+> auth: bearer token of a cluster owner
+> agent relay: NATS_URL points at an in-process NATS server that answers every agent command (vezha.cmd.*) with success and a JSON output; no agent is connected to the hub
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"days":14}
+
+200 OK
+content-type: application/json
+
+{
+  "commandType": 20,
+  "stub": true
+}
+
+database rows, before -> after the call:
+  audit_log rows: 3 -> 3
+
+agent commands the backend relayed over NATS:
+  1. subject vezha.cmd.<server-web> {"command_type":20,"params":{"days":"14"}}

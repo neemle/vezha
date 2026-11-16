@@ -1,0 +1,15 @@
+matrix: post_integrity_reset_baseline
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> agent relay: NATS_URL points at an in-process NATS server that answers every agent command (vezha.cmd.*) with success and a JSON output; no agent is connected to the hub
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/reset-baseline
+  anonymous       401 0x00010023 missing bearer token | agent commands relayed: 0
+  platform admin  200 | agent commands relayed: 1
+  owner           200 | agent commands relayed: 1
+  Admin           200 | agent commands relayed: 1
+  Manager         200 | agent commands relayed: 1
+  Viewer          200 | agent commands relayed: 1
+  outsider        403 0x00030022 No access to this server | agent commands relayed: 0
+  blocked         403 0x00010017 account has been blocked | agent commands relayed: 0
+  deleted         403 0x00010016 account has been deleted | agent commands relayed: 0

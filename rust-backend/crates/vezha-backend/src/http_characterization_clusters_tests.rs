@@ -71,11 +71,12 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
     assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
-    assert_reasons_documented, build_database_app, case, matrix, run_suite, token_spec, Actor,
-    Built, Case, Db, Env, Matrix, Suite, TestDirs, Tier, Who, FAKE_AGENT_BINARY, LINUX_AGENT_FILE,
+    assert_reasons_documented, build_database_app, call, case, matrix, run_suite, scalar,
+    Actor, Case, Db, Env, Matrix, Suite, TestDirs, Tier, Who, FAKE_AGENT_BINARY,
+    LINUX_AGENT_FILE,
 };
 use super::cluster_fixture;
-use super::http_harness::{next_client_ip, HttpResponse, TestRequest};
+use super::http_harness::{next_client_ip, TestRequest};
 use super::oidc_stub::TokenSpec;
 
 const SUITE_NAME: &str = "clusters_servers";
@@ -1660,40 +1661,7 @@ fn write_matrices() -> Vec<Matrix> {
 // fixture database)
 // ---------------------------------------------------------------------------
 
-/// A request as `who` (`None` = no token) against the app of `built`.
-async fn call(
-    built: &Built,
-    who: Option<Who>,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> HttpResponse {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let mut request = TestRequest::new(method, &fixture.resolve(path)).client_ip(&next_client_ip());
-    if let Some(who) = who {
-        request = request.bearer(&built.app.stub.mint(&token_spec(who, Some(fixture))));
-    }
-    if let Some(body) = body {
-        request = request.json_body(&fixture.resolve(body));
-    }
-    built.app.fetch(request).await
-}
-
-/// `SELECT` of one text column, one row, on a probe connection.
-async fn scalar(built: &Built, sql: &str) -> String {
-    let fixture = built.fixture.as_ref().expect("a database app");
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "cluster-suite-probe",
-    )
-    .await
-    .expect("connect the probe");
-    client
-        .query_one(fixture.resolve(sql).as_str(), &[])
-        .await
-        .expect("probe query")
-        .get::<_, String>(0)
-}
+// `call` and `scalar` are shared helpers of the runner (VEZHA-47).
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

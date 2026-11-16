@@ -1,0 +1,25 @@
+POST /api/clusters/{cluster_id}/alert-rules
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"clusterId":"{cluster_id}","comparator":"Above","critEnabled":false,"metricKey":"cpu.total","targetUserId":"{outsider_user_id}","warnEnabled":true,"warnThreshold":80}
+
+201 Created
+content-type: application/json
+
+{
+  "channelsJson": null,
+  "clusterId": "<cluster-a>",
+  "comparator": "Above",
+  "cooldownSeconds": 300,
+  "createdAt": "<ts>",
+  "critEnabled": false,
+  "critThreshold": 0,
+  "dimensionFilterJson": null,
+  "groupId": null,
+  "id": "<uuid-1>",
+  "metricKey": "cpu.total",
+  "targetUserId": "<outsider>",
+  "userId": "<owner>",
+  "warnEnabled": true,
+  "warnThreshold": 80
+}

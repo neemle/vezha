@@ -1,0 +1,2866 @@
+//! HTTP characterization suite 4: alerts, incidents, notifications, integrity,
+//! forensic (VEZHA-47).
+//!
+//! Pins what the business-api router answers TODAY for alert rules and groups,
+//! process favorites, incidents, notification channels (and the email / Telegram
+//! verification flows) and the two Total-plan proxies to the agent (web
+//! forensic report, directory integrity) - status, selected headers, body,
+//! error code and, for writes, the rows left behind - so that the refactor
+//! (VEZHA-30/37) fails a test with a readable diff. Nothing here says the
+//! behaviour is right: what looks wrong is left alone and listed in
+//! [`PINNED_QUESTIONABLE`]. The case DSL, the runner and the guards are
+//! `characterization`; the database world is [`seed`] (the cluster fixture of
+//! suite 2 plus rules, groups, favorites, incidents of every state and
+//! notification channels).
+//!
+//! # Scope (the in-scope predicate is [`in_scope`]; 41 routes)
+//!
+//! * `GET /api/alert-rules`; cluster `alert-rules` (POST / GET, PUT / DELETE by
+//!   id); `alert-rule-groups` (POST / GET, GET / PUT / DELETE by id);
+//!   `process-favorites` (POST / GET, DELETE by id)
+//! * incidents: list, get, acknowledge, events, metrics
+//! * `/api/notifications/*`: channels (create, list, delete, display name),
+//!   Telegram link, email `send-otp` and `verify-otp`
+//! * `servers/{id}/web-stats/forensic-report*` (start, status, chunk, delete)
+//!   and `servers/{id}/integrity/*` (watches list / create / get / update /
+//!   delete, reset-baseline, snapshots, run-now, diff start / status / chunk /
+//!   delete)
+//!
+//! # What is recorded
+//!
+//! * **Cases** (`snapshots/alerts/<case>.snap`): one request, status, headers,
+//!   body; writes record `rows before -> after` of the tables they touch.
+//!   `Env::Mail(mode)` cases also list the messages an in-process SMTP server
+//!   received (recipient, headers, body with the code masked), `Env::Nats(reply)`
+//!   cases list the agent commands relayed over an in-process NATS server.
+//! * **Matrices** (`matrix_<route>.snap`): every route against anonymous /
+//!   platform admin / cluster owner / Admin / Manager / Viewer / outsider /
+//!   blocked / deleted. Read routes share one database; write routes run every
+//!   cell on its own copy and show which cells changed it; the agent proxies
+//!   show how many commands each cell relayed (denied cells relay none).
+//! * Every route has a recorded success and a denial (guards).
+//!
+//! # The agent proxies and the NATS relay
+//!
+//! `forensic_*` and `integrity_*` are thin proxies: they authorise, check the
+//! Total licence, validate the ids, and hand a command to the agent. With no
+//! agent connected to the hub and no NATS they answer 502 `Agent not connected`;
+//! that is what `Env::Plain` cases record. The production relay for an agent
+//! that is connected to ANOTHER node is a NATS request on
+//! `vezha.cmd.<server id>` answered on an inbox; `Env::Nats(reply)` points the
+//! backend at an in-process NATS server that answers it, which records the
+//! success paths, the exact command and parameters each route builds, and the
+//! mapping of an agent failure / non-JSON output. What stays with the
+//! streaming suites (VEZHA-48/49) is the agent connected to THIS node through
+//! the hub (a gRPC stream) and its timeouts: see [`UNCOVERED_BEHAVIOURS`].
+//!
+//! # Outbound dependencies
+//!
+//! Nothing leaves the test process. SMTP (`SMTP_HOST` / `SMTP_PORT`, production
+//! configuration) and NATS (`NATS_URL`) are pointed at in-process servers
+//! (`mail_stub`, `nats_stub`). The Telegram Bot API host is hard-coded in
+//! `notify.rs`; it is covered by the `notify` unit tests through a
+//! `#[cfg(test)]` seam (`telegram_stub`), because no route of this suite calls
+//! it (the Telegram link route only stores a token).
+
+use axum::http::StatusCode;
+use futures_util::future::LocalBoxFuture;
+use uuid::Uuid;
+
+use super::characterization::{
+    Actor, AgentReply, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
+    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
+    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
+    assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
+    matrix, read_matrix as shared_read_matrix, run_suite, scalar, write_matrix as own_write_matrix,
+};
+use super::cluster_fixture;
+use super::connect_postgres;
+use super::mail_stub::MailMode;
+use super::pg_test_harness::TestDb;
+
+const SUITE_NAME: &str = "alerts";
+
+/// In-scope routes that no case covers, as `("METHOD path", reason)`.
+const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
+
+/// Branches of covered routes that are deliberately NOT characterised, with the
+/// reason. Documentation only (nothing can enumerate branches).
+const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
+    (
+        "forensic_* / integrity_*: an agent connected to THIS node through the hub (the gRPC stream)",
+        "recorded here: no agent (502 0x000D0011) and the NATS relay answered by a stub (the path of an agent on another node). NOT recorded: `execute_agent_command_local` (hub.send_command to a registered agent), its mapping of 'not connected' (502 0x000D0012) and 'timed out' (504 0x000D0013), and what a real agent answers. That needs the agent stream and belongs to the streaming suites (VEZHA-48 / VEZHA-49), which own the same routes' live behaviour; the route owner here is this suite, so they must add their cases to this suite or a successor, not re-own the routes",
+    ),
+    (
+        "the NATS relay timeout and failure answers (504 0x000D0015 after 30 s, 502 0x000D0014 when the reply stream closes, 500 0x000D0009 / 0x000D000A / 0x000D000B on subscribe / flush / publish errors)",
+        "the 30 s timeout is a fixed constant of `execute_command_via_nats`; waiting for it would make a test 30 s long, and the error branches need a NATS server that fails in the middle of a request, which the stub does not model",
+    ),
+    (
+        "an agent that answers a forensic or integrity command with its real output",
+        "the stub answers `{\"stub\":true,\"commandType\":n}`, so the HTTP layer's verbatim forwarding is recorded but not the agent's documents (watch lists, diff chunks, base64 report chunks), which are the agent's contract (VEZHA-49)",
+    ),
+    (
+        "send_email: the STARTTLS upgrade, certificate validation and the `SMTP relay error` branch (500 0x00FF000B)",
+        "production uses `starttls_relay` (TLS required, system roots). A test cannot make a test CA trusted, so a `#[cfg(test)]` seam in `send_email` swaps in lettre's no-TLS builder for loopback hosts only (`mail_stub::checked_host`). Everything else is the production transport: message building, AUTH, MAIL / RCPT / DATA and the error text; the TLS part is not exercised",
+    ),
+    (
+        "send-otp / verify-otp across a restart or a second backend replica",
+        "the code is stored in `otps` and in the in-memory store; verification reads the MEMORY (hydrated from `otps` at start-up, which the fixture's stored code relies on). A second replica or a code written after start-up by another replica is not modelled; only a single process is",
+    ),
+    (
+        "Telegram: the real Bot API (rate limit 429 with retry_after, messages over 4096 characters, a revoked token)",
+        "no HTTP route calls Telegram (the link route only stores a token); `notify` does, through a hard-coded host that a `#[cfg(test)]` seam redirects to `telegram_stub`. The unit tests pin the calls and the 4xx / 5xx / dropped-connection handling of OUR code; what Telegram itself does is not modelled",
+    ),
+    (
+        "alert_eval::run: re-subscription after the NATS stream ends, the server-to-cluster cache sweep (10 000 entries / hourly), a business or metrics database that is unavailable",
+        "the loop is covered end to end (subscribe, telemetry in, incident out, resolution) by `an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path`; the recovery branches need a NATS server that goes away and comes back, a cache with 10 000 servers and a database that fails per call",
+    ),
+    (
+        "alert_eval: the Redis connection failing (update_window_and_get_avg returns Err and the whole message is skipped)",
+        "the Redis stub always answers; the error path needs fault injection",
+    ),
+    (
+        "incident listing: concurrency (an acknowledge racing another), and a membership removed after the token was issued",
+        "single requests only; the acknowledge UPDATE is guarded by `acknowledged_at IS NULL`, so a race keeps the first acknowledger, which `acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again` shows sequentially",
+    ),
+    (
+        "alert rules of a user who has since left the cluster",
+        "update / delete check the rule's owner (or the platform admin), never the cluster membership, so such a user can still change or delete their rules; by code reading only: removing a member through the API is suite 2 and no case here combines the two",
+    ),
+    (
+        "calls to Keycloak, Redis, Prometheus",
+        "none of the routes of this suite calls them; SMTP, NATS and (through the notification worker) Telegram are the only outbound dependencies and all three are stubbed",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
+/// a deliberate decision. Each entry names the snapshots that show it.
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    // ---- looks like a security or integrity problem -------------------------
+    (
+        "a_verification_code_can_be_guessed_without_any_attempt_limit (dedicated test) / verify_otp_wrong_code",
+        "POST notifications/channels/{id}/verify-otp compares a 6-digit code and has no attempt counter, lock-out or per-channel rate limit (the auth rate limiter covers only /api/auth/*): forty wrong guesses and then the right one verified the channel in the test, so the 900 000 possible codes can be walked. A channel is marked verified, and from then on receives every incident notification, without its owner having read the mail. Proven by the dedicated test",
+    ),
+    (
+        "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
+        "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`)",
+    ),
+    (
+        "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report / integrity_watch_create_as_viewer_is_accepted / forensic_start_defaults_to_seven_days",
+        "the agent proxies authorise with 'is a member of the server's cluster' only: a Viewer (and a Manager) can create, change and delete directory-integrity watches on the customer's host, reset a baseline, trigger snapshots and start a web-log forensic scan of up to 30 days; the matrices show every member role relaying the command. The terminal / VNC routes require Admin or Owner (`verify_server_admin_access`), these do not. None of it leaves an audit row (the probes show audit_log 3 -> 3 for every case that writes). Proven by the matrices and the probes",
+    ),
+    (
+        "create_alert_rule_as_viewer_is_accepted / create_group_as_viewer_is_accepted / create_favorite_as_viewer_is_accepted / matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite",
+        "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots",
+    ),
+    (
+        "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / integrity_watch_create_relays_the_patterns_joined_by_newlines / forensic_start_relays_the_scan_with_the_requested_days / telegram_link_ok_stores_a_token_for_the_caller",
+        "none of the writes of this suite except the incident acknowledgement leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels, link tokens, integrity watches and forensic scans are unaudited. Proven by the probes",
+    ),
+    // ---- silently dead or wrong alerts -------------------------------------
+    (
+        "create_alert_rule_accepts_any_comparator / create_alert_rule_defaults / create_alert_rule_accepts_a_zero_and_a_negative_cooldown / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
+        "POST alert-rules stores any comparator text, any cooldown (0 and negative are stored; the evaluator uses at least 60 s) and any threshold pair, and omitted thresholds default to 0 with the level still enabled. The evaluator understands exactly `Above` / `above` / `Below` / `below`: every other comparator ('>' - the fixture's own rule uses it - '>=', 'ABOVE') makes a rule that never fires, silently, and a rule with warnEnabled and no threshold means 'Above 0'. Warn / crit ordering is not validated either (crit is checked first, so a reversed pair reports critical early). Proven by the snapshots and the evaluator test",
+    ),
+    (
+        "create_alert_rule_accepts_a_group_of_another_cluster / create_alert_rule_accepts_a_group_that_does_not_exist / update_alert_rule_moves_it_into_a_group_it_may_not_see / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_accepts_a_target_user_outside_the_cluster",
+        "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test",
+    ),
+    (
+        "alert_eval::tests::a_filter_that_is_not_a_string_map_matches_everything / alert_eval::tests::a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all",
+        "the dimension filter fails OPEN: dimensionFilterJson is stored as free text, and invalid JSON, a non-object, or an object with a non-string value ({\"core\": 1}) is treated as 'no filter', so a rule meant for one mount or core fires for every label set. Proven by the evaluator tests",
+    ),
+    (
+        "alert_eval::tests::one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown",
+        "the cooldown guard of fire_incident looks for ANY MetricAlert incident of the (cluster, server) started inside the window, not for one of the same rule: while a CPU incident is open for 300 s, a critical memory or disk rule of that server does not fire at all, and the window length is the cooldown of the rule that is about to fire. Proven by the evaluator test",
+    ),
+    (
+        "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
+        "a group incident is created without metadata (no rule id, no metric key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests",
+    ),
+    (
+        "alert_eval::tests::a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst",
+        "a rule without a dimension filter that matches several label sets of one metric (disk mounts, cores) keeps only the LAST breaching point of the message: with `/` at 99 (critical) and `/data` at 85 (warning) the incident is a Warning at 85. Proven by the evaluator test",
+    ),
+    (
+        "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
+        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests",
+    ),
+    (
+        "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
+        "the rule cache holds one cluster at a time for 30 s: a rule created, edited or deleted through the API is not seen by the evaluator for up to 30 s, and telemetry of servers from two clusters evicts each other's rules on every alternate message. Proven by the evaluator test",
+    ),
+    (
+        "alert_eval::tests::sequence_zero_never_counts_as_a_gap / alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash",
+        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window. Proven by the evaluator tests",
+    ),
+    (
+        "notify::tests::a_delivery_that_fails_is_logged_and_never_retried / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
+        "notifications are fire-and-forget core-NATS messages consumed by a worker with no retry, no dead letter and no feedback: a refused mail or a Telegram 500 loses the notification, and the incident link in every message is the fixed host `https://app.vezha.io`. Proven by the tests",
+    ),
+    // ---- the API says one thing and stores another ---------------------------
+    (
+        "create_channel_email_builds_the_config_from_the_address",
+        "POST notifications/channels echoes `displayName` in its answer but never stores it (the INSERT has no display_name column): the probe shows channels with a display name 2 -> 2 and the next list shows null; only PUT display-name stores it. Proven by the snapshot",
+    ),
+    (
+        "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer / create_group_ok / list_groups_as_owner_nests_the_rules_of_each / get_group_ok_with_its_rules",
+        "GET group and GET groups nest the group's rules; POST and PUT of a group answer with `rules: []` whatever the group holds (the snapshot of the update shows the empty list for a group that has two rules). Proven by the snapshots",
+    ),
+    (
+        "update_alert_rule_cannot_change_the_target_user_or_clear_the_group / update_group_cannot_clear_the_channels",
+        "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots",
+    ),
+    (
+        "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again",
+        "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. Proven by the snapshots",
+    ),
+    (
+        "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_accepted / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
+        "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots",
+    ),
+    // ---- roles are applied unevenly -----------------------------------------
+    (
+        "list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents / list_incidents_as_viewer_shows_only_global_ones",
+        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule)",
+    ),
+    (
+        "get_incident_as_viewer_of_a_non_global_incident_is_accepted / matrix_get_incident / matrix_get_incident_events / matrix_get_incident_metrics",
+        "the incident list hides non-global incidents from a Viewer, but GET incident, its events and its metric samples answer a Viewer for any incident of the cluster by id (access is 'is a member'); the role filter is a presentation filter, not an access rule. Proven by the snapshots",
+    ),
+    (
+        "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
+        "the Manager rule 'only incidents of your own servers' is not implemented (a Manager can acknowledge any non-global incident); acknowledging an already acknowledged incident answers 200 with the FIRST acknowledger and writes another audit row (audit rows 1 -> 2, acknowledged incidents 1 -> 1); an ended incident can be acknowledged; the acknowledgement adds no incident event (the lifecycle test shows the event list unchanged). Proven by the snapshots and the lifecycle test",
+    ),
+    (
+        "update_group_by_the_cluster_admin_is_denied / delete_group_by_the_cluster_admin_is_denied / update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_favorite_of_a_member_by_a_manager_is_denied / delete_favorite_of_a_member_by_the_cluster_owner / update_group_by_the_cluster_owner_is_accepted",
+        "ownership is applied differently per object: a cluster Admin cannot edit or delete anyone else's group, rule or favorite; the cluster OWNER can edit or delete anyone's group and favorite but not anyone's rule; a platform admin can do all three. The Admin role that can acknowledge any incident has less power over groups than a Viewer has over their own. Proven by the snapshots",
+    ),
+    (
+        "delete_channel_by_a_platform_admin_is_accepted / update_display_name_of_another_users_channel_is_not_found / update_display_name_by_a_platform_admin_is_not_found / delete_channel_of_another_user_is_denied / send_otp_by_a_platform_admin_is_denied_too / verify_otp_for_another_users_channel_is_denied",
+        "channel routes disagree about other people's channels: delete answers 403 (and lets a platform admin delete anyone's), display-name answers 404 and send-otp / verify-otp answer 403 with no admin override. Proven by the snapshots",
+    ),
+    // ---- validation and shape ----------------------------------------------
+    (
+        "create_channel_email_from_a_raw_config_is_not_validated / create_channel_telegram_with_any_chat_id_is_accepted_unverified / create_channel_type_is_case_sensitive / create_channel_email_without_a_dot_in_the_domain_is_rejected / send_otp_for_a_telegram_channel / send_otp_for_a_channel_without_an_address_in_its_config",
+        "an Email channel created from `configJson` (no `email`) is stored as typed (`{\"email\":` is accepted; a stored config without an address fails send-otp with 'no email in channel config'); a Telegram channel takes any configJson and send-otp refuses it ('OTP verification only for Email channels'), so it stays unverified and never receives anything (that the bot's /link command is the only way to a verified one is CODE READING, exercised from the other side by the notify tests); the type is case-sensitive (`email` is refused); an address needs an '@' and a '.' (`ops@localhost` is refused). Proven by the snapshots",
+    ),
+    (
+        "integrity_diff_start_accepts_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_accepts_the_filesystem_root / integrity_diff_fetch_does_not_validate_the_watch_id / integrity_watch_create_pattern_with_a_newline_splits_into_two / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
+        "validation of what is forwarded to the agent is shape-only: a snapshot stamp is any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`), the watch root `/` is accepted, the diff status / fetch / delete routes do not validate the watch id (only the report id), an include / exclude pattern containing a newline is silently split in two on the agent (patterns travel newline-joined), and the first path byte is the only absoluteness test (`C:` anything is a Windows path). Proven by the snapshots",
+    ),
+    (
+        "integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
+        "the licence gate shared by the integrity routes answers `Web log forensics requires the Total license` (403 0x000D0032) for directory integrity too, and a platform admin is not exempt. Proven by the snapshots",
+    ),
+    (
+        "create_alert_rule_bad_body_is_rejected_before_authentication / forensic_start_bad_body_is_rejected_before_authentication / list_incidents_bad_page_is_rejected_before_authentication / create_alert_rule_missing_fields_is_rejected_by_the_extractor / list_incidents_page_must_be_a_number",
+        "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots",
+    ),
+    (
+        "a_page_number_near_the_i64_limit_overflows_the_offset (dedicated test)",
+        "GET incidents computes `(page - 1) * page_size` on i64 with no upper bound on `page`: `page=9223372036854775807&pageSize=2` overflows - the handler panics in a debug build (observed here) and wraps to a negative OFFSET in a release build, which Postgres refuses (a 500). Proven by the dedicated test in the build it runs in",
+    ),
+    (
+        "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
+        "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots",
+    ),
+];
+
+/// Snapshots written by dedicated tests rather than by the case table: none.
+const EXTRA_SNAPSHOTS: &[&str] = &[];
+
+pub(crate) static SUITE: Suite = Suite {
+    name: SUITE_NAME,
+    in_scope,
+    cases,
+    matrices,
+    seed,
+    seed_metrics: Some(cluster_fixture::seed_metrics),
+    metrics_note: "recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01)",
+    db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)",
+    strict_coverage: true,
+    uncovered_routes: UNCOVERED_ROUTES,
+    uncovered_behaviours: UNCOVERED_BEHAVIOURS,
+    pinned: PINNED_QUESTIONABLE,
+    extra_snapshots: EXTRA_SNAPSHOTS,
+};
+
+/// The in-scope predicate: alert rules / groups, process favorites, incidents,
+/// notifications, and the forensic / integrity proxies under a server.
+fn in_scope(path: &str) -> bool {
+    if path == "/api/alert-rules" || path.starts_with("/api/notifications/") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/clusters/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').skip(1).collect();
+    matches!(
+        segments.as_slice(),
+        [
+            "alert-rules" | "alert-rule-groups" | "process-favorites" | "incidents",
+            ..
+        ] | ["servers", _, "web-stats" | "integrity", ..]
+    )
+}
+
+#[test]
+fn the_in_scope_predicate_selects_the_alert_notification_and_agent_proxy_routes() {
+    for path in [
+        "/api/alert-rules",
+        "/api/clusters/{cluster_id}/alert-rules",
+        "/api/clusters/{cluster_id}/alert-rules/{rule_id}",
+        "/api/clusters/{cluster_id}/alert-rule-groups/{group_id}",
+        "/api/clusters/{cluster_id}/process-favorites/{favorite_id}",
+        "/api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge",
+        "/api/notifications/channels/{channel_id}/verify-otp",
+        "/api/notifications/telegram/link",
+        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+    ] {
+        assert!(in_scope(path), "{path}");
+    }
+    for path in [
+        "/api/clusters",
+        "/api/clusters/{cluster_id}/stats",
+        "/api/clusters/{cluster_id}/audit",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers",
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry",
+        "/api/clusters/{cluster_id}/servers/{server_id}/terminal",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-log",
+        "/api/platform-admin/users",
+        "/api/notifications",
+        "",
+    ] {
+        assert!(!in_scope(path), "{path}");
+    }
+}
+
+#[test]
+fn in_scope_routes_are_covered_or_listed() {
+    assert_in_scope_routes_covered_or_listed(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_success_and_denial() {
+    assert_every_route_has_a_success_and_a_denial(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_database_tier_denial_of_an_authenticated_caller() {
+    assert_every_route_has_a_database_tier_denial(&SUITE);
+}
+
+#[test]
+fn case_names_are_unique_and_snapshot_safe() {
+    assert_case_names_unique_and_snapshot_safe(&SUITE);
+}
+
+#[test]
+fn every_recorded_snapshot_belongs_to_a_case_or_matrix() {
+    assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn every_case_and_matrix_has_a_recorded_snapshot() {
+    assert_every_case_has_a_recorded_snapshot(&SUITE);
+}
+
+#[test]
+fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
+    assert_reasons_documented(&SUITE);
+}
+
+#[tokio::test]
+async fn in_memory_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Memory).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Database).await;
+}
+
+// ---------------------------------------------------------------------------
+// The database world
+// ---------------------------------------------------------------------------
+
+/// `(id name for `{...}` templates, label shown in snapshots)` added to the
+/// cluster fixture's names.
+const NAMED: &[(&str, &str)] = &[
+    ("rule_id", "rule-owner"),
+    ("manager_rule_id", "rule-manager"),
+    ("viewer_rule_id", "rule-viewer"),
+    ("foreign_rule_id", "rule-foreign"),
+    ("group_id", "group-manager"),
+    ("owner_group_id", "group-owner"),
+    ("foreign_group_id", "group-foreign"),
+    ("favorite_id", "favorite-owner"),
+    ("viewer_favorite_id", "favorite-viewer"),
+    ("foreign_favorite_id", "favorite-foreign"),
+    ("acked_incident_id", "incident-acked"),
+    ("resolved_incident_id", "incident-resolved"),
+    ("meta_incident_id", "incident-cpu"),
+    ("foreign_incident_id", "incident-foreign"),
+    ("owner_channel_id", "channel-owner-email"),
+    ("owner_unverified_channel_id", "channel-owner-unverified"),
+    ("owner_telegram_channel_id", "channel-owner-telegram"),
+    ("owner_no_address_channel_id", "channel-owner-no-address"),
+    ("owner_bad_address_channel_id", "channel-owner-bad-address"),
+    ("viewer_channel_id", "channel-viewer"),
+    ("foreign_channel_id", "channel-foreign"),
+    ("watch_id", "watch-1"),
+    ("report_id", "report-1"),
+];
+
+/// The extra rows; `@name@` is replaced by the id of that name. Every ordering
+/// column is made explicit, so list orders never depend on ties.
+const ALERTS_WORLD_SQL: &str = "
+UPDATE incidents SET created_at = NOW() - interval '5 hours' WHERE id = '@incident_id@';
+UPDATE incidents SET created_at = NOW() - interval '4 hours' WHERE id = '@cluster_incident_id@';
+UPDATE incidents SET created_at = NOW() - interval '30 hours' WHERE id = '@empty_incident_id@';
+UPDATE incident_events SET created_at = NOW() - interval '1 hour' WHERE incident_id = '@incident_id@';
+UPDATE alert_rules SET created_at = NOW() - interval '1 hour';
+UPDATE process_favorites SET created_at = NOW() - interval '1 hour';
+
+INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds, channels_json, created_at) VALUES
+  ('@group_id@', '@manager_user_id@', '@cluster_id@', 'cpu and memory', 600, '[\"email\"]', NOW() - interval '6 hours'),
+  ('@owner_group_id@', '@owner_user_id@', '@cluster_id@', 'owner group', 300, NULL, NOW() - interval '5 hours'),
+  ('@foreign_group_id@', '@other_owner_user_id@', '@other_cluster_id@', 'foreign group', 300, NULL, NOW() - interval '4 hours');
+
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at) VALUES
+  ('@rule_id@', '@owner_user_id@', '@cluster_id@', 'cpu.total', '{\"core\":\"all\"}', 'Above', true, 80, true, 95,
+   300, '[\"email\"]', NULL, '@group_id@', NOW() - interval '10 hours'),
+  ('@manager_rule_id@', '@manager_user_id@', '@cluster_id@', 'mem.used_pct', NULL, 'Below', true, 20, false, 0,
+   120, NULL, '@manager_user_id@', '@group_id@', NOW() - interval '9 hours'),
+  ('@viewer_rule_id@', '@user_id@', '@cluster_id@', 'disk.used_pct', NULL, 'Above', true, 90, true, 98,
+   300, NULL, NULL, NULL, NOW() - interval '8 hours'),
+  ('@foreign_rule_id@', '@other_owner_user_id@', '@other_cluster_id@', 'cpu.total', NULL, 'Above', true, 85, false, 0,
+   300, NULL, NULL, '@foreign_group_id@', NOW() - interval '7 hours');
+
+INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name, created_at) VALUES
+  ('@favorite_id@', '@owner_user_id@', '@cluster_id@', 'nginx: master', 'nginx', NOW() - interval '3 hours'),
+  ('@viewer_favorite_id@', '@user_id@', '@cluster_id@', 'postgres', 'postgres', NOW() - interval '2 hours'),
+  ('@foreign_favorite_id@', '@other_owner_user_id@', '@other_cluster_id@', 'redis', 'redis', NOW() - interval '1 hour');
+
+-- incidents of every state: acknowledged + ended, ended only, running with the
+-- metadata the evaluator writes (so the metrics route finds its rule), and one
+-- of another cluster.
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, ended_at,
+                       acknowledged_at, acknowledged_by, metadata_json, created_at) VALUES
+  ('@acked_incident_id@', '@cluster_id@', 'Memory pressure on web-01', '@server_id@', 'MetricAlert', 'Warning', false,
+   NOW() - interval '3 hours', NOW() - interval '2 hours', NOW() - interval '150 minutes', '@admin_user_id@', NULL,
+   NOW() - interval '3 hours'),
+  ('@resolved_incident_id@', '@cluster_id@', 'Disk almost full on db-01', '@db_server_id@', 'MetricAlert', 'Critical', false,
+   NOW() - interval '6 hours', NOW() - interval '5 hours', NULL, NULL,
+   '{\"rule_id\":\"@viewer_rule_id@\",\"metric_key\":\"disk.used_pct\",\"avg_value\":97.5,\"threshold\":90}',
+   NOW() - interval '6 hours'),
+  ('@meta_incident_id@', '@cluster_id@', 'cpu.total Critical threshold breached', '@server_id@', 'MetricAlert', 'Critical', false,
+   NOW() - interval '9 minutes', NULL, NULL, NULL,
+   '{\"rule_id\":\"@rule_id@\",\"metric_key\":\"cpu.total\",\"avg_value\":97.5,\"threshold\":95}',
+   NOW() - interval '9 minutes'),
+  ('@foreign_incident_id@', '@other_cluster_id@', 'Foreign incident', '@other_server_id@', 'MetricAlert', 'Warning', false,
+   NOW() - interval '1 hour', NULL, NULL, NULL, NULL, NOW() - interval '1 hour');
+INSERT INTO incident_events (id, incident_id, event_type, message, created_at) VALUES
+  (gen_random_uuid(), '@meta_incident_id@', 'AlertTriggered',
+   'Metric cpu.total Critical threshold breached: avg=97.50, threshold=95', NOW() - interval '9 minutes'),
+  (gen_random_uuid(), '@acked_incident_id@', 'AlertTriggered',
+   'Metric mem.used_pct Warning threshold breached: avg=91.00, threshold=90', NOW() - interval '3 hours'),
+  (gen_random_uuid(), '@acked_incident_id@', 'AutoResolved', 'Metric returned to normal range', NOW() - interval '2 hours');
+
+-- Notification channels: the owner's (verified email with a display name, an
+-- unverified email, a verified Telegram chat, an email with no address in its
+-- config, an email whose address does not parse), the viewer's (unverified, with
+-- a stored code TEST-CODE), and another user's.
+INSERT INTO notification_channels (id, user_id, type, config_json, display_name, verified, created_at) VALUES
+  ('@owner_channel_id@', '@owner_user_id@', 'Email', '{\"email\":\"owner@vezha.test\"}', 'Primary', true, NOW() - interval '10 hours'),
+  ('@owner_unverified_channel_id@', '@owner_user_id@', 'Email', '{\"email\":\"owner-alt@vezha.test\"}', NULL, false, NOW() - interval '9 hours'),
+  ('@owner_telegram_channel_id@', '@owner_user_id@', 'Telegram', '{\"chat_id\":424242}', 'Phone', true, NOW() - interval '8 hours'),
+  ('@owner_no_address_channel_id@', '@owner_user_id@', 'Email', '{\"mail\":\"typo@vezha.test\"}', NULL, false, NOW() - interval '7 hours'),
+  ('@owner_bad_address_channel_id@', '@owner_user_id@', 'Email', '{\"email\":\"not an address\"}', NULL, false, NOW() - interval '6 hours'),
+  ('@viewer_channel_id@', '@user_id@', 'Email', '{\"email\":\"viewer@vezha.test\"}', NULL, false, NOW() - interval '5 hours'),
+  ('@foreign_channel_id@', '@other_owner_user_id@', 'Email', '{\"email\":\"other@vezha.test\"}', NULL, true, NOW() - interval '4 hours');
+INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES
+  ('email_verify', '@viewer_channel_id@', 'TEST-CODE', NOW() + interval '10 minutes'),
+  ('email_verify', '@owner_no_address_channel_id@', '999999', NOW() - interval '1 minute');
+";
+
+/// The cluster fixture of suite 2 plus the rows above.
+fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
+    Box::pin(async move {
+        let mut fixture = cluster_fixture::seed(db).await;
+        let client = connect_postgres(db.url(), "alerts-fixture")
+            .await
+            .expect("connect to the test database");
+        for (name, label) in NAMED {
+            let id = Uuid::new_v4();
+            fixture.ids.push(((*name).to_string(), id));
+            fixture.labels.push((id, (*label).to_string()));
+        }
+        let mut sql = ALERTS_WORLD_SQL.to_string();
+        for (name, id) in &fixture.ids {
+            sql = sql.replace(&format!("@{name}@"), &id.to_string());
+        }
+        assert!(!sql.contains("_id@"), "an id placeholder was not replaced");
+        client
+            .batch_execute(&sql)
+            .await
+            .expect("seed the alerts fixture");
+        fixture
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Routes, bodies and probes
+// ---------------------------------------------------------------------------
+
+const MY_RULES: &str = "/api/alert-rules";
+const RULES: &str = "/api/clusters/{cluster_id}/alert-rules";
+const RULE: &str = "/api/clusters/{cluster_id}/alert-rules/{rule_id}";
+const GROUPS: &str = "/api/clusters/{cluster_id}/alert-rule-groups";
+const GROUP: &str = "/api/clusters/{cluster_id}/alert-rule-groups/{group_id}";
+const FAVORITES: &str = "/api/clusters/{cluster_id}/process-favorites";
+const FAVORITE: &str = "/api/clusters/{cluster_id}/process-favorites/{viewer_favorite_id}";
+const INCIDENTS: &str = "/api/clusters/{cluster_id}/incidents";
+const INCIDENT: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}";
+const ACKNOWLEDGE: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge";
+const EVENTS: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}/events";
+const METRICS: &str = "/api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics";
+const CHANNELS: &str = "/api/notifications/channels";
+const CHANNEL: &str = "/api/notifications/channels/{owner_channel_id}";
+const DISPLAY_NAME: &str = "/api/notifications/channels/{owner_channel_id}/display-name";
+const TELEGRAM_LINK: &str = "/api/notifications/telegram/link";
+const SEND_OTP: &str = "/api/notifications/channels/{owner_unverified_channel_id}/send-otp";
+const VERIFY_OTP: &str = "/api/notifications/channels/{viewer_channel_id}/verify-otp";
+
+const FORENSIC: &str = "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report";
+const FORENSIC_REPORT: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}";
+const FORENSIC_CHUNK: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk";
+const WATCHES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches";
+const WATCH: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}";
+const RESET_BASELINE: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/reset-baseline";
+const SNAPSHOTS: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots";
+const RUN_NOW: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots/run-now";
+const DIFF: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff";
+const DIFF_REPORT: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}";
+const DIFF_CHUNK: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk";
+
+const RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}"#;
+const MINIMAL_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"critEnabled":false}"#;
+const UPDATE_RULE_BODY: &str =
+    r#"{"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}"#;
+const GROUP_BODY: &str = r#"{"clusterId":"{cluster_id}","name":"disk and load","cooldownSeconds":120,"channelsJson":"[\"email\"]"}"#;
+const UPDATE_GROUP_BODY: &str = r#"{"name":"renamed group","cooldownSeconds":45}"#;
+const FAVORITE_BODY: &str =
+    r#"{"clusterId":"{cluster_id}","cmdlinePattern":"redis-server","displayName":"redis"}"#;
+const EMAIL_CHANNEL_BODY: &str =
+    r#"{"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}"#;
+const DISPLAY_NAME_BODY: &str = r#"{"displayName":"Renamed"}"#;
+const VERIFY_BODY: &str = r#"{"otp":"TEST-CODE"}"#;
+const WATCH_BODY: &str = r#"{"path":"/etc/nginx","name":"nginx config","includes":["**/*.conf"],"excludes":["*.bak","cache/**"]}"#;
+const DIFF_BODY: &str = r#"{"fromTs":"baseline","toTs":"20260422T040000Z"}"#;
+const FORENSIC_BODY: &str = r#"{"days":14}"#;
+
+const P_RULES_A: (&str, &str) = (
+    "alert rules of cluster A",
+    "SELECT count(*) FROM alert_rules WHERE cluster_id = '{cluster_id}'",
+);
+const P_RULES: (&str, &str) = ("alert rules", "SELECT count(*) FROM alert_rules");
+const P_GROUPS: (&str, &str) = (
+    "alert rule groups",
+    "SELECT count(*) FROM alert_rule_groups",
+);
+const P_GROUPED_RULES: (&str, &str) = (
+    "rules attached to a group",
+    "SELECT count(*) FROM alert_rules WHERE group_id IS NOT NULL",
+);
+const P_FAVORITES: (&str, &str) = (
+    "process favorites",
+    "SELECT count(*) FROM process_favorites",
+);
+const P_ACKED: (&str, &str) = (
+    "acknowledged incidents",
+    "SELECT count(*) FROM incidents WHERE acknowledged_at IS NOT NULL",
+);
+const P_AUDIT: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log");
+const P_AUDIT_ACK: (&str, &str) = (
+    "audit rows AcknowledgeIncident",
+    "SELECT count(*) FROM audit_log WHERE action = 'AcknowledgeIncident'",
+);
+const P_CHANNELS: (&str, &str) = (
+    "notification channels",
+    "SELECT count(*) FROM notification_channels",
+);
+const P_VERIFIED: (&str, &str) = (
+    "verified channels",
+    "SELECT count(*) FROM notification_channels WHERE verified",
+);
+const P_NAMED: (&str, &str) = (
+    "channels with a display name",
+    "SELECT count(*) FROM notification_channels WHERE display_name IS NOT NULL",
+);
+const P_LINK_TOKENS: (&str, &str) = (
+    "telegram link tokens",
+    "SELECT count(*) FROM telegram_link_tokens",
+);
+const P_EMAIL_CODES: (&str, &str) = (
+    "stored email verification codes",
+    "SELECT count(*) FROM otps WHERE otp_type = 'email_verify'",
+);
+
+/// The probe set of the agent proxies: they touch no table of ours, and the
+/// audit log is what a write route of this kind would be expected to feed.
+const AUDIT_ONLY: &[(&str, &str)] = &[P_AUDIT];
+
+const ACTORS: &[Actor] = &[
+    Actor::Anonymous,
+    Actor::As(Who::Admin),
+    Actor::As(Who::Owner),
+    Actor::As(Who::ClusterAdmin),
+    Actor::As(Who::Manager),
+    Actor::As(Who::Viewer),
+    Actor::As(Who::Outsider),
+    Actor::As(Who::Blocked),
+    Actor::As(Who::Deleted),
+];
+
+const ANONYMOUS_ONLY: &[Actor] = &[Actor::Anonymous];
+const MEMORY_USER_ONLY: &[Actor] = &[Actor::As(Who::User)];
+
+/// Every in-scope route with a body that gets past the extractor, for the two
+/// in-memory sweeps.
+const ALL_ROUTES: &[(&str, &str, Option<&str>)] = &[
+    ("GET", MY_RULES, None),
+    ("POST", RULES, Some(RULE_BODY)),
+    ("GET", RULES, None),
+    ("PUT", RULE, Some(UPDATE_RULE_BODY)),
+    ("DELETE", RULE, None),
+    ("POST", GROUPS, Some(GROUP_BODY)),
+    ("GET", GROUPS, None),
+    ("GET", GROUP, None),
+    ("PUT", GROUP, Some(UPDATE_GROUP_BODY)),
+    ("DELETE", GROUP, None),
+    ("POST", FAVORITES, Some(FAVORITE_BODY)),
+    ("GET", FAVORITES, None),
+    ("DELETE", FAVORITE, None),
+    ("GET", INCIDENTS, None),
+    ("GET", INCIDENT, None),
+    ("POST", ACKNOWLEDGE, None),
+    ("GET", EVENTS, None),
+    ("GET", METRICS, None),
+    ("POST", CHANNELS, Some(EMAIL_CHANNEL_BODY)),
+    ("GET", CHANNELS, None),
+    ("DELETE", CHANNEL, None),
+    ("PUT", DISPLAY_NAME, Some(DISPLAY_NAME_BODY)),
+    ("POST", TELEGRAM_LINK, None),
+    ("POST", SEND_OTP, None),
+    ("POST", VERIFY_OTP, Some(VERIFY_BODY)),
+    ("POST", FORENSIC, Some(FORENSIC_BODY)),
+    ("GET", FORENSIC_REPORT, None),
+    ("DELETE", FORENSIC_REPORT, None),
+    ("GET", FORENSIC_CHUNK, None),
+    ("GET", WATCHES, None),
+    ("POST", WATCHES, Some(WATCH_BODY)),
+    ("GET", WATCH, None),
+    ("PUT", WATCH, Some(WATCH_BODY)),
+    ("DELETE", WATCH, None),
+    ("POST", RESET_BASELINE, None),
+    ("GET", SNAPSHOTS, None),
+    ("POST", RUN_NOW, None),
+    ("POST", DIFF, Some(DIFF_BODY)),
+    ("GET", DIFF_REPORT, None),
+    ("DELETE", DIFF_REPORT, None),
+    ("GET", DIFF_CHUNK, None),
+];
+
+// ---------------------------------------------------------------------------
+// The case table
+// ---------------------------------------------------------------------------
+
+fn cases() -> Vec<Case> {
+    let mut all = memory_cases();
+    all.extend(rule_cases());
+    all.extend(group_cases());
+    all.extend(favorite_cases());
+    all.extend(incident_cases());
+    all.extend(channel_cases());
+    all.extend(otp_cases());
+    all.extend(proxy_cases());
+    all
+}
+
+/// Cases that need no database: they run in every `cargo test`. Without a
+/// business database the stores are in memory; most routes then answer "not
+/// found" because no cluster exists, and the group / favorite / incident-write
+/// routes say a database is required.
+fn memory_cases() -> Vec<Case> {
+    let user = Who::User;
+    vec![
+        case("list_my_alert_rules_in_memory", "GET", MY_RULES).bearer_of(user),
+        case("list_my_alert_rules_without_token", "GET", MY_RULES),
+        case("create_alert_rule_in_memory_unknown_cluster", "POST", RULES)
+            .bearer_of(user)
+            .json(RULE_BODY),
+        case(
+            "list_cluster_alert_rules_in_memory_unknown_cluster",
+            "GET",
+            RULES,
+        )
+        .bearer_of(user),
+        case("update_alert_rule_in_memory_unknown_rule", "PUT", RULE)
+            .bearer_of(user)
+            .json(UPDATE_RULE_BODY),
+        case("delete_alert_rule_in_memory_unknown_rule", "DELETE", RULE).bearer_of(user),
+        case("list_groups_in_memory_is_empty", "GET", GROUPS).bearer_of(user),
+        case("get_group_in_memory_is_not_found", "GET", GROUP).bearer_of(user),
+        case("create_group_in_memory_needs_a_database", "POST", GROUPS)
+            .bearer_of(user)
+            .json(GROUP_BODY),
+        case("update_group_in_memory_is_not_found", "PUT", GROUP)
+            .bearer_of(user)
+            .json(UPDATE_GROUP_BODY),
+        case("delete_group_in_memory_is_not_found", "DELETE", GROUP).bearer_of(user),
+        case("list_favorites_in_memory_is_empty", "GET", FAVORITES).bearer_of(user),
+        case(
+            "create_favorite_in_memory_needs_a_database",
+            "POST",
+            FAVORITES,
+        )
+        .bearer_of(user)
+        .json(FAVORITE_BODY),
+        case("delete_favorite_in_memory_is_not_found", "DELETE", FAVORITE).bearer_of(user),
+        case("list_incidents_in_memory_unknown_cluster", "GET", INCIDENTS).bearer_of(user),
+        case("get_incident_in_memory_is_not_found", "GET", INCIDENT).bearer_of(user),
+        case("get_incident_events_in_memory_is_not_found", "GET", EVENTS).bearer_of(user),
+        case(
+            "get_incident_metrics_in_memory_needs_a_database",
+            "GET",
+            METRICS,
+        )
+        .bearer_of(user),
+        case(
+            "acknowledge_incident_in_memory_needs_a_database",
+            "POST",
+            ACKNOWLEDGE,
+        )
+        .bearer_of(user),
+        case(
+            "create_channel_in_memory_works_without_a_database",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(user)
+        .json(EMAIL_CHANNEL_BODY),
+        case("list_channels_in_memory_is_empty", "GET", CHANNELS).bearer_of(user),
+        case("delete_channel_in_memory_is_not_found", "DELETE", CHANNEL).bearer_of(user),
+        case(
+            "update_display_name_in_memory_is_not_found",
+            "PUT",
+            DISPLAY_NAME,
+        )
+        .bearer_of(user)
+        .json(DISPLAY_NAME_BODY),
+        case(
+            "telegram_link_in_memory_hands_out_a_token_it_never_stores",
+            "POST",
+            TELEGRAM_LINK,
+        )
+        .bearer_of(user),
+        case(
+            "send_otp_without_smtp_is_refused_before_anything_else",
+            "POST",
+            SEND_OTP,
+        )
+        .bearer_of(user),
+        case("verify_otp_in_memory_needs_a_database", "POST", VERIFY_OTP)
+            .bearer_of(user)
+            .json(VERIFY_BODY),
+        case(
+            "forensic_start_in_memory_server_not_found",
+            "POST",
+            FORENSIC,
+        )
+        .bearer_of(user)
+        .json(FORENSIC_BODY),
+        case(
+            "integrity_watch_list_in_memory_server_not_found",
+            "GET",
+            WATCHES,
+        )
+        .bearer_of(user),
+        // extractors run before authentication: no token at all
+        case(
+            "create_alert_rule_bad_body_is_rejected_before_authentication",
+            "POST",
+            RULES,
+        )
+        .json("{}"),
+        case(
+            "forensic_start_bad_body_is_rejected_before_authentication",
+            "POST",
+            FORENSIC,
+        )
+        .json(r#"{"days":-1}"#),
+        case(
+            "list_incidents_bad_page_is_rejected_before_authentication",
+            "GET",
+            "/api/clusters/{cluster_id}/incidents?page=abc",
+        ),
+    ]
+}
+
+fn rule_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET /api/alert-rules ----------------------------------------
+        case("list_my_alert_rules_as_owner", "GET", MY_RULES)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_my_alert_rules_as_viewer_shows_only_their_own", "GET", MY_RULES)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_my_alert_rules_as_platform_admin_is_not_everything", "GET", MY_RULES)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_my_alert_rules_as_outsider_is_empty", "GET", MY_RULES)
+            .bearer_of(Outsider)
+            .shared_db(),
+        // ---- GET cluster alert-rules --------------------------------------
+        case("list_cluster_alert_rules_as_owner", "GET", RULES)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_cluster_alert_rules_as_viewer_sees_every_members_rules", "GET", RULES)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_cluster_alert_rules_of_another_cluster_as_a_platform_admin", "GET",
+            "/api/clusters/{other_cluster_id}/alert-rules")
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_cluster_alert_rules_as_outsider_is_denied", "GET", RULES)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case("list_cluster_alert_rules_unknown_cluster", "GET",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/alert-rules")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_cluster_alert_rules_invalid_cluster_id", "GET",
+            "/api/clusters/not-a-uuid/alert-rules")
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- POST cluster alert-rules --------------------------------------
+        case("create_alert_rule_ok", "POST", RULES)
+            .bearer_of(Owner)
+            .json(RULE_BODY)
+            .own_db()
+            .probes(&[P_RULES_A, P_AUDIT]),
+        case("create_alert_rule_defaults", "POST", RULES)
+            .bearer_of(Owner)
+            .json(MINIMAL_RULE_BODY)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_as_viewer_is_accepted", "POST", RULES)
+            .bearer_of(Viewer)
+            .json(RULE_BODY)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_as_outsider_is_denied", "POST", RULES)
+            .bearer_of(Outsider)
+            .json(RULE_BODY)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("create_alert_rule_unknown_cluster", "POST",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/alert-rules")
+            .bearer_of(Owner)
+            .json(RULE_BODY)
+            .own_db(),
+        case("create_alert_rule_accepts_any_comparator", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":">=","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_accepts_a_zero_and_a_negative_cooldown", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"cooldownSeconds":-5}"#)
+            .own_db(),
+        case("create_alert_rule_accepts_a_group_of_another_cluster", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"{foreign_group_id}"}"#)
+            .own_db()
+            .probe("rules in groups", "SELECT count(*) FROM alert_rules WHERE group_id = '{foreign_group_id}'"),
+        case("create_alert_rule_accepts_a_group_that_does_not_exist", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"groupId":"00000000-0000-0000-0000-000000000000"}"#)
+            .own_db()
+            .probe(P_RULES_A.0, P_RULES_A.1),
+        case("create_alert_rule_accepts_a_target_user_outside_the_cluster", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"targetUserId":"{outsider_user_id}"}"#)
+            .own_db(),
+        case("create_alert_rule_ignores_the_cluster_id_of_the_body", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{other_cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#)
+            .own_db()
+            .probes(&[P_RULES_A, (
+                "alert rules of cluster B",
+                "SELECT count(*) FROM alert_rules WHERE cluster_id = '{other_cluster_id}'",
+            )]),
+        case("create_alert_rule_invalid_target_user_id", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"critEnabled":false,"targetUserId":"nobody"}"#)
+            .own_db(),
+        case("create_alert_rule_invalid_group_id", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"critEnabled":false,"groupId":"nope"}"#)
+            .own_db(),
+        case("create_alert_rule_missing_fields_is_rejected_by_the_extractor", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"metricKey":"cpu.total"}"#)
+            .own_db(),
+        case("create_alert_rule_a_fractional_threshold_is_rejected_by_the_extractor", "POST", RULES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80.5,"critEnabled":false}"#)
+            .own_db(),
+        // ---- PUT cluster alert-rules/{id} ----------------------------------
+        case("update_alert_rule_ok", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(UPDATE_RULE_BODY)
+            .own_db()
+            .probes(&[P_RULES]),
+        case("update_alert_rule_empty_body_changes_nothing", "PUT", RULE)
+            .bearer_of(Owner)
+            .json("{}")
+            .own_db(),
+        case("update_alert_rule_cannot_change_the_target_user_or_clear_the_group", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/{manager_rule_id}")
+            .bearer_of(Manager)
+            .json(r#"{"targetUserId":null,"groupId":null}"#)
+            .own_db()
+            .probes(&[
+                P_GROUPED_RULES,
+                ("rules targeting the manager", "SELECT count(*) FROM alert_rules WHERE target_user_id = '{manager_user_id}'"),
+            ]),
+        case("update_alert_rule_by_a_platform_admin_is_accepted", "PUT", RULE)
+            .bearer_of(Admin)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin", "PUT", RULE)
+            .bearer_of(ClusterAdmin)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_through_another_clusters_path_is_accepted", "PUT",
+            "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
+            .bearer_of(Owner)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_moves_it_into_a_group_it_may_not_see", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"groupId":"{foreign_group_id}"}"#)
+            .own_db(),
+        case("update_alert_rule_unknown_rule", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/00000000-0000-0000-0000-000000000000")
+            .bearer_of(Owner)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_invalid_rule_id", "PUT",
+            "/api/clusters/{cluster_id}/alert-rules/not-a-uuid")
+            .bearer_of(Owner)
+            .json(UPDATE_RULE_BODY)
+            .own_db(),
+        case("update_alert_rule_invalid_group_id", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(r#"{"groupId":"nope"}"#)
+            .own_db(),
+        // ---- DELETE cluster alert-rules/{id} --------------------------------
+        case("delete_alert_rule_ok", "DELETE", RULE)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_RULES, P_GROUPED_RULES]),
+        case("delete_alert_rule_by_a_platform_admin_is_accepted", "DELETE", RULE)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin", "DELETE", RULE)
+            .bearer_of(ClusterAdmin)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("delete_alert_rule_through_another_clusters_path_is_accepted", "DELETE",
+            "/api/clusters/{other_cluster_id}/alert-rules/{rule_id}")
+            .bearer_of(Owner)
+            .own_db()
+            .probe(P_RULES.0, P_RULES.1),
+        case("delete_alert_rule_unknown_rule", "DELETE",
+            "/api/clusters/{cluster_id}/alert-rules/00000000-0000-0000-0000-000000000000")
+            .bearer_of(Owner)
+            .own_db(),
+        case("delete_alert_rule_invalid_rule_id", "DELETE",
+            "/api/clusters/{cluster_id}/alert-rules/not-a-uuid")
+            .bearer_of(Owner)
+            .own_db(),
+    ]
+}
+
+fn group_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET groups --------------------------------------------------
+        case(
+            "list_groups_as_owner_nests_the_rules_of_each",
+            "GET",
+            GROUPS,
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case("list_groups_as_viewer", "GET", GROUPS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_groups_as_outsider_is_denied", "GET", GROUPS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case(
+            "list_groups_unknown_cluster",
+            "GET",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/alert-rule-groups",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- GET group ---------------------------------------------------
+        case("get_group_ok_with_its_rules", "GET", GROUP)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_group_as_viewer", "GET", GROUP)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case(
+            "get_group_of_another_cluster_is_denied",
+            "GET",
+            "/api/clusters/{cluster_id}/alert-rule-groups/{foreign_group_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "get_group_through_another_clusters_path_is_accepted",
+            "GET",
+            "/api/clusters/{other_cluster_id}/alert-rule-groups/{group_id}",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "get_group_unknown_group",
+            "GET",
+            "/api/clusters/{cluster_id}/alert-rule-groups/00000000-0000-0000-0000-000000000000",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        case(
+            "get_group_invalid_group_id",
+            "GET",
+            "/api/clusters/{cluster_id}/alert-rule-groups/not-a-uuid",
+        )
+        .bearer_of(Owner)
+        .shared_db(),
+        // ---- POST groups -------------------------------------------------
+        case("create_group_ok", "POST", GROUPS)
+            .bearer_of(Owner)
+            .json(GROUP_BODY)
+            .own_db()
+            .probes(&[P_GROUPS, P_AUDIT]),
+        case("create_group_defaults", "POST", GROUPS)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","name":"defaults"}"#)
+            .own_db(),
+        case("create_group_as_viewer_is_accepted", "POST", GROUPS)
+            .bearer_of(Viewer)
+            .json(GROUP_BODY)
+            .own_db()
+            .probe(P_GROUPS.0, P_GROUPS.1),
+        case(
+            "create_group_accepts_an_empty_name_and_a_negative_cooldown",
+            "POST",
+            GROUPS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"clusterId":"{cluster_id}","name":"","cooldownSeconds":-1}"#)
+        .own_db(),
+        case("create_group_as_outsider_is_denied", "POST", GROUPS)
+            .bearer_of(Outsider)
+            .json(GROUP_BODY)
+            .own_db()
+            .probe(P_GROUPS.0, P_GROUPS.1),
+        case(
+            "create_group_unknown_cluster",
+            "POST",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/alert-rule-groups",
+        )
+        .bearer_of(Owner)
+        .json(GROUP_BODY)
+        .own_db(),
+        case(
+            "create_group_missing_name_is_rejected_by_the_extractor",
+            "POST",
+            GROUPS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"clusterId":"{cluster_id}"}"#)
+        .own_db(),
+        // ---- PUT group ---------------------------------------------------
+        case(
+            "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer",
+            "PUT",
+            GROUP,
+        )
+        .bearer_of(Manager)
+        .json(UPDATE_GROUP_BODY)
+        .own_db(),
+        case(
+            "update_group_by_the_cluster_owner_is_accepted",
+            "PUT",
+            GROUP,
+        )
+        .bearer_of(Owner)
+        .json(UPDATE_GROUP_BODY)
+        .own_db(),
+        case("update_group_by_the_cluster_admin_is_denied", "PUT", GROUP)
+            .bearer_of(ClusterAdmin)
+            .json(UPDATE_GROUP_BODY)
+            .own_db(),
+        case("update_group_by_a_platform_admin_is_accepted", "PUT", GROUP)
+            .bearer_of(Admin)
+            .json(UPDATE_GROUP_BODY)
+            .own_db(),
+        case("update_group_cannot_clear_the_channels", "PUT", GROUP)
+            .bearer_of(Manager)
+            .json(r#"{"channelsJson":null}"#)
+            .own_db(),
+        case("update_group_empty_body_changes_nothing", "PUT", GROUP)
+            .bearer_of(Manager)
+            .json("{}")
+            .own_db(),
+        case(
+            "update_group_unknown_group",
+            "PUT",
+            "/api/clusters/{cluster_id}/alert-rule-groups/00000000-0000-0000-0000-000000000000",
+        )
+        .bearer_of(Owner)
+        .json(UPDATE_GROUP_BODY)
+        .own_db(),
+        // ---- DELETE group ------------------------------------------------
+        case("delete_group_ok_detaches_its_rules", "DELETE", GROUP)
+            .bearer_of(Manager)
+            .own_db()
+            .probes(&[P_GROUPS, P_GROUPED_RULES, P_RULES]),
+        case(
+            "delete_group_by_the_cluster_owner_is_accepted",
+            "DELETE",
+            GROUP,
+        )
+        .bearer_of(Owner)
+        .own_db()
+        .probe(P_GROUPS.0, P_GROUPS.1),
+        case(
+            "delete_group_by_the_cluster_admin_is_denied",
+            "DELETE",
+            GROUP,
+        )
+        .bearer_of(ClusterAdmin)
+        .own_db()
+        .probes(&[P_GROUPS, P_GROUPED_RULES]),
+        case(
+            "delete_group_unknown_group",
+            "DELETE",
+            "/api/clusters/{cluster_id}/alert-rule-groups/00000000-0000-0000-0000-000000000000",
+        )
+        .bearer_of(Owner)
+        .own_db(),
+    ]
+}
+
+fn favorite_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        case("list_favorites_as_viewer_shows_every_members_favorites", "GET", FAVORITES)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_favorites_as_outsider_is_denied", "GET", FAVORITES)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case("list_favorites_unknown_cluster", "GET",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/process-favorites")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("create_favorite_ok", "POST", FAVORITES)
+            .bearer_of(Owner)
+            .json(FAVORITE_BODY)
+            .own_db()
+            .probes(&[P_FAVORITES, P_AUDIT]),
+        case("create_favorite_as_viewer_is_accepted", "POST", FAVORITES)
+            .bearer_of(Viewer)
+            .json(FAVORITE_BODY)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("create_favorite_duplicate_pattern_is_a_conflict", "POST", FAVORITES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","cmdlinePattern":"nginx: master","displayName":"again"}"#)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("create_favorite_the_same_pattern_in_another_cluster_is_accepted", "POST",
+            "/api/clusters/{other_cluster_id}/process-favorites")
+            .bearer_of(Admin)
+            .json(r#"{"clusterId":"{other_cluster_id}","cmdlinePattern":"nginx: master","displayName":"nginx"}"#)
+            .own_db(),
+        case("create_favorite_accepts_an_empty_pattern", "POST", FAVORITES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","cmdlinePattern":"","displayName":""}"#)
+            .own_db(),
+        case("create_favorite_as_outsider_is_denied", "POST", FAVORITES)
+            .bearer_of(Outsider)
+            .json(FAVORITE_BODY)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("create_favorite_unknown_cluster", "POST",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/process-favorites")
+            .bearer_of(Owner)
+            .json(FAVORITE_BODY)
+            .own_db(),
+        case("delete_favorite_by_its_creator", "DELETE", FAVORITE)
+            .bearer_of(Viewer)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_of_a_member_by_the_cluster_owner", "DELETE", FAVORITE)
+            .bearer_of(Owner)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_of_a_member_by_a_manager_is_denied", "DELETE", FAVORITE)
+            .bearer_of(Manager)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_by_a_platform_admin_is_accepted", "DELETE", FAVORITE)
+            .bearer_of(Admin)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_through_another_clusters_path_is_accepted", "DELETE",
+            "/api/clusters/{other_cluster_id}/process-favorites/{viewer_favorite_id}")
+            .bearer_of(Viewer)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
+        case("delete_favorite_unknown_favorite", "DELETE",
+            "/api/clusters/{cluster_id}/process-favorites/00000000-0000-0000-0000-000000000000")
+            .bearer_of(Owner)
+            .own_db(),
+        case("delete_favorite_invalid_favorite_id", "DELETE",
+            "/api/clusters/{cluster_id}/process-favorites/not-a-uuid")
+            .bearer_of(Owner)
+            .own_db(),
+    ]
+}
+
+fn incident_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET incidents -----------------------------------------------
+        case("list_incidents_as_owner_shows_all_newest_first", "GET", INCIDENTS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_as_viewer_shows_only_global_ones", "GET", INCIDENTS)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents", "GET", INCIDENTS)
+            .bearer_of(Manager)
+            .shared_db(),
+        case("list_incidents_as_a_platform_admin_is_an_admin_view", "GET", INCIDENTS)
+            .bearer_of(Admin)
+            .shared_db(),
+        case("list_incidents_second_page", "GET", "/api/clusters/{cluster_id}/incidents?page=2&pageSize=2")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_page_size_is_clamped_to_one", "GET", "/api/clusters/{cluster_id}/incidents?pageSize=0")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_page_size_is_clamped_to_one_hundred", "GET", "/api/clusters/{cluster_id}/incidents?pageSize=1000")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_page_zero_and_negative_become_page_one", "GET", "/api/clusters/{cluster_id}/incidents?page=-3&pageSize=1")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_a_page_past_the_end_is_empty", "GET", "/api/clusters/{cluster_id}/incidents?page=9")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_of_an_empty_cluster", "GET", "/api/clusters/{empty_cluster_id}/incidents")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_page_must_be_a_number", "GET", "/api/clusters/{cluster_id}/incidents?page=abc")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("list_incidents_as_outsider_is_denied", "GET", INCIDENTS)
+            .bearer_of(Outsider)
+            .shared_db(),
+        case("list_incidents_unknown_cluster", "GET",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/incidents")
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- GET incident ------------------------------------------------
+        case("get_incident_ok", "GET", INCIDENT)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_names_the_server_by_its_name_not_its_hostname", "GET",
+            "/api/clusters/{cluster_id}/incidents/{meta_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_of_a_server_with_an_alias", "GET",
+            "/api/clusters/{cluster_id}/incidents/{resolved_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_cluster_wide_has_no_server", "GET",
+            "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_acknowledged_and_ended", "GET",
+            "/api/clusters/{cluster_id}/incidents/{acked_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_as_viewer_of_a_non_global_incident_is_accepted", "GET", INCIDENT)
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("get_incident_through_another_clusters_path_is_accepted", "GET",
+            "/api/clusters/{other_cluster_id}/incidents/{incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_of_another_cluster_is_denied", "GET",
+            "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_unknown_incident", "GET",
+            "/api/clusters/{cluster_id}/incidents/00000000-0000-0000-0000-000000000000")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_invalid_incident_id", "GET",
+            "/api/clusters/{cluster_id}/incidents/not-a-uuid")
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- GET events --------------------------------------------------
+        case("get_incident_events_ok", "GET", EVENTS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_events_in_order", "GET",
+            "/api/clusters/{cluster_id}/incidents/{acked_incident_id}/events")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_events_of_an_incident_without_events", "GET",
+            "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/events")
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("get_incident_events_of_another_cluster_is_denied", "GET",
+            "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/events")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_events_unknown_incident", "GET",
+            "/api/clusters/{cluster_id}/incidents/00000000-0000-0000-0000-000000000000/events")
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- GET metrics -------------------------------------------------
+        case("get_incident_metrics_from_the_metrics_database", "GET", METRICS)
+            .bearer_of(Owner)
+            .env(Env::Metrics)
+            .shared_db(),
+        case("get_incident_metrics_falls_back_to_the_stored_snapshots", "GET", METRICS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_metrics_without_metadata_uses_the_stored_snapshots", "GET", "/api/clusters/{cluster_id}/incidents/{incident_id}/metrics")
+            .bearer_of(Owner)
+            .env(Env::Metrics)
+            .shared_db(),
+        case("get_incident_metrics_of_an_incident_without_any", "GET",
+            "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/metrics")
+            .bearer_of(Viewer)
+            .shared_db(),
+        case("get_incident_metrics_of_another_cluster_is_denied", "GET",
+            "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/metrics")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_metrics_unknown_incident", "GET",
+            "/api/clusters/{cluster_id}/incidents/00000000-0000-0000-0000-000000000000/metrics")
+            .bearer_of(Owner)
+            .shared_db(),
+        // ---- POST acknowledge --------------------------------------------
+        case("acknowledge_incident_ok", "POST", ACKNOWLEDGE)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_ACKED, P_AUDIT_ACK, P_AUDIT]),
+        case("acknowledge_incident_by_the_cluster_admin", "POST", ACKNOWLEDGE)
+            .bearer_of(ClusterAdmin)
+            .own_db(),
+        case("acknowledge_incident_by_a_manager_of_a_non_global_incident", "POST", ACKNOWLEDGE)
+            .bearer_of(Manager)
+            .own_db()
+            .probes(&[P_ACKED]),
+        case("acknowledge_incident_by_a_manager_of_a_global_incident_is_denied", "POST",
+            "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/acknowledge")
+            .bearer_of(Manager)
+            .own_db()
+            .probes(&[P_ACKED]),
+        case("acknowledge_incident_by_a_viewer_is_denied", "POST", ACKNOWLEDGE)
+            .bearer_of(Viewer)
+            .own_db()
+            .probes(&[P_ACKED, P_AUDIT_ACK]),
+        case("acknowledge_incident_by_an_outsider_is_denied", "POST", ACKNOWLEDGE)
+            .bearer_of(Outsider)
+            .own_db()
+            .probe(P_ACKED.0, P_ACKED.1),
+        case("acknowledge_incident_by_a_platform_admin", "POST", ACKNOWLEDGE)
+            .bearer_of(Admin)
+            .own_db(),
+        case("acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again", "POST",
+            "/api/clusters/{cluster_id}/incidents/{acked_incident_id}/acknowledge")
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_ACKED, P_AUDIT_ACK]),
+        case("acknowledge_incident_that_has_ended_is_accepted", "POST",
+            "/api/clusters/{cluster_id}/incidents/{resolved_incident_id}/acknowledge")
+            .bearer_of(Owner)
+            .own_db()
+            .probe(P_ACKED.0, P_ACKED.1),
+        case("acknowledge_incident_of_another_cluster_by_this_path_is_not_found", "POST",
+            "/api/clusters/{cluster_id}/incidents/{foreign_incident_id}/acknowledge")
+            .bearer_of(Owner)
+            .own_db(),
+        case("acknowledge_incident_unknown_cluster", "POST",
+            "/api/clusters/00000000-0000-0000-0000-000000000000/incidents/{incident_id}/acknowledge")
+            .bearer_of(Owner)
+            .own_db(),
+        case("acknowledge_incident_unknown_incident", "POST",
+            "/api/clusters/{cluster_id}/incidents/00000000-0000-0000-0000-000000000000/acknowledge")
+            .bearer_of(Owner)
+            .own_db(),
+        case("acknowledge_incident_invalid_incident_id", "POST",
+            "/api/clusters/{cluster_id}/incidents/not-a-uuid/acknowledge")
+            .bearer_of(Owner)
+            .own_db(),
+    ]
+}
+
+fn channel_cases() -> Vec<Case> {
+    use Who::*;
+    vec![
+        // ---- GET channels ------------------------------------------------
+        case("list_channels_as_owner", "GET", CHANNELS)
+            .bearer_of(Owner)
+            .shared_db(),
+        case(
+            "list_channels_as_viewer_shows_only_their_own",
+            "GET",
+            CHANNELS,
+        )
+        .bearer_of(Viewer)
+        .shared_db(),
+        case("list_channels_as_platform_admin_is_empty", "GET", CHANNELS)
+            .bearer_of(Admin)
+            .shared_db(),
+        // ---- POST channels -----------------------------------------------
+        case(
+            "create_channel_email_builds_the_config_from_the_address",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(EMAIL_CHANNEL_BODY)
+        .own_db()
+        .probes(&[P_CHANNELS, P_NAMED, P_VERIFIED]),
+        case(
+            "create_channel_email_from_a_raw_config_is_not_validated",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Email","configJson":"{\"email\":"}"#)
+        .own_db(),
+        case(
+            "create_channel_email_without_an_address_or_config",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Email"}"#)
+        .own_db(),
+        case("create_channel_email_invalid_address", "POST", CHANNELS)
+            .bearer_of(Owner)
+            .json(r#"{"type":"Email","email":"not-an-address"}"#)
+            .own_db(),
+        case(
+            "create_channel_email_without_a_dot_in_the_domain_is_rejected",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Email","email":"ops@localhost"}"#)
+        .own_db(),
+        case(
+            "create_channel_telegram_with_any_chat_id_is_accepted_unverified",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"type":"Telegram","configJson":"{\"chat_id\":1}"}"#)
+        .own_db()
+        .probes(&[P_CHANNELS, P_VERIFIED]),
+        case("create_channel_unsupported_type", "POST", CHANNELS)
+            .bearer_of(Owner)
+            .json(r#"{"type":"Webhook","configJson":"{\"url\":\"http://x\"}"}"#)
+            .own_db()
+            .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case("create_channel_type_is_case_sensitive", "POST", CHANNELS)
+            .bearer_of(Owner)
+            .json(r#"{"type":"email","email":"a@vezha.test"}"#)
+            .own_db(),
+        case(
+            "create_channel_missing_type_is_rejected_by_the_extractor",
+            "POST",
+            CHANNELS,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"email":"a@vezha.test"}"#)
+        .own_db(),
+        // ---- DELETE channel ----------------------------------------------
+        case("delete_channel_ok", "DELETE", CHANNEL)
+            .bearer_of(Owner)
+            .own_db()
+            .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "delete_channel_by_a_platform_admin_is_accepted",
+            "DELETE",
+            CHANNEL,
+        )
+        .bearer_of(Admin)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "delete_channel_of_another_user_is_denied",
+            "DELETE",
+            CHANNEL,
+        )
+        .bearer_of(Outsider)
+        .own_db()
+        .probe(P_CHANNELS.0, P_CHANNELS.1),
+        case(
+            "delete_channel_unknown_channel",
+            "DELETE",
+            "/api/notifications/channels/00000000-0000-0000-0000-000000000000",
+        )
+        .bearer_of(Owner)
+        .own_db(),
+        case(
+            "delete_channel_invalid_channel_id",
+            "DELETE",
+            "/api/notifications/channels/not-a-uuid",
+        )
+        .bearer_of(Owner)
+        .own_db(),
+        // ---- PUT display-name --------------------------------------------
+        case("update_display_name_ok", "PUT", DISPLAY_NAME)
+            .bearer_of(Owner)
+            .json(DISPLAY_NAME_BODY)
+            .own_db()
+            .probe(P_NAMED.0, P_NAMED.1),
+        case(
+            "update_display_name_accepts_an_empty_name",
+            "PUT",
+            DISPLAY_NAME,
+        )
+        .bearer_of(Owner)
+        .json(r#"{"displayName":""}"#)
+        .own_db(),
+        case(
+            "update_display_name_of_another_users_channel_is_not_found",
+            "PUT",
+            DISPLAY_NAME,
+        )
+        .bearer_of(Outsider)
+        .json(DISPLAY_NAME_BODY)
+        .own_db()
+        .probe(P_NAMED.0, P_NAMED.1),
+        case(
+            "update_display_name_by_a_platform_admin_is_not_found",
+            "PUT",
+            DISPLAY_NAME,
+        )
+        .bearer_of(Admin)
+        .json(DISPLAY_NAME_BODY)
+        .own_db(),
+        case(
+            "update_display_name_missing_field_is_rejected_by_the_extractor",
+            "PUT",
+            DISPLAY_NAME,
+        )
+        .bearer_of(Owner)
+        .json("{}")
+        .own_db(),
+        // ---- POST telegram link ------------------------------------------
+        case(
+            "telegram_link_ok_stores_a_token_for_the_caller",
+            "POST",
+            TELEGRAM_LINK,
+        )
+        .bearer_of(Owner)
+        .own_db()
+        .probe(P_LINK_TOKENS.0, P_LINK_TOKENS.1),
+        case("telegram_link_for_a_viewer", "POST", TELEGRAM_LINK)
+            .bearer_of(Viewer)
+            .own_db()
+            .probe(P_LINK_TOKENS.0, P_LINK_TOKENS.1),
+    ]
+}
+
+fn otp_cases() -> Vec<Case> {
+    use Who::*;
+    let accept = Env::Mail(MailMode::Accept);
+    vec![
+        // ---- POST send-otp -----------------------------------------------
+        case(
+            "send_otp_ok_mails_the_code_to_the_channel_address",
+            "POST",
+            SEND_OTP,
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        case("send_otp_without_smtp_configured", "POST", SEND_OTP)
+            .bearer_of(Owner)
+            .own_db()
+            .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_too_soon_after_a_stored_code",
+            "POST",
+            "/api/notifications/channels/{viewer_channel_id}/send-otp",
+        )
+        .bearer_of(Viewer)
+        .env(accept)
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_for_an_already_verified_channel",
+            "POST",
+            "/api/notifications/channels/{owner_channel_id}/send-otp",
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db(),
+        case(
+            "send_otp_for_a_telegram_channel",
+            "POST",
+            "/api/notifications/channels/{owner_telegram_channel_id}/send-otp",
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db(),
+        case(
+            "send_otp_for_a_channel_without_an_address_in_its_config",
+            "POST",
+            "/api/notifications/channels/{owner_no_address_channel_id}/send-otp",
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
+            "POST",
+            "/api/notifications/channels/{owner_bad_address_channel_id}/send-otp",
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_for_another_users_channel_is_denied",
+            "POST",
+            SEND_OTP,
+        )
+        .bearer_of(Outsider)
+        .env(accept)
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_by_a_platform_admin_is_denied_too",
+            "POST",
+            SEND_OTP,
+        )
+        .bearer_of(Admin)
+        .env(accept)
+        .own_db(),
+        case(
+            "send_otp_unknown_channel",
+            "POST",
+            "/api/notifications/channels/00000000-0000-0000-0000-000000000000/send-otp",
+        )
+        .bearer_of(Owner)
+        .env(accept)
+        .own_db(),
+        case("send_otp_when_the_recipient_is_refused", "POST", SEND_OTP)
+            .bearer_of(Owner)
+            .env(Env::Mail(MailMode::RefuseRecipient))
+            .own_db()
+            .probes(&[P_EMAIL_CODES]),
+        case("send_otp_when_the_message_is_refused", "POST", SEND_OTP)
+            .bearer_of(Owner)
+            .env(Env::Mail(MailMode::RefuseMessage))
+            .own_db()
+            .probes(&[P_EMAIL_CODES]),
+        case("send_otp_when_the_login_is_refused", "POST", SEND_OTP)
+            .bearer_of(Owner)
+            .env(Env::Mail(MailMode::RefuseLogin))
+            .own_db()
+            .probes(&[P_EMAIL_CODES]),
+        case(
+            "send_otp_when_the_mail_server_drops_the_connection",
+            "POST",
+            SEND_OTP,
+        )
+        .bearer_of(Owner)
+        .env(Env::Mail(MailMode::Drop))
+        .own_db()
+        .probes(&[P_EMAIL_CODES]),
+        // ---- POST verify-otp ---------------------------------------------
+        case(
+            "verify_otp_ok_marks_the_channel_verified_and_consumes_the_code",
+            "POST",
+            VERIFY_OTP,
+        )
+        .bearer_of(Viewer)
+        .json(VERIFY_BODY)
+        .own_db()
+        .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case("verify_otp_wrong_code", "POST", VERIFY_OTP)
+            .bearer_of(Viewer)
+            .json(r#"{"otp":"000000"}"#)
+            .own_db()
+            .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case(
+            "verify_otp_with_no_code_issued",
+            "POST",
+            "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp",
+        )
+        .bearer_of(Owner)
+        .json(VERIFY_BODY)
+        .own_db()
+        .probes(&[P_VERIFIED]),
+        case(
+            "verify_otp_with_an_expired_code",
+            "POST",
+            "/api/notifications/channels/{owner_no_address_channel_id}/verify-otp",
+        )
+        .bearer_of(Owner)
+        .json(r#"{"otp":"999999"}"#)
+        .own_db()
+        .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case(
+            "verify_otp_for_another_users_channel_is_denied",
+            "POST",
+            VERIFY_OTP,
+        )
+        .bearer_of(Outsider)
+        .json(VERIFY_BODY)
+        .own_db()
+        .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case(
+            "verify_otp_unknown_channel",
+            "POST",
+            "/api/notifications/channels/00000000-0000-0000-0000-000000000000/verify-otp",
+        )
+        .bearer_of(Owner)
+        .json(VERIFY_BODY)
+        .own_db(),
+        case(
+            "verify_otp_missing_code_is_rejected_by_the_extractor",
+            "POST",
+            VERIFY_OTP,
+        )
+        .bearer_of(Viewer)
+        .json("{}")
+        .own_db(),
+    ]
+}
+
+/// The forensic report and directory integrity proxies. Their license gate is
+/// the Total plan: server web-01 has one, db-01 and b-01 do not.
+fn proxy_cases() -> Vec<Case> {
+    use Who::*;
+    let relay = |reply| Env::Nats(reply);
+    let json = relay(AgentReply::Json);
+    let none = AUDIT_ONLY;
+    vec![
+        // ---- no agent: what the HTTP layer answers ------------------------
+        case("forensic_start_without_an_agent_is_bad_gateway", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .json(FORENSIC_BODY)
+            .shared_db(),
+        case("integrity_watch_list_without_an_agent_is_bad_gateway", "GET", WATCHES)
+            .bearer_of(Owner)
+            .shared_db(),
+        case("integrity_watch_create_without_an_agent_is_bad_gateway", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(WATCH_BODY)
+            .own_db()
+            .probes(none),
+        case("integrity_diff_start_without_an_agent_is_bad_gateway", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(DIFF_BODY)
+            .shared_db(),
+        // ---- the licence gate and the access checks -----------------------
+        case("forensic_start_on_a_server_without_a_total_licence", "POST",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/web-stats/forensic-report")
+            .bearer_of(Owner)
+            .json(FORENSIC_BODY)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs", "GET",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/integrity/watches")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_start_as_a_platform_admin_still_needs_the_total_licence", "POST",
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/web-stats/forensic-report")
+            .bearer_of(Admin)
+            .json(FORENSIC_BODY)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_list_of_a_server_of_another_cluster_is_denied", "GET",
+            "/api/clusters/{cluster_id}/servers/{other_server_id}/integrity/watches")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_list_unknown_server", "GET",
+            "/api/clusters/{cluster_id}/servers/00000000-0000-0000-0000-000000000000/integrity/watches")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_list_through_another_clusters_path_is_accepted", "GET",
+            "/api/clusters/{other_cluster_id}/servers/{server_id}/integrity/watches")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        // ---- forensic report ----------------------------------------------
+        case("forensic_start_relays_the_scan_with_the_requested_days", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .json(FORENSIC_BODY)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("forensic_start_defaults_to_seven_days", "POST", FORENSIC)
+            .bearer_of(Viewer)
+            .json("{}")
+            .env(json)
+            .shared_db(),
+        case("forensic_start_clamps_the_days_to_the_range_one_to_thirty", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .json(r#"{"days":99}"#)
+            .env(json)
+            .shared_db(),
+        case("forensic_start_zero_days_become_one", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .json(r#"{"days":0}"#)
+            .env(json)
+            .shared_db(),
+        case("forensic_start_negative_days_are_rejected_by_the_extractor", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .json(r#"{"days":-1}"#)
+            .env(json)
+            .shared_db(),
+        case("forensic_start_without_a_body_is_rejected_by_the_extractor", "POST", FORENSIC)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_status_relays_the_report_id", "GET", FORENSIC_REPORT)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_status_invalid_report_id", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/..%2Fetc%2Fpasswd")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_status_report_id_too_long", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_fetch_defaults_to_the_first_256_kib", "GET", FORENSIC_CHUNK)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_fetch_relays_offset_and_clamped_max_bytes", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk?offset=262144&maxBytes=99999999")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_fetch_zero_max_bytes_becomes_one", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk?maxBytes=0")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_fetch_a_negative_offset_is_rejected_by_the_extractor", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk?offset=-1")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("forensic_delete_relays_the_report_id", "DELETE", FORENSIC_REPORT)
+            .bearer_of(Owner)
+            .env(json)
+            .own_db()
+            .probes(none),
+        // ---- integrity watches --------------------------------------------
+        case("integrity_watch_list_relays_command_34", "GET", WATCHES)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_relays_the_patterns_joined_by_newlines", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(WATCH_BODY)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("integrity_watch_create_as_viewer_is_accepted", "POST", WATCHES)
+            .bearer_of(Viewer)
+            .json(WATCH_BODY)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_minimal_body", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/var/www"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_accepts_a_windows_path", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"C:\\inetpub"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_accepts_the_filesystem_root", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_empty_path", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":""}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_relative_path", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"etc/nginx"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_path_with_a_newline", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/etc\nnginx"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_pattern_with_a_nul", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/etc","includes":["a\u0000b"]}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_pattern_with_a_newline_splits_into_two", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/etc","excludes":["a\nb"]}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_create_missing_path_is_rejected_by_the_extractor", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json("{}")
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_get_relays_the_watch_id", "GET", WATCH)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_get_invalid_watch_id", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_watch_update_relays_the_watch_id_with_the_new_settings", "PUT", WATCH)
+            .bearer_of(Owner)
+            .json(WATCH_BODY)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("integrity_watch_delete_relays_command_26", "DELETE", WATCH)
+            .bearer_of(Owner)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("integrity_reset_baseline_relays_command_27", "POST", RESET_BASELINE)
+            .bearer_of(Owner)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("integrity_snapshot_list_relays_command_28", "GET", SNAPSHOTS)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_snapshot_run_now_relays_command_33", "POST", RUN_NOW)
+            .bearer_of(Owner)
+            .env(json)
+            .own_db()
+            .probes(none),
+        // ---- integrity diff -----------------------------------------------
+        case("integrity_diff_start_relays_the_two_stamps", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(DIFF_BODY)
+            .env(json)
+            .own_db()
+            .probes(none),
+        case("integrity_diff_start_accepts_two_baselines", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(r#"{"fromTs":"baseline","toTs":"baseline"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_start_accepts_a_malformed_stamp_made_of_the_allowed_letters", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(r#"{"fromTs":"TTTTTTTTTTTTTTTT","toTs":"ZZZZZZZZZZZZZZZZ"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_start_stamp_of_the_wrong_length", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(r#"{"fromTs":"2026-04-22","toTs":"baseline"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_start_stamp_with_other_characters", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(r#"{"fromTs":"baseline","toTs":"20260422t040000z"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_start_missing_stamp_is_rejected_by_the_extractor", "POST", DIFF)
+            .bearer_of(Owner)
+            .json(r#"{"fromTs":"baseline"}"#)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_status_relays_the_report_id_not_the_watch", "GET", DIFF_REPORT)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_fetch_relays_offset_and_max_bytes", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk?offset=10&maxBytes=4096")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_fetch_defaults_to_the_first_256_kib", "GET", DIFF_CHUNK)
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_fetch_does_not_validate_the_watch_id", "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b/diff/{report_id}/chunk")
+            .bearer_of(Owner)
+            .env(json)
+            .shared_db(),
+        case("integrity_diff_delete_relays_command_32", "DELETE", DIFF_REPORT)
+            .bearer_of(Owner)
+            .env(json)
+            .own_db()
+            .probes(none),
+        // ---- what the agent says -------------------------------------------
+        case("agent_failure_is_a_500_with_the_agents_error_text", "GET", WATCH)
+            .bearer_of(Owner)
+            .env(relay(AgentReply::Failure))
+            .shared_db(),
+        case("agent_output_that_is_not_json_is_a_500", "GET", WATCHES)
+            .bearer_of(Owner)
+            .env(relay(AgentReply::NotJson))
+            .shared_db(),
+        case("agent_empty_output_is_an_empty_object", "GET", WATCHES)
+            .bearer_of(Owner)
+            .env(relay(AgentReply::Empty))
+            .shared_db(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// The matrices
+// ---------------------------------------------------------------------------
+
+fn matrices() -> Vec<Matrix> {
+    let mut sweep_anonymous = matrix("memory_anonymous_every_route", ANONYMOUS_ONLY, Db::None);
+    let mut sweep_user = matrix("memory_plain_user_every_route", MEMORY_USER_ONLY, Db::None);
+    for (method, path, body) in ALL_ROUTES {
+        match body {
+            Some(body) => {
+                sweep_anonymous = sweep_anonymous.route_with(method, path, body);
+                sweep_user = sweep_user.route_with(method, path, body);
+            }
+            None => {
+                sweep_anonymous = sweep_anonymous.route(method, path);
+                sweep_user = sweep_user.route(method, path);
+            }
+        }
+    }
+    let mut all = vec![sweep_anonymous, sweep_user];
+    all.extend(read_matrices());
+    all.extend(proxy_matrices());
+    all.extend(write_matrices());
+    all
+}
+
+fn read_matrix(name: &'static str, path: &'static str) -> Matrix {
+    shared_read_matrix(ACTORS, name, path)
+}
+
+fn read_matrices() -> Vec<Matrix> {
+    vec![
+        read_matrix("get_my_alert_rules", MY_RULES),
+        read_matrix("get_alert_rules", RULES),
+        read_matrix("get_alert_rule_groups", GROUPS),
+        read_matrix("get_alert_rule_group", GROUP),
+        read_matrix("get_process_favorites", FAVORITES),
+        read_matrix("get_incidents", INCIDENTS),
+        read_matrix("get_incident", INCIDENT),
+        read_matrix("get_incident_events", EVENTS),
+        read_matrix("get_incident_metrics", METRICS).env(Env::Metrics),
+        read_matrix("get_notification_channels", CHANNELS),
+    ]
+}
+
+/// The agent proxies: nothing is written, so one shared database per matrix;
+/// the NATS stub answers every command, and a row shows how many commands the
+/// cell relayed (a denied caller relays none).
+fn proxy_matrix(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+) -> Matrix {
+    let m = matrix(name, ACTORS, Db::Shared).env(Env::Nats(AgentReply::Json));
+    match body {
+        Some(body) => m.route_with(method, path, body),
+        None => m.route(method, path),
+    }
+}
+
+fn proxy_matrices() -> Vec<Matrix> {
+    vec![
+        proxy_matrix(
+            "post_forensic_report",
+            "POST",
+            FORENSIC,
+            Some(FORENSIC_BODY),
+        ),
+        proxy_matrix("get_forensic_report", "GET", FORENSIC_REPORT, None),
+        proxy_matrix("delete_forensic_report", "DELETE", FORENSIC_REPORT, None),
+        proxy_matrix("get_forensic_chunk", "GET", FORENSIC_CHUNK, None),
+        proxy_matrix("get_integrity_watches", "GET", WATCHES, None),
+        proxy_matrix("post_integrity_watch", "POST", WATCHES, Some(WATCH_BODY)),
+        proxy_matrix("get_integrity_watch", "GET", WATCH, None),
+        proxy_matrix("put_integrity_watch", "PUT", WATCH, Some(WATCH_BODY)),
+        proxy_matrix("delete_integrity_watch", "DELETE", WATCH, None),
+        proxy_matrix(
+            "post_integrity_reset_baseline",
+            "POST",
+            RESET_BASELINE,
+            None,
+        ),
+        proxy_matrix("get_integrity_snapshots", "GET", SNAPSHOTS, None),
+        proxy_matrix("post_integrity_run_now", "POST", RUN_NOW, None),
+        proxy_matrix("post_integrity_diff", "POST", DIFF, Some(DIFF_BODY)),
+        proxy_matrix("get_integrity_diff", "GET", DIFF_REPORT, None),
+        proxy_matrix("delete_integrity_diff", "DELETE", DIFF_REPORT, None),
+        proxy_matrix("get_integrity_diff_chunk", "GET", DIFF_CHUNK, None),
+    ]
+}
+
+fn write_matrix(
+    name: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+    probes: &[(&'static str, &'static str)],
+) -> Matrix {
+    own_write_matrix(ACTORS, name, method, path, body, probes)
+}
+
+/// Own database per cell: the routes write, and the row shows which cells did.
+fn write_matrices() -> Vec<Matrix> {
+    vec![
+        write_matrix(
+            "post_alert_rule",
+            "POST",
+            RULES,
+            Some(RULE_BODY),
+            &[P_RULES],
+        ),
+        write_matrix(
+            "put_alert_rule",
+            "PUT",
+            RULE,
+            Some(UPDATE_RULE_BODY),
+            &[(
+                "rules with warn threshold 65",
+                "SELECT count(*) FROM alert_rules WHERE warn_threshold = 65",
+            )],
+        ),
+        write_matrix("delete_alert_rule", "DELETE", RULE, None, &[P_RULES]),
+        write_matrix(
+            "post_alert_rule_group",
+            "POST",
+            GROUPS,
+            Some(GROUP_BODY),
+            &[P_GROUPS],
+        ),
+        write_matrix(
+            "put_alert_rule_group",
+            "PUT",
+            GROUP,
+            Some(UPDATE_GROUP_BODY),
+            &[(
+                "groups renamed",
+                "SELECT count(*) FROM alert_rule_groups WHERE name = 'renamed group'",
+            )],
+        ),
+        write_matrix(
+            "delete_alert_rule_group",
+            "DELETE",
+            GROUP,
+            None,
+            &[P_GROUPS, P_GROUPED_RULES],
+        ),
+        write_matrix(
+            "post_process_favorite",
+            "POST",
+            FAVORITES,
+            Some(FAVORITE_BODY),
+            &[P_FAVORITES],
+        ),
+        write_matrix(
+            "delete_process_favorite",
+            "DELETE",
+            FAVORITE,
+            None,
+            &[P_FAVORITES],
+        ),
+        write_matrix(
+            "post_acknowledge_incident",
+            "POST",
+            ACKNOWLEDGE,
+            None,
+            &[P_ACKED, P_AUDIT_ACK],
+        ),
+        write_matrix(
+            "post_notification_channel",
+            "POST",
+            CHANNELS,
+            Some(EMAIL_CHANNEL_BODY),
+            &[P_CHANNELS],
+        ),
+        write_matrix(
+            "delete_notification_channel",
+            "DELETE",
+            CHANNEL,
+            None,
+            &[P_CHANNELS],
+        ),
+        write_matrix(
+            "put_channel_display_name",
+            "PUT",
+            DISPLAY_NAME,
+            Some(DISPLAY_NAME_BODY),
+            &[(
+                "channels named Renamed",
+                "SELECT count(*) FROM notification_channels WHERE display_name = 'Renamed'",
+            )],
+        ),
+        write_matrix(
+            "post_telegram_link",
+            "POST",
+            TELEGRAM_LINK,
+            None,
+            &[P_LINK_TOKENS],
+        ),
+        write_matrix("post_send_otp", "POST", SEND_OTP, None, &[P_EMAIL_CODES])
+            .env(Env::Mail(MailMode::Accept)),
+        write_matrix(
+            "post_verify_otp",
+            "POST",
+            VERIFY_OTP,
+            Some(VERIFY_BODY),
+            &[P_VERIFIED, P_EMAIL_CODES],
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Behaviour that a snapshot cannot express (database tier, each on its own
+// fixture database)
+// ---------------------------------------------------------------------------
+
+/// Runs `sql` on a probe connection of the app's business database.
+async fn run_sql(built: &Built, sql: &str) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "alerts-suite-probe",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(&fixture.resolve(sql))
+        .await
+        .expect("probe statement");
+}
+
+/// The six digits after `code is: ` in the body of the message the SMTP stub
+/// received last.
+fn emailed_code(built: &Built) -> String {
+    let messages = built.mail.as_ref().expect("a mail env").messages();
+    let body = messages.last().expect("a message was delivered").body();
+    let start = body.find("code is: ").expect("the code line") + "code is: ".len();
+    body[start..start + 6].to_string()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_code_that_was_mailed_verifies_the_channel_exactly_once() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let send = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(send.status, StatusCode::OK, "{}", send.text());
+    let code = emailed_code(&built);
+    assert_eq!(code.len(), 6);
+    assert!(
+        code.chars().all(|c| c.is_ascii_digit()) && !code.starts_with('0'),
+        "{code}"
+    );
+
+    let verify_path = "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
+    let wrong = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        verify_path,
+        Some(r#"{"otp":"000000"}"#),
+    )
+    .await;
+    assert_eq!(
+        (wrong.status, code_of(&wrong).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x00060014"))
+    );
+    let body = format!(r#"{{"otp":"{code}"}}"#);
+    let ok = call(&built, Some(Who::Owner), "POST", verify_path, Some(&body)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.json()["verified"], true);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "true"
+    );
+    // consumed: the same code does not verify again
+    let again = call(&built, Some(Who::Owner), "POST", verify_path, Some(&body)).await;
+    assert_eq!(
+        (again.status, code_of(&again).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x00060014"))
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "0"
+    );
+    // and a verified channel cannot be sent a code any more
+    let resend = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(code_of(&resend).as_deref(), Some("0x0006000E"));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes() {
+    assert_clean_environment();
+    let built = build_database_app(
+        &SUITE,
+        Env::Mail(MailMode::RefuseRecipient),
+        &TestDirs::create(),
+    )
+    .await;
+    let first = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (first.status, code_of(&first).as_deref()),
+        (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C"))
+    );
+    assert!(
+        built.mail.as_ref().unwrap().messages().is_empty(),
+        "nothing was delivered"
+    );
+
+    // the mail server recovers; the user retries at once
+    built.mail.as_ref().unwrap().set_mode(MailMode::Accept);
+    let retry = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (retry.status, code_of(&retry).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "the rate limiter counted the failed attempt: {}",
+        retry.text()
+    );
+    assert!(
+        built.mail.as_ref().unwrap().messages().is_empty(),
+        "still no mail"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "1",
+        "a code the user never received is stored and valid"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_verification_code_can_be_guessed_without_any_attempt_limit() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // the viewer's channel has the stored code TEST-CODE
+    for guess in 100_000..100_040u32 {
+        let body = format!(r#"{{"otp":"{guess}"}}"#);
+        let response = call(&built, Some(Who::Viewer), "POST", VERIFY_OTP, Some(&body)).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_REQUEST, Some("0x00060014")),
+            "guess {guess}"
+        );
+    }
+    let right = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        VERIFY_OTP,
+        Some(VERIFY_BODY),
+    )
+    .await;
+    assert_eq!(
+        right.status,
+        StatusCode::OK,
+        "forty wrong guesses did not lock anything: {}",
+        right.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    let ok = format!(r#"{{"path":"/{}"}}"#, "a".repeat(4095));
+    let long = format!(r#"{{"path":"/{}"}}"#, "a".repeat(4096));
+    let accepted = call(&built, Some(Who::Owner), "POST", WATCHES, Some(&ok)).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
+    let refused = call(&built, Some(Who::Owner), "POST", WATCHES, Some(&long)).await;
+    assert_eq!(
+        (refused.status, code_of(&refused).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x000D0041"))
+    );
+    assert_eq!(
+        built
+            .nats
+            .as_ref()
+            .unwrap()
+            .published_on("vezha.cmd.")
+            .len(),
+        1,
+        "only the accepted path reached the agent"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_page_number_near_the_i64_limit_overflows_the_offset() {
+    use futures_util::FutureExt;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // (page - 1) * page_size: the largest page that still fits with page size 1
+    // is fine (an empty last page) ...
+    let fits = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=1",
+        None,
+    )
+    .await;
+    // ... but the offset of the same page with page size 2 does not fit in an i64
+    let outcome = std::panic::AssertUnwindSafe(call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=2",
+        None,
+    ))
+    .catch_unwind()
+    .await;
+    assert_eq!(fits.status, StatusCode::OK, "{}", fits.text());
+    if cfg!(debug_assertions) {
+        assert!(
+            outcome.is_err(),
+            "a debug build panics on the overflow; got {:?}",
+            outcome.map(|r| (r.status, r.text()))
+        );
+    } else {
+        let response = outcome.expect("a release build wraps instead of panicking");
+        assert_eq!(
+            response.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            response.text()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_link_token_from_the_route_is_redeemed_by_the_poller_into_a_verified_channel() {
+    use super::telegram_stub::TelegramStub;
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let link = call(&built, Some(Who::Viewer), "POST", TELEGRAM_LINK, None).await;
+    assert_eq!(link.status, StatusCode::OK, "{}", link.text());
+    let token = link.json()["token"].as_str().expect("a token").to_string();
+
+    let bot = TelegramStub::start().await;
+    bot.push_update(serde_json::json!({
+        "update_id": 7, "message": {"text": format!("/link {token}"), "chat": {"id": 4711}}
+    }));
+    let pool = super::PgPool::new(built.app.db.as_ref().unwrap().url(), "link-poller")
+        .await
+        .expect("pool");
+    let poller = tokio::spawn(super::notify::telegram_poll(pool, Some(bot.token.clone())));
+    // the second long poll is sent after the first update was handled
+    super::alert_pipeline::wait_until("the poller to reach its second poll", || {
+        bot.calls_of("getUpdates").len() >= 2
+    })
+    .await;
+    poller.abort();
+
+    let list = call(&built, Some(Who::Viewer), "GET", CHANNELS, None).await;
+    let channels = list.json();
+    let telegram: Vec<&serde_json::Value> = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "Telegram")
+        .collect();
+    assert_eq!(telegram.len(), 1, "{channels}");
+    assert_eq!(telegram[0]["verified"], true);
+    assert_eq!(telegram[0]["configJson"], r#"{"chat_id":4711}"#);
+    // the token is spent
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM telegram_link_tokens WHERE used_at IS NOT NULL"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// The whole life of an incident on the PRODUCTION code path: a rule made
+/// through the API, telemetry played into the real evaluator worker (NATS and
+/// Redis stubs), the incident read through the API, acknowledged through the
+/// API, and auto-resolved by the evaluator when the metric returns to normal.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path() {
+    use super::alert_pipeline::{Pipeline, wait_for};
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let web = built.fixture.as_ref().unwrap().id("server_id");
+    let cluster = built.fixture.as_ref().unwrap().id("cluster_id");
+    // the fixture's own incidents of web-01 would be auto-resolved by its
+    // first telemetry message (see the evaluator tests); start from a clean one
+    run_sql(
+        &built,
+        "DELETE FROM incidents WHERE server_id = '{server_id}'",
+    )
+    .await;
+    let pipeline = Pipeline::start(
+        built.app.db.as_ref().unwrap().url(),
+        built.app.metrics_db.as_ref().unwrap().url(),
+    )
+    .await;
+
+    // 1. the owner makes the rule through the API
+    let rule_body = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":5,"critEnabled":true,"critThreshold":10,"cooldownSeconds":1}"#;
+    let created = call(&built, Some(Who::Owner), "POST", RULES, Some(rule_body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let rule_id = created.json()["id"].as_str().unwrap().to_string();
+
+    // 2. three samples warm the window up; the third one breaches (avg 12 >= 10)
+    for seq in 1..=3u64 {
+        pipeline.send(web, None, "session-1", seq, &[("load.1m", &[], 12.0)]);
+    }
+    let incidents = || async {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM incidents WHERE server_id = '{server_id}'",
+        )
+        .await
+    };
+    // copying the metric samples is the LAST thing `fire_incident` does, so once
+    // they are there the row, the event and the messages are all in place
+    wait_for("the incident and its copied samples", || async {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM incident_metric_snapshots WHERE server_id = '{server_id}'",
+        )
+        .await
+            == "3"
+    })
+    .await;
+    assert_eq!(incidents().await, "1");
+
+    // 3. what the API shows
+    let list = call(&built, Some(Who::Owner), "GET", INCIDENTS, None).await;
+    let items = list.json()["items"].as_array().unwrap().clone();
+    let mine: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| {
+            i["serverId"] == web.to_string()
+                && i["metadataJson"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(&rule_id))
+        })
+        .collect();
+    assert_eq!(mine.len(), 1, "{items:?}");
+    let incident = mine[0];
+    let incident_id = incident["id"].as_str().unwrap().to_string();
+    assert_eq!(incident["severity"], "Critical");
+    assert_eq!(incident["type"], "MetricAlert");
+    assert_eq!(incident["isGlobal"], false);
+    assert_eq!(incident["serverName"], "web-01.example.test");
+    assert!(incident["acknowledgedAt"].is_null() && incident["endedAt"].is_null());
+    let metadata: serde_json::Value =
+        serde_json::from_str(incident["metadataJson"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        metadata,
+        serde_json::json!({"rule_id": rule_id, "metric_key": "load.1m", "avg_value": 12.0, "threshold": 10})
+    );
+    let incident_path = format!("/api/clusters/{{cluster_id}}/incidents/{incident_id}");
+    let events = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/events"),
+        None,
+    )
+    .await;
+    let events = events.json();
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["eventType"], "AlertTriggered");
+    assert_eq!(
+        events[0]["message"],
+        "Metric load.1m Critical threshold breached: avg=12.00, threshold=10"
+    );
+    // the samples the evaluator wrote to the metrics database are the incident's metrics
+    let metrics = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/metrics"),
+        None,
+    )
+    .await;
+    let metrics = metrics.json();
+    assert_eq!(metrics.as_array().unwrap().len(), 3, "{metrics}");
+    assert!(
+        metrics
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["metricKey"] == "load.1m" && m["metricValue"] == 12.0)
+    );
+
+    // 4. what the evaluator published: one `started`, one request per verified
+    //    channel of the rule's owner (a verified email and a verified Telegram chat)
+    let started = pipeline.nats.published_on("vezha.incident.started");
+    assert_eq!(started[0].json()["incident_id"], incident_id);
+    assert_eq!(
+        started[0].json()["user_id"],
+        built
+            .fixture
+            .as_ref()
+            .unwrap()
+            .id("owner_user_id")
+            .to_string()
+    );
+    let requests = pipeline.nats.published_on("vezha.notification.request");
+    let mut kinds: Vec<String> = requests
+        .iter()
+        .map(|p| p.json()["channel_type"].as_str().unwrap().to_string())
+        .collect();
+    kinds.sort();
+    assert_eq!(kinds, ["Email", "Telegram"]);
+
+    // 5. more breaching samples do not open a second incident (cooldown); the
+    //    evaluator handles messages one at a time, so once the window has taken
+    //    the 7th sample the 4th to 6th are completely processed
+    for seq in 4..=7u64 {
+        pipeline.send(
+            web,
+            Some(cluster),
+            "session-1",
+            seq,
+            &[("load.1m", &[], 12.0)],
+        );
+    }
+    super::alert_pipeline::wait_until("the window to take the 7th sample", || {
+        pipeline
+            .redis
+            .hash(&format!("win:{cluster}:{web}:load.1m:default"))
+            .is_some_and(|h| h["last_seq"] == "7")
+    })
+    .await;
+    assert_eq!(incidents().await, "1");
+
+    // 6. the cluster admin acknowledges it through the API; it adds no event
+    let ack_path = format!("{incident_path}/acknowledge");
+    let ack = call(&built, Some(Who::ClusterAdmin), "POST", &ack_path, None).await;
+    assert_eq!(ack.status, StatusCode::OK, "{}", ack.text());
+    assert_eq!(
+        ack.json()["acknowledgedBy"],
+        built
+            .fixture
+            .as_ref()
+            .unwrap()
+            .id("admin_user_id")
+            .to_string()
+    );
+    let events_after_ack = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/events"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        events_after_ack.json().as_array().unwrap().len(),
+        1,
+        "acknowledging writes no incident event"
+    );
+
+    // 7. the metric returns to normal under a new session: the window restarts,
+    //    the third sample gives avg 1 < 5, and the incident (older than the
+    //    rule's 1 s cooldown) is closed by the evaluator
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    for seq in 1..=3u64 {
+        pipeline.send(
+            web,
+            Some(cluster),
+            "session-2",
+            seq,
+            &[("load.1m", &[], 1.0)],
+        );
+    }
+    // the resolved notification requests are the last thing the evaluator does
+    super::alert_pipeline::wait_until("the resolution and its notifications", || {
+        pipeline
+            .nats
+            .published_on("vezha.notification.request")
+            .len()
+            == 4
+    })
+    .await;
+
+    let after = call(&built, Some(Who::Owner), "GET", &incident_path, None)
+        .await
+        .json();
+    assert!(after["endedAt"].is_string());
+    assert!(
+        after["acknowledgedAt"].is_string(),
+        "the acknowledgement survives the resolution"
+    );
+    let events = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/events"),
+        None,
+    )
+    .await
+    .json();
+    let kinds: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["AlertTriggered", "AutoResolved"]);
+    assert_eq!(events[1]["message"], "Metric returned to normal range");
+    let resolved = pipeline.nats.published_on("vezha.incident.resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].json()["incident_id"], incident_id);
+    let all_requests = pipeline.nats.published_on("vezha.notification.request");
+    let resolved_requests: Vec<_> = all_requests
+        .iter()
+        .filter(|p| p.json()["subject"] == "Resolved: load.1m")
+        .collect();
+    assert_eq!(resolved_requests.len(), 2, "one per verified channel");
+    // closing it still leaves the metrics endpoint working, now over the longer
+    // range: all ten load samples the evaluator wrote (3 + 4 + 3 messages)
+    let metrics = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        &format!("{incident_path}/metrics"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(metrics.as_array().unwrap().len(), 10, "{metrics}");
+    // every message also wrote the synthetic licence metric
+    let metrics_client = connect_postgres(
+        built.app.metrics_db.as_ref().unwrap().url(),
+        "alerts-suite-metrics-probe",
+    )
+    .await
+    .unwrap();
+    let license_samples: i64 = metrics_client
+        .query_one(
+            "SELECT count(*) FROM metric_samples WHERE metric_key = 'license.days_until_expiry'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(license_samples, 10);
+    // the audit log recorded the acknowledgement only; starting and resolving are not audited
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'AcknowledgeIncident'"
+        )
+        .await,
+        "2",
+        "the fixture's own row and this acknowledgement"
+    );
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        "4",
+        "3 fixture rows + the acknowledgement: no row for the rule, the incident or its resolution"
+    );
+    drop(pipeline);
+}

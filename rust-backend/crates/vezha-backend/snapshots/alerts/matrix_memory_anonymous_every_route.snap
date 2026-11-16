@@ -1,0 +1,137 @@
+matrix: memory_anonymous_every_route
+> every cell runs on a fresh in-memory app (no database)
+
+GET /api/alert-rules
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/alert-rules
+> body: {"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/alert-rules
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
+> body: {"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/alert-rules/{rule_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/alert-rule-groups
+> body: {"clusterId":"{cluster_id}","name":"disk and load","cooldownSeconds":120,"channelsJson":"[\"email\"]"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/alert-rule-groups
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
+> body: {"name":"renamed group","cooldownSeconds":45}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/alert-rule-groups/{group_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/process-favorites
+> body: {"clusterId":"{cluster_id}","cmdlinePattern":"redis-server","displayName":"redis"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/process-favorites
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/process-favorites/{viewer_favorite_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/incidents
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/incidents/{incident_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/incidents/{incident_id}/events
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/incidents/{meta_incident_id}/metrics
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/notifications/channels
+> body: {"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/notifications/channels
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/notifications/channels/{owner_channel_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/notifications/channels/{owner_channel_id}/display-name
+> body: {"displayName":"Renamed"}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/notifications/telegram/link
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/notifications/channels/{owner_unverified_channel_id}/send-otp
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/notifications/channels/{viewer_channel_id}/verify-otp
+> body: {"otp":"TEST-CODE"}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report
+> body: {"days":14}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}/chunk
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches
+> body: {"path":"/etc/nginx","name":"nginx config","includes":["**/*.conf"],"excludes":["*.bak","cache/**"]}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}
+  anonymous       401 0x00010023 missing bearer token
+
+PUT /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}
+> body: {"path":"/etc/nginx","name":"nginx config","includes":["**/*.conf"],"excludes":["*.bak","cache/**"]}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/reset-baseline
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots/run-now
+  anonymous       401 0x00010023 missing bearer token
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff
+> body: {"fromTs":"baseline","toTs":"20260422T040000Z"}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}
+  anonymous       401 0x00010023 missing bearer token
+
+DELETE /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}
+  anonymous       401 0x00010023 missing bearer token
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk
+  anonymous       401 0x00010023 missing bearer token

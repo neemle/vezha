@@ -1,0 +1,14 @@
+matrix: post_acknowledge_incident
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+POST /api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
+  owner           200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
+  Admin           200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
+  Manager         200 | db: acknowledged incidents 1->2, audit rows AcknowledgeIncident 1->2
+  Viewer          403 0x00040019 viewers cannot acknowledge incidents | db: unchanged
+  outsider        403 0x00040017 cluster access denied | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged

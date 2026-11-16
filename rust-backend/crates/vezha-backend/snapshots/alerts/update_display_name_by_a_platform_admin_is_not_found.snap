@@ -1,0 +1,12 @@
+PUT /api/notifications/channels/{owner_channel_id}/display-name
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"displayName":"Renamed"}
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00060015",
+  "error": "channel not found"
+}

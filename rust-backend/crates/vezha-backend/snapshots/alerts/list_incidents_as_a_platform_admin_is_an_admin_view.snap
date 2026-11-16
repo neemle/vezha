@@ -1,0 +1,89 @@
+GET /api/clusters/{cluster_id}/incidents
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+200 OK
+content-type: application/json
+
+{
+  "items": [
+    {
+      "acknowledgedAt": null,
+      "acknowledgedBy": null,
+      "clusterId": "<cluster-a>",
+      "createdAt": "<ts>",
+      "endedAt": null,
+      "id": "<incident-cpu>",
+      "isGlobal": false,
+      "metadataJson": "{\"rule_id\":\"<rule-owner>\",\"metric_key\":\"cpu.total\",\"avg_value\":97.5,\"threshold\":95}",
+      "serverId": "<server-web>",
+      "serverName": "web-01.example.test",
+      "severity": "Critical",
+      "startedAt": "<ts>",
+      "type": "MetricAlert"
+    },
+    {
+      "acknowledgedAt": "<ts>",
+      "acknowledgedBy": "<cluster-admin>",
+      "clusterId": "<cluster-a>",
+      "createdAt": "<ts>",
+      "endedAt": "<ts>",
+      "id": "<incident-acked>",
+      "isGlobal": false,
+      "metadataJson": null,
+      "serverId": "<server-web>",
+      "serverName": "web-01.example.test",
+      "severity": "Warning",
+      "startedAt": "<ts>",
+      "type": "MetricAlert"
+    },
+    {
+      "acknowledgedAt": null,
+      "acknowledgedBy": null,
+      "clusterId": "<cluster-a>",
+      "createdAt": "<ts>",
+      "endedAt": null,
+      "id": "<incident-cluster>",
+      "isGlobal": true,
+      "metadataJson": null,
+      "serverId": null,
+      "serverName": null,
+      "severity": "Info",
+      "startedAt": "<ts>",
+      "type": "Maintenance"
+    },
+    {
+      "acknowledgedAt": null,
+      "acknowledgedBy": null,
+      "clusterId": "<cluster-a>",
+      "createdAt": "<ts>",
+      "endedAt": null,
+      "id": "<incident-web>",
+      "isGlobal": false,
+      "metadataJson": null,
+      "serverId": "<server-web>",
+      "serverName": "web-01.example.test",
+      "severity": "Warning",
+      "startedAt": "<ts>",
+      "type": "MetricAlert"
+    },
+    {
+      "acknowledgedAt": null,
+      "acknowledgedBy": null,
+      "clusterId": "<cluster-a>",
+      "createdAt": "<ts>",
+      "endedAt": "<ts>",
+      "id": "<incident-resolved>",
+      "isGlobal": false,
+      "metadataJson": "{\"rule_id\":\"<rule-viewer>\",\"metric_key\":\"disk.used_pct\",\"avg_value\":97.5,\"threshold\":90}",
+      "serverId": "<server-db>",
+      "serverName": "primary db",
+      "severity": "Critical",
+      "startedAt": "<ts>",
+      "type": "MetricAlert"
+    }
+  ],
+  "page": 1,
+  "pageSize": 20,
+  "total": 5
+}

@@ -1,0 +1,15 @@
+matrix: post_verify_otp
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+
+POST /api/notifications/channels/{viewer_channel_id}/verify-otp
+> body: {"otp":"TEST-CODE"}
+  anonymous       401 0x00010023 missing bearer token | db: unchanged
+  platform admin  403 0x00060013 channel access denied | db: unchanged
+  owner           403 0x00060013 channel access denied | db: unchanged
+  Admin           403 0x00060013 channel access denied | db: unchanged
+  Manager         403 0x00060013 channel access denied | db: unchanged
+  Viewer          200 | db: verified channels 3->4, stored email verification codes 2->1
+  outsider        403 0x00060013 channel access denied | db: unchanged
+  blocked         403 0x00010017 account has been blocked | db: unchanged
+  deleted         403 0x00010016 account has been deleted | db: unchanged
