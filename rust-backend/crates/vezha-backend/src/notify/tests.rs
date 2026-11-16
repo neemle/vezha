@@ -437,6 +437,36 @@ async fn a_delivery_that_fails_is_logged_and_never_retried() {
     assert_eq!(mail.messages()[0].rcpt_to, ["next@vezha.test"]);
 }
 
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_peer_that_never_answers_stalls_every_later_notification() {
+    // PINNED: the dispatcher handles one request at a time and its HTTP client
+    // has no timeout (`reqwest::Client::new()`), so a Telegram request that is
+    // never answered holds up every notification behind it, mail included.
+    // Proven for 1.5 s of observation; that no timeout ever fires is code reading.
+    let mail = SmtpStub::start().await;
+    let bot = TelegramStub::start().await;
+    bot.set_mode(TelegramMode::Hang);
+    let worker = start_worker(Some(smtp_config(&mail)), Some(bot.token.clone())).await;
+    worker
+        .nats
+        .inject(SUBJECT, &request("Telegram", r#"{"chat_id":7}"#, "s", "b"));
+    worker.nats.inject(
+        SUBJECT,
+        &request("Email", r#"{"email":"behind@vezha.test"}"#, "s", "b"),
+    );
+    wait_until("the stuck Telegram call", || {
+        !bot.calls_of("sendMessage").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        mail.messages().is_empty(),
+        "the mail behind the stuck call was not sent"
+    );
+    assert_eq!(bot.calls_of("sendMessage").len(), 1);
+}
+
 // ---- the link flow --------------------------------------------------------
 
 async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {

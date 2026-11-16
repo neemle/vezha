@@ -36,6 +36,9 @@ pub(crate) enum TelegramMode {
     Fixed(u16, String),
     /// Accept the connection and close it without a response.
     Drop,
+    /// Accept the request and never answer it (an hour), like a peer that
+    /// stopped responding.
+    Hang,
 }
 
 /// One request the stub received.
@@ -107,6 +110,10 @@ async fn handle(
         // `Drop` is handled by the listener (connections are closed before a
         // request is read), so a request never gets here in that mode.
         TelegramMode::Drop => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        TelegramMode::Hang => {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            StatusCode::GATEWAY_TIMEOUT.into_response()
+        }
         TelegramMode::Fixed(status, text) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             [("content-type", "application/json")],

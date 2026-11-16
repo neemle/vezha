@@ -118,7 +118,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 266 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
@@ -150,7 +150,7 @@ How the runner behaves (details in the `characterization.rs` header):
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
   about 40 s alone (about 450 clones, plus the stubs). The whole `--ignored` run
   (all suites and the other database tests, `--test-threads 8`) is about 105-115 s
-  on the Windows development machine (69 tests: suite 4's dedicated tests, the
+  on the Windows development machine (76 tests: suite 4's dedicated tests, the
   evaluator tests and the notification worker tests run beside the suites' tiers);
   the plain `cargo test` suite (185 tests) about 3-4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
@@ -266,7 +266,7 @@ How the runner behaves (details in the `characterization.rs` header):
 ### Suite 4: alerts, incidents, notifications, integrity, forensic (VEZHA-47)
 
 `src/http_characterization_alerts_tests.rs`, snapshots under `snapshots/alerts/`
-(266 cases, 43 matrices; the memory tier is 31 cases and the two "every route"
+(272 cases, 43 matrices; the memory tier is 31 cases and the two "every route"
 sweeps, the rest needs the database). It follows the suite 3 conventions
 (a named database world, probes with `rows before -> after`, one matrix per
 route over anonymous / platform admin / owner / Admin / Manager / Viewer /
@@ -307,6 +307,11 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
   fix an actor set.
+- **Boundaries.** Time constants are pinned half a second either side (cooldown
+  clamp 59.5 / 60.5 s, rule cache 29.5 / 30.5 s, the email resend guard 8.5 / 7.5
+  minutes to expiry, code and link-token lifetimes within 10 s of 10 / 15 minutes);
+  `UNCOVERED_BEHAVIOURS` lists what a smaller change would still not show and the
+  one equivalent mutation (rows per metric INSERT).
 - Run just the suite: `cargo test -p vezha-backend -- --ignored
   http_characterization_alerts` (add `--include-ignored` for both tiers);
   `VEZHA_CASE=send_otp` re-runs the cases whose name contains it.

@@ -11,9 +11,12 @@
 //! One thing cannot be reached by configuration: `starttls_relay` REQUIRES a
 //! TLS upgrade validated against the system roots, and no test CA can be
 //! trusted from inside a test. So `send_email` has ONE `#[cfg(test)]` seam
-//! (`mail_stub::test_transport_builder`): in a test build the transport is
+//! (`mail_stub::checked_host`): in a test build the transport is
 //! `builder_dangerous(host)` (the same lettre transport without TLS) and a
-//! non-loopback host is refused, so nothing can leave the process. Everything
+//! host that is not loopback is refused, so nothing can leave the process.
+//! "Loopback" is exactly `127.0.0.1`, `::1` and the NAME `localhost`; the
+//! name is resolved by the system resolver, so it is accepted on trust that
+//! `localhost` is local (the tests themselves always use `127.0.0.1`). Everything
 //! else is production code: message building, credentials, the SMTP dialogue,
 //! the error mapping. What this therefore does NOT cover: the STARTTLS
 //! handshake, certificate validation and the `SMTP relay error` (0x00FF000B)

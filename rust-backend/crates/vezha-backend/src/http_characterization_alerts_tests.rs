@@ -129,6 +129,14 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "update / delete check the rule's owner (or the platform admin), never the cluster membership, so such a user can still change or delete their rules; by code reading only: removing a member through the API is suite 2 and no case here combines the two",
     ),
     (
+        "alert_eval::write_metrics: the batch size (MAX_ROWS_PER_BATCH = 8000 rows per INSERT)",
+        "an EQUIVALENT mutation as far as any result goes: 8000 or 9000 rows per statement both stay under the 65 535-parameter limit (4 per row) and write the same rows, so no assertion on the outcome can tell them apart; only the number of statements differs, and counting statements would test the implementation, not the behaviour. A 16 384-row message (the real limit) is not exercised either",
+    ),
+    (
+        "the rule cache TTL beyond the 0.5 s either side of 30 s, and the 2-minute resend guard beyond 0.5 minute either side",
+        "boundaries are pinned to 29.5 s / 30.5 s (rule cache) and 8.5 / 7.5 minutes to expiry (resend guard); a mutation of the constant by less than that (30 -> 30.4) would survive, and tighter margins make the tests depend on scheduling",
+    ),
+    (
         "calls to Keycloak, Redis, Prometheus",
         "none of the routes of this suite calls them; SMTP, NATS and (through the notification worker) Telegram are the only outbound dependencies and all three are stubbed",
     ),
@@ -140,131 +148,147 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_verification_code_can_be_guessed_without_any_attempt_limit (dedicated test) / verify_otp_wrong_code",
-        "POST notifications/channels/{id}/verify-otp compares a 6-digit code and has no attempt counter, lock-out or per-channel rate limit (the auth rate limiter covers only /api/auth/*): forty wrong guesses and then the right one verified the channel in the test, so the 900 000 possible codes can be walked. A channel is marked verified, and from then on receives every incident notification, without its owner having read the mail. Proven by the dedicated test",
+        "POST notifications/channels/{id}/verify-otp compares a 6-digit code and has no attempt counter, lock-out or per-channel rate limit (the auth rate limiter covers only /api/auth/*): forty wrong guesses and then the right one verified the channel in the test, so the 900 000 possible codes can be walked. A channel is marked verified, and from then on receives every incident notification, without its owner having read the mail. Proven by the dedicated test (VEZHA-102)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
-        "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`)",
+        "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`) (VEZHA-103)",
     ),
     (
         "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report / integrity_watch_create_as_viewer_is_accepted / forensic_start_defaults_to_seven_days",
-        "the agent proxies authorise with 'is a member of the server's cluster' only: a Viewer (and a Manager) can create, change and delete directory-integrity watches on the customer's host, reset a baseline, trigger snapshots and start a web-log forensic scan of up to 30 days; the matrices show every member role relaying the command. The terminal / VNC routes require Admin or Owner (`verify_server_admin_access`), these do not. None of it leaves an audit row (the probes show audit_log 3 -> 3 for every case that writes). Proven by the matrices and the probes",
+        "the agent proxies authorise with 'is a member of the server's cluster' only: a Viewer (and a Manager) can create, change and delete directory-integrity watches on the customer's host, reset a baseline, trigger snapshots and start a web-log forensic scan of up to 30 days; the matrices show every member role relaying the command. The terminal / VNC routes require Admin or Owner (`verify_server_admin_access`), these do not. None of it leaves an audit row (the probes show audit_log 3 -> 3 for every case that writes). Proven by the matrices and the probes (VEZHA-104)",
     ),
     (
         "create_alert_rule_as_viewer_is_accepted / create_group_as_viewer_is_accepted / create_favorite_as_viewer_is_accepted / matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite",
-        "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots",
+        "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots (VEZHA-105)",
     ),
     (
         "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / integrity_watch_create_relays_the_patterns_joined_by_newlines / forensic_start_relays_the_scan_with_the_requested_days / telegram_link_ok_stores_a_token_for_the_caller",
-        "none of the writes of this suite except the incident acknowledgement leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels, link tokens, integrity watches and forensic scans are unaudited. Proven by the probes",
+        "none of the writes of this suite except the incident acknowledgement leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels, link tokens, integrity watches and forensic scans are unaudited. Proven by the probes (VEZHA-106)",
     ),
     // ---- silently dead or wrong alerts -------------------------------------
     (
         "create_alert_rule_accepts_any_comparator / create_alert_rule_defaults / create_alert_rule_accepts_a_zero_and_a_negative_cooldown / alert_eval::tests::only_four_spellings_of_the_comparator_mean_anything / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
-        "POST alert-rules stores any comparator text, any cooldown (0 and negative are stored; the evaluator uses at least 60 s) and any threshold pair, and omitted thresholds default to 0 with the level still enabled. The evaluator understands exactly `Above` / `above` / `Below` / `below`: every other comparator ('>' - the fixture's own rule uses it - '>=', 'ABOVE') makes a rule that never fires, silently, and a rule with warnEnabled and no threshold means 'Above 0'. Warn / crit ordering is not validated either (crit is checked first, so a reversed pair reports critical early). Proven by the snapshots and the evaluator test",
+        "POST alert-rules stores any comparator text, any cooldown (0 and negative are stored; the evaluator uses at least 60 s) and any threshold pair, and omitted thresholds default to 0 with the level still enabled. The evaluator understands exactly `Above` / `above` / `Below` / `below`: every other comparator ('>' - the fixture's own rule uses it - '>=', 'ABOVE') makes a rule that never fires, silently, and a rule with warnEnabled and no threshold means 'Above 0'. Warn / crit ordering is not validated either (crit is checked first, so a reversed pair reports critical early). Proven by the snapshots and the evaluator test (VEZHA-107)",
     ),
     (
         "create_alert_rule_accepts_a_group_of_another_cluster / create_alert_rule_accepts_a_group_that_does_not_exist / update_alert_rule_moves_it_into_a_group_it_may_not_see / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_accepts_a_target_user_outside_the_cluster",
-        "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test",
+        "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test (VEZHA-108)",
     ),
     (
         "alert_eval::tests::a_filter_that_is_not_a_string_map_matches_everything / alert_eval::tests::a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all",
-        "the dimension filter fails OPEN: dimensionFilterJson is stored as free text, and invalid JSON, a non-object, or an object with a non-string value ({\"core\": 1}) is treated as 'no filter', so a rule meant for one mount or core fires for every label set. Proven by the evaluator tests",
+        "the dimension filter fails OPEN: dimensionFilterJson is stored as free text, and invalid JSON, a non-object, or an object with a non-string value ({\"core\": 1}) is treated as 'no filter', so a rule meant for one mount or core fires for every label set. Proven by the evaluator tests (VEZHA-109)",
     ),
     (
         "alert_eval::tests::one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown",
-        "the cooldown guard of fire_incident looks for ANY MetricAlert incident of the (cluster, server) started inside the window, not for one of the same rule: while a CPU incident is open for 300 s, a critical memory or disk rule of that server does not fire at all, and the window length is the cooldown of the rule that is about to fire. Proven by the evaluator test",
+        "the cooldown guard of fire_incident looks for ANY MetricAlert incident of the (cluster, server) started inside the window, not for one of the same rule: while a CPU incident is open for 300 s, a critical memory or disk rule of that server does not fire at all, and the window length is the cooldown of the rule that is about to fire. Proven by the evaluator test (VEZHA-110)",
     ),
     (
         "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
-        "a group incident is created without metadata (no rule id, no metric key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests",
+        "a group incident is created without metadata (no rule id, no metric key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests (VEZHA-111)",
     ),
     (
         "alert_eval::tests::a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst",
-        "a rule without a dimension filter that matches several label sets of one metric (disk mounts, cores) keeps only the LAST breaching point of the message: with `/` at 99 (critical) and `/data` at 85 (warning) the incident is a Warning at 85. Proven by the evaluator test",
+        "a rule without a dimension filter that matches several label sets of one metric (disk mounts, cores) keeps only the LAST breaching point of the message: with `/` at 99 (critical) and `/data` at 85 (warning) the incident is a Warning at 85. Proven by the evaluator test (VEZHA-112)",
     ),
     (
         "alert_eval::tests::a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_types_do_not_count / alert_eval::tests::stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggering",
-        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests",
+        "firing clamps the cooldown to at least 60 s but auto-resolve uses the rule's raw cooldown_seconds (and 300 s when the rule is gone): a rule with a 30 s cooldown has its incident closed after 30 s, before the guard that prevents a duplicate has expired. An incident whose rule was deleted is closed 300 s later whatever the metric does. Proven by the evaluator tests (VEZHA-113)",
     ),
     (
         "alert_eval::tests::rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time",
-        "the rule cache holds one cluster at a time for 30 s: a rule created, edited or deleted through the API is not seen by the evaluator for up to 30 s, and telemetry of servers from two clusters evicts each other's rules on every alternate message. Proven by the evaluator test",
+        "the rule cache holds one cluster at a time for 30 s: a rule created, edited or deleted through the API is not seen by the evaluator for up to 30 s, and telemetry of servers from two clusters evicts each other's rules on every alternate message. Proven by the evaluator test (VEZHA-114)",
     ),
     (
         "alert_eval::tests::sequence_zero_never_counts_as_a_gap / alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash",
-        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window. Proven by the evaluator tests",
+        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window. Proven by the evaluator tests (VEZHA-115)",
     ),
     (
         "notify::tests::a_delivery_that_fails_is_logged_and_never_retried / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
-        "notifications are fire-and-forget core-NATS messages consumed by a worker with no retry, no dead letter and no feedback: a refused mail or a Telegram 500 loses the notification, and the incident link in every message is the fixed host `https://app.vezha.io`. Proven by the tests",
+        "the notification worker has no retry, no dead letter and no feedback: a refused mail or a Telegram 500 is logged once and the notification is lost (proven by the notify test), and the incident link in every message is the fixed host `https://app.vezha.io` (proven by the evaluator message assertion). That the requests travel as core-NATS publishes with no persistence, so one published while the worker is down is lost, is CODE READING ONLY (VEZHA-116)",
     ),
     // ---- the API says one thing and stores another ---------------------------
     (
         "create_channel_email_builds_the_config_from_the_address",
-        "POST notifications/channels echoes `displayName` in its answer but never stores it (the INSERT has no display_name column): the probe shows channels with a display name 2 -> 2 and the next list shows null; only PUT display-name stores it. Proven by the snapshot",
+        "POST notifications/channels echoes `displayName` in its answer but never stores it (the INSERT has no display_name column): the probe shows channels with a display name 2 -> 2 and the next list shows null; only PUT display-name stores it. Proven by the snapshot (VEZHA-117)",
     ),
     (
         "update_group_ok_by_its_creator_and_drops_the_rules_from_the_answer / create_group_ok / list_groups_as_owner_nests_the_rules_of_each / get_group_ok_with_its_rules",
-        "GET group and GET groups nest the group's rules; POST and PUT of a group answer with `rules: []` whatever the group holds (the snapshot of the update shows the empty list for a group that has two rules). Proven by the snapshots",
+        "GET group and GET groups nest the group's rules; POST and PUT of a group answer with `rules: []` whatever the group holds (the snapshot of the update shows the empty list for a group that has two rules). Proven by the snapshots (VEZHA-118)",
     ),
     (
         "update_alert_rule_cannot_change_the_target_user_or_clear_the_group / update_group_cannot_clear_the_channels",
-        "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots",
+        "PUT cannot clear what POST can set: `groupId: null` and an absent groupId are the same (a rule can only leave a group by the group being deleted), `targetUserId` is not an updatable field at all (it is ignored), and a group's channelsJson cannot be cleared (COALESCE keeps the old value). Proven by the snapshots (VEZHA-119)",
     ),
     (
         "get_incident_names_the_server_by_its_name_not_its_hostname / list_incidents_as_owner_shows_all_newest_first / acknowledge_incident_ok / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again",
-        "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. Proven by the snapshots",
+        "an incident's server is named three ways: the list uses alias, else hostname (`web-01.example.test`), else name; GET incident uses alias (when not empty), else name (`web-01`); the acknowledge answer has `serverName: null`. The list's COALESCE does not skip an EMPTY alias, so a server whose alias is '' is listed with `serverName: \"\"` (list_incidents_of_an_empty_cluster) while GET shows its name (get_incident_of_a_server_with_an_empty_alias_uses_its_name). Proven by the snapshots (VEZHA-120)",
     ),
     (
         "update_alert_rule_through_another_clusters_path_is_accepted / delete_alert_rule_through_another_clusters_path_is_accepted / delete_favorite_through_another_clusters_path_is_accepted / get_group_through_another_clusters_path_is_accepted / get_incident_through_another_clusters_path_is_accepted / integrity_watch_list_through_another_clusters_path_is_accepted / acknowledge_incident_of_another_cluster_by_this_path_is_not_found",
-        "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots",
+        "the {cluster_id} of an id-addressed route is ignored by rule, group, favorite, incident, integrity and forensic routes (access is decided from the object's own cluster, so nothing leaks), and the body `clusterId` that create requires is ignored too (create_alert_rule_ignores_the_cluster_id_of_the_body); only acknowledge also requires the incident to belong to the path's cluster. Update and delete of a rule and delete of a favorite check the creator or the platform admin and never the cluster at all. Proven by the snapshots (VEZHA-121)",
     ),
     // ---- roles are applied unevenly -----------------------------------------
     (
         "list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents / list_incidents_as_viewer_shows_only_global_ones",
-        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule)",
+        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule) (VEZHA-122)",
     ),
     (
         "get_incident_as_viewer_of_a_non_global_incident_is_accepted / matrix_get_incident / matrix_get_incident_events / matrix_get_incident_metrics",
-        "the incident list hides non-global incidents from a Viewer, but GET incident, its events and its metric samples answer a Viewer for any incident of the cluster by id (access is 'is a member'); the role filter is a presentation filter, not an access rule. Proven by the snapshots",
+        "the incident list hides non-global incidents from a Viewer, but GET incident, its events and its metric samples answer a Viewer for any incident of the cluster by id (access is 'is a member'); the role filter is a presentation filter, not an access rule. Proven by the snapshots (VEZHA-123)",
     ),
     (
         "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
-        "the Manager rule 'only incidents of your own servers' is not implemented (a Manager can acknowledge any non-global incident); acknowledging an already acknowledged incident answers 200 with the FIRST acknowledger and writes another audit row (audit rows 1 -> 2, acknowledged incidents 1 -> 1); an ended incident can be acknowledged; the acknowledgement adds no incident event (the lifecycle test shows the event list unchanged). Proven by the snapshots and the lifecycle test",
+        "the Manager rule 'only incidents of your own servers' is not implemented (a Manager can acknowledge any non-global incident); acknowledging an already acknowledged incident answers 200 with the FIRST acknowledger and writes another audit row (audit rows 1 -> 2, acknowledged incidents 1 -> 1); an ended incident can be acknowledged; the acknowledgement adds no incident event (the lifecycle test shows the event list unchanged). Proven by the snapshots and the lifecycle test (VEZHA-124)",
     ),
     (
         "update_group_by_the_cluster_admin_is_denied / delete_group_by_the_cluster_admin_is_denied / update_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_alert_rule_of_another_user_is_denied_even_for_the_cluster_admin / delete_favorite_of_a_member_by_a_manager_is_denied / delete_favorite_of_a_member_by_the_cluster_owner / update_group_by_the_cluster_owner_is_accepted",
-        "ownership is applied differently per object: a cluster Admin cannot edit or delete anyone else's group, rule or favorite; the cluster OWNER can edit or delete anyone's group and favorite but not anyone's rule; a platform admin can do all three. The Admin role that can acknowledge any incident has less power over groups than a Viewer has over their own. Proven by the snapshots",
+        "ownership is applied differently per object: a cluster Admin cannot edit or delete anyone else's group, rule or favorite; the cluster OWNER can edit or delete anyone's group and favorite but not anyone's rule; a platform admin can do all three. The Admin role that can acknowledge any incident has less power over groups than a Viewer has over their own. Proven by the snapshots (VEZHA-125)",
     ),
     (
         "delete_channel_by_a_platform_admin_is_accepted / update_display_name_of_another_users_channel_is_not_found / update_display_name_by_a_platform_admin_is_not_found / delete_channel_of_another_user_is_denied / send_otp_by_a_platform_admin_is_denied_too / verify_otp_for_another_users_channel_is_denied",
-        "channel routes disagree about other people's channels: delete answers 403 (and lets a platform admin delete anyone's), display-name answers 404 and send-otp / verify-otp answer 403 with no admin override. Proven by the snapshots",
+        "channel routes disagree about other people's channels: delete answers 403 (and lets a platform admin delete anyone's), display-name answers 404 and send-otp / verify-otp answer 403 with no admin override. Proven by the snapshots (VEZHA-126)",
     ),
     // ---- validation and shape ----------------------------------------------
     (
         "create_channel_email_from_a_raw_config_is_not_validated / create_channel_telegram_with_any_chat_id_is_accepted_unverified / create_channel_type_is_case_sensitive / create_channel_email_without_a_dot_in_the_domain_is_rejected / send_otp_for_a_telegram_channel / send_otp_for_a_channel_without_an_address_in_its_config",
-        "an Email channel created from `configJson` (no `email`) is stored as typed (`{\"email\":` is accepted; a stored config without an address fails send-otp with 'no email in channel config'); a Telegram channel takes any configJson and send-otp refuses it ('OTP verification only for Email channels'), so it stays unverified and never receives anything (that the bot's /link command is the only way to a verified one is CODE READING, exercised from the other side by the notify tests); the type is case-sensitive (`email` is refused); an address needs an '@' and a '.' (`ops@localhost` is refused). Proven by the snapshots",
+        "an Email channel created from `configJson` (no `email`) is stored as typed (`{\"email\":` is accepted; a stored config without an address fails send-otp with 'no email in channel config'); a Telegram channel takes any configJson and send-otp refuses it ('OTP verification only for Email channels'), so it stays unverified and never receives anything (that the bot's /link command is the only way to a verified one is CODE READING, exercised from the other side by the notify tests); the type is case-sensitive (`email` is refused); an address needs an '@' and a '.' (`ops@localhost` is refused). Proven by the snapshots (VEZHA-127)",
     ),
     (
         "integrity_diff_start_accepts_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_accepts_the_filesystem_root / integrity_diff_fetch_does_not_validate_the_watch_id / integrity_watch_create_pattern_with_a_newline_splits_into_two / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
-        "validation of what is forwarded to the agent is shape-only: a snapshot stamp is any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`), the watch root `/` is accepted, the diff status / fetch / delete routes do not validate the watch id (only the report id), an include / exclude pattern containing a newline is silently split in two on the agent (patterns travel newline-joined), and the first path byte is the only absoluteness test (`C:` anything is a Windows path). Proven by the snapshots",
+        "validation of what is forwarded to the agent is shape-only: a snapshot stamp is any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`), the watch root `/` is accepted, the diff status / fetch / delete routes do not validate the watch id (only the report id), an include / exclude pattern containing a newline is silently split in two on the agent (patterns travel newline-joined), and the first path byte is the only absoluteness test (`C:` anything is a Windows path). Proven by the snapshots (VEZHA-128)",
     ),
     (
         "integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
-        "the licence gate shared by the integrity routes answers `Web log forensics requires the Total license` (403 0x000D0032) for directory integrity too, and a platform admin is not exempt. Proven by the snapshots",
+        "the licence gate shared by the integrity routes answers `Web log forensics requires the Total license` (403 0x000D0032) for directory integrity too, and a platform admin is not exempt. Proven by the snapshots (VEZHA-129)",
     ),
     (
         "create_alert_rule_bad_body_is_rejected_before_authentication / forensic_start_bad_body_is_rejected_before_authentication / list_incidents_bad_page_is_rejected_before_authentication / create_alert_rule_missing_fields_is_rejected_by_the_extractor / list_incidents_page_must_be_a_number",
-        "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots",
+        "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
         "a_page_number_near_the_i64_limit_overflows_the_offset (dedicated test)",
-        "GET incidents computes `(page - 1) * page_size` on i64 with no upper bound on `page`: `page=9223372036854775807&pageSize=2` overflows - the handler panics in a debug build (observed here) and wraps to a negative OFFSET in a release build, which Postgres refuses (a 500). Proven by the dedicated test in the build it runs in",
+        "GET incidents computes `(page - 1) * page_size` on i64 with no upper bound on `page`: `page=9223372036854775807&pageSize=2` overflows - the handler panics in a debug build (observed here) and wraps to a negative OFFSET in a release build, which Postgres refuses (a 500). Proven by the dedicated test in the build it runs in (VEZHA-130)",
     ),
     (
         "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
-        "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots",
+        "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots (VEZHA-131)",
+    ),
+    (
+        "an_incident_notifies_every_verified_channel_of_the_rules_creator_not_its_target_or_channel_list (dedicated test)",
+        "an incident's notifications ignore the rule's `channelsJson` and `targetUserId`: `send_notification_requests` sends to ALL verified channels of the rule's creator (`rule.user_id`). In the test a rule made by the owner, targeting the manager (who has a verified email of their own) and asking for Telegram only, produced a request for the owner's email AND the owner's Telegram chat and none for the manager. The evaluator does not even load `target_user_id`. Proven by the dedicated test (VEZHA-132)",
+    ),
+    (
+        "alert_eval::tests::a_still_breaching_incident_is_closed_when_the_window_is_warming_up_after_a_reconnect",
+        "auto-resolve closes an incident when the CURRENT message did not trigger its rule; after an agent reconnect (new session) the window needs three samples before it reports an average, so a metric that is still far past the threshold closes an incident older than the rule's cooldown on the first message of the new session (it is reopened later when the window is warm). The same follows for a message that simply does not carry the metric (code reading, not exercised). Proven by the evaluator test for the reconnect case (VEZHA-133)",
+    ),
+    (
+        "notify::tests::one_peer_that_never_answers_stalls_every_later_notification",
+        "the dispatcher handles one request at a time and its HTTP client is `reqwest::Client::new()` with no timeout: a Telegram request that is never answered holds up every notification behind it, mail included (proven here for 1.5 s of observation; that no timeout ever fires is CODE READING ONLY) (VEZHA-134)",
+    ),
+    (
+        "create_favorite_the_same_pattern_in_another_case_is_accepted / create_favorite_duplicate_pattern_is_a_conflict",
+        "the duplicate check of POST process-favorites is a read followed by an insert (no unique index, two concurrent requests can both pass: CODE READING ONLY, no concurrency case) and compares the pattern byte for byte: `NGINX: MASTER` is accepted next to `nginx: master` (proven by the snapshot) (VEZHA-135)",
     ),
 ];
 
@@ -277,8 +301,8 @@ pub(crate) static SUITE: Suite = Suite {
     cases,
     matrices,
     seed,
-    seed_metrics: Some(cluster_fixture::seed_metrics),
-    metrics_note: "recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01)",
+    seed_metrics: Some(seed_metrics),
+    metrics_note: "recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01) and two older ones for web-01 (20 and 40, 125 s and 170 s before incident-cpu started)",
     db_note: "database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)",
     strict_coverage: true,
     uncovered_routes: UNCOVERED_ROUTES,
@@ -412,6 +436,8 @@ const NAMED: &[(&str, &str)] = &[
     ("owner_bad_address_channel_id", "channel-owner-bad-address"),
     ("viewer_channel_id", "channel-viewer"),
     ("foreign_channel_id", "channel-foreign"),
+    ("empty_alias_server_id", "server-cache"),
+    ("empty_alias_incident_id", "incident-cache"),
     ("watch_id", "watch-1"),
     ("report_id", "report-1"),
 ];
@@ -473,6 +499,19 @@ INSERT INTO incident_events (id, incident_id, event_type, message, created_at) V
    'Metric mem.used_pct Warning threshold breached: avg=91.00, threshold=90', NOW() - interval '3 hours'),
   (gen_random_uuid(), '@acked_incident_id@', 'AutoResolved', 'Metric returned to normal range', NOW() - interval '2 hours');
 
+-- a second stored metric snapshot for the base incident (the fallback of the
+-- metrics route is ordered by time), and a server whose alias is the EMPTY
+-- string, with an incident (cluster C, which has no other server)
+INSERT INTO incident_metric_snapshots (incident_id, server_id, metric_key, metric_value, recorded_at) VALUES
+  ('@incident_id@', '@server_id@', 'cpu.total', 91.0, NOW() - interval '55 minutes');
+INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, alias,
+                     ip_stick_mode, agent_version, arch, created_at) VALUES
+  ('@empty_alias_server_id@', '@empty_cluster_id@', 'cache-01', 'cache-01.example.test', 'linux', '', false, 'Active',
+   '', true, '0.8.30', 'x86_64', NOW() - interval '1 day');
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at) VALUES
+  ('@empty_alias_incident_id@', '@empty_cluster_id@', 'Cache is slow', '@empty_alias_server_id@', 'MetricAlert', 'Warning',
+   false, NOW() - interval '2 hours', NOW() - interval '2 hours');
+
 -- Notification channels: the owner's (verified email with a display name, an
 -- unverified email, a verified Telegram chat, an email with no address in its
 -- config, an email whose address does not parse), the viewer's (unverified, with
@@ -489,6 +528,28 @@ INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES
   ('email_verify', '@viewer_channel_id@', 'TEST-CODE', NOW() + interval '10 minutes'),
   ('email_verify', '@owner_no_address_channel_id@', '999999', NOW() - interval '1 minute');
 ";
+
+/// The metrics stand-in of suite 2 plus two older cpu samples of web-01 that
+/// sit 125 s and 170 s before `incident-cpu` started: the metrics route reads
+/// from half the rule's 300 s cooldown before the start (150 s), so the first
+/// is inside the range and the second is outside it.
+fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, ()> {
+    Box::pin(async move {
+        cluster_fixture::seed_metrics(db, fixture).await;
+        let client = connect_postgres(db.url(), "alerts-metrics-stand-in")
+            .await
+            .expect("connect to the metrics stand-in");
+        client
+            .execute(
+                "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+                   ($1, 'cpu.total', 20, NOW() - interval '665 seconds'),
+                   ($1, 'cpu.total', 40, NOW() - interval '710 seconds')",
+                &[&fixture.id("server_id").to_string()],
+            )
+            .await
+            .expect("seed the older samples");
+    })
+}
 
 /// The cluster fixture of suite 2 plus the rows above.
 fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
@@ -1219,6 +1280,11 @@ fn favorite_cases() -> Vec<Case> {
             .bearer_of(Admin)
             .json(r#"{"clusterId":"{other_cluster_id}","cmdlinePattern":"nginx: master","displayName":"nginx"}"#)
             .own_db(),
+        case("create_favorite_the_same_pattern_in_another_case_is_accepted", "POST", FAVORITES)
+            .bearer_of(Owner)
+            .json(r#"{"clusterId":"{cluster_id}","cmdlinePattern":"NGINX: MASTER","displayName":"nginx again"}"#)
+            .own_db()
+            .probe(P_FAVORITES.0, P_FAVORITES.1),
         case("create_favorite_accepts_an_empty_pattern", "POST", FAVORITES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","cmdlinePattern":"","displayName":""}"#)
@@ -1319,6 +1385,10 @@ fn incident_cases() -> Vec<Case> {
             .shared_db(),
         case("get_incident_of_a_server_with_an_alias", "GET",
             "/api/clusters/{cluster_id}/incidents/{resolved_incident_id}")
+            .bearer_of(Owner)
+            .shared_db(),
+        case("get_incident_of_a_server_with_an_empty_alias_uses_its_name", "GET",
+            "/api/clusters/{empty_cluster_id}/incidents/{empty_alias_incident_id}")
             .bearer_of(Owner)
             .shared_db(),
         case("get_incident_cluster_wide_has_no_server", "GET",
@@ -1746,6 +1816,29 @@ fn otp_cases() -> Vec<Case> {
             .own_db()
             .probes(&[P_VERIFIED, P_EMAIL_CODES]),
         case(
+            "verify_otp_a_prefix_of_the_code_is_not_enough",
+            "POST",
+            VERIFY_OTP,
+        )
+        .bearer_of(Viewer)
+        .json(r#"{"otp":"TEST"}"#)
+        .own_db()
+        .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case(
+            "verify_otp_a_longer_text_that_starts_with_the_code_is_not_enough",
+            "POST",
+            VERIFY_OTP,
+        )
+        .bearer_of(Viewer)
+        .json(r#"{"otp":"TEST-CODE-and-more"}"#)
+        .own_db()
+        .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case("verify_otp_an_empty_code_is_refused", "POST", VERIFY_OTP)
+            .bearer_of(Viewer)
+            .json(r#"{"otp":""}"#)
+            .own_db()
+            .probes(&[P_VERIFIED, P_EMAIL_CODES]),
+        case(
             "verify_otp_with_no_code_issued",
             "POST",
             "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp",
@@ -1929,6 +2022,11 @@ fn proxy_cases() -> Vec<Case> {
             .env(json)
             .own_db()
             .probes(none),
+        case("integrity_watch_create_two_includes_are_joined_by_a_newline", "POST", WATCHES)
+            .bearer_of(Owner)
+            .json(r#"{"path":"/etc","includes":["**/*.conf","**/*.inc"]}"#)
+            .env(json)
+            .shared_db(),
         case("integrity_watch_create_as_viewer_is_accepted", "POST", WATCHES)
             .bearer_of(Viewer)
             .json(WATCH_BODY)
@@ -2538,6 +2636,16 @@ async fn a_link_token_from_the_route_is_redeemed_by_the_poller_into_a_verified_c
     let link = call(&built, Some(Who::Viewer), "POST", TELEGRAM_LINK, None).await;
     assert_eq!(link.status, StatusCode::OK, "{}", link.text());
     let token = link.json()["token"].as_str().expect("a token").to_string();
+    // the token is valid for fifteen minutes from now (a minute either way would show)
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (expires_at - now() > interval '14 minutes 50 seconds' \
+             AND expires_at - now() <= interval '15 minutes')::text FROM telegram_link_tokens"
+        )
+        .await,
+        "true"
+    );
 
     let bot = TelegramStub::start().await;
     bot.push_update(serde_json::json!({
@@ -2861,6 +2969,154 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         scalar(&built, "SELECT count(*)::text FROM audit_log").await,
         "4",
         "3 fixture rows + the acknowledgement: no row for the rule, the incident or its resolution"
+    );
+    drop(pipeline);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_for_ten() {
+    use chrono::{Duration, Utc};
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let channel = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("owner_unverified_channel_id");
+    let set_expiry = |seconds: i64| {
+        let state = built.app.state.clone();
+        async move {
+            state.store.write().await.otps.insert(
+                ("email_verify".to_string(), channel),
+                super::OtpRecord {
+                    otp: "111111".to_string(),
+                    expires_at: Utc::now() + Duration::seconds(seconds),
+                },
+            );
+        }
+    };
+    // the guard is `now < expires_at - 8 min`: a code that expires in 8.5 minutes
+    // was sent 1.5 minutes ago and still blocks, one that expires in 7.5 does not
+    set_expiry(510).await;
+    let blocked = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (blocked.status, code_of(&blocked).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "{}",
+        blocked.text()
+    );
+    assert!(built.mail.as_ref().unwrap().messages().is_empty());
+    set_expiry(450).await;
+    let sent = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
+
+    // a fresh code lives ten minutes, in the database and in memory
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (expires_at - now() > interval '9 minutes 50 seconds' \
+             AND expires_at - now() <= interval '10 minutes')::text FROM otps \
+             WHERE otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "true"
+    );
+    let remaining = built
+        .app
+        .state
+        .store
+        .read()
+        .await
+        .otps
+        .get(&("email_verify".to_string(), channel))
+        .map(|record| record.expires_at - Utc::now())
+        .expect("the code is in memory");
+    assert!(
+        remaining > Duration::seconds(590) && remaining <= Duration::seconds(600),
+        "{remaining}"
+    );
+}
+
+/// Incident notifications go to the verified channels of the RULE'S CREATOR,
+/// whatever `channelsJson` and `targetUserId` say.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_its_target_or_channel_list()
+ {
+    use super::alert_pipeline::{Pipeline, wait_for};
+
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Metrics, &TestDirs::create()).await;
+    let web = built.fixture.as_ref().unwrap().id("server_id");
+    run_sql(
+        &built,
+        "DELETE FROM incidents WHERE server_id = '{server_id}'",
+    )
+    .await;
+    // the manager has a verified email of their own
+    run_sql(
+        &built,
+        "INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES \
+         (gen_random_uuid(), '{manager_user_id}', 'Email', '{\"email\":\"manager@vezha.test\"}', true)",
+    )
+    .await;
+    let pipeline = Pipeline::start(
+        built.app.db.as_ref().unwrap().url(),
+        built.app.metrics_db.as_ref().unwrap().url(),
+    )
+    .await;
+    // created by the OWNER, targeting the MANAGER, and asking for Telegram only
+    let body = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":5,"critEnabled":false,"cooldownSeconds":60,"channelsJson":"[\"telegram\"]","targetUserId":"{manager_user_id}"}"#;
+    let created = call(&built, Some(Who::Owner), "POST", RULES, Some(body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    for seq in 1..=3u64 {
+        pipeline.send(web, None, "session-1", seq, &[("load.1m", &[], 9.0)]);
+    }
+    // copying the samples is the last step of firing the incident
+    wait_for("the incident and its copied samples", || async {
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM incident_metric_snapshots WHERE server_id = '{server_id}'",
+        )
+        .await
+            == "3"
+    })
+    .await;
+    let requests = pipeline.nats.published_on("vezha.notification.request");
+    let owner = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("owner_user_id")
+        .to_string();
+    let mut sent: Vec<(String, String)> = requests
+        .iter()
+        .map(|p| {
+            let json = p.json();
+            assert_eq!(
+                json["user_id"], owner,
+                "every request is addressed to the creator"
+            );
+            (
+                json["channel_type"].as_str().unwrap().to_string(),
+                json["config_json"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            (
+                "Email".to_string(),
+                r#"{"email":"owner@vezha.test"}"#.to_string()
+            ),
+            ("Telegram".to_string(), r#"{"chat_id":424242}"#.to_string()),
+        ],
+        "both of the creator's verified channels, although the rule asks for Telegram, and none of the target's"
     );
     drop(pipeline);
 }

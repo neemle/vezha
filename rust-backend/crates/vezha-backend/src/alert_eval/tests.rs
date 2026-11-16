@@ -999,7 +999,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     );
 
     w.biz
-        .execute("UPDATE incidents SET started_at = NOW() - interval '59 seconds' WHERE type = 'MetricAlert'", &[])
+        .execute("UPDATE incidents SET started_at = NOW() - interval '59.5 seconds' WHERE type = 'MetricAlert'", &[])
         .await
         .unwrap();
     fire_incident(
@@ -1017,11 +1017,11 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
             .await,
         1,
-        "59 s < 60 s"
+        "59.5 s < 60 s"
     );
 
     w.biz
-        .execute("UPDATE incidents SET started_at = NOW() - interval '61 seconds' WHERE type = 'MetricAlert'", &[])
+        .execute("UPDATE incidents SET started_at = NOW() - interval '60.5 seconds' WHERE type = 'MetricAlert'", &[])
         .await
         .unwrap();
     fire_incident(
@@ -1039,7 +1039,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
             .await,
         2,
-        "61 s > 60 s"
+        "60.5 s > 60 s"
     );
 }
 
@@ -1639,11 +1639,19 @@ async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
         2
     );
 
-    // an entry older than 30 s is refetched
-    if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = Utc::now() - chrono::Duration::seconds(31);
-    }
+    // an entry 29.5 s old is still served, one 30.5 s old is refetched
     w.rule("net.rx", "Above", Some(80), None, 300, None).await;
+    if let Some((_, fetched_at, _)) = cache.as_mut() {
+        *fetched_at = Utc::now() - chrono::Duration::milliseconds(29_500);
+    }
+    assert_eq!(
+        load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
+        2,
+        "29.5 s: still the cached two"
+    );
+    if let Some((_, fetched_at, _)) = cache.as_mut() {
+        *fetched_at = Utc::now() - chrono::Duration::milliseconds(30_500);
+    }
     assert_eq!(
         load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
         3
@@ -1685,4 +1693,206 @@ async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing(
     }
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
     assert!(w.published("vezha.incident.started").await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn evaluate_keeps_a_window_of_ten_samples_per_series() {
+    let w = world().await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    // no rules: the windows are updated anyway
+    for seq in 1..=11u64 {
+        let telemetry = w.telemetry("server_id", seq, &[("any.metric", &[], seq as f64)]);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &[])
+            .await
+            .unwrap();
+    }
+    let key = format!(
+        "win:{}:{}:any.metric:default",
+        w.id("cluster_id"),
+        w.id("server_id")
+    );
+    let hash = stub.hash(&key).expect("the window exists");
+    let ring: Vec<f64> = serde_json::from_str(&hash["ring"]).unwrap();
+    assert_eq!(ring.len(), 10, "the default window is ten samples");
+    assert_eq!(hash["count"], "10");
+    // 2..=11 are in the ring (the 11th replaced the 1st): mean 6.5
+    assert_eq!(hash["sum"].parse::<f64>().unwrap(), 65.0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_incidents() {
+    // the boundary is placed 0.5 s either side of 60 s, so a clamp of 59 or 61
+    // would show
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let rule = w.rule("cpu.total", "Above", Some(80), None, 5, None).await;
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        cluster,
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    for (age, expected) in [("59.5", 1), ("60.5", 2)] {
+        w.biz
+            .execute(
+                &format!("UPDATE incidents SET started_at = NOW() - interval '{age} seconds'"),
+                &[],
+            )
+            .await
+            .unwrap();
+        fire_incident(
+            &w.biz,
+            &w.met,
+            &w.client,
+            &rule,
+            web,
+            cluster,
+            Severity::Warn,
+            90.0,
+        )
+        .await;
+        assert_eq!(
+            w.count("SELECT count(*) FROM incidents").await,
+            expected,
+            "standalone, started {age} s ago"
+        );
+        // keep exactly one open incident for the next step
+        w.biz.execute("DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at DESC LIMIT 1)", &[]).await.unwrap();
+    }
+
+    // a group whose own cooldown is 5 s is clamped to 60 s as well
+    w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
+    let group = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+             VALUES ($1, $2, $3, 'quick', 5)",
+            &[&group, &w.id("owner_user_id"), &cluster],
+        )
+        .await
+        .unwrap();
+    let in_group = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(group))
+        .await;
+    let all = [in_group.clone()];
+    let telemetry = w.telemetry("server_id", 1, &[]);
+    let mut triggers = HashMap::new();
+    triggers.insert(in_group.id, trigger(&in_group, Severity::Warn, 90.0));
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '30 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        1,
+        "30 s: a 5 s cooldown is raised to 60 s"
+    );
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '60.5 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        2,
+        "60.5 s: past the clamp"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixty_seconds() {
+    let w = world().await;
+    let web = w.id("server_id");
+    // a 5 s cooldown is raised to 60 s: 45 s ago is inside, 75 s ago is not
+    w.samples(&[(web, "cpu.total", 1.0, 45.0), (web, "cpu.total", 2.0, 75.0)])
+        .await;
+    let rule = w.rule("cpu.total", "Above", Some(80), None, 5, None).await;
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        &rule,
+        web,
+        w.id("cluster_id"),
+        Severity::Warn,
+        90.0,
+    )
+    .await;
+    let copied: Vec<f64> = w
+        .biz
+        .query("SELECT metric_value FROM incident_metric_snapshots", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(copied, [1.0]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_after_a_reconnect() {
+    // PINNED: auto-resolve asks only "did THIS message trigger the rule". After
+    // a reconnect (new session) the window needs three samples before it
+    // reports an average, so for two messages nothing triggers although the
+    // metric is still far past the threshold, and an incident older than the
+    // rule's cooldown is closed (and reopened later when the window is warm).
+    let w = world().await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = [rule];
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
+            .await,
+        1
+    );
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // the agent reconnects: a new session, the metric is STILL 99
+    let mut reconnected = w.telemetry("server_id", 1, &[("cpu.total", &[], 99.0)]);
+    reconnected.session_id = "session-2".to_string();
+    evaluate(&w.biz, &w.met, &mut redis, &w.client, &reconnected, &rules)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
+            .await,
+        1,
+        "closed on the first message of the new session"
+    );
+    assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
 }

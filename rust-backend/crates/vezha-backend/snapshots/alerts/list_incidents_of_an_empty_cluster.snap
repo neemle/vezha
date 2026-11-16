@@ -13,6 +13,21 @@ content-type: application/json
       "clusterId": "<cluster-c>",
       "createdAt": "<ts>",
       "endedAt": null,
+      "id": "<incident-cache>",
+      "isGlobal": false,
+      "metadataJson": null,
+      "serverId": "<server-cache>",
+      "serverName": "",
+      "severity": "Warning",
+      "startedAt": "<ts>",
+      "type": "MetricAlert"
+    },
+    {
+      "acknowledgedAt": null,
+      "acknowledgedBy": null,
+      "clusterId": "<cluster-c>",
+      "createdAt": "<ts>",
+      "endedAt": null,
       "id": "<incident-c>",
       "isGlobal": false,
       "metadataJson": null,
@@ -25,5 +40,5 @@ content-type: application/json
   ],
   "page": 1,
   "pageSize": 20,
-  "total": 1
+  "total": 2
 }

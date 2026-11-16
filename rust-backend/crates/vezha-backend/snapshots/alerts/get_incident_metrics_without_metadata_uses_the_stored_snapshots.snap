@@ -1,6 +1,6 @@
 GET /api/clusters/{cluster_id}/incidents/{incident_id}/metrics
 > auth: bearer token of a cluster owner
-> metrics database: a plain-Postgres stand-in for TimescaleDB with recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01)
+> metrics database: a plain-Postgres stand-in for TimescaleDB with recent cpu.total samples for both servers of cluster A (10 and 30 for web-01, 5 for db-01) and two older ones for web-01 (20 and 40, 125 s and 170 s before incident-cpu started)
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
 
 200 OK
@@ -11,6 +11,12 @@ content-type: application/json
     "labelsJson": null,
     "metricKey": "cpu.total",
     "metricValue": 97.5,
+    "recordedAt": "<ts>"
+  },
+  {
+    "labelsJson": null,
+    "metricKey": "cpu.total",
+    "metricValue": 91.0,
     "recordedAt": "<ts>"
   }
 ]
