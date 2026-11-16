@@ -251,8 +251,8 @@ How the runner behaves (details in the `characterization.rs` header):
   they were built in.
 - Pinned behaviour that looks wrong is listed in `PINNED_QUESTIONABLE` in the
   suite file (suite 1: tracked as VEZHA-64, auth items VEZHA-55; suite 2: listed
-  in the VEZHA-45 report for tracking, VEZHA-65..76; suite 3: VEZHA-79..100,
-  each entry ends with its tracker id). The follow-ups of the VEZHA-44 TL review
+  in the VEZHA-45 report for tracking, VEZHA-65..76; suite 3: VEZHA-79..100;
+  suite 4: VEZHA-102..135 and VEZHA-94; each entry ends with its tracker id). The follow-ups of the VEZHA-44 TL review
   are done in VEZHA-45: the case runner is its own module, the 4 s Windows
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and
@@ -271,7 +271,7 @@ sweeps, the rest needs the database). It follows the suite 3 conventions
 (a named database world, probes with `rows before -> after`, one matrix per
 route over anonymous / platform admin / owner / Admin / Manager / Viewer /
 outsider / blocked / deleted, the route-coverage and success-and-denial guards,
-`UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` without tracker ids).
+`UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`, each pinned entry ending with its tracker id).
 
 - **Route ownership.** The suite owns `/api/alert-rules`, the cluster alert
   rules / groups / process favorites / incidents, `/api/notifications/*`, and

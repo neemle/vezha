@@ -1085,8 +1085,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
     }
 }
 
-/// What the stubs of `built` have recorded so far: `(messages, relayed
-/// commands)`; a case renders the part made during its own call.
+/// What the stubs of `built` have recorded so far: the mail messages, the SMTP
+/// connections and the relayed agent commands; a case renders the part made
+/// during its own call.
 fn stub_marks(built: &Built) -> StubMarks {
     StubMarks {
         messages: built.mail.as_ref().map_or(0, |m| m.messages().len()),

@@ -89,6 +89,10 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 /// reason. Documentation only (nothing can enumerate branches).
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
+        "assertions known to be too loose (TL review of VEZHA-47, mutations survived): POST notifications/telegram/link response `expiresAt` (normalised to <ts>; only the database expiry is read), the audit row's resource_type / resource_id / ip written by acknowledge (only the action is counted), the integrity watch path check for a two-character Windows-style root such as `C:`",
+        "found by an independent mutation spot check; a follow-up should assert the response expiry is within 14m50s..15m of now, read the audit row back, and add a two-character path case",
+    ),
+    (
         "forensic_* / integrity_*: an agent connected to THIS node through the hub (the gRPC stream)",
         "recorded here: no agent (502 0x000D0011) and the NATS relay answered by a stub (the path of an agent on another node). NOT recorded: `execute_agent_command_local` (hub.send_command to a registered agent), its mapping of 'not connected' (502 0x000D0012) and 'timed out' (504 0x000D0013), and what a real agent answers. That needs the agent stream and belongs to the streaming suites (VEZHA-48 / VEZHA-49), which own the same routes' live behaviour; the route owner here is this suite, so they must add their cases to this suite or a successor, not re-own the routes",
     ),
@@ -200,8 +204,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the rule cache holds one cluster at a time for 30 s: a rule created, edited or deleted through the API is not seen by the evaluator for up to 30 s, and telemetry of servers from two clusters evicts each other's rules on every alternate message. Proven by the evaluator test (VEZHA-114)",
     ),
     (
-        "alert_eval::tests::sequence_zero_never_counts_as_a_gap / alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash",
-        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window. Proven by the evaluator tests (VEZHA-115)",
+        "alert_eval::tests::sequence_zero_never_counts_as_a_gap / alert_eval::tests::crafted_label_values_can_collide_in_the_dimension_hash / alert_eval::tests::the_critical_branch_is_checked_first_even_when_the_thresholds_are_misordered",
+        "small quirks of the window: with a stored sequence of 0 no gap is ever detected; the dimension hash is the first 8 bytes of sha256 of `k=v,k=v` without escaping, so {a: \"1,b=2\"} and {a: \"1\", b: \"2\"} share one window; warn / crit thresholds in the wrong order are not validated (the critical branch is checked first). Proven by the evaluator tests (VEZHA-115)",
     ),
     (
         "notify::tests::a_delivery_that_fails_is_logged_and_never_retried / alert_eval::tests::firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messages",
