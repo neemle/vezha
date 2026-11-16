@@ -1,0 +1,184 @@
+# Testing the backend against a real Postgres
+
+Most backend tests need no database and run with a plain `cargo test`. The tests
+that do need one are marked `#[ignore]` and run only on request, against a
+**disposable** Postgres server that you start with one command. (VEZHA-42)
+
+CI wiring for this is **not done here**; it is tracked as VEZHA-50 / VEZHA-54.
+
+## 1. Start a disposable Postgres (one command)
+
+From the repository root:
+
+```powershell
+# Windows
+scripts\test-db.ps1 start
+```
+
+```bash
+# Linux / macOS / Git Bash
+scripts/test-db.sh start
+```
+
+`start` creates the container `vezha-test-db` if it does not exist (or starts it if
+it is stopped, or says so if it is already running), waits until the server accepts
+connections, and prints the line to use:
+
+```
+$env:VEZHA_TEST_DATABASE_URL = 'postgres://postgres@127.0.0.1:54330/postgres'   # ps1
+export VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54330/postgres     # sh
+```
+
+| Action   | Effect                                                                         |
+|----------|--------------------------------------------------------------------------------|
+| `start`  | create / start the container, wait for readiness, print the URL                |
+| `stop`   | `docker stop vezha-test-db` (the container and its data are kept)              |
+| `status` | container state, whether it accepts connections (exit 0 = ready, 3 = not up)   |
+| `url`    | print only the URL                                                             |
+
+Notes:
+
+- The port is published on **127.0.0.1 only**, with `trust` authentication (no
+  password). Do not publish it anywhere else.
+- The readiness check is a Postgres protocol handshake from the script itself (the
+  image has no `psql`, no shell, no `pg_isready` - see section 5), so the host needs
+  no Postgres client tools.
+- If port 54330 is taken, set `VEZHA_TEST_DB_PORT` before the first `start`; the URL
+  that is printed follows. An existing container keeps the port it was created with.
+- The scripts never remove the container. For a clean slate run `docker rm
+  vezha-test-db` yourself after `stop`.
+- The Docker CLI is looked up on `PATH`; on Windows the scripts also try
+  `C:\Program Files\Docker\Docker\resources\bin`.
+
+## 2. Run the database tests
+
+```powershell
+$env:VEZHA_TEST_DATABASE_URL = 'postgres://postgres@127.0.0.1:54330/postgres'
+cd rust-backend
+cargo test -p vezha-backend -- --ignored --test-threads 8
+```
+
+`--test-threads 1` works too. Without `--ignored` they are skipped, and
+`cargo test` stays green with no server. Without `VEZHA_TEST_DATABASE_URL` an
+`--ignored` run fails with a message that points here.
+
+`VEZHA_TEST_DATABASE_URL` is an **admin** URL (`postgres://` form, naming a database
+such as `postgres`; the role needs `CREATEDB`). It is used only to find the server
+and to create/drop databases; tests never run against that database itself.
+
+## 3. Writing a test that needs a database
+
+The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
+
+```rust
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn my_test() {
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let client = crate::connect_postgres(db.url(), "my-test").await.unwrap();
+    // ... db has the full production business schema; nobody else sees it ...
+} // `db` is dropped here: the database is removed (also on a panic)
+```
+
+- `TestDb::create()` - an isolated copy of the production business schema.
+- `TestDb::create_empty()` - an empty database, for code that applies the schema
+  itself (used by `app_state_from_explicit_config_builds_against_a_supplied_database`).
+- `.url()` / `.name()` - connection URL and database name (`vezha_t_<uuid>`).
+
+### How the template / clone scheme works
+
+1. A **template database** `vezha_tpl_<hash>` is built once per server. `<hash>` is
+   FNV-1a (64 bit, implemented in the harness so it is stable across runs) of
+   `BUSINESS_SCHEMA_SQL`, so **a schema change produces a new template**
+   automatically. The schema is applied through `apply_migration`, the function the
+   `migrate` command uses in production, then the database is marked
+   `IS_TEMPLATE true`. That flag is set last, so it also means "build finished".
+2. Each test gets `CREATE DATABASE vezha_t_<uuid> TEMPLATE vezha_tpl_<hash>`: a
+   file-level copy, so no schema is run per test.
+3. Template build **and** clone creation run under one session-level
+   `pg_advisory_lock`, so parallel tests and parallel test *processes* build the
+   template exactly once and never clone concurrently (a concurrent clone can fail
+   with "source database is being accessed by other users"; serialising is
+   deterministic where a retry loop would only make the race rarer). A holder that
+   dies releases the lock with its connection.
+4. A template that exists but is not marked (a previous run died half way) is
+   dropped and rebuilt under the lock.
+5. When a `TestDb` is dropped - after success, an error or a panic - its database is
+   removed on a separate thread with its own runtime (`DROP DATABASE ... WITH
+   (FORCE)`, so open connections do not block it).
+
+The smoke tests in `pg_test_harness.rs` prove: two tests running in parallel see
+only their own rows, the database is gone after a panicking test, and the template is
+built exactly once under concurrent first use.
+
+### Stale databases
+
+Databases are only left behind when a test process is killed hard (`kill -9`, power
+loss, closing the terminal mid-run). Find them:
+
+```sql
+SELECT datname FROM pg_database WHERE datname LIKE 'vezha\_t\_%' ORDER BY datname;  -- leftovers
+SELECT datname, datistemplate FROM pg_database WHERE datname LIKE 'vezha\_tpl\_%';  -- templates
+```
+
+(Escape the underscores: `vezha_t_%` unescaped would also match `vezha_tpl_...`.)
+Remove a leftover with `DROP DATABASE <name> WITH (FORCE);`. An old template (from
+before a schema change) needs `ALTER DATABASE <name> IS_TEMPLATE false;` first. Or
+simply remove the whole container (`docker rm vezha-test-db`).
+
+## 4. Image: tag, digest, fallback
+
+| Item     | Value                                                                                   |
+|----------|-----------------------------------------------------------------------------------------|
+| Image    | `neemle/pg.lite:18`                                                                     |
+| Digest   | `sha256:a35ad90536c2666dd382c780ff51fcb3ff5d45be926ea2e1b868dbeb72159193` (pinned in both scripts) |
+| Contents | PostgreSQL 18.6 as one static executable (Alpine/musl, `FROM scratch`, ~7 MB), built 2026-11-09 |
+| Auth     | refuses to start without `POSTGRES_PASSWORD` or `POSTGRES_HOST_AUTH_METHOD=trust`; the scripts use `trust` |
+
+To move to a newer build, pull the tag, read the new digest from `docker image ls
+--digests neemle/pg.lite`, update the digest in both scripts and in this table.
+
+**Fallback: `postgres:18`** (the official image) if pg.lite is unavailable or a test
+ever needs an extension. It needs the same `POSTGRES_HOST_AUTH_METHOD=trust` (or a
+`POSTGRES_PASSWORD`, then put it in the URL) and, unlike pg.lite, **can load
+extensions** (it ships `contrib`, so `pg_trgm`, `pgcrypto`, ... are available):
+
+```bash
+docker run -d --name vezha-test-db -p 127.0.0.1:54330:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18
+```
+
+(Fallback not exercised in VEZHA-42; the harness itself was also run against a
+native PostgreSQL 18.6 on Windows.) The TimescaleDB extension used by the metrics
+database is in neither image; the harness covers the business schema only, which
+needs no extension.
+
+## 5. Finding: pg.lite cannot load extensions
+
+Verified on 2026-11-16 against the running container (`neemle/pg.lite:18`,
+`PostgreSQL 18.6 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0`),
+trust auth, user `postgres`:
+
+- `docker exec` can run nothing but the server binary: `docker exec <c> sh`,
+  `psql` and `ls` all fail with `exec: "..." executable file not found in $PATH`.
+  The container filesystem (`docker export`) holds only
+  `/usr/local/pgsql/bin/postgres` (plus empty mount-point directories).
+  Entrypoint is `/usr/local/pgsql/bin/postgres --launcher`.
+- `SELECT count(*) FROM pg_available_extensions` returns `1`: only `plpgsql 1.0`.
+  `pg_ls_dir('/usr/local/pgsql/share/extension')` lists exactly
+  `plpgsql--1.0.sql` and `plpgsql.control` (the share files seem to be embedded in the
+  binary rather than on disk; `pg_ls_dir('/usr/local/pgsql/lib')` returns no rows;
+  `dynamic_library_path` is `$libdir`).
+- Every other extension is refused:
+
+  ```
+  CREATE EXTENSION pg_trgm;       ERROR: extension "pg_trgm" is not available
+  CREATE EXTENSION pgcrypto;      ERROR: extension "pgcrypto" is not available
+  CREATE EXTENSION timescaledb;   ERROR: extension "timescaledb" is not available
+      (SQLSTATE 0A000; HINT: The extension must first be installed on the system
+       where PostgreSQL is running.)
+  ```
+
+Consequence: pg.lite is fine for the business schema (plain Postgres SQL, no
+extensions), but any test that needs an extension must use the `postgres:18` fallback
+above, or a TimescaleDB image for the metrics database.

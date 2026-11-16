@@ -270,43 +270,28 @@ fn every_environment_key_reaches_its_own_field() {
 }
 
 /// Builds the real `AppState` against a supplied Postgres and no other
-/// service, with no environment access. Run with a disposable server:
-/// `VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54329/postgres
+/// service, with no environment access. Run with a disposable server
+/// (`scripts/test-db.ps1 start`, see `rust-backend/TESTING.md`):
+/// `VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54330/postgres
 ///  cargo test app_state_from_explicit_config -- --ignored`.
+///
+/// The database comes from the shared harness (`pg_test_harness`) and is
+/// *empty* on purpose: this test proves that `build_app_state_from` applies
+/// the production schema itself, which a database cloned from the schema
+/// template would make trivially true.
 #[test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres)"]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 fn app_state_from_explicit_config_builds_against_a_supplied_database() {
-    let admin_url = std::env::var("VEZHA_TEST_DATABASE_URL")
-        .expect("set VEZHA_TEST_DATABASE_URL to a disposable Postgres admin URL");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let db_name = format!("vezha_41_{}", uuid::Uuid::new_v4().simple());
-        let admin = connect_postgres(&admin_url, "test-admin").await.unwrap();
-        admin
-            .batch_execute(&format!("CREATE DATABASE {db_name}"))
-            .await
-            .unwrap();
-        // From here on the scratch database is removed when this guard is
-        // dropped - on success, on an error and on a panic (unwinding).
-        let _scratch = ScratchDatabase {
-            admin_url: admin_url.clone(),
-            name: db_name.clone(),
-        };
-
-        // Same server, fresh database: swap the path segment of the URL
-        // (any `?query` part is kept after the new database name).
-        let (without_query, query) = match admin_url.split_once('?') {
-            Some((head, q)) => (head, format!("?{q}")),
-            None => (admin_url.as_str(), String::new()),
-        };
-        let base = without_query.rsplit_once('/').expect("URL with database").0;
-        let db_url = format!("{base}/{db_name}{query}");
+        // Removed when dropped - on success, on an error and on a panic.
+        let db = pg_test_harness::TestDb::create_empty().await.unwrap();
 
         let mut cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
-        cfg.business_db_url = Some(db_url.clone());
+        cfg.business_db_url = Some(db.url().to_string());
         let result =
             build_app_state_from(cfg, PathBuf::from("."), grpc_modes::AgentHub::new()).await;
 
@@ -340,35 +325,4 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
 
         checks.unwrap();
     });
-}
-
-/// Removes a scratch database when dropped, including during a panic. The
-/// removal runs on its own thread and runtime so it works even while the
-/// test's runtime is unwinding.
-struct ScratchDatabase {
-    admin_url: String,
-    name: String,
-}
-
-impl Drop for ScratchDatabase {
-    fn drop(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async {
-                if let Ok(admin) = connect_postgres(&admin_url, "test-cleanup").await {
-                    let _ = admin
-                        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                        .await;
-                }
-            });
-        })
-        .join();
-    }
 }

@@ -37,6 +37,8 @@ mod proto;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
+mod pg_test_harness;
+#[cfg(test)]
 mod route_inventory_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
