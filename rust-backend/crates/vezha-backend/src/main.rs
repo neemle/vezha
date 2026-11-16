@@ -36,6 +36,8 @@ mod notify;
 mod proto;
 #[cfg(test)]
 mod route_inventory_tests;
+#[cfg(test)]
+mod app_config_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
@@ -1410,10 +1412,6 @@ fn required_metrics_connection_string() -> Result<String> {
     })
 }
 
-fn optional_business_connection_string() -> Option<String> {
-    first_present_env(&["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"])
-}
-
 fn optional_metrics_connection_string() -> Option<String> {
     first_present_env(&["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"])
 }
@@ -1768,36 +1766,79 @@ async fn keycloak_user_exists(
     Ok(true)
 }
 
-fn build_oidc_config() -> Result<Arc<OidcConfig>> {
-    let issuer_url = first_present_env(&["OIDC_ISSUER_URL"])
-        .ok_or_else(|| anyhow!("missing OIDC_ISSUER_URL (Keycloak issuer URL)"))?;
-    let client_id =
-        first_present_env(&["OIDC_CLIENT_ID"]).ok_or_else(|| anyhow!("missing OIDC_CLIENT_ID"))?;
-    let client_secret = first_present_env(&["OIDC_CLIENT_SECRET"]);
-    let scope =
-        first_present_env(&["OIDC_SCOPE"]).unwrap_or_else(|| "openid profile email".to_string());
+/// Explicit OIDC / Keycloak settings. Every field maps 1:1 to one
+/// environment variable (`OIDC_*`, `KEYCLOAK_*`); optional URLs fall back
+/// to the issuer-derived defaults inside `build_oidc_config_from`.
+struct OidcSettings {
+    issuer_url: String,
+    client_id: String,
+    client_secret: Option<String>,
+    scope: String,
+    external_issuer_url: Option<String>,
+    token_url: Option<String>,
+    userinfo_url: Option<String>,
+    jwks_url: Option<String>,
+    service_client_id: Option<String>,
+    service_client_secret: Option<String>,
+    admin_username: String,
+    admin_password: String,
+}
+
+impl OidcSettings {
+    /// Reads the settings through `lookup` (the process environment in
+    /// production, a plain map in tests). The two required-variable checks
+    /// keep their original order and wording.
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        let issuer_url = first_present(lookup, &["OIDC_ISSUER_URL"])
+            .ok_or_else(|| anyhow!("missing OIDC_ISSUER_URL (Keycloak issuer URL)"))?;
+        let client_id = first_present(lookup, &["OIDC_CLIENT_ID"])
+            .ok_or_else(|| anyhow!("missing OIDC_CLIENT_ID"))?;
+        Ok(Self {
+            issuer_url,
+            client_id,
+            client_secret: first_present(lookup, &["OIDC_CLIENT_SECRET"]),
+            scope: first_present(lookup, &["OIDC_SCOPE"])
+                .unwrap_or_else(|| "openid profile email".to_string()),
+            external_issuer_url: first_present(lookup, &["OIDC_EXTERNAL_ISSUER_URL"]),
+            token_url: first_present(lookup, &["OIDC_TOKEN_URL"]),
+            userinfo_url: first_present(lookup, &["OIDC_USERINFO_URL"]),
+            jwks_url: first_present(lookup, &["OIDC_JWKS_URL"]),
+            service_client_id: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_ID"]),
+            service_client_secret: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_SECRET"]),
+            admin_username: first_present(lookup, &["KEYCLOAK_ADMIN"]).unwrap_or_default(),
+            admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"])
+                .unwrap_or_default(),
+        })
+    }
+}
+
+fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
+    let OidcSettings {
+        issuer_url,
+        client_id,
+        client_secret,
+        scope,
+        external_issuer_url,
+        token_url,
+        userinfo_url,
+        jwks_url,
+        service_client_id,
+        service_client_secret,
+        admin_username,
+        admin_password,
+    } = settings;
 
     let issuer = issuer_url.trim_end_matches('/');
-    let external_issuer_url = first_present_env(&["OIDC_EXTERNAL_ISSUER_URL"])
-        .unwrap_or_else(|| issuer.to_string());
-    let token_url = first_present_env(&["OIDC_TOKEN_URL"])
-        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
-    let userinfo_url = first_present_env(&["OIDC_USERINFO_URL"])
-        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
-    let jwks_url = first_present_env(&["OIDC_JWKS_URL"])
-        .unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
+    let external_issuer_url = external_issuer_url.unwrap_or_else(|| issuer.to_string());
+    let token_url =
+        token_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
+    let userinfo_url =
+        userinfo_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
+    let jwks_url = jwks_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
     let http_client = HttpClient::builder()
         .timeout(StdDuration::from_secs(10))
         .build()
         .context("failed to build OIDC HTTP client")?;
-
-    let service_client_id = first_present_env(&["KEYCLOAK_SERVICE_CLIENT_ID"]);
-    let service_client_secret = first_present_env(&["KEYCLOAK_SERVICE_CLIENT_SECRET"]);
-
-    let admin_username = first_present_env(&["KEYCLOAK_ADMIN"])
-        .unwrap_or_default();
-    let admin_password = first_present_env(&["KEYCLOAK_ADMIN_PASSWORD"])
-        .unwrap_or_default();
 
     if service_client_id.is_none() && admin_username.is_empty() {
         return Err(anyhow!("missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"));
@@ -1828,9 +1869,14 @@ fn build_oidc_config() -> Result<Arc<OidcConfig>> {
     }))
 }
 
-fn first_present_env(keys: &[&str]) -> Option<String> {
+fn env_lookup(key: &str) -> Option<String> {
+    env::var(key).ok()
+}
+
+/// First of `keys` whose value (via `lookup`) is non-blank, trimmed.
+fn first_present(lookup: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
     for key in keys {
-        if let Ok(value) = env::var(key) {
+        if let Some(value) = lookup(key) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -1838,6 +1884,10 @@ fn first_present_env(keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn first_present_env(keys: &[&str]) -> Option<String> {
+    first_present(&env_lookup, keys)
 }
 
 async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()> {
@@ -1866,6 +1916,10 @@ pub(crate) async fn connect_postgres(connection: &str, label: &str) -> Result<to
 
 async fn connect_redis() -> Option<redis::aio::ConnectionManager> {
     let addr = env::var("REDIS_CONNECTION").ok()?;
+    connect_redis_at(addr).await
+}
+
+async fn connect_redis_at(addr: String) -> Option<redis::aio::ConnectionManager> {
     let url = if addr.starts_with("redis://") {
         addr.clone()
     } else {
@@ -1901,6 +1955,10 @@ async fn connect_redis() -> Option<redis::aio::ConnectionManager> {
 
 async fn connect_nats() -> Option<async_nats::Client> {
     let url = env::var("NATS_URL").ok()?;
+    connect_nats_at(url).await
+}
+
+async fn connect_nats_at(url: String) -> Option<async_nats::Client> {
     // Retry the initial connect a few times — NATS may be slower to
     // come up than this binary during compose/k8s redeploys, and we
     // don't want to silently disable command relay for the whole
@@ -2998,11 +3056,84 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
         .with_state(state)
 }
 
+/// Everything `build_app_state` needs from the outside world, as plain
+/// data. `AppConfig::from_lookup(&env_lookup)` is the production path;
+/// tests build one directly (or from a map) and never touch the process
+/// environment. `None` for an optional service means "not configured".
+struct AppConfig {
+    oidc: OidcSettings,
+    business_db_url: Option<String>,
+    metrics_db_url: Option<String>,
+    redis_addr: Option<String>,
+    nats_url: Option<String>,
+    smtp: Option<SmtpConfig>,
+    geoip_path: Option<String>,
+    agent_binary_dir: PathBuf,
+}
+
+/// Directory the agent binaries are served from (fixed in the image).
+const AGENT_BINARY_DIR: &str = "/app/downloads";
+
+impl AppConfig {
+    /// OIDC is read first so that a missing OIDC variable still fails
+    /// before any connection is attempted, exactly as before.
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        let oidc = OidcSettings::from_lookup(lookup)?;
+        let smtp = match (lookup("SMTP_HOST"), lookup("SMTP_FROM")) {
+            (Some(host), Some(from)) => Some(SmtpConfig {
+                host,
+                port: lookup("SMTP_PORT")
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(587),
+                user: lookup("SMTP_USER").unwrap_or_default(),
+                pass: lookup("SMTP_PASS").unwrap_or_default(),
+                // Docker env files don't strip quotes, so trim them
+                from: from.trim_matches('"').to_string(),
+            }),
+            _ => None,
+        };
+        Ok(Self {
+            oidc,
+            business_db_url: first_present(
+                lookup,
+                &["ConnectionStrings__BusinessDb", "BUSINESS_DB_CONNECTION"],
+            ),
+            metrics_db_url: first_present(
+                lookup,
+                &["ConnectionStrings__MetricsDb", "METRICS_DB_CONNECTION"],
+            ),
+            redis_addr: lookup("REDIS_CONNECTION"),
+            nats_url: lookup("NATS_URL"),
+            smtp,
+            geoip_path: lookup("GEOIP_DB_PATH"),
+            agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
+        })
+    }
+}
+
 async fn build_app_state(
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
 ) -> Result<Arc<AppState>> {
-    let oidc = build_oidc_config()?;
+    build_app_state_from(AppConfig::from_lookup(&env_lookup)?, web_root, agent_hub).await
+}
+
+async fn build_app_state_from(
+    config: AppConfig,
+    web_root: PathBuf,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+) -> Result<Arc<AppState>> {
+    let AppConfig {
+        oidc,
+        business_db_url,
+        metrics_db_url,
+        redis_addr,
+        nats_url,
+        smtp,
+        geoip_path,
+        agent_binary_dir,
+    } = config;
+    let oidc = build_oidc_config_from(oidc)?;
     info!(
         issuer = %oidc.issuer_url,
         client_id = %oidc.client_id,
@@ -3010,8 +3141,7 @@ async fn build_app_state(
     );
 
     let mut store = Store::default();
-    let business_conn_str = optional_business_connection_string();
-    let business_db = if let Some(ref connection) = business_conn_str {
+    let business_db = if let Some(ref connection) = business_db_url {
         let pool = PgPool::new(connection, "business").await?;
         {
             let mut client_guard = pool.client.write().await;
@@ -3029,7 +3159,7 @@ async fn build_app_state(
         None
     };
 
-    let metrics_db = if let Some(ref conn) = optional_metrics_connection_string() {
+    let metrics_db = if let Some(ref conn) = metrics_db_url {
         match PgPool::new(conn, "metrics").await {
             Ok(pool) => Some(pool),
             Err(e) => {
@@ -3041,37 +3171,29 @@ async fn build_app_state(
         None
     };
 
-    let geoip_reader = load_geoip_reader();
-    let redis_conn = connect_redis().await;
-    let nats_client = connect_nats().await;
+    let geoip_reader = geoip_path.and_then(load_geoip_reader_from);
+    let redis_conn = match redis_addr {
+        Some(addr) => connect_redis_at(addr).await,
+        None => None,
+    };
+    let nats_client = match nats_url {
+        Some(url) => connect_nats_at(url).await,
+        None => None,
+    };
     let vezha_metrics = metrics::VezhaMetrics::new();
 
-    let smtp_config = match (
-        std::env::var("SMTP_HOST").ok(),
-        std::env::var("SMTP_FROM").ok(),
-    ) {
-        (Some(host), Some(from)) => {
-            // Docker env files don't strip quotes, so trim them
-            let from = from.trim_matches('"').to_string();
-            info!(host = %host, from = %from, "SMTP configured");
-            Some(SmtpConfig {
-                host,
-                port: std::env::var("SMTP_PORT")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(587),
-                user: std::env::var("SMTP_USER").unwrap_or_default(),
-                pass: std::env::var("SMTP_PASS").unwrap_or_default(),
-                from,
-            })
+    let smtp_config = match smtp {
+        Some(cfg) => {
+            info!(host = %cfg.host, from = %cfg.from, "SMTP configured");
+            Some(cfg)
         }
-        _ => {
+        None => {
             warn!("SMTP env vars not configured; email sending disabled");
             None
         }
     };
 
-    let agent_binary_checksums = compute_agent_binary_checksums();
+    let agent_binary_checksums = compute_agent_binary_checksums_in(&agent_binary_dir);
     for (name, (sha, size)) in &agent_binary_checksums {
         info!(%name, %sha, %size, "agent binary checksum computed");
     }
@@ -3095,10 +3217,9 @@ async fn build_app_state(
 /// Compute SHA256 of each agent binary in `/app/downloads/`. Called once at
 /// startup; the result is cached in AppState so the upgrade endpoint can
 /// hand the digest to the agent without re-hashing the file each request.
-fn compute_agent_binary_checksums() -> HashMap<String, (String, u64)> {
+fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, (String, u64)> {
     use sha2::Digest;
 
-    let base = PathBuf::from("/app/downloads");
     let mut out: HashMap<String, (String, u64)> = HashMap::new();
     for name in AGENT_BINARY_FILENAMES {
         let path = base.join(name);
@@ -12702,6 +12823,10 @@ fn global_geo_block_from_row(row: &tokio_postgres::Row) -> GlobalGeoBlock {
 
 fn load_geoip_reader() -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
     let path = env::var("GEOIP_DB_PATH").ok()?;
+    load_geoip_reader_from(path)
+}
+
+fn load_geoip_reader_from(path: String) -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
     if path.is_empty() {
         return None;
     }
