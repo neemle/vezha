@@ -211,7 +211,8 @@ How the runner behaves (details in the `characterization.rs` header):
   stand-in and listed in `UNCOVERED_BEHAVIOURS` (needs the extension, VEZHA-31).
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
-  its authentication cannot be reached and it stays in `DEFERRED_GROUPS` for the
+  its authentication cannot be reached in-process (over a real loopback socket
+  it probably can, by code reading) and it stays in `DEFERRED_GROUPS` for the
   streaming suite (VEZHA-48); the 400 / 426 it does give are asserted in a plain
   test. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
@@ -242,7 +243,8 @@ How the runner behaves (details in the `characterization.rs` header):
   they were built in.
 - Pinned behaviour that looks wrong is listed in `PINNED_QUESTIONABLE` in the
   suite file (suite 1: tracked as VEZHA-64, auth items VEZHA-55; suite 2: listed
-  in the VEZHA-45 report for tracking). The follow-ups of the VEZHA-44 TL review
+  in the VEZHA-45 report for tracking, VEZHA-65..76; suite 3: VEZHA-79..100,
+  each entry ends with its tracker id). The follow-ups of the VEZHA-44 TL review
   are done in VEZHA-45: the case runner is its own module, the 4 s Windows
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and

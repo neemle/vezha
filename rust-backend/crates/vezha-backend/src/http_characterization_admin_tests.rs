@@ -108,7 +108,11 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
         "GET /api/platform-admin/dashboard (WebSocket)",
-        "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; owned by the streaming suite (VEZHA-48) through characterization::DEFERRED_GROUPS",
+        "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; owned by the streaming suite (VEZHA-48) through characterization::DEFERRED_GROUPS. Its 401/403 are not reachable IN-PROCESS; over a real loopback socket they probably are (by code reading the 401/403 are returned before the upgrade), which VEZHA-48 should record together with the ?token= query parameter (VEZHA-99)",
+    ),
+    (
+        "tracked, not exercised: fail-open blocked/deleted check on a DB error (VEZHA-96), pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98), dashboard accepting the token as ?token= (VEZHA-99)",
+        "found by reading the code; they need fault injection, concurrency or the WebSocket suite (VEZHA-48), so no snapshot backs them",
     ),
     (
         "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",
@@ -154,93 +158,93 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a bug --------------------------------------------------
     (
         "a_negative_or_absurd_licence_duration_panics_the_handler (dedicated test, no snapshot)",
-        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `NaiveDate + Months`, which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test)",
+        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `NaiveDate + Months`, which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test; the torn-down connection is inferred from the missing layer, not observed on a live server) (VEZHA-79)",
     ),
     (
         "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
-        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success",
+        "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls is VEZHA-97, code reading only)",
     ),
     (
         "update_user_license_of_a_deleted_user_still_works / update_user_role_promotes_a_blocked_user",
-        "the four PUT users/{id}/... routes RETURN a column list without blocked_at / deleted_at, so their response says blockedAt: null, deletedAt: null for a blocked or deleted account; none of them filters out a deleted account (200, the tombstone is edited); the same stale row is written into the in-memory user cache",
+        "the four PUT users/{id}/... routes RETURN a column list without blocked_at / deleted_at, so their response says blockedAt: null, deletedAt: null for a blocked or deleted account; proven by snapshots: the licence route edits a deleted account (200, the tombstone is edited) and the role route promotes a blocked one; that the pause and ip-policy routes behave the same and that the stale row is written into the in-memory user cache is CODE READING ONLY (VEZHA-87)",
     ),
     (
         "a_role_change_is_overwritten_by_the_next_request_of_that_user (dedicated test, no snapshot) / update_user_role_promotes_a_user",
-        "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between",
+        "PUT users/{id}/role sets app_users.is_admin, but the platform-admin claim of the user's token is authoritative and every authenticated request overwrites the flag from it: the promoted user is still refused (403 0x00080038) and the flag is false again after their next request. The route has no lasting effect on privileges (they live in Keycloak) while the customer list keeps showing the stale flag in between (VEZHA-84)",
     ),
     (
         "issue_license_ok / issue_license_accepts_an_unknown_level / issue_license_end_before_start_gets_zero_months / issue_license_activates_an_ignored_server",
-        "POST servers/{id}/issue-license runs three writes without a transaction (licence, assignment, ingest_mode) and does not validate level ('Platinum' is stored; create_license does validate it) or the date order (end before start is accepted as a 0-month licence); it does not deactivate the server's current assignment, so the server ends up with TWO active assignments; the licence belongs to the cluster owner as customer",
+        "POST servers/{id}/issue-license runs three writes without a transaction (licence, assignment, ingest_mode) and does not validate level ('Platinum' is stored; create_license does validate it) or the date order (end before start is accepted as a 0-month licence); it does not deactivate the server's current assignment, so the server ends up with TWO active assignments; the licence belongs to the cluster owner as customer (VEZHA-85)",
     ),
     (
         "list_servers_as_platform_admin / server_license_assignments_with_a_pending_assignment",
-        "GET servers takes a server's active licence from the newest assignment that is not deactivated (and whose licence is active and not deleted) WITHOUT looking at its start date: app-01, whose only assignment starts in 2099 (isPending true in the assignment list), is shown with that licence's level, id and days remaining as if it were in force today",
+        "GET servers takes a server's active licence from the newest assignment that is not deactivated (and whose licence is active and not deleted) WITHOUT looking at its start date: app-01, whose only assignment starts in 2099 (isPending true in the assignment list), is shown with that licence's level, id and days remaining as if it were in force today (VEZHA-100)",
     ),
     (
         "delete_license_ok_leaves_its_server_assignment_active / pause_license_that_is_cancelled_is_accepted / cancel_license_ok / list_clusters_as_platform_admin",
-        "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active",
+        "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active (VEZHA-86; a concurrent double cancel overwriting the reason is VEZHA-98, code reading only)",
     ),
     // ---- data and history left behind ---------------------------------------
     (
         "delete_customer_that_owns_clusters_leaves_them_behind / a_deleted_customers_clusters_stay_usable_for_their_members",
-        "deleting a customer is a tombstone (deleted_at) that cascades nowhere: the owner's clusters, servers, licences, assignments, members and OTPs all stay (clusters 3 -> 3, servers 3 -> 3) and the cluster keeps working for its members under an owner who can no longer sign in; there is no transfer and no check that the customer owns anything",
+        "deleting a customer is a tombstone (deleted_at) that cascades nowhere: the owner's clusters, servers, licences, assignments, members and OTPs all stay (clusters 3 -> 3, servers 3 -> 3) and the cluster keeps working for its members under an owner who can no longer sign in; there is no transfer and no check that the customer owns anything (VEZHA-81)",
     ),
     (
         "block_customer_ok / delete_customer_ok / create_license_ok / issue_license_ok / block_server_ok / update_user_role_promotes_a_user",
-        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table",
+        "none of the platform admin writes leaves an audit row (audit_log rows 3 -> 3 in each of the six that probe it): audit_log is cluster-scoped (cluster_id NOT NULL) and these handlers never write it, so blocking or deleting a customer, issuing a licence or changing a role is recorded in no audit table (VEZHA-82)",
     ),
     (
         "block_another_platform_admin_is_allowed / delete_another_platform_admin_is_allowed / block_customer_cannot_block_yourself / delete_customer_cannot_delete_yourself",
-        "the only guard on block / delete / demote is 'not yourself': any platform admin can block or delete another platform admin (there is no last-admin or peer protection); a blocked admin is then refused at 0x00010017 before the role check",
+        "the only guard on block / delete / demote is 'not yourself': any platform admin can block or delete another platform admin (there is no last-admin or peer protection); a blocked admin is then refused at 0x00010017 before the role check (VEZHA-88)",
     ),
     (
         "block_customer_refreshes_blocked_at_of_a_blocked_customer",
-        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost: the case's probe shows the fixture user's original 2025-01-01 blocked_at gone after the call (1 -> 0)",
+        "blocking an already blocked customer overwrites blocked_at with now() and calls Keycloak again, so the time the account was first blocked is lost: the case's probe shows the fixture user's original 2025-01-01 blocked_at gone after the call (1 -> 0) (VEZHA-89)",
     ),
     (
         "a_paused_user_can_still_use_the_api (dedicated test, no snapshot) / pause_user_ok",
-        "PUT users/{id}/pause stores platformPaused and the HTTP request path never reads it: a paused user is not refused (their clusters answer 200); only blocking a customer, and pausing a server, change what a request gets",
+        "PUT users/{id}/pause stores platformPaused and the HTTP request path never reads it: a paused user is not refused (their clusters answer 200); of the admin actions only blocking a customer is proven here to change what a request gets (that pausing a server does too is code reading only, no case in this suite shows it) (VEZHA-91)",
     ),
     (
         "clear_metrics_accepts_any_text_as_a_server_id / clear_metrics_ok",
-        "POST servers/{id}/clear-metrics takes the id as free text (no uuid check, no check that the server exists) and always answers 204, even when nothing was deleted; it deletes a customer's metric history with no confirmation and no audit row, then spawns a VACUUM whose result nobody sees",
+        "POST servers/{id}/clear-metrics takes the id as free text (no uuid check, no check that the server exists) and always answers 204, even when nothing was deleted; it deletes a customer's metric history with no confirmation and no audit row, then spawns a VACUUM whose result nobody sees (VEZHA-90)",
     ),
     (
         "vacuum_metrics_is_accepted",
-        "only the immediate 202 (and the 500 without a metrics database) is proven by snapshots. The rest is CODE READING ONLY, nothing observable through the API or on the stand-in backs it: the handler spawns `VACUUM FULL metric_samples` and drops its failure (`let _ =`); every call spawns another one (no single-flight, no rate limit); VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31)",
+        "only the immediate 202 (and the 500 without a metrics database) is proven by snapshots. The rest is CODE READING ONLY, nothing observable through the API or on the stand-in backs it: the handler spawns `VACUUM FULL metric_samples` and drops its failure (`let _ =`); every call spawns another one (no single-flight, no rate limit); VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31) (VEZHA-83)",
     ),
     // ---- validation and shape ----------------------------------------------
     (
         "create_license_for_an_unknown_customer_fails_on_the_foreign_key / create_global_geo_block_duplicate_fails_on_the_unique_index",
-        "database constraint violations surface as 500 0x00FF0002 instead of 404 / 409: a licence for an unknown customer (foreign key) and a duplicate global geo block (unique level + code + type); create_geo_block_by_user checks the user itself and answers 400, not 404",
+        "database constraint violations surface as 500 0x00FF0002 instead of 404 / 409: a licence for an unknown customer (foreign key) and a duplicate global geo block (unique level + code + type); create_geo_block_by_user checks the user itself and answers 400, not 404 (VEZHA-92)",
     ),
     (
         "create_license_zero_months_ends_the_day_it_starts / create_license_for_a_blocked_customer_is_accepted",
-        "no validation of durationMonths (0 gives a licence that ends the day it starts) or of the customer's state (blocked and deleted customers can be given licences); the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made",
+        "no validation of durationMonths (0 gives a licence that ends the day it starts) or of the customer's state (blocked and deleted customers can be given licences); CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-79, VEZHA-92)",
     ),
     (
         "create_geo_block_duplicate_is_accepted / create_geo_block_accepts_any_code / create_geo_block_for_a_deleted_user_is_accepted / create_global_geo_block_total_type_and_any_code / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
-        "geo blocks have no validation beyond the level / type words: the code may be empty or any text (no ISO check), the same per-user block can be created twice, a deleted user can be given one; the global list shows a block of level City with an empty code",
+        "geo blocks have no validation beyond the level / type words: the code may be empty or any text (no ISO check), the same per-user block can be created twice, a deleted user can be given one; the global list shows a block of level City with an empty code (VEZHA-92)",
     ),
     (
         "block_server_unknown_id_is_not_found vs clear_metrics_accepts_any_text_as_a_server_id vs server_license_assignments_of_an_unknown_server_are_empty vs customer_licenses_of_an_unknown_customer_are_empty vs create_geo_block_unknown_user_is_a_bad_request",
-        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete), 200 [] (assignments, customer licences, geo blocks of a user), 204 (clear-metrics), 400 (geo block creation), 500 (licence creation)",
+        "an unknown id is answered differently by every route: 404 (server block, user updates, customer block / delete), 200 [] (assignments, customer licences, geo blocks of a user), 204 (clear-metrics), 400 (geo block creation), 500 (licence creation) (VEZHA-92)",
     ),
     (
         "list_users_as_platform_admin / list_clusters_as_platform_admin / list_servers_as_platform_admin / list_customers_as_platform_admin",
-        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has lastSeenAt and the active licence null (GET servers shows the licence); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster",
+        "fields that never carry data: GET users has no blockedAt / deletedAt, isInGracePeriod is always false and effectiveLicenseLevel always equals licenseLevel whatever licenseExpiresAt says; GET clusters' servers[] always has lastSeenAt and the active licence null (GET servers shows the licence); activeSshSession(s) / activeVncSession(s) are hard-coded false / 0 in the server and customer lists; activeLicenseCount is the OWNER's count repeated on every cluster (VEZHA-93)",
     ),
     (
         "list_customers_invalid_dates_are_ignored / list_customers_unknown_sort_field_falls_back_to_creation_time / list_customers_page_size_is_clamped_to_200",
-        "the customer list silently ignores an unparsable from / to and an unknown sortField or sortOrder and clamps pageSize, where update_user_license answers 400 for an unparsable date; invalid page numbers are a text/plain 400 from the query extractor",
+        "the customer list silently ignores an unparsable from / to and an unknown sortField or sortOrder and clamps pageSize, where update_user_license answers 400 for an unparsable date; invalid page numbers are a text/plain 400 from the query extractor (VEZHA-94)",
     ),
     (
         "ip_stick_mode_bad_body_is_rejected_before_authentication / *_rejected_by_the_extractor / pause_user_snake_case_field_is_rejected",
-        "body and query extractors run before the handler's authentication: an anonymous request with a malformed body gets a text/plain 422 that names the missing field and the column, not the JSON 401; extractor errors are not in the {code,error} envelope (also pinned for suite 2)",
+        "body and query extractors run before the handler's authentication: an anonymous request with a malformed body gets a text/plain 422 that names the missing field and the column, not the JSON 401; extractor errors are not in the {code,error} envelope (also pinned for suite 2) (VEZHA-94)",
     ),
     (
         "matrix_memory_plain_user_every_route / block_customer_in_memory_needs_a_database / create_license_in_memory_needs_a_database / cancel_license_in_memory_needs_a_database",
-        "without a business database (a dev fallback) 'DB required' is a 500 for block / unblock / delete / licence create / pause / unpause / delete / issue and a 400 for cancel; the user and customer lists show only the caller (the one row the store holds); server and geo-block routes act on the in-memory store (unknown ids: 404 / 400)",
+        "without a business database (a dev fallback) 'DB required' is a 500 for block / unblock / delete / licence create / pause / unpause / delete / issue and a 400 for cancel; the user and customer lists show only the caller (the one row the store holds); server and geo-block routes act on the in-memory store (unknown ids: 404 / 400) (VEZHA-95)",
     ),
 ];
 
@@ -2675,6 +2679,7 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
 /// and its authentication (401 / 403) runs in the handler body, after the
 /// `WebSocketUpgrade` extractor. The in-process router has no socket, so no
 /// request can get past the extractor; this records what it answers instead.
+/// (Over a real socket the 401 / 403 are probably reachable: VEZHA-48.)
 #[tokio::test]
 async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token() {
     assert_clean_environment();
