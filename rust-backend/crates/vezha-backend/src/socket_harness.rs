@@ -358,6 +358,35 @@ impl SseStream {
         }
     }
 
+    /// The next event IF one can be read right now without waiting: for tests
+    /// that run under a paused clock, where a timeout would not be wall time.
+    /// `None` means nothing complete has arrived (or the stream ended, see
+    /// [`SseStream::ended`]).
+    pub(crate) async fn poll_event(&mut self) -> Option<SseEvent> {
+        loop {
+            if let Some(i) = self.pending.find("\n\n") {
+                let block: String = self.pending.drain(..i + 2).collect();
+                return Some(
+                    block
+                        .trim_end_matches('\n')
+                        .split('\n')
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+            match futures_util::poll!(Box::pin(self.reader.next_piece())) {
+                std::task::Poll::Ready(Some(piece)) => self
+                    .pending
+                    .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
+                std::task::Poll::Ready(None) => {
+                    self.ended = true;
+                    return None;
+                }
+                std::task::Poll::Pending => return None,
+            }
+        }
+    }
+
     /// Like [`SseStream::next_event`] but a timeout or an end of stream panics.
     pub(crate) async fn expect_event(&mut self, what: &str, limit: Duration) -> SseEvent {
         match self.next_event(limit).await {

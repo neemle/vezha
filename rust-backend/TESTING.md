@@ -119,7 +119,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 137 snapshots (125 cases, 12 matrices), 29 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 138 snapshots (126 cases, 12 matrices), 36 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
@@ -152,10 +152,10 @@ How the runner behaves (details in the `characterization.rs` header):
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
   about 40 s alone (about 450 clones, plus the stubs); suite 5 adds about 16 s for
-  its snapshot tier and runs its 29 dedicated tests beside it (the longest wait in
+  its snapshot tier and runs its 36 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (108 tests: the suites' tiers, suite 4's and suite
+  Windows development machine (115 tests: the suites' tiers, suite 4's and suite
   5's dedicated tests, the evaluator tests and the notification worker tests);
   the plain `cargo test` suite (199 tests) about 3 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
@@ -325,7 +325,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
 ### Suite 5: server operations, tunnels, streams (VEZHA-48)
 
 `src/http_characterization_streaming_tests.rs`, snapshots under
-`snapshots/streaming/` (125 cases, 12 matrices; 21 cases run without a database,
+`snapshots/streaming/` (126 cases, 12 matrices; 21 cases run without a database,
 the rest and every matrix need it). It follows the suite 3 / 4 conventions and
 adds two things the earlier suites could not do: requests over a real socket, and
 an agent that is really connected to the hub.
@@ -372,11 +372,22 @@ an agent that is really connected to the hub.
   chunks / done / end, the swallowed chunk error and the 15 s keep-alive; the hub
   path of the forensic / integrity proxies with a live agent and the 30 s command
   timeout (504 0x000D0013); the tunnels to an agent on ANOTHER node over NATS.
-- **Time.** No test sleeps to decide a result. Two use the clock: the 504 and the
-  watchdog jump the tokio clock (`tokio::time::pause` / `advance`, the dev-dependency
-  feature `test-util`; the clock is resumed at once so real database I/O is not
-  starved), and the keep-alive waits the real 15 s. Absence is proved with a marker
-  (send one more message and read only it), never with a timeout.
+- **Added in the QA round:** two streams for one server (the old one ending
+  deregisters the new one), the terminal audit parser (backspace, Ctrl+C, escape
+  sequences, a pasted block that cannot be split) and the whole open / close audit
+  row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
+  the 5 s collector-stop debounce as lower / upper bounds, the web-stats viewer flags,
+  the NATS relay of the service / container / logs / prune commands and of the
+  terminal's typed-line audit, and a server whose first metric sample is 30 s into a
+  minute (`server-late`, the one server the suite adds to the fixture).
+- **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
+  tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
+  `test-util`; the clock is resumed at once so real database I/O is not starved);
+  the first-event test pauses it for the whole check and polls the stream by hand,
+  because under a paused clock a timeout is not wall time; the keep-alive waits the
+  real 15 s, and the collector-stop debounce is checked as a lower bound on the
+  real time it took (at least 4.5 s). Absence is proved with a marker (send one
+  more message and read only it), never with a timeout.
 - **Metrics.** `seed_metrics` aligns three hours of history to the hour so the
   minute the suite runs at does not matter (four hourly chunks, buckets at :07, :08,
   :13 and :40 in the first, so the `intervalMinutes` clamps to 1 and 60 and the
@@ -397,8 +408,10 @@ serves the same `build_router` router with `axum::serve` on `127.0.0.1:0` (the w
 SSE event reader) and a WebSocket client on `tokio-tungstenite`. That crate is the
 ONE new dev-dependency: it is already in `Cargo.lock` at the same version (axum's
 `ws` feature serves with it) with the `handshake` feature axum enables, so the
-dependency tree gains no crate. `tokio`'s `test-util` feature is enabled for
-tests only (a feature, not a crate). Every await is bounded by `within(what, limit,
+dependency tree gains no crate. `tokio`'s `test-util` feature is declared as a
+dev-dependency feature (a feature, not a crate); it is ALREADY enabled in the normal
+build graph by another dependency, so the line only records that the tests rely on
+it. Every await is bounded by `within(what, limit,
 future)`, which panics with what was awaited instead of hanging; ports are ephemeral.
 
 ### The fake agent (`src/fake_agent.rs`, VEZHA-48 and VEZHA-49)
@@ -413,7 +426,11 @@ the proto, so the client is `tonic::client::Grpc::streaming` with a `ProstCodec`
 the `servers` table, `deliver_command_result` and `deliver_tunnel_data` are the
 production ones; the fake agent logs everything the hub sends it (`received()`,
 `mark()`, `wait_for`) and can send telemetry, terminal and VNC data, and end its
-stream (`disconnect`) so the backend deregisters it. Nothing in `main.rs` or
+stream (`disconnect`) so the backend deregisters it. Known harness limit:
+`run_ingress_server` takes an address, not a listener, so `Ingress::start` picks a
+free loopback port by binding and releasing one and then rebinds it (retried up to 8
+times when the server ends at once); another process could take the port in between.
+No flake was seen at 2, 8 or 16 test threads. Nothing in `main.rs` or
 `grpc_modes.rs` changed; the only edits outside test files are the two dev-dependency
 lines in `Cargo.toml` and the `#[cfg(test)] mod` lines in `main.rs`.
 

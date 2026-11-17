@@ -50,6 +50,7 @@
 
 use axum::http::StatusCode;
 use futures_util::future::LocalBoxFuture;
+use uuid::Uuid;
 
 use super::characterization::{
     Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Transport, Who,
@@ -103,8 +104,20 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "by code reading; a client frame is forwarded as ONE gRPC message to the agent whose own receive limit is the agent's contract, and the buffers are bounded by message COUNT, not bytes. Only the agent-to-backend limit (4 MiB, tonic's default) is proved: `tunnel_an_oversized_agent_message_tears_the_agent_connection_down`",
     ),
     (
-        "TerminalAuditCtx command parsing (escape sequences, backspace, Ctrl+C, tab) and its fire-and-forget audit write",
-        "the parser is private to `main.rs` and cannot be reached by a test module outside it; what is recorded is its observable effect through a real session: a typed line becomes a `TerminalCommand` audit row (including a password typed at a prompt)",
+        "RDP tunnels",
+        "VNC only: the backend has one remote-desktop tunnel, `vnc` (command types VNC_START / VNC_STOP, `VncData` messages); there is no RDP route, command or message in it, so \"VNC / RDP opaque bytes\" means VNC. Its bytes are opaque to the backend and recorded byte for byte in both directions",
+    ),
+    (
+        "`Ingress::start` (fake agent): the loopback port is picked by binding and releasing a listener, then handed to `run_ingress_server`, which takes an address and not a listener",
+        "a test-harness race, not a product one: another process could take the port between the release and the rebind. Start-up is retried up to 8 times when the server ends at once, and a connect failure is bounded; no flake was seen at 2, 8 or 16 test threads. A bound listener cannot be handed over without changing `run_ingress_server` (a production signature)",
+    ),
+    (
+        "terminal / VNC / exec sessions over NATS for the failure paths: a NATS publish that fails, a subscribe that fails",
+        "the NATS stub never fails a subscribe or publish; the success paths of the three tunnels, the typed-line audit of the NATS terminal and the NATS relay of the service / container / logs / prune commands ARE recorded (`tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing`, `service_container_and_prune_commands_ride_nats_when_the_agent_is_on_another_node`); the NATS command timeout and error codes are listed in suite 4",
+    ),
+    (
+        "webStats / streamWeb elements beyond the fake sample's one entry each",
+        "the fake agent's sample carries one nginx vhost and one traefik container with one top URL and one offender, and the live-telemetry snapshot `live_telemetry_with_the_other_optional_sections_asked_for` records their JSON shape; empty top lists, several vhosts and the real agent's values are the agent's contract (VEZHA-49)",
     ),
     (
         "the watchdog of the dashboard WebSocket",
@@ -118,71 +131,83 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "control_service_viewer_can_restart_a_service / control_container_viewer_can_restart_a_container / prune_images_viewer_can_prune_images / matrix_post_control_service / matrix_post_control_container / matrix_post_prune_images",
-        "SEVERITY HIGH. Any cluster MEMBER, a Viewer included, can start / stop / restart services, start / stop / restart containers and prune docker images on a server: the routes check `verify_server_access` (membership) only, while the terminal, VNC and docker exec need Admin or Owner (0x000B0009). The read-only role can take a service down. Proof: snapshots",
+        "SEVERITY HIGH. Any cluster MEMBER, a Viewer included, can start / stop / restart services, start / stop / restart containers and prune docker images on a server: the routes check `verify_server_access` (membership) only, while the terminal, VNC and docker exec need Admin or Owner (0x000B0009). The read-only role can take a service down. Proof: snapshots (VEZHA-137)",
     ),
     (
         "container_logs_default_tail_is_1000 / matrix_get_container_logs",
-        "SEVERITY MEDIUM. A Viewer or Manager can read the logs of ANY container by id (a command to the agent, `tail` defaulting to 1000 lines); container logs commonly carry credentials and personal data, and the id is not checked against the containers the agent reports. Proof: snapshots",
+        "SEVERITY MEDIUM. A Viewer or Manager can read the logs of ANY container by id (a command to the agent, `tail` defaulting to 1000 lines); container logs commonly carry credentials and personal data, and the id is not checked against the containers the agent reports. Proof: snapshots (VEZHA-141)",
     ),
     (
         "control_service_name_reaches_the_agent_decoded_and_unchecked / control_container_id_reaches_the_agent_decoded_and_unchecked / container_logs_tail_is_passed_through_unvalidated / container_exec_container_id_reaches_the_agent_decoded_and_unchecked",
-        "SEVERITY MEDIUM (depends on the agent). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. Whether that is exploitable is the agent's contract (VEZHA-49). Proof: snapshots show the backend side only",
+        "SEVERITY MEDIUM (depends on the agent). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. Whether that is exploitable is the agent's contract (VEZHA-49). Proof: snapshots show the backend side only (VEZHA-140)",
     ),
     (
         "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
-        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited (TerminalOpen / TerminalCommand / TerminalClose). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test",
+        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited (TerminalOpen / TerminalCommand / TerminalClose). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test (VEZHA-142)",
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it",
-        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test",
+        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); a block pasted in ONE frame (`one\rtwo\r`) is stored as one line `onetwo` (`tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`);the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test (VEZHA-138)",
     ),
     (
         "tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership / tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership / sse_live_telemetry_keeps_streaming_after_the_user_is_blocked",
-        "SEVERITY HIGH. An open session is authorised once, at the upgrade. A user who is blocked or deleted keeps a working terminal / VNC / exec / dashboard for up to 60 s (the watchdog interval; proved by moving the clock) and is then dropped with no close frame and no reason; a user who is REMOVED from the cluster or demoted is never dropped (the watchdog reads only the blocked / deleted state, by design per its comment); and the SSE live-telemetry stream has no watchdog at all, so a blocked user keeps receiving telemetry indefinitely. Proof: tests (the 60 s bound by the paused clock)",
+        "SEVERITY HIGH. An open session is authorised once, at the upgrade. A user who is blocked or deleted keeps a working terminal / VNC / exec / dashboard for up to 60 s (the watchdog interval; proved by moving the clock) and is then dropped with no close frame and no reason; a user who is REMOVED from the cluster or demoted is never dropped (the watchdog reads only the blocked / deleted state, by design per its comment); and the SSE live-telemetry stream has no watchdog at all, so a blocked user keeps receiving telemetry indefinitely. Proof: tests (the 60 s bound by the paused clock) (VEZHA-139)",
     ),
     (
         "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
-        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test",
+        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test (VEZHA-143, also VEZHA-99)",
     ),
     (
         "terminal_accepts_a_foreign_origin",
-        "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot",
+        "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot (VEZHA-144)",
     ),
     (
         "tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_cluster / live_telemetry_ignores_the_cluster_of_the_path / historical_stream_ignores_the_cluster_of_the_path / services_ignore_the_cluster_of_the_path",
-        "SEVERITY LOW-MEDIUM. The `{cluster_id}` of the path is ignored by every route here (the server id alone decides); the terminal parses it and writes its audit rows under THAT cluster, so a session on a server of cluster A opened through the path of cluster C is audited in cluster C and absent from A's audit log. Same family as suite 2's path finding. Proof: snapshots and test",
+        "SEVERITY LOW-MEDIUM. The `{cluster_id}` of the path is ignored by every route here (the server id alone decides); the terminal parses it and writes its audit rows under THAT cluster, so a session on a server of cluster A opened through the path of cluster C is audited in cluster C and absent from A's audit log. Same family as suite 2's path finding. Proof: snapshots and test (VEZHA-145)",
     ),
     (
         "tunnel_terminal_needs_no_licence_and_ignores_a_paused_server",
-        "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test",
+        "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test (VEZHA-146)",
     ),
     (
         "tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keystroke / tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close",
-        "SEVERITY LOW. When the agent's stream ends the browser's socket stays open and keeps answering pings (the relay loop watches only its own channel, which the hub's tunnel registry keeps alive) until the user types, when the failed send ends it; and the agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything. A dead terminal looks connected. Proof: tests",
+        "SEVERITY LOW. When the agent's stream ends the browser's socket stays open and keeps answering pings (the relay loop watches only its own channel, which the hub's tunnel registry keeps alive) until the user types, when the failed send ends it; and the agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything. A dead terminal looks connected. Proof: tests (VEZHA-147)",
     ),
     (
         "tunnel_an_oversized_agent_message_tears_the_agent_connection_down",
-        "SEVERITY LOW-MEDIUM. One agent message above tonic's 4 MiB default decode limit (a VNC frame, a telemetry sample, terminal output) is a stream error: the hub deregisters the agent, every session and the telemetry stop, and the browser's socket stays open on a dead tunnel. No limit is configured on the ingress server. Proof: test",
+        "SEVERITY LOW-MEDIUM. One agent message above tonic's 4 MiB default decode limit (a VNC frame, a telemetry sample, terminal output) is a stream error: the hub deregisters the agent, every session and the telemetry stop, and the browser's socket stays open on a dead tunnel. No limit is configured on the ingress server. Proof: test (VEZHA-148)",
     ),
     (
         "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
-        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test",
+        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test (VEZHA-149)",
     ),
     (
         "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
-        "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. Proof: snapshots",
+        "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. Proof: snapshots (VEZHA-151)",
     ),
     (
         "sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes / historical_stream_owner_four_hourly_chunks_then_done",
-        "SEVERITY LOW-MEDIUM. A chunk whose query fails is logged and sent as an EMPTY chunk (`metrics: []`), then the stream finishes normally: the client cannot tell 'no data' from 'the database failed'. The `done` event carries `chunk` = `totalChunks` (4 of 4, one past the last data chunk). With a business database but no metrics database the route answers 500 0x000E0003 instead of an empty stream. Proof: snapshots and test",
+        "SEVERITY LOW-MEDIUM. A chunk whose query fails is logged and sent as an EMPTY chunk (`metrics: []`), then the stream finishes normally: the client cannot tell 'no data' from 'the database failed'. The `done` event carries `chunk` = `totalChunks` (4 of 4, one past the last data chunk). With a business database but no metrics database the route answers 500 0x000E0003 instead of an empty stream. Proof: snapshots and test (VEZHA-150)",
     ),
     (
         "control_service_agent_failure_is_a_200_with_success_false / control_container_agent_failure_is_a_200_with_success_false / container_logs_agent_failure_is_a_200_with_success_false / prune_images_agent_failure_is_a_200_with_success_false",
-        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots",
+        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots (VEZHA-151)",
     ),
     (
         "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events",
-        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process data unconditionally; the fake agent's sample has none, so the snapshots show the empty keys: the data itself is by code reading); the services and containers sections obey their flags. Proof: snapshots (keys), code reading (data)",
+        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process data unconditionally; the fake agent's sample has none, so the snapshots show the empty keys: the data itself is by code reading); the services and containers sections obey their flags. Proof: snapshots (keys), code reading (data) (VEZHA-152)",
+    ),
+    (
+        "a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends",
+        "SEVERITY HIGH. `AgentHub::deregister` removes the server's entry unconditionally: when an agent reconnects (a second stream registers and replaces the first) and the OLD stream then ends, its cleanup deregisters the server and drops the NEWER registration and the cached telemetry. The healthy new stream is shown offline: commands answer 502 0x000D0011, a terminal closes at once, and the new stream is never sent a command, although its telemetry is still ingested (the services list answers). Proof: test (VEZHA-153)",
+    ),
+    (
+        "historical_stream_first_sample_mid_minute_loses_that_minutes_bucket / historical_stream_server_with_one_sample_has_one_empty_chunk",
+        "SEVERITY LOW-MEDIUM. The chunk grid starts at the first raw sample's exact time but the chunk query keeps buckets with `bucket >= chunk_start`, and a 1-minute bucket starts at the minute: the bucket that CONTAINS a first sample taken 30 s into a minute is left out (the snapshot shows 9.0 at :05 and no 7.0 at :00). A server with a single sample streams one chunk whose range is empty (`bucket >= t AND bucket < t`) and so can never show that sample. Proof: snapshots (VEZHA-154)",
+    ),
+    (
+        "sse_web_stats_flags_register_no_viewer_and_push_no_collector_config / live_telemetry_with_the_other_optional_sections_asked_for",
+        "SEVERITY LOW-MEDIUM. `includeWebStats` and `includeStreamWeb` push the feature name `web_stats` into the viewer list, but `AgentHub::increment_viewers` knows only processes, containers and services: it returns at once for `web_stats`, so no collector config is pushed and the agent's web-log collector is on only when the cluster's configuration enables it, whatever the viewer asked for. Proof: test (VEZHA-155)",
     ),
 ];
 
@@ -194,7 +219,7 @@ pub(crate) static SUITE: Suite = Suite {
     in_scope,
     cases,
     matrices,
-    seed: cluster_fixture::seed,
+    seed,
     seed_metrics: Some(seed_metrics),
     metrics_note: "the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)",
     db_note: "database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)",
@@ -345,6 +370,44 @@ fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, 
             ))
             .await
             .expect("seed the historical samples");
+        // server-late: its first raw sample is 30 s into a minute, its last one is
+        // fixed in the past (so the number of chunks never depends on the clock).
+        // The 1-minute bucket that CONTAINS the first sample starts before it.
+        let late = fixture.id("late_server_id");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+                     ('{late}', 'cpu.total', 7, date_trunc('hour', NOW()) - interval '3 hours' + interval '30 seconds'),
+                     ('{late}', 'cpu.total', 9, date_trunc('hour', NOW()) - interval '3 minutes');
+                 INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count) VALUES
+                     (date_trunc('hour', NOW()) - interval '3 hours', '{late}', 'cpu.total', 7, 7, 7, 1),
+                     (date_trunc('hour', NOW()) - interval '3 hours' + interval '5 minutes', '{late}', 'cpu.total', 9, 9, 9, 1);"
+            ))
+            .await
+            .expect("seed server-late");
+    })
+}
+
+/// The cluster fixture of suite 2 plus `server-late` in cluster A (a server whose
+/// metric history starts in the middle of a minute, see [`seed_metrics`]).
+fn seed(db: &TestDb) -> LocalBoxFuture<'_, Fixture> {
+    Box::pin(async move {
+        let mut fixture = cluster_fixture::seed(db).await;
+        let late = Uuid::new_v4();
+        fixture.ids.push(("late_server_id".to_string(), late));
+        fixture.labels.push((late, "server-late".to_string()));
+        let client = connect_postgres(db.url(), "streaming-fixture")
+            .await
+            .expect("connect to the test database");
+        client
+            .execute(
+                "INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode)
+                 VALUES ($1, $2, 'late-01', 'late-01.example.test', 'linux', '', false, 'Active', true)",
+                &[&late, &fixture.id("cluster_id")],
+            )
+            .await
+            .expect("seed server-late");
+        fixture
     })
 }
 
@@ -534,7 +597,12 @@ fn history_cases() -> Vec<Case> {
             .env(Env::Metrics)
             .shared_db()
             .sse(10),
-        case("historical_stream_server_with_one_sample_has_one_empty_chunk", "GET", "/api/clusters/{cluster_id}/servers/{db_server_id}/historical-metrics-stream")
+        case("historical_stream_first_sample_mid_minute_loses_that_minutes_bucket", "GET", "/api/clusters/{cluster_id}/servers/{late_server_id}/historical-metrics-stream")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_server_with_one_sample_has_one_empty_chunk", "GET","/api/clusters/{cluster_id}/servers/{db_server_id}/historical-metrics-stream")
             .bearer_of(Who::Owner)
             .env(Env::Metrics)
             .shared_db()
@@ -1934,8 +2002,29 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
         &all_bytes(),
     );
     assert_eq!(expect_binary(&mut ws, "NATS output").await, all_bytes());
+    // the NATS path audits the terminal too: the open row, and the typed line
+    ws.send_binary(b"ls -l\r").await;
+    nats_publishes(&built, to_agent("terminal-data"), b"ls -l\r".to_vec()).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "1",
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand' AND metadata->>'command' = 'ls -l'",
+        "1",
+    )
+    .await;
     ws.send_close(1000, "bye").await;
     nats_publishes(&built, to_agent("stop-terminal"), Vec::new()).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
 
     // ---- vnc: start-vnc, every client frame on the `vnc` subject, stop-vnc
     let (mut ws, session, _) = open_nats_tunnel(&built, VNC, "start-vnc").await;
@@ -2154,6 +2243,7 @@ async fn sse_live_telemetry_follows_the_agent_and_drives_the_on_demand_collector
 
     // the client leaves: after the 5 s debounce the hub switches the collector off
     let leave_mark = agent.mark();
+    let left_at = Instant::now();
     drop(stream);
     agent_got(
         &built,
@@ -2167,6 +2257,13 @@ async fn sse_live_telemetry_follows_the_agent_and_drives_the_on_demand_collector
         },
     )
     .await;
+    // the stop is DEBOUNCED by 5 s (a viewer that comes back within it cancels
+    // it): never before 4.5 s after the client left
+    assert!(
+        left_at.elapsed() >= Duration::from_millis(4500),
+        "the collector was stopped {:?} after the viewer left",
+        left_at.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -2503,4 +2600,406 @@ async fn a_command_to_an_agent_that_cannot_be_reached_is_a_502_not_connected() {
         super::characterization::code_of(&response).as_deref(),
         Some("0x000D0011")
     );
+}
+
+// ---- QA round: hub registration, audit parser, windows and delays ------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    // the agent reconnects: a second stream for the same server replaces the
+    // first registration in the hub
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    // wait until the hub really routes to the SECOND stream (the registration
+    // happens just after the welcome): a probe command reaches it
+    let probe_mark = second.mark();
+    within("the hub to route to the second stream", STEP, async {
+        loop {
+            let _ = hub
+                .fire_command(
+                    server,
+                    9,
+                    [("session_id".to_string(), "probe".to_string())].into(),
+                )
+                .await;
+            if !second.received_since(probe_mark).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(hub.is_online(server).await);
+
+    // the OLD stream ends: its cleanup deregisters the server, which removes the
+    // NEWER registration too
+    built.agent.as_mut().unwrap().disconnect();
+    within("the hub to deregister the server", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // the second stream is healthy: its telemetry is still ingested ...
+    let mut newer = fake_agent::sample_telemetry(server);
+    newer.seq = 9;
+    second.send_telemetry(newer).await;
+    within("the second stream's telemetry in the hub", STEP, async {
+        loop {
+            if hub
+                .latest_telemetry(server)
+                .await
+                .is_some_and(|s| s.seq == 9)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // ... so the services list (read from that sample) answers, but the server
+    // counts as offline everywhere else: commands are refused with the no-agent 502 ...
+    let listed = call(&built, Some(Who::Owner), "GET", SERVICES, None).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json().as_array().map(Vec::len), Some(2));
+    let mark = second.mark();
+    let refused = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        super::characterization::code_of(&refused).as_deref(),
+        Some("0x000D0011")
+    );
+    // ... and a terminal is closed at once, with no command sent to the healthy agent
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut ws, _) = ws_connect(
+        addr,
+        &resolve(&built, TERMINAL_PATH),
+        &auth(&built, Who::Owner),
+    )
+    .await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    let end = ws
+        .expect_end("the terminal of an agent shown offline to close", STEP)
+        .await;
+    assert!(
+        matches!(end, WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)),
+        "{end:?}"
+    );
+    assert!(
+        second
+            .received_since(mark)
+            .iter()
+            .all(|r| !matches!(r, Received::Command { .. })),
+        "the healthy second stream was sent a command: {:?}",
+        second.received_since(mark)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_web_stats_flags_register_no_viewer_and_push_no_collector_config() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    // a viewer who asks for web stats and stream web: the feature name the route
+    // registers ("web_stats") is not one `increment_viewers` knows, so the hub
+    // pushes no config update for it
+    let mut web = open_sse(
+        &built,
+        Who::Viewer,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeWebStats=true&includeStreamWeb=true",
+    )
+    .await;
+    // a viewer of containers does register: it is the marker
+    let _containers = open_sse(
+        &built,
+        Who::Viewer,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeContainers=true",
+    )
+    .await;
+    agent_got(
+        &built,
+        "the config update that enables containers",
+        mark,
+        |r| match r {
+            Received::ConfigUpdate { active_collectors } if active_collectors.contains(&2) => {
+                Some(())
+            }
+            _ => None,
+        },
+    )
+    .await;
+    let updates: Vec<Vec<i32>> = agent
+        .received_since(mark)
+        .into_iter()
+        .filter_map(|r| match r {
+            Received::ConfigUpdate { active_collectors } => Some(active_collectors),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "only the containers viewer pushed a config: {updates:?}"
+    );
+    // the stream itself works and carries the web sections
+    let event = data_json(&web.expect_event("the first event", STEP).await);
+    assert_eq!(event["webStats"][0]["vhost"], "shop.example.test");
+    assert_eq!(event["streamWeb"][0]["containerKey"], "shop-proxy");
+}
+
+/// `(command, count)` of the TerminalCommand rows, oldest first.
+async fn typed_commands(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT COALESCE(string_agg(metadata->>'command', '|' ORDER BY created_at), '') FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let lines: [(&[u8], &str); 9] = [
+        (&b"ab\x7fc\r"[..], "ac"),       // DEL erases the last character
+        (&b"ab\x08c\r"[..], "ac"),       // so does BS
+        (&b"secret\x03ok\r"[..], "ok"),  // Ctrl+C drops the line typed so far
+        (&b"\x1b[Als\r"[..], "ls"),      // a cursor key is not text
+        (&b"\x1b[1;5Cpwd\r"[..], "pwd"), // a CSI sequence with parameters
+        (&b"\x1bOPid\r"[..], "id"),      // an SS3 sequence (F1)
+        (&b"a\tb\r"[..], "ab"),          // Tab (completion) is ignored
+        (&b"one\rtwo\r"[..], "onetwo"), // a pasted block is ONE line: Enter mid-chunk does not split
+        (&b"\x1b[200~echo hi\x1b[201~\r"[..], "echo hi"), // bracketed paste markers are stripped
+    ];
+    let mut expected = Vec::new();
+    for (index, (typed, stored)) in lines.iter().enumerate() {
+        ws.send_binary(typed).await;
+        expected.push(*stored);
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+            &(index + 1).to_string(),
+        )
+        .await;
+    }
+    // blank lines, and bytes that are not printable ASCII, store nothing: the
+    // next real line is the very next row
+    ws.send_binary(b"   \r").await;
+    ws.send_binary(b"\xc3\xa9\r").await;
+    ws.send_binary(b"after\r").await;
+    expected.push("after");
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        &expected.len().to_string(),
+    )
+    .await;
+    assert_eq!(typed_commands(&built).await, expected.join("|"));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_open_and_close_audit_rows_carry_the_user_the_server_the_cluster_and_the_client_ip()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let headers = auth(&built, Who::Owner);
+    let ip = headers
+        .iter()
+        .find(|(n, _)| n == "x-forwarded-for")
+        .unwrap()
+        .1
+        .clone();
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut ws, _) =
+        ws_connect(addr, &resolve(&built, TERMINAL_PATH), &headers).await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    agent.session_of(8, mark).await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let email = scalar(
+        &built,
+        "SELECT email FROM app_users WHERE id = '{owner_user_id}'",
+    )
+    .await;
+    for action in ["TerminalOpen", "TerminalClose"] {
+        let row = scalar(
+            &built,
+            &format!(
+                "SELECT actor_type || '|' || actor_id::text || '|' || cluster_id::text || '|' || resource_type || '|' || COALESCE(resource_id::text, '-') || '|' || COALESCE(metadata::text, '-') || '|' || COALESCE(ip, '-') FROM audit_log WHERE action = '{action}'"
+            ),
+        )
+        .await;
+        assert_eq!(
+            row,
+            format!(
+                "User|{}|{}|Server|{}|{{\"user_email\": \"{email}\"}}|{ip}",
+                fixture.id("owner_user_id"),
+                fixture.id("cluster_id"),
+                fixture.id("server_id"),
+            ),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-window")
+        .await
+        .expect("connect");
+    let fixture = built.fixture.as_ref().unwrap();
+    // a terminal opened 2 h ago and one opened 30 h ago, neither closed
+    for age in ["2 hours", "30 hours"] {
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO audit_log (cluster_id, actor_type, actor_id, action, resource_type, resource_id, created_at)
+                     VALUES ($1, 'User', $2, 'TerminalOpen', 'Server', $3, NOW() - interval '{age}')"
+                ),
+                &[&fixture.id("cluster_id"), &fixture.id("owner_user_id"), &fixture.id("server_id")],
+            )
+            .await
+            .expect("seed a terminal open row");
+    }
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let WsEvent::Text(text) = dashboard.expect_data("a snapshot", STEP).await else {
+        panic!("not a text frame");
+    };
+    let snapshot: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(snapshot["activeTerminalSessions"], 1, "{snapshot}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_live_telemetry_first_event_is_due_after_one_second_of_stream_time() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut stream = open_sse(&built, Who::Viewer, LIVE).await;
+    // From here the clock is paused: stream time moves only when advanced, so
+    // the 1 s tick is bounded from both sides without waiting for it.
+    tokio::time::pause();
+    let spin = |real: Duration| async move {
+        let until = std::time::Instant::now() + real;
+        while std::time::Instant::now() < until {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // let the server task start its 1 s sleep (no virtual time passes)
+    spin(Duration::from_millis(150)).await;
+    tokio::time::advance(Duration::from_millis(700)).await;
+    let until = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < until {
+        assert!(
+            stream.poll_event().await.is_none(),
+            "a telemetry event arrived before 1 s of stream time"
+        );
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let mut first = None;
+    while first.is_none() && std::time::Instant::now() < until {
+        first = stream.poll_event().await;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tokio::time::resume();
+    let first = first.expect("no event 1.2 s of stream time after the stream opened");
+    assert_eq!(data_json(&first)["seq"], 7);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_container_and_prune_commands_ride_nats_when_the_agent_is_on_another_node() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    for (method, path, expected_type, expected_params) in [
+        (
+            "POST",
+            SERVICE_RESTART,
+            1,
+            serde_json::json!({"service_name": "nginx.service"}),
+        ),
+        (
+            "POST",
+            CONTAINER_RESTART,
+            14,
+            serde_json::json!({"container_id": "c0ffee0123"}),
+        ),
+        (
+            "GET",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=25",
+            15,
+            serde_json::json!({"container_id": "c0ffee0123", "tail": "25"}),
+        ),
+        ("POST", PRUNE, 18, serde_json::json!({})),
+    ] {
+        let before = built
+            .nats
+            .as_ref()
+            .unwrap()
+            .published_on("vezha.cmd.")
+            .len();
+        let response = call(&built, Some(Who::Owner), method, path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["success"], true, "{path}");
+        assert_eq!(
+            response.json()["output"],
+            serde_json::json!({"stub": true, "commandType": expected_type}).to_string(),
+            "{path}"
+        );
+        let relayed = built.nats.as_ref().unwrap().published_on("vezha.cmd.");
+        assert_eq!(relayed.len(), before + 1, "{path}");
+        let command = relayed.last().unwrap();
+        assert_eq!(command.subject, format!("vezha.cmd.{server}"));
+        assert_eq!(
+            command.json(),
+            serde_json::json!({"command_type": expected_type, "params": expected_params}),
+            "{path}"
+        );
+    }
 }
