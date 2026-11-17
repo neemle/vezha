@@ -1,0 +1,35 @@
+Agent certificate minted by Enrollment/MintCert (structure; no PEM, key, serial or time is recorded)
+
+CA
+  subject CN: Vezha Internal Agent CA
+  issuer: self-signed
+  version: v3
+  basic constraints: CA = true
+  key usage: keyCertSign, cRLSign
+  validity: 3650 days from creation
+  stored in: ca_credentials (id 1; cert and private key in the database)
+
+agent certificate
+  version: v3
+  subject CN: <server id>
+  SAN URI: spiffe://vezha/server/<server id>
+  issuer: the CA subject
+  basic constraints: absent (not a CA)
+  key usage: digitalSignature, keyEncipherment
+  extended key usage: clientAuth only
+  signature: ecdsa-with-SHA256
+  validity: 30 days from now
+  serial: 16 random bytes (response: 32 hex chars), equal to the response serial
+  response window == certificate window: yes
+
+verification with webpki against the CA as the only trust anchor
+  client auth, inside the window: ok
+  client auth REQUIRED-present: ok
+  as a TLS server certificate: refused
+  before not_before / after not_after: refused
+  against another CA with the same name: refused
+
+response
+  key: PKCS#8 private key of the certificate (the CA key is not sent)
+  identity secret: 64 hex chars, rotated on every mint (second mint differs)
+  CA reused by the second mint: yes

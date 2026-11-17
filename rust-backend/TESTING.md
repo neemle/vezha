@@ -120,6 +120,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 138 snapshots (126 cases, 12 matrices), 36 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 36 tests (30 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
@@ -155,9 +156,11 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 36 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (115 tests: the suites' tiers, suite 4's and suite
-  5's dedicated tests, the evaluator tests and the notification worker tests);
-  the plain `cargo test` suite (199 tests) about 3 s.
+  Windows development machine (145 tests since suite 6: the suites' tiers, suite 4's and suite
+  5's dedicated tests, suite 6's 30 database tests (about 8 s on their own at 8
+  threads), the evaluator tests and the notification worker tests; 123-126 s
+  measured at 8 threads, about the same at 16);
+  the plain `cargo test` suite (205 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -397,6 +400,102 @@ an agent that is really connected to the hub.
   http_characterization_streaming` (the dedicated tests are in the same module;
   `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
   example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
+
+### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
+
+`src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
+matrix rows), 36 tests: 6 run in every `cargo test` (the method inventory guard,
+the snapshot-files guard, the pinned / uncovered documentation guard, the
+environment guard, the GeoIP builder, the VEZHA-153 reference guard), 30 need the
+database. Not a route suite: it drives the REAL gRPC servers
+(`run_enrollment_server`, `run_ingress_server`) over loopback, no production
+change. Dedicated tests write their snapshots through `record()`, which goes
+through the runner's `Normalizer` and `snapshot::verify_snapshot`
+(`VEZHA_UPDATE_SNAPSHOTS=1` updates, as in the HTTP suites) and refuses text that
+contains a certificate, a key, the test identity secret or a port.
+
+- **Its own database world** (`World::create`): 9 users (owner, owners with the
+  Reject / Ignore IP policy, blocked, deleted, platform-paused, two with geo
+  blocks), 9 clusters, 28 servers (every licence state, paused, ingest Ignore,
+  pinned IP, one with an identity secret), geo block rows. The only dates in
+  snapshots are offsets from the database's today (`+30d`), loopback is `<peer>`.
+- **Enrollment** (`enrollment_*`): the join matrix (22 rows), the reconnect matrix
+  (15), the mint matrix (11), what an attacker learns from the error messages
+  (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
+  all answer alike), the persisted rows (server, trial licence, consumed legacy
+  OTP row, the unified `otps` row that stays, no audit row), OTP guessing without
+  a limit, free trial licences without a server limit, two joins with one OTP
+  (forced deterministically with two replicas held at their first write by a
+  table lock, and the unforced race checked for consistency only), bootstrap
+  tokens per process, malformed messages. The web API routes (`generate-otp`,
+  `reconnect-otp`) produce the codes in the end-to-end tests.
+- **The certificate** (`the_minted_certificate_verifies_against_the_internal_ca_...`):
+  the CA row is created by the first mint; the certificate is checked by
+  `rustls-webpki` (chain to the CA as the only trust anchor, client-auth usage
+  required, refused as a server certificate, refused before `not_before` and after
+  `not_after`, refused against a CA of the same name with another key) and by a
+  small DER reader in the test (version 3, subject CN = the server id, SPIFFE URI
+  SAN, issuer = CA subject, no basic constraints, key usage digitalSignature +
+  keyEncipherment, extended key usage clientAuth only, ecdsa-with-SHA256, 30 days,
+  16-byte serial equal to the response, the response window equal to the
+  certificate's; the CA: self-signed, CA = true, keyCertSign + cRLSign, 10 years);
+  the returned private key matches the certificate's public key; a second mint
+  reuses the CA and rotates key, serial and identity secret. The snapshot
+  (`enrollment_certificate`) records the structure only: no PEM, key, serial or
+  time. Two dev-dependencies, `rustls-webpki` (feature `ring`) and
+  `rustls-pki-types`, are already in `Cargo.lock`: only this package's dependency
+  list in the lock file grows.
+- **The handshake matrices** (`handshake_*`, one row per Hello variant, 99 rows):
+  which server (empty, malformed, unknown, nil, upper case, simple, URN, braced),
+  what the hello records, IP (peer, `x-forwarded-for`, the agent's public IP,
+  pinned IP, the owner's mismatch policy, `ip_stick_mode`), owner and server state,
+  every licence state (18 rows), the identity proof (18 rows including the +-120 s
+  window at +-115 / 125 s), the first message (11 rows: no payload, a telemetry
+  sample, not protobuf, over 4 MiB, a second hello), geo blocks (21 rows over a
+  MaxMind database BUILT BY THE TEST from the format specification: continent,
+  country, subdivision, city levels, the global `Ingress` / `Total` / `Business`
+  block types, no database, an unreadable block table), the 30 s policy refresh on
+  the paused clock. The mTLS question is answered by `transport_security`: the
+  ingress is plain h2c, no client certificate is requested or checked, and no
+  forwarded-certificate header is read.
+- **Telemetry** (`telemetry_acceptance`): the ingress gets a NATS client, the real
+  alert evaluator runs on the same NATS stub (`alert_pipeline::Pipeline`) and
+  writes `metric_samples` into a plain-Postgres metrics database, so a sample is
+  followed hub -> NATS -> database; out of order and replayed sequence numbers,
+  a NaN, 300 samples back to back, a server told to Ignore. `frames_matrix`: every
+  other frame an agent can send, and the two fatal malformed ones.
+- **Commands, tunnels, relay** (`command_round_trip`, `tunnel_data`, `nats_relay`):
+  success, an agent error, 104 params, odd command types, 20 at once, the 30 s
+  timeout on the paused clock, a late result, a result from another agent
+  (dropped), a duplicate, a 2 MiB output; terminal / VNC bytes unchanged (3 MiB,
+  order, scoping by server); the NATS relay (`vezha.cmd.*`, `vezha.tunnel.*`,
+  `vezha.config.*`, `vezha.tunnel-out.*`).
+- **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
+  silent for an hour stays registered; behind a TCP forwarder that swallows every
+  byte (`Blackhole`) the server drops the agent only after the h2 keep-alive
+  (15 s ping, 20 s timeout); 40 connections with no hello and 40 rejected streams
+  stay open for an hour. The few real-time waits (300 ms) only assert an ABSENCE
+  (a stalled consumer, an unanswered malformed NATS request); what makes them mean
+  something is a completion that follows.
+- **The method inventory guard** reads `proto/vezha/v1/{enrollment,agent_control}.proto`
+  with `include_str!`: every `rpc` of the two services must be in `COVERED_METHODS`
+  (with test names that must exist in the file) or in `UNCOVERED_BEHAVIOURS`, and
+  the table may not name a method the protos do not have. `method_inventory` calls
+  every method on both real servers (each service is on its own port, the other
+  answers `Unimplemented`).
+- **Fake agent additions** (`fake_agent.rs`): `Enrollment` / `EnrollmentClient`
+  (the three methods and raw calls), `Ingress::start_with` (a GeoIP reader, a NATS
+  client), `OpenStream` (a raw `AgentStream`: any hello, any bytes, half-close,
+  poll without a timeout), `FakeAgent::connect_as` / `connect_on`, `sign_hello`
+  (the real agent's HMAC), `default_hello`. No production file changed.
+- **Time-dependent rows**: dates come from the database's `CURRENT_DATE` and
+  licences are seeded relative to it; a run that straddles midnight (database
+  time) can flip the `ends today` row. The identity window rows use +-115 / 125 s
+  from the moment of the call, so they hold for a call that takes under 5 s.
+- Run just the suite: `cargo test -p vezha-backend grpc_ingress_tests -- --include-ignored`
+  (about 8 s, 36 tests); one test by name as usual.
+- `PINNED_QUESTIONABLE` lists 21 findings with severity guess and proof level (test,
+  snapshot, code reading); no tracker ids yet.
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 

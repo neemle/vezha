@@ -1,0 +1,15 @@
+What an attacker without a valid code learns from the Enrollment error messages
+(one line per distinct answer, with every probe that produced it). The answers are
+IDENTICAL for a wrong code, an unknown cluster / server, an expired code and a code
+of another subject, so the three methods do not leak which part was wrong. A
+malformed UUID is the one difference (InvalidArgument 0x000C000C), and it tells
+only that the string is not a UUID.
+
+JoinWithOtp: NotFound [0x000C0002] Invalid or expired OTP
+    <- wrong OTP, no OTP outstanding, OTP of another cluster, expired OTP, cluster does not exist
+MintCert: Unauthenticated [0x000C0004] Invalid bootstrap token
+    <- empty token, random token, real server id, random suffix
+ReconnectWithOtp: NotFound [0x000C0003] Invalid or expired OTP
+    <- wrong OTP, unknown server, OTP of another server, expired OTP
+
+MintCert after a VALID token only: a deleted server is `NotFound [0x000C000B]` (see the mint matrix).

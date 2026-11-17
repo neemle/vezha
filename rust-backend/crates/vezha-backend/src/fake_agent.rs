@@ -113,12 +113,67 @@ pub(crate) struct Ingress {
     task: JoinHandle<()>,
 }
 
+/// What the ingress under test is wired to beyond the hub and the database
+/// (VEZHA-49). Everything is optional and in-process: a GeoIP reader built by
+/// the test, a NATS client for the NATS stub.
+#[derive(Default)]
+pub(crate) struct IngressOptions {
+    pub(crate) geoip: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
+    pub(crate) nats: Option<async_nats::Client>,
+}
+
+/// Binds a free loopback port by binding and releasing a listener (the
+/// servers take an address, not a listener), starts `spawn` on it and waits
+/// until a TCP connect succeeds; retried up to 8 times on a lost port race.
+async fn start_on_free_port(
+    what: &str,
+    spawn: impl Fn(SocketAddr, oneshot::Receiver<()>) -> JoinHandle<()>,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+    for attempt in 1..=8 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("a free loopback port")
+            .local_addr()
+            .expect("its address")
+            .port();
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = spawn(addr, rx);
+        // Ready when a TCP connect succeeds; a task that has already ended
+        // lost the port race.
+        let ready = within(&format!("the {what} server to listen"), STEP, async {
+            loop {
+                if task.is_finished() {
+                    return false;
+                }
+                if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if ready {
+            return (addr, tx, task);
+        }
+        assert!(
+            attempt < 8,
+            "the {what} server could not bind a loopback port"
+        );
+    }
+    unreachable!("the loop returns or asserts");
+}
+
 impl Ingress {
     /// Starts `grpc_modes::run_ingress_server` over the hub and business
     /// database of `state`. The port is picked by binding and releasing a
     /// loopback listener (the server takes an address, not a listener), so the
     /// start is retried on a bind failure.
     pub(crate) async fn start(state: &AppState) -> Ingress {
+        Self::start_with(state, IngressOptions::default()).await
+    }
+
+    /// [`Ingress::start`] with a GeoIP reader and / or a NATS client.
+    pub(crate) async fn start_with(state: &AppState, options: IngressOptions) -> Ingress {
         let pool = state
             .business_db
             .clone()
@@ -126,56 +181,480 @@ impl Ingress {
         let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
+            options.geoip,
             None,
-            None,
-            None,
+            options.nats,
         ));
-        for attempt in 1..=8 {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("a free loopback port")
-                .local_addr()
-                .expect("its address")
-                .port();
-            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-            let (tx, rx) = oneshot::channel::<()>();
+        let (addr, tx, task) = start_on_free_port("ingress", |addr, rx| {
             let runtime = runtime.clone();
-            let task = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let _ = crate::grpc_modes::run_ingress_server(addr, runtime, async move {
                     let _ = rx.await;
                 })
                 .await;
-            });
-            // Ready when a TCP connect succeeds; a task that has already ended
-            // lost the port race.
-            let ready = within("the ingress server to listen", STEP, async {
-                loop {
-                    if task.is_finished() {
-                        return false;
-                    }
-                    if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                        return true;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
             })
-            .await;
-            if ready {
-                return Ingress {
-                    addr,
-                    shutdown: Some(tx),
-                    task,
-                };
-            }
-            assert!(
-                attempt < 8,
-                "the ingress server could not bind a loopback port"
-            );
+        })
+        .await;
+        Ingress {
+            addr,
+            shutdown: Some(tx),
+            task,
         }
-        unreachable!("the loop returns or asserts");
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// A connected h2c channel to the ingress server.
+    pub(crate) async fn channel(&self) -> Channel {
+        connect_channel(self.addr).await
+    }
+
+    /// Opens an `AgentStream` with `first` as the first message (or none) and
+    /// the given request metadata; `Err` is the status the server answered
+    /// with before any message (a failed first-message check).
+    pub(crate) async fn open_stream(
+        &self,
+        first: Option<grpc::AgentToServer>,
+        metadata: &[(&str, &str)],
+    ) -> Result<OpenStream, tonic::Status> {
+        OpenStream::start(self.channel().await, first, metadata).await
+    }
+}
+
+async fn connect_channel(addr: SocketAddr) -> Channel {
+    within(
+        "the gRPC connect",
+        STEP,
+        Channel::from_shared(format!("http://{addr}"))
+            .expect("a channel uri")
+            .connect(),
+    )
+    .await
+    .expect("connect to the gRPC server")
+}
+
+/// The Enrollment service on a loopback port (`grpc_modes::run_enrollment_server`,
+/// the one `MODE=enrollment` runs), on a runtime of its own: bootstrap tokens
+/// live in the memory of the process that issued them.
+pub(crate) struct Enrollment {
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Enrollment {
+    pub(crate) async fn start(state: &AppState) -> Enrollment {
+        let pool = state
+            .business_db
+            .clone()
+            .expect("the enrollment server needs the business database");
+        Self::start_with_pool(state, pool).await
+    }
+
+    /// [`Enrollment::start`] on a database pool of the caller's (its own
+    /// connection: how a second replica of the service reaches the database).
+    pub(crate) async fn start_with_pool(state: &AppState, pool: crate::PgPool) -> Enrollment {
+        let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
+            pool,
+            state.agent_hub.clone(),
+            None,
+            None,
+            None,
+        ));
+        let (addr, tx, task) = start_on_free_port("enrollment", |addr, rx| {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                let _ = crate::grpc_modes::run_enrollment_server(addr, runtime, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            })
+        })
+        .await;
+        Enrollment {
+            addr,
+            shutdown: Some(tx),
+            task,
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) async fn channel(&self) -> Channel {
+        connect_channel(self.addr).await
+    }
+
+    pub(crate) async fn client(&self) -> EnrollmentClient {
+        EnrollmentClient {
+            channel: connect_channel(self.addr).await,
+        }
+    }
+}
+
+impl Drop for Enrollment {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
+}
+
+/// A tonic client for the three Enrollment methods (the production build
+/// generates no client half), plus raw calls for a malformed message or an
+/// unknown method.
+#[derive(Clone)]
+pub(crate) struct EnrollmentClient {
+    channel: Channel,
+}
+
+impl EnrollmentClient {
+    async fn unary<Req, Resp>(
+        &self,
+        path: &'static str,
+        request: Req,
+    ) -> Result<Resp, tonic::Status>
+    where
+        Req: prost::Message + Send + Sync + 'static,
+        Resp: prost::Message + Default + Send + Sync + 'static,
+    {
+        let mut client = tonic::client::Grpc::new(self.channel.clone());
+        within("the gRPC client to be ready", STEP, client.ready())
+            .await
+            .expect("the gRPC client is ready");
+        let response = within(
+            path,
+            STEP,
+            client.unary(
+                tonic::Request::new(request),
+                axum::http::uri::PathAndQuery::from_static(path),
+                tonic::codec::ProstCodec::<Req, Resp>::default(),
+            ),
+        )
+        .await?;
+        Ok(response.into_inner())
+    }
+
+    pub(crate) async fn join_with_otp(
+        &self,
+        request: grpc::JoinWithOtpRequest,
+    ) -> Result<grpc::JoinWithOtpResponse, tonic::Status> {
+        self.unary("/vezha.v1.Enrollment/JoinWithOtp", request)
+            .await
+    }
+
+    pub(crate) async fn reconnect_with_otp(
+        &self,
+        request: grpc::ReconnectWithOtpRequest,
+    ) -> Result<grpc::ReconnectWithOtpResponse, tonic::Status> {
+        self.unary("/vezha.v1.Enrollment/ReconnectWithOtp", request)
+            .await
+    }
+
+    pub(crate) async fn mint_cert(
+        &self,
+        request: grpc::MintCertRequest,
+    ) -> Result<grpc::MintCertResponse, tonic::Status> {
+        self.unary("/vezha.v1.Enrollment/MintCert", request).await
+    }
+
+    /// A unary call with raw request bytes on any path; the answer is the raw
+    /// response message.
+    pub(crate) async fn raw(
+        &self,
+        path: &'static str,
+        request: Vec<u8>,
+    ) -> Result<Vec<u8>, tonic::Status> {
+        raw_unary(self.channel.clone(), path, request).await
+    }
+}
+
+/// A unary call with raw request bytes on any path of any gRPC server.
+pub(crate) async fn raw_unary(
+    channel: Channel,
+    path: &'static str,
+    request: Vec<u8>,
+) -> Result<Vec<u8>, tonic::Status> {
+    let mut client = tonic::client::Grpc::new(channel);
+    within("the gRPC client to be ready", STEP, client.ready())
+        .await
+        .expect("the gRPC client is ready");
+    let response = within(
+        path,
+        STEP,
+        client.unary(
+            tonic::Request::new(request),
+            axum::http::uri::PathAndQuery::from_static(path),
+            RawBytesCodec,
+        ),
+    )
+    .await?;
+    Ok(response.into_inner())
+}
+
+// ---- raw codecs -------------------------------------------------------------
+
+/// Encodes a ready-made byte string as ONE gRPC message (so a test can send a
+/// message that is not valid protobuf) and decodes the answer as a
+/// `ServerToAgent`.
+#[derive(Default, Clone, Copy)]
+struct RawStreamCodec;
+
+struct RawEncoder;
+
+impl tonic::codec::Encoder for RawEncoder {
+    type Item = Vec<u8>;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: Vec<u8>,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), tonic::Status> {
+        use prost::bytes::BufMut;
+        dst.put_slice(&item);
+        Ok(())
+    }
+}
+
+struct ServerMessageDecoder;
+
+impl tonic::codec::Decoder for ServerMessageDecoder {
+    type Item = grpc::ServerToAgent;
+    type Error = tonic::Status;
+
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<grpc::ServerToAgent>, tonic::Status> {
+        prost::Message::decode(src)
+            .map(Some)
+            .map_err(|e| tonic::Status::internal(format!("decode: {e}")))
+    }
+}
+
+impl tonic::codec::Codec for RawStreamCodec {
+    type Encode = Vec<u8>;
+    type Decode = grpc::ServerToAgent;
+    type Encoder = RawEncoder;
+    type Decoder = ServerMessageDecoder;
+
+    fn encoder(&mut self) -> RawEncoder {
+        RawEncoder
+    }
+
+    fn decoder(&mut self) -> ServerMessageDecoder {
+        ServerMessageDecoder
+    }
+}
+
+/// Raw bytes both ways (a unary call whose message type does not matter).
+#[derive(Default, Clone, Copy)]
+struct RawBytesCodec;
+
+struct BytesDecoder;
+
+impl tonic::codec::Decoder for BytesDecoder {
+    type Item = Vec<u8>;
+    type Error = tonic::Status;
+
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<Vec<u8>>, tonic::Status> {
+        use prost::bytes::Buf;
+        let mut out = vec![0u8; src.remaining()];
+        src.copy_to_slice(&mut out);
+        Ok(Some(out))
+    }
+}
+
+impl tonic::codec::Codec for RawBytesCodec {
+    type Encode = Vec<u8>;
+    type Decode = Vec<u8>;
+    type Encoder = RawEncoder;
+    type Decoder = BytesDecoder;
+
+    fn encoder(&mut self) -> RawEncoder {
+        RawEncoder
+    }
+
+    fn decoder(&mut self) -> BytesDecoder {
+        BytesDecoder
+    }
+}
+
+/// What a stream gave the test when it looked.
+#[derive(Debug)]
+pub(crate) enum Inbound {
+    Message(grpc::ServerToAgent),
+    /// The server ended the stream normally.
+    Closed,
+    /// The stream failed with this status.
+    Failed(tonic::Status),
+    /// Nothing arrived within the bound (a real-time bound, or "now").
+    Silent,
+}
+
+/// A raw `AgentStream`: the test decides every message the "agent" sends
+/// (any `Hello`, a first message that is not a hello, bytes that are not
+/// protobuf) and reads everything the server sends back. Unlike
+/// [`FakeAgent`] it does not insist on an admitted `Welcome`.
+pub(crate) struct OpenStream {
+    to_server: Option<mpsc::Sender<Vec<u8>>>,
+    inbound: tonic::Streaming<grpc::ServerToAgent>,
+}
+
+impl OpenStream {
+    /// Opens the stream on `channel`; `first` is queued before the call (the
+    /// server answers the call only after its first message, so a stream with
+    /// no first message stays pending: poll the returned future by hand).
+    pub(crate) fn start(
+        channel: Channel,
+        first: Option<grpc::AgentToServer>,
+        metadata: &[(&str, &str)],
+    ) -> impl std::future::Future<Output = Result<OpenStream, tonic::Status>> + use<> {
+        Self::start_raw(
+            channel,
+            first.map(|message| prost::Message::encode_to_vec(&message)),
+            metadata,
+        )
+    }
+
+    /// [`OpenStream::start`] with the first message as raw bytes (valid
+    /// protobuf or not).
+    pub(crate) fn start_raw(
+        channel: Channel,
+        first: Option<Vec<u8>>,
+        metadata: &[(&str, &str)],
+    ) -> impl std::future::Future<Output = Result<OpenStream, tonic::Status>> + use<> {
+        Self::open(channel, first, metadata, false)
+    }
+
+    /// Like [`OpenStream::start_raw`], but the client half-closes right after
+    /// `first` (an agent that says nothing, or one message, and hangs up); the
+    /// wait for the server's answer is bounded.
+    pub(crate) async fn start_closed(
+        channel: Channel,
+        first: Option<Vec<u8>>,
+        metadata: &[(&str, &str)],
+    ) -> Result<OpenStream, tonic::Status> {
+        within(
+            "the answer to a stream the client already closed",
+            STEP,
+            Self::open(channel, first, metadata, true),
+        )
+        .await
+    }
+
+    fn open(
+        channel: Channel,
+        first: Option<Vec<u8>>,
+        metadata: &[(&str, &str)],
+        end_after_first: bool,
+    ) -> impl std::future::Future<Output = Result<OpenStream, tonic::Status>> + use<> {
+        let metadata: Vec<(String, String)> = metadata
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        async move {
+            let mut client = tonic::client::Grpc::new(channel);
+            let (to_server, outbound) = mpsc::channel::<Vec<u8>>(256);
+            if let Some(first) = first {
+                to_server
+                    .send(first)
+                    .await
+                    .expect("queue the first message");
+            }
+            let to_server = if end_after_first {
+                drop(to_server);
+                None
+            } else {
+                Some(to_server)
+            };
+            within("the gRPC client to be ready", STEP, client.ready())
+                .await
+                .expect("the gRPC client is ready");
+            let mut request = tonic::Request::new(ReceiverStream::new(outbound));
+            for (name, value) in &metadata {
+                request.metadata_mut().insert(
+                    tonic::metadata::MetadataKey::from_bytes(name.as_bytes())
+                        .expect("a metadata key"),
+                    value.parse().expect("a metadata value"),
+                );
+            }
+            let response = client
+                .streaming(
+                    request,
+                    axum::http::uri::PathAndQuery::from_static(
+                        "/vezha.v1.AgentControl/AgentStream",
+                    ),
+                    RawStreamCodec,
+                )
+                .await?;
+            Ok(OpenStream {
+                to_server,
+                inbound: response.into_inner(),
+            })
+        }
+    }
+
+    /// Queues one typed message.
+    pub(crate) async fn send(&self, message: grpc::AgentToServer) {
+        self.send_raw(prost::Message::encode_to_vec(&message)).await;
+    }
+
+    /// Queues one gRPC message with exactly these bytes.
+    pub(crate) async fn send_raw(&self, bytes: Vec<u8>) {
+        let tx = self.to_server.as_ref().expect("the send half is open");
+        within("queueing a message", STEP, tx.send(bytes))
+            .await
+            .expect("the stream is open");
+    }
+
+    /// Half-closes: the client sends no more (what an agent going away does).
+    pub(crate) fn close_send(&mut self) {
+        self.to_server = None;
+    }
+
+    /// The next server message, waiting at most `limit` of real time.
+    pub(crate) async fn next(&mut self, limit: Duration) -> Inbound {
+        match tokio::time::timeout(limit, self.inbound.message()).await {
+            Err(_) => Inbound::Silent,
+            Ok(Ok(Some(message))) => Inbound::Message(message),
+            Ok(Ok(None)) => Inbound::Closed,
+            Ok(Err(status)) => Inbound::Failed(status),
+        }
+    }
+
+    /// What is available right now (`Silent` if nothing), for use under a
+    /// paused clock where a timeout would not be wall time.
+    pub(crate) async fn poll_now(&mut self) -> Inbound {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let mut next = Box::pin(self.inbound.message());
+        match futures_util::poll!(&mut next) {
+            std::task::Poll::Pending => Inbound::Silent,
+            std::task::Poll::Ready(Ok(Some(message))) => Inbound::Message(message),
+            std::task::Poll::Ready(Ok(None)) => Inbound::Closed,
+            std::task::Poll::Ready(Err(status)) => Inbound::Failed(status),
+        }
+    }
+
+    /// The `Welcome` the server answers the hello with (panics on anything
+    /// else).
+    pub(crate) async fn welcome(&mut self) -> grpc::Welcome {
+        match self.next(STEP).await {
+            Inbound::Message(grpc::ServerToAgent {
+                payload: Some(grpc::server_to_agent::Payload::Welcome(welcome)),
+            }) => welcome,
+            other => panic!("expected a welcome, got {other:?}"),
+        }
     }
 }
 
@@ -201,18 +680,47 @@ pub(crate) struct FakeAgent {
     task: JoinHandle<()>,
 }
 
-fn hello(server_id: Uuid) -> grpc::AgentToServer {
-    grpc::AgentToServer {
-        payload: Some(grpc::agent_to_server::Payload::Hello(grpc::Hello {
-            server_id: server_id.to_string(),
-            agent_version: "0.0.0-fake".to_string(),
-            hostname: "fake-agent".to_string(),
-            os: "linux".to_string(),
-            arch: "x86_64".to_string(),
-            session_id: "fake-agent-session".to_string(),
-            ..Default::default()
-        })),
+/// The hello a fake agent says: no identity proof (what a legacy agent sends).
+pub(crate) fn default_hello(server_id: Uuid) -> grpc::Hello {
+    grpc::Hello {
+        server_id: server_id.to_string(),
+        agent_version: "0.0.0-fake".to_string(),
+        hostname: "fake-agent".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        session_id: "fake-agent-session".to_string(),
+        ..Default::default()
     }
+}
+
+/// `hello` as the first message of a stream.
+pub(crate) fn hello_message(hello: grpc::Hello) -> grpc::AgentToServer {
+    grpc::AgentToServer {
+        payload: Some(grpc::agent_to_server::Payload::Hello(hello)),
+    }
+}
+
+/// Fills the identity fields of `hello` the way the real agent does
+/// (`mock-agent` `sign_identity`): HMAC-SHA256 with the hex secret over
+/// `identity_v1|{server_id}|{session_id}|{nonce}|{timestamp}`, hex encoded.
+pub(crate) fn sign_hello(
+    mut hello: grpc::Hello,
+    secret_hex: &str,
+    nonce_hex: &str,
+    timestamp: i64,
+) -> grpc::Hello {
+    use hmac::{Hmac, Mac};
+    let secret = hex::decode(secret_hex).expect("a hex secret");
+    let payload = format!(
+        "identity_v1|{}|{}|{nonce_hex}|{timestamp}",
+        hello.server_id, hello.session_id
+    );
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&secret).expect("an HMAC key");
+    mac.update(payload.as_bytes());
+    hello.identity_hmac_hex = hex::encode(mac.finalize().into_bytes());
+    hello.identity_nonce_hex = nonce_hex.to_string();
+    hello.identity_timestamp = timestamp;
+    hello
 }
 
 impl FakeAgent {
@@ -224,19 +732,33 @@ impl FakeAgent {
         server_id: Uuid,
         script: AgentScript,
     ) -> FakeAgent {
-        let channel = within(
-            "the gRPC connect",
-            STEP,
-            Channel::from_shared(format!("http://{}", ingress.addr()))
-                .expect("a channel uri")
-                .connect(),
-        )
-        .await
-        .expect("connect to the ingress server");
+        Self::connect_as(ingress, default_hello(server_id), script).await
+    }
+
+    /// [`FakeAgent::connect`] with an arbitrary hello (identity proof, a public
+    /// IP, ...); the admitted `Welcome` is still required.
+    pub(crate) async fn connect_as(
+        ingress: &Ingress,
+        hello: grpc::Hello,
+        script: AgentScript,
+    ) -> FakeAgent {
+        let server_id: Uuid = hello.server_id.parse().expect("a hello for a server id");
+        let channel = ingress.channel().await;
+        Self::connect_on(channel, hello, script, server_id).await
+    }
+
+    /// Like [`FakeAgent::connect_as`] on a channel the caller made (for
+    /// example through a forwarding proxy).
+    pub(crate) async fn connect_on(
+        channel: Channel,
+        hello: grpc::Hello,
+        script: AgentScript,
+        server_id: Uuid,
+    ) -> FakeAgent {
         let mut grpc_client = tonic::client::Grpc::new(channel);
         let (to_server, outbound) = mpsc::channel::<grpc::AgentToServer>(256);
         to_server
-            .send(hello(server_id))
+            .send(hello_message(hello))
             .await
             .expect("queue the hello");
         within("the gRPC client to be ready", STEP, grpc_client.ready())
@@ -400,6 +922,17 @@ impl FakeAgent {
             },
         )
         .await
+    }
+
+    /// Whether the stream the agent reads from has ended (the server closed
+    /// it or it failed).
+    pub(crate) fn stream_ended(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Sends any payload (a result for a command nobody sent, a heartbeat, ...).
+    pub(crate) async fn send_payload(&self, payload: grpc::agent_to_server::Payload) {
+        self.send(payload).await;
     }
 
     async fn send(&self, payload: grpc::agent_to_server::Payload) {
@@ -688,7 +1221,9 @@ mod tests {
             .unwrap();
         let mut client = tonic::client::Grpc::new(channel);
         let (tx, rx) = mpsc::channel(4);
-        tx.send(hello(Uuid::new_v4())).await.unwrap();
+        tx.send(hello_message(default_hello(Uuid::new_v4())))
+            .await
+            .unwrap();
         client.ready().await.unwrap();
         let response = client
             .streaming(

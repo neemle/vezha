@@ -1,0 +1,62 @@
+gRPC Enrollment/ReconnectWithOtp on the real server (loopback). Database: the ingress world.
+Same layout as the join matrix. A reconnect changes no server row and no licence.
+
+valid OTP made by the web API route
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+the same OTP again (it was consumed)
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+valid OTP (seeded)
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+valid OTP, server id in upper case
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+wrong OTP
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+empty OTP
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+OTP of ANOTHER server of the cluster
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+expired OTP
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+no OTP row
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+unknown server id
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
+
+server id is not a UUID
+  -> InvalidArgument [0x000C000C] invalid server_id
+  db: no change
+
+valid OTP, owner BLOCKED
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+valid OTP, owner DELETED
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+valid OTP, server of a paused platform owner
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 1 -> 0
+
+valid OTP, platform-paused server
+  -> OK bootstrap=<server>:<32 hex>
+  db: reconnect otp rows 2 -> 1

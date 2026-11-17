@@ -1,0 +1,11 @@
+gRPC AgentControl: a second stream for one server while the first is open
+(an agent reconnecting before the old stream is torn down, or a second agent with the
+same id on a server without an identity secret).
+
+second hello admitted: true
+hub entries for the server: 1 (the newest registration replaces the old one)
+a command sent by the hub goes to: the newest stream (true); the old stream received 0 commands
+old stream told that it was replaced (SessionEvicted): false
+old stream still open and still read by the server: true
+telemetry of the OLD stream overwrites the hub's sample of the NEW stream (latest wins, by arrival): true
+the old stream's END deregisters the NEW registration too: see suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends

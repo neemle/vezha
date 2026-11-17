@@ -1,0 +1,93 @@
+gRPC AgentControl: the identity proof in the Hello (HMAC-SHA256 over
+`identity_v1|server_id|session_id|nonce|timestamp`, key = the secret MintCert issued).
+Mandatory only when the server row has an `identity_secret`; s_secret has one,
+s_total has none. The window is +-120 s. Every refusal gives the SAME message, and a
+refusal does not tell whether the secret, the nonce or the clock was wrong.
+
+no proof fields (a legacy agent on a server that HAS a secret)
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+valid proof, timestamp now
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+the SAME hello again later (a replay: the nonce is never remembered)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+HMAC with its last hex digit changed
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+HMAC that is not hex
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+HMAC in upper-case hex (decoded the same)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+HMAC truncated to 16 bytes
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+empty nonce (signed over the empty nonce)
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+timestamp 0
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+timestamp 115 s in the past
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+timestamp 125 s in the past
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+timestamp 115 s in the future
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+timestamp 125 s in the future
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+session_id changed after signing (the HMAC covers it)
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+version, hostname and PUBLIC IP changed after signing (not covered by the HMAC)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.77 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="tampered" arch="x86_64" last_ip=198.51.100.77 has_gui=Some(false) last_seen_at=set
+
+signed with another secret
+  -> REJECTED reason=ServerNotFound message="Identity proof required"
+      hub: not registered
+
+proof made with s_secret's secret for a server WITHOUT a secret (the proof is not looked at)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+garbage proof fields on a server without a secret (admitted: ignored)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set

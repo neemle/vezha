@@ -57,6 +57,8 @@ mod http_characterization_streaming_tests;
 #[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
+mod grpc_ingress_tests;
+#[cfg(test)]
 mod socket_harness;
 #[cfg(test)]
 mod http_harness;

@@ -1,0 +1,25 @@
+gRPC AgentControl: the command round trip hub -> agent -> hub over the real stream.
+The timeout is moved with the paused tokio clock, nothing sleeps.
+
+success: success=true output="agent output for command 10" error="" exit_code=0
+  the agent saw: command_type=10, params={"service_name": "nginx"}, command_id is a UUID: true
+
+agent error: success=false output="" error="agent refused command 11" (a failed command is an Ok result of the hub, not an Err)
+
+104 params including an empty key, control characters and a 1 MiB value reach the agent unchanged: true
+
+command types 0, -1, 9999 and i32::MAX are relayed as they are (the hub validates nothing; the proto knows 0..=34)
+
+20 concurrent commands: each gets its own answer, every command id is unique
+
+server with no agent: send_command = Err("Agent not connected"), fire_command = Err("Agent not connected")
+
+fire_command to a connected agent: Ok(()) (no answer is awaited)
+
+silent agent: pending at 29 s, at 31 s: Err("Command timed out") (the timeout is the hub's 30 s)
+
+a result that arrives after the timeout: dropped silently, the stream keeps going
+
+a result for this command id from ANOTHER agent: dropped (the waiter is scoped to the server it was sent to)
+
+the right agent's result: success=false exit_code=7 output of 2097152 bytes, error="boom"; the first of two results with one id wins, an unknown id was ignored

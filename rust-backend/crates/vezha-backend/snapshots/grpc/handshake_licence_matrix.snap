@@ -1,0 +1,113 @@
+gRPC AgentControl: the policy in the Welcome for every licence and server state
+(hello of a legacy agent, loopback, no GeoIP). `ingest` Ignore tells the agent to
+stop sending telemetry; the ingress itself keeps accepting it (see telemetry_acceptance).
+The proto also declares IgnoreReason IP_MISMATCH and RejectionReason INVALID_CERT /
+IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced.
+
+licence Total, 30 days left
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence 720
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel720 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence level the ingress does not know (`Bogus`)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+no licence assigned
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence ended yesterday
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence ends TODAY (still valid: no grace day, no cut-off hour)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=today 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence starts tomorrow
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence is_active = false
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence soft-deleted (deleted_at)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+licence PAUSED by an admin (paused_at set, is_active still true)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+assignment deactivated yesterday
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+assignment that activates in 5 days (activates_at is not compared)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the NEWEST assignment wins)
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+two licences: Total valid, a newer 720 that ended yesterday (the expired one is skipped)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server platform-paused, licensed
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server platform-paused AND unlicensed (both reasons, in this order)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server ingest_mode = Ignore, licensed (Ignore with NO reason)
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set

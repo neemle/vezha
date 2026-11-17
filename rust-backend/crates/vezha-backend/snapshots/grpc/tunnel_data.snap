@@ -1,0 +1,17 @@
+gRPC AgentControl: tunnel (terminal / VNC) bytes through the stream, at the hub
+(`register_tunnel_guarded`, `deliver_tunnel_data`, `send_terminal_data`, `send_vnc_data`).
+The browser side (WebSockets, audit, close semantics) is suite 5.
+
+agent -> hub: every byte value, an empty frame and a 3 MiB frame arrive unchanged; a VncData frame reaches a session registered as a terminal (the kind is not checked, only the session id)
+
+500 frames in a burst arrive in order
+
+agent -> hub: the action field (1 data, 2 resize, 3 started, 4 exited, or 99) is dropped on the way in: only the bytes are delivered
+
+a frame for the session from ANOTHER agent, and one for an unknown session: dropped (the next frame delivered is the marker)
+
+a frame for a session after its guard was dropped: dropped
+
+hub -> agent: terminal and VNC frames with actions 1, 2 and 99 arrive with their action and bytes (6 frames, actions [1, 1, 2, 2, 99, 99]); the hub does not restrict the action
+
+hub -> a server with no agent: Err("Agent not connected")

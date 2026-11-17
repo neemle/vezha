@@ -1,0 +1,189 @@
+gRPC AgentControl/AgentStream, the first message (Hello) and the Welcome, on the real
+ingress server over loopback, no GeoIP database, no identity secret on the servers.
+`<peer>` is the loopback address of the test client. Dates are offsets from today.
+`db:` is what the hello wrote on the server row (it is reset before each row; `arch`
+starts as "seed-arch"). `hub:` is whether the agent is in the hub right after the Welcome.
+
+== which server (the id is the only claim of a legacy agent) ==
+
+legacy hello (no identity proof) for a licensed server
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server_id empty
+  -> REJECTED reason=ServerNotFound message="Invalid server_id"
+      hub: not registered
+
+server_id is not a UUID
+  -> REJECTED reason=ServerNotFound message="Invalid server_id"
+      hub: not registered
+
+server_id with surrounding spaces
+  -> REJECTED reason=ServerNotFound message="Invalid server_id"
+      hub: not registered
+
+server_id is the nil UUID
+  -> REJECTED reason=ServerNotFound message="Server not found"
+      hub: not registered
+
+server_id unknown (random UUID)
+  -> REJECTED reason=ServerNotFound message="Server not found"
+      hub: not registered
+
+server_id in upper case
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server_id without hyphens
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server_id as a URN
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server_id in braces
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+== what the hello records on the server row (version, arch, last_ip, has_gui, last_seen_at only) ==
+
+agent_version and arch empty (arch keeps its old value, version stays NULL)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+has_gui = true
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(true) last_seen_at=set
+
+agent_version of 100000 bytes (stored as sent)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=<100000 bytes> arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+hostname, os, os_version, proxy fields, local_ips and an empty session_id (none is stored or used)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+== IP: effective IP, pinned IP, the owner's mismatch policy (told to the agent, not enforced) ==
+
+no public IP, no forwarded header: the gRPC peer is the effective IP
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+pinned 203.0.113.50, the agent reports the SAME public IP (policy Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+
+pinned 203.0.113.50, the agent reports ANOTHER IP (policy Allow): admitted, last_ip follows the agent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+
+same, owner policy REJECT: the policy is only TOLD to the agent, the ingress admits
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+
+same, owner policy IGNORE
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+
+same, ip_stick_mode = false on the server (the column is not read by the ingress)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+
+x-forwarded-for 198.51.100.7 only
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
+
+x-forwarded-for with a chain: the first entry counts
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.7 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.7 has_gui=Some(false) last_seen_at=set
+
+x-forwarded-for first entry garbage: ignored, the peer is used
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+the agent's own public IP beats x-forwarded-for
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+
+agent_public_ip garbage: ignored
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+agent_public_ip is an IPv6 address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=2001:db8::1 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=2001:db8::1 has_gui=Some(false) last_seen_at=set
+
+== owner and server state ==
+
+owner BLOCKED
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+owner DELETED
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+owner platform-paused (app_users.platform_paused) with a bogus app_users.license_level
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server platform-paused (servers.platform_paused)
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+
+server ingest_mode = Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set

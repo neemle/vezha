@@ -1,0 +1,6228 @@
+//! gRPC ingress characterization (VEZHA-49): the Enrollment and AgentControl
+//! services over loopback with an in-process agent.
+//!
+//! Pins what the REAL servers (`grpc_modes::run_enrollment_server` and
+//! `run_ingress_server`, the ones `MODE=enrollment` and `MODE=ingress` run) answer
+//! TODAY. Nothing here says the behaviour is right: what looks wrong is left alone
+//! and listed in [`PINNED_QUESTIONABLE`]. No production code changed; the test
+//! support is `fake_agent` (an Enrollment client, a raw `AgentStream` that sends
+//! any hello and any bytes, `Ingress::start_with` for a GeoIP reader and a NATS
+//! client) and this file.
+//!
+//! # What is covered (the services are `Enrollment` and `AgentControl`)
+//!
+//! * Enrollment: `JoinWithOtp`, `ReconnectWithOtp`, `MintCert`; the certificate is
+//!   verified against the internal CA (`webpki`: chain, client-auth usage,
+//!   validity; the rest of the X.509 structure by a small DER reader here).
+//! * AgentControl: `AgentStream`: the hello matrix (a snapshot row per variant),
+//!   identity proof, geo blocks over a GeoIP database BUILT BY THE TEST, telemetry
+//!   (the hub, NATS, and the metrics database through the real alert evaluator),
+//!   commands (success, agent error, the 30 s timeout), tunnel data, the NATS relay,
+//!   the 30 s policy refresh, idle and keep-alive behaviour on the paused clock.
+//! * The method inventory guard: every `rpc` of the two services in `proto/` is
+//!   called on the real servers and is covered by a test or listed in
+//!   [`UNCOVERED_BEHAVIOURS`].
+//!
+//! # How the ingress is protected on the wire (what the code does)
+//!
+//! `run_ingress_server` is a plain h2c listener: no TLS, no client certificate
+//! request, no certificate check (its comment says Traefik terminates TLS). The
+//! only identity proof is the HMAC over the hello, mandatory only for a server that
+//! has an `identity_secret`; see [`PINNED_QUESTIONABLE`] for what follows.
+//!
+//! # Snapshots
+//!
+//! `snapshots/grpc/*.snap`, written by the dedicated tests through `record`, which
+//! goes through the runner's `Normalizer` (UUIDs are `<label>` / `<uuid-N>`,
+//! timestamps and dates `<ts>` / `<date>`, opaque tokens `<token>`) and
+//! `snapshot::verify_snapshot`. Loopback is `<peer>`; dates are shown as an offset
+//! from today (`+30d`); certificates and keys are never recorded (only structure:
+//! subject, validity in days, usages), and the OTP codes, bootstrap tokens and
+//! identity secrets only as shape. Update with `VEZHA_UPDATE_SNAPSHOTS=1`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use uuid::Uuid;
+
+use super::connect_postgres;
+use super::fake_agent::{
+    AgentScript, Enrollment, EnrollmentClient, FakeAgent, Inbound, Ingress, IngressOptions,
+    OpenStream, Received, default_hello, hello_message, sample_telemetry, sign_hello,
+};
+use super::http_harness::{TestApp, TestRequest, next_client_ip};
+use super::oidc_stub::SeedUser;
+use super::pg_test_harness::TestDb;
+use super::proto::v1 as grpc;
+use super::snapshot::{Normalizer, recorded_names, snapshots_dir, verify_snapshot};
+use super::socket_harness::{STEP, within};
+
+const SUITE: &str = "grpc";
+
+/// Every snapshot this suite writes (the guard compares this with the files).
+const SNAPSHOTS: &[&str] = &[
+    "enrollment_join_matrix",
+    "enrollment_reconnect_matrix",
+    "enrollment_mint_matrix",
+    "enrollment_certificate",
+    "enrollment_persisted_rows",
+    "enrollment_error_oracle",
+    "handshake_matrix",
+    "handshake_licence_matrix",
+    "handshake_identity_matrix",
+    "handshake_geo_matrix",
+    "handshake_first_message_matrix",
+    "handshake_policy_refresh",
+    "duplicate_connection",
+    "telemetry_acceptance",
+    "frames_matrix",
+    "command_round_trip",
+    "tunnel_data",
+    "nats_relay",
+    "transport_security",
+    "method_inventory",
+];
+
+/// Branches that are deliberately NOT characterised, as `(what, why)`.
+const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
+    (
+        "`Enrollment/MintCert`: the 30-minute bootstrap token expiry and the `ca_credentials` first-use race between two replicas",
+        "the token lifetime is read from the wall clock (`Utc::now()`), not from the tokio clock, so the paused clock cannot move it, and a real 30-minute wait is not a test; the CA row race needs two processes. Both by code reading (`consume_bootstrap_token`, `ensure_ca_credentials`)",
+    ),
+    (
+        "`AgentControl/AgentStream`: the Redis publish of every telemetry sample (`vezha:telemetry:<server>` with a 30 s expiry)",
+        "the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, not SET ... EX; the ingress is started without a Redis connection here. By code reading (`publish_telemetry_to_redis`); the hub and NATS paths of the same sample ARE recorded",
+    ),
+    (
+        "`AgentControl/AgentStream`: TLS in front of the ingress (Traefik), the real peer address behind it, h2 connection limits and flow-control windows under load",
+        "the server is a plain h2c listener in this repository and the proxy is not part of it. What the process itself does with a missing or foreign certificate, a forwarded-certificate header and a TLS hello is recorded in `transport_security`; its 4 / 8 MiB windows and the 15 s / 20 s h2 keep-alive are exercised only through the black-hole proxy test",
+    ),
+    (
+        "`AgentControl/AgentStream`: a message over 4 MiB (tonic's decode limit) and what it does to the other sessions",
+        "owned by suite 5, `tunnel_an_oversized_agent_message_tears_the_agent_connection_down` (VEZHA-148): not repeated; `handshake_first_message_matrix` here only records a 5 MiB hello, and the 50 000-metric sample in `frames_matrix` stays under the limit",
+    ),
+    (
+        "`AgentControl/AgentStream`: a reconnecting agent shown offline after its old stream ends",
+        "owned by suite 5, `a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends` (VEZHA-153): not duplicated; `the_vezha_153_test_of_suite_5_is_still_there` guards that it exists and `duplicate_connection` records everything else about a second stream",
+    ),
+    (
+        "the metrics database as TimescaleDB (`metric_samples` as a hypertable, compression, the 1-minute aggregate)",
+        "the metrics database is a plain-Postgres stand-in (VEZHA-31): the evaluator's INSERT is recorded, not the extension's storage behaviour",
+    ),
+    (
+        "OTP timing: whether the string comparison of an OTP can be timed from outside",
+        "the comparison is a plain `==` after a database read on a shared connection; a timing difference would be far below the noise of the database and the network on a loopback test, so it is listed as code reading in PINNED_QUESTIONABLE and not measured",
+    ),
+    (
+        "the ingress behind its real proxy: X-Forwarded-For trust, h2 limits, connection reuse, IPv6 listening",
+        "the listener binds one address given by the caller and the tests use IPv4 loopback with no proxy; what Traefik adds, strips or limits is outside the repository's code",
+    ),
+    (
+        "the policy refresh at 30 s as the ONLY enforcement point of a paused / unlicensed / blocked state",
+        "the refresh is proved (`handshake_policy_refresh`); what the AGENT does with `ingest_mode = Ignore` (drop its own telemetry, send heartbeats) is the agent's contract, not the backend's",
+    ),
+    (
+        "frames the agent sends that the backend does not read at all: `HeartbeatEvent`, `UserSessionEvent`, `RemovableStorageEvent`",
+        "the ingress drops them (`handle_agent_message` ignores every payload it does not know); `frames_matrix` records that each one leaves the stream and the hub untouched, which is all there is to observe (see PINNED_QUESTIONABLE)",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Each entry names the test or snapshot that
+/// proves it, a severity guess and the proof level. No tracker ids (the
+/// orchestrator adds them).
+///
+/// The first element lists the proofs, separated by ` / `: tests of this file,
+/// snapshot names, or `code reading`. A guard checks that each exists.
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    (
+        "a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
+        "SEVERITY HIGH (while any server has no identity secret; every server JoinWithOtp creates has none until its agent runs MintCert). For such a server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows",
+    ),
+    (
+        "a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_identity_matrix",
+        "SEVERITY MEDIUM. The identity proof can be replayed: the nonce is never remembered, so a captured Hello is accepted again and on two live connections at once for 120 s either side of its timestamp; the HMAC covers only server id, session id, nonce and timestamp, so the public IP, version and every other field can be changed after signing (the public IP decides the geo check). Proof: test and snapshot rows",
+    ),
+    (
+        "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
+        "SEVERITY MEDIUM-HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test",
+    ),
+    (
+        "handshake_geo_matrix / handshake_matrix",
+        "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows)",
+    ),
+    (
+        "handshake_licence_matrix",
+        "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows",
+    ),
+    (
+        "enrollment_join_matrix / handshake_matrix",
+        "SEVERITY LOW-MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows",
+    ),
+    (
+        "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
+        "SEVERITY MEDIUM-HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test",
+    ),
+    (
+        "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards / code reading (validate_join_otp compares with `==`)",
+        "SEVERITY MEDIUM. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison",
+    ),
+    (
+        "two_joins_with_one_otp_can_both_win_when_their_checks_interleave / concurrent_joins_on_one_connection_keep_the_database_consistent",
+        "SEVERITY LOW-MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test",
+    ),
+    (
+        "enrollment_persisted_rows",
+        "SEVERITY LOW-MEDIUM. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot",
+    ),
+    (
+        "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
+        "SEVERITY LOW-MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test",
+    ),
+    (
+        "enrollment_join_matrix / handshake_matrix",
+        "SEVERITY LOW. Agent-supplied text is stored verbatim with no length or character limit: a 100 000-byte hostname becomes the server's name and hostname, a hostname with a newline and markup is stored as is, a 100 000-byte agent_version is written to `servers.agent_version` (up to the 4 MiB message limit per hello, per server). Proof: snapshot rows",
+    ),
+    (
+        "connections_that_never_authenticate_are_never_timed_out_and_not_limited",
+        "SEVERITY LOW-MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test",
+    ),
+    (
+        "a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration",
+        "SEVERITY MEDIUM (DoS across users, severity depends on the 2048-frame channel filling). `deliver_tunnel_data` awaits the send into a tunnel's channel while holding the read lock of the tunnel registry: when a consumer stops reading, its agent's whole inbound loop stops (telemetry and command results), a waiting writer then blocks every later reader, so registering ANY tunnel for any server and delivering any other agent's tunnel data and telemetry waits until the stalled consumer drains. Proof: test (channel capacity 1 stands for a full 2048-slot channel)",
+    ),
+    (
+        "telemetry_acceptance",
+        "SEVERITY LOW-MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot",
+    ),
+    (
+        "frames_matrix / code reading (last_seen_at is written only by the hello)",
+        "SEVERITY LOW. HeartbeatEvent, UserSessionEvent and RemovableStorageEvent are read and dropped (the proto says events are accepted in IGNORE mode), so no removable-storage incident can come from an agent through this path and a heartbeat refreshes nothing; `servers.last_seen_at` is written only by the hello, so it does not move while the agent stays connected. A malformed frame in the middle of a stream ends it with a normal end and no status. Proof: snapshot (the frames), code reading (last_seen_at)",
+    ),
+    (
+        "nats_relay",
+        "SEVERITY LOW-MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side)",
+    ),
+    (
+        "duplicate_connection_and_reconnect",
+        "SEVERITY LOW-MEDIUM. A second stream for a server replaces the first in the hub but the first is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the NEWER registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test",
+    ),
+    (
+        "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
+        "SEVERITY LOW. What a caller who knows only a server id learns: `Invalid server_id` (not a UUID) vs `Server not found` vs `Identity proof required` (the server exists AND is enrolled with a secret) vs an admission (it exists and is legacy), so an id is checkable and its protection level visible; every identity failure is reported with RejectionReason SERVER_NOT_FOUND although the server exists; a first message that cannot be decoded returns the nested tonic status as Debug text (`status: Internal, message: ..., details: [], metadata: MetadataMap { ... }`). Proof: snapshot rows",
+    ),
+    (
+        "transport_security / code reading (run_ingress_server, ca::mint_agent_cert)",
+        "SEVERITY MEDIUM (a misleading control). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation)",
+    ),
+];
+
+// ---------------------------------------------------------------------------
+// The database world
+// ---------------------------------------------------------------------------
+
+/// A licence of a test server, in days from today.
+#[derive(Clone, Copy)]
+struct Lic {
+    level: &'static str,
+    start: i32,
+    end: i32,
+    is_active: bool,
+    deleted: bool,
+    paused: bool,
+    activates: i32,
+    deactivated: Option<i32>,
+}
+
+const OK: Lic = Lic {
+    level: "Total",
+    start: -30,
+    end: 30,
+    is_active: true,
+    deleted: false,
+    paused: false,
+    activates: -30,
+    deactivated: None,
+};
+
+struct Srv {
+    name: &'static str,
+    cluster: &'static str,
+    paused: bool,
+    ingest: &'static str,
+    pinned: &'static str,
+    secret: bool,
+    lics: &'static [Lic],
+}
+
+const SRV: Srv = Srv {
+    name: "",
+    cluster: "c_main",
+    paused: false,
+    ingest: "Active",
+    pinned: "",
+    secret: false,
+    lics: &[OK],
+};
+
+/// The identity secret of `s_secret` (a test constant, never recorded).
+const SECRET_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+const SERVERS: &[Srv] = &[
+    Srv {
+        name: "s_total",
+        ..SRV
+    },
+    Srv {
+        name: "s_360",
+        lics: &[Lic { level: "360", ..OK }],
+        ..SRV
+    },
+    Srv {
+        name: "s_720",
+        lics: &[Lic { level: "720", ..OK }],
+        ..SRV
+    },
+    Srv {
+        name: "s_bogus",
+        lics: &[Lic {
+            level: "Bogus",
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_nolic",
+        lics: &[],
+        ..SRV
+    },
+    Srv {
+        name: "s_expired",
+        lics: &[Lic {
+            start: -60,
+            end: -1,
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_ends_today",
+        lics: &[Lic { end: 0, ..OK }],
+        ..SRV
+    },
+    Srv {
+        name: "s_not_started",
+        lics: &[Lic {
+            start: 1,
+            end: 30,
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_inactive",
+        lics: &[Lic {
+            is_active: false,
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_lic_deleted",
+        lics: &[Lic {
+            deleted: true,
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_lic_paused",
+        lics: &[Lic { paused: true, ..OK }],
+        ..SRV
+    },
+    Srv {
+        name: "s_assign_deactivated",
+        lics: &[Lic {
+            deactivated: Some(-1),
+            ..OK
+        }],
+        ..SRV
+    },
+    Srv {
+        name: "s_assign_future",
+        lics: &[Lic { activates: 5, ..OK }],
+        ..SRV
+    },
+    Srv {
+        name: "s_two",
+        lics: &[
+            Lic {
+                activates: -100,
+                ..OK
+            },
+            Lic {
+                level: "360",
+                activates: -10,
+                ..OK
+            },
+        ],
+        ..SRV
+    },
+    Srv {
+        name: "s_two_expired_newer",
+        lics: &[
+            Lic {
+                activates: -100,
+                ..OK
+            },
+            Lic {
+                level: "720",
+                start: -60,
+                end: -1,
+                activates: -10,
+                ..OK
+            },
+        ],
+        ..SRV
+    },
+    Srv {
+        name: "s_paused",
+        paused: true,
+        ..SRV
+    },
+    Srv {
+        name: "s_ignore",
+        ingest: "Ignore",
+        ..SRV
+    },
+    Srv {
+        name: "s_paused_nolic",
+        paused: true,
+        lics: &[],
+        ..SRV
+    },
+    Srv {
+        name: "s_secret",
+        secret: true,
+        ..SRV
+    },
+    Srv {
+        name: "s_pinned",
+        pinned: "203.0.113.50",
+        ..SRV
+    },
+    Srv {
+        name: "s_pinned_reject",
+        cluster: "c_reject",
+        pinned: "203.0.113.50",
+        ..SRV
+    },
+    Srv {
+        name: "s_pinned_ignore",
+        cluster: "c_ignore",
+        pinned: "203.0.113.50",
+        ..SRV
+    },
+    Srv {
+        name: "s_blocked_owner",
+        cluster: "c_blocked",
+        ..SRV
+    },
+    Srv {
+        name: "s_deleted_owner",
+        cluster: "c_deleted",
+        ..SRV
+    },
+    Srv {
+        name: "s_owner_paused",
+        cluster: "c_paused",
+        ..SRV
+    },
+    Srv {
+        name: "s_geo",
+        cluster: "c_geo",
+        ..SRV
+    },
+    Srv {
+        name: "s_geo2",
+        cluster: "c_geo2",
+        ..SRV
+    },
+    Srv {
+        name: "s_other",
+        cluster: "c_other",
+        ..SRV
+    },
+];
+
+/// `(cluster, owner)` pairs; every owner is a user of the same name pattern.
+const CLUSTERS: &[(&str, &str)] = &[
+    ("c_main", "owner"),
+    ("c_other", "owner"),
+    ("c_reject", "owner_reject"),
+    ("c_ignore", "owner_ignore"),
+    ("c_blocked", "owner_blocked"),
+    ("c_deleted", "owner_deleted"),
+    ("c_paused", "owner_paused"),
+    ("c_geo", "owner_geo"),
+    ("c_geo2", "owner_geo2"),
+];
+
+struct World {
+    app: TestApp,
+    db: tokio_postgres::Client,
+    ids: Vec<(String, Uuid)>,
+    /// The database's `CURRENT_DATE` (the ingress compares licence dates with it).
+    today: NaiveDate,
+}
+
+impl World {
+    async fn create() -> World {
+        let test_db = TestDb::create().await.expect("create the test database");
+        let db = connect_postgres(test_db.url(), "grpc-ingress-world")
+            .await
+            .expect("connect to the test database");
+        let mut ids: Vec<(String, Uuid)> = Vec::new();
+        let mut users: Vec<(&str, SeedUser)> = vec![
+            ("root", SeedUser::new("root@vezha.test").platform_admin()),
+            ("owner", SeedUser::new("owner@vezha.test")),
+            ("owner_reject", SeedUser::new("owner-reject@vezha.test")),
+            ("owner_ignore", SeedUser::new("owner-ignore@vezha.test")),
+            (
+                "owner_blocked",
+                SeedUser::new("owner-blocked@vezha.test").blocked(),
+            ),
+            (
+                "owner_deleted",
+                SeedUser::new("owner-deleted@vezha.test").deleted(),
+            ),
+            ("owner_paused", SeedUser::new("owner-paused@vezha.test")),
+            ("owner_geo", SeedUser::new("owner-geo@vezha.test")),
+            ("owner_geo2", SeedUser::new("owner-geo2@vezha.test")),
+        ];
+        for (name, user) in users.iter_mut() {
+            user.insert(&db).await;
+            ids.push(((*name).to_string(), user.id));
+        }
+        for (cluster, _) in CLUSTERS {
+            ids.push(((*cluster).to_string(), Uuid::new_v4()));
+        }
+        for server in SERVERS {
+            ids.push((server.name.to_string(), Uuid::new_v4()));
+        }
+        let id_of = |name: &str| -> Uuid {
+            ids.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, id)| *id)
+                .unwrap_or_else(|| panic!("no id named `{name}`"))
+        };
+        let mut sql = String::new();
+        for (cluster, owner) in CLUSTERS {
+            sql.push_str(&format!(
+                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{}', '{}', '{cluster}', 300);",
+                id_of(cluster),
+                id_of(owner)
+            ));
+        }
+        sql.push_str(&format!(
+            "UPDATE app_users SET ip_mismatch_policy = 'Reject' WHERE id = '{}';
+             UPDATE app_users SET ip_mismatch_policy = 'Ignore' WHERE id = '{}';
+             UPDATE app_users SET platform_paused = TRUE, license_level = 'Bogus' WHERE id = '{}';",
+            id_of("owner_reject"),
+            id_of("owner_ignore"),
+            id_of("owner_paused"),
+        ));
+        for server in SERVERS {
+            let server_id = id_of(server.name);
+            let owner = CLUSTERS
+                .iter()
+                .find(|(c, _)| *c == server.cluster)
+                .map(|(_, o)| *o)
+                .expect("the cluster of a server");
+            let secret = if server.secret {
+                format!("decode('{SECRET_HEX}', 'hex')")
+            } else {
+                "NULL".to_string()
+            };
+            sql.push_str(&format!(
+                "INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, identity_secret)
+                   VALUES ('{server_id}', '{}', '{}', '{}.test', 'linux', '{}', {}, '{}', TRUE, {secret});",
+                id_of(server.cluster),
+                server.name,
+                server.name,
+                server.pinned,
+                server.paused,
+                server.ingest,
+            ));
+            for lic in server.lics {
+                let license = Uuid::new_v4();
+                let assignment = Uuid::new_v4();
+                let deactivated = lic
+                    .deactivated
+                    .map(|d| format!("CURRENT_DATE + ({d})"))
+                    .unwrap_or_else(|| "NULL".to_string());
+                sql.push_str(&format!(
+                    "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_active, deleted_at, paused_at)
+                       VALUES ('{license}', '{}', '{}', CURRENT_DATE + ({}), 1, CURRENT_DATE + ({}), '{}', {}, {}, {});
+                     INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at)
+                       VALUES ('{assignment}', '{server_id}', '{license}', CURRENT_DATE + ({}), {deactivated});",
+                    id_of(owner),
+                    lic.level,
+                    lic.start,
+                    lic.end,
+                    id_of("root"),
+                    lic.is_active,
+                    if lic.deleted { "NOW()" } else { "NULL" },
+                    if lic.paused { "NOW()" } else { "NULL" },
+                    lic.activates,
+                ));
+            }
+        }
+        // geo blocks: an owner's own and the global ones (only the 'Ingress' and
+        // 'Total' types reach the ingress)
+        sql.push_str(&format!(
+            "INSERT INTO geo_blocks (id, customer_id, level, code) VALUES
+               (gen_random_uuid(), '{g1}', 'Country', 'US'),
+               (gen_random_uuid(), '{g1}', 'Subdivision', 'BY'),
+               (gen_random_uuid(), '{g1}', 'City', 'Paris'),
+               (gen_random_uuid(), '{g2}', 'Continent', 'AS'),
+               (gen_random_uuid(), '{g2}', 'Country', 'de');
+             INSERT INTO global_geo_blocks (id, level, code, block_type) VALUES
+               (gen_random_uuid(), 'Country', 'RU', 'Ingress'),
+               (gen_random_uuid(), 'Country', 'CN', 'Total'),
+               (gen_random_uuid(), 'Country', 'KP', 'Business'),
+               (gen_random_uuid(), 'Planet', 'MARS', 'Ingress');",
+            g1 = id_of("owner_geo"),
+            g2 = id_of("owner_geo2"),
+        ));
+        db.batch_execute(&sql)
+            .await
+            .expect("seed the ingress world");
+        let today: NaiveDate = db
+            .query_one("SELECT CURRENT_DATE", &[])
+            .await
+            .expect("the database's date")
+            .get(0);
+        let app = TestApp::with_database(test_db).await;
+        World {
+            app,
+            db,
+            ids,
+            today,
+        }
+    }
+
+    fn id(&self, name: &str) -> Uuid {
+        self.ids
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| *id)
+            .unwrap_or_else(|| panic!("no id named `{name}`"))
+    }
+
+    /// The normaliser that shows every named id as `<name-with-dashes>`.
+    fn norm(&self) -> Normalizer {
+        let names: Vec<(String, String)> = self
+            .ids
+            .iter()
+            .map(|(name, id)| (id.to_string(), name.replace('_', "-")))
+            .collect();
+        Normalizer::with_names(&names)
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        self.db
+            .query_one(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"))
+            .get(0)
+    }
+
+    async fn text(&self, sql: &str) -> String {
+        self.db
+            .query_one(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"))
+            .get(0)
+    }
+
+    async fn exec(&self, sql: &str) {
+        self.db
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+    }
+
+    /// `d` days from the database's today, as `+3d` / `-1d` / `today`.
+    fn day_offset(&self, date: NaiveDate) -> String {
+        match (date - self.today).num_days() {
+            0 => "today".to_string(),
+            n if n > 0 => format!("+{n}d"),
+            n => format!("{n}d"),
+        }
+    }
+
+    fn token_of(&self, owner: &str) -> String {
+        // every seeded owner is a `SeedUser`; its token carries the matching sub
+        let email = format!("{}@vezha.test", owner.replace('_', "-"));
+        self.app
+            .stub
+            .mint(&crate::oidc_stub::TokenSpec::user(&email).sub(self.id(owner)))
+    }
+
+    /// The production route that generates a join OTP (the one the web UI
+    /// calls); returns the code.
+    async fn http_join_otp(&self, cluster: &str) -> String {
+        let response = self
+            .app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!("/api/clusters/{}/servers/generate-otp", self.id(cluster)),
+                )
+                .bearer(&self.token_of("owner"))
+                .client_ip(&next_client_ip()),
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 200, "{}", response.text());
+        response.json()["otp"].as_str().expect("an otp").to_string()
+    }
+
+    /// The production route that generates a reconnect OTP.
+    async fn http_reconnect_otp(&self, cluster: &str, server: Uuid) -> String {
+        let response = self
+            .app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!(
+                        "/api/clusters/{}/servers/{server}/reconnect-otp",
+                        self.id(cluster)
+                    ),
+                )
+                .bearer(&self.token_of("owner"))
+                .client_ip(&next_client_ip()),
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 200, "{}", response.text());
+        response.json()["otp"].as_str().expect("an otp").to_string()
+    }
+
+    /// A join OTP row exactly as `generate_join_otp` writes it (both tables).
+    async fn seed_join_otp(&self, cluster: &str, otp: &str, expires: &str) {
+        let cluster = self.id(cluster);
+        self.exec(&format!(
+            "DELETE FROM cluster_join_otps WHERE cluster_id = '{cluster}';
+             DELETE FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster}';
+             INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ('{cluster}', '{otp}', {expires});
+             INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES ('cluster_join', '{cluster}', '{otp}', {expires});"
+        ))
+        .await;
+    }
+
+    async fn seed_reconnect_otp(&self, server: &str, otp: &str, expires: &str) {
+        let server = self.id(server);
+        self.exec(&format!(
+            "DELETE FROM server_reconnect_otps WHERE server_id = '{server}';
+             DELETE FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server}';
+             INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ('{server}', '{otp}', {expires});
+             INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES ('server_reconnect', '{server}', '{otp}', {expires});"
+        ))
+        .await;
+    }
+}
+
+const FUTURE: &str = "NOW() + interval '10 minutes'";
+
+// ---------------------------------------------------------------------------
+// Snapshot plumbing
+// ---------------------------------------------------------------------------
+
+/// Records `text` as `snapshots/grpc/<name>.snap` (update mode from the
+/// environment) after a final scrub: nothing that looks like key material, a
+/// secret or a port may reach a snapshot.
+fn record(name: &str, text: &str) {
+    assert!(
+        SNAPSHOTS.contains(&name),
+        "snapshot `{name}` is not in SNAPSHOTS"
+    );
+    for forbidden in [
+        "BEGIN CERTIFICATE",
+        "BEGIN PRIVATE KEY",
+        "PRIVATE KEY",
+        SECRET_HEX,
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "snapshot `{name}` contains `{forbidden}`"
+        );
+    }
+    let mut text = text.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if let Err(message) = verify_snapshot(SUITE, name, &text) {
+        panic!("{message}");
+    }
+}
+
+/// `Code message` of a status, the form every enrollment row uses.
+fn status_text(status: &tonic::Status) -> String {
+    format!("{:?} {}", status.code(), status.message())
+}
+
+fn join_request(cluster: impl ToString, otp: &str) -> grpc::JoinWithOtpRequest {
+    grpc::JoinWithOtpRequest {
+        otp: otp.to_string(),
+        cluster_id: cluster.to_string(),
+        hostname: "joiner-01".to_string(),
+        os: "linux".to_string(),
+        os_version: "6.1".to_string(),
+        arch: "x86_64".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoIP database built by the test
+// ---------------------------------------------------------------------------
+
+/// One record of the test GeoIP database.
+struct GeoRecord {
+    continent: &'static str,
+    country: &'static str,
+    subdivision: &'static str,
+    city: &'static str,
+}
+
+fn mmdb_control(kind: u8, len: usize) -> Vec<u8> {
+    assert!(len < 29, "test records are small");
+    if kind <= 7 {
+        vec![(kind << 5) | len as u8]
+    } else {
+        vec![len as u8, kind - 7]
+    }
+}
+
+fn mmdb_str(s: &str) -> Vec<u8> {
+    let mut out = mmdb_control(2, s.len());
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn mmdb_uint(kind: u8, value: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = value
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|b| *b == 0)
+        .collect();
+    let mut out = mmdb_control(kind, bytes.len());
+    out.extend(bytes);
+    out
+}
+
+fn mmdb_map(entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut out = mmdb_control(7, entries.len());
+    for (key, value) in entries {
+        out.extend(mmdb_str(key));
+        out.extend(value);
+    }
+    out
+}
+
+fn mmdb_array(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = mmdb_control(11, items.len());
+    for item in items {
+        out.extend(item);
+    }
+    out
+}
+
+fn geo_record_bytes(record: &GeoRecord) -> Vec<u8> {
+    let mut entries = vec![
+        (
+            "continent",
+            mmdb_map(vec![("code", mmdb_str(record.continent))]),
+        ),
+        (
+            "country",
+            mmdb_map(vec![("iso_code", mmdb_str(record.country))]),
+        ),
+    ];
+    if !record.subdivision.is_empty() {
+        entries.push((
+            "subdivisions",
+            mmdb_array(vec![mmdb_map(vec![(
+                "iso_code",
+                mmdb_str(record.subdivision),
+            )])]),
+        ));
+    }
+    if !record.city.is_empty() {
+        entries.push((
+            "city",
+            mmdb_map(vec![(
+                "names",
+                mmdb_map(vec![("en", mmdb_str(record.city))]),
+            )]),
+        ));
+    }
+    mmdb_map(entries)
+}
+
+#[derive(Clone, Copy)]
+enum Child {
+    Empty,
+    Node(usize),
+    Data(usize),
+}
+
+/// A MaxMind DB (IPv4 tree, 24-bit records) holding exactly `entries`
+/// (`"a.b.c.d/len"` prefixes that do not overlap), built by hand from the
+/// format specification so that a test needs no database file.
+fn build_geoip(entries: &[(&str, GeoRecord)]) -> maxminddb::Reader<Vec<u8>> {
+    let mut nodes: Vec<[Child; 2]> = vec![[Child::Empty; 2]];
+    let mut data: Vec<u8> = Vec::new();
+    let mut offsets: Vec<usize> = Vec::new();
+    for (index, (cidr, record)) in entries.iter().enumerate() {
+        offsets.push(data.len());
+        data.extend(geo_record_bytes(record));
+        let (ip, len) = cidr.split_once('/').expect("a CIDR");
+        let ip: std::net::Ipv4Addr = ip.parse().expect("an IPv4 prefix");
+        let len: u32 = len.parse().expect("a prefix length");
+        let bits = u32::from(ip);
+        let mut current = 0usize;
+        for depth in 0..len {
+            let bit = ((bits >> (31 - depth)) & 1) as usize;
+            if depth == len - 1 {
+                nodes[current][bit] = Child::Data(index);
+            } else {
+                match nodes[current][bit] {
+                    Child::Node(next) => current = next,
+                    Child::Empty => {
+                        nodes.push([Child::Empty; 2]);
+                        let next = nodes.len() - 1;
+                        nodes[current][bit] = Child::Node(next);
+                        current = next;
+                    }
+                    Child::Data(_) => panic!("overlapping prefixes in the test GeoIP database"),
+                }
+            }
+        }
+    }
+    let node_count = nodes.len();
+    let record_value = |child: Child| -> u32 {
+        match child {
+            Child::Empty => node_count as u32,
+            Child::Node(n) => n as u32,
+            Child::Data(d) => (node_count + 16 + offsets[d]) as u32,
+        }
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    for node in &nodes {
+        for child in node {
+            let value = record_value(*child);
+            bytes.extend_from_slice(&value.to_be_bytes()[1..]);
+        }
+    }
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend(data);
+    bytes.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+    bytes.extend(mmdb_map(vec![
+        ("binary_format_major_version", mmdb_uint(5, 2)),
+        ("binary_format_minor_version", mmdb_uint(5, 0)),
+        ("build_epoch", mmdb_uint(9, 1_700_000_000)),
+        ("database_type", mmdb_str("GeoIP2-City")),
+        (
+            "description",
+            mmdb_map(vec![("en", mmdb_str("vezha test"))]),
+        ),
+        ("ip_version", mmdb_uint(5, 4)),
+        ("languages", mmdb_array(vec![mmdb_str("en")])),
+        ("node_count", mmdb_uint(6, node_count as u64)),
+        ("record_size", mmdb_uint(5, 24)),
+    ]));
+    maxminddb::Reader::from_source(bytes).expect("the hand-built GeoIP database is readable")
+}
+
+// ---------------------------------------------------------------------------
+// X.509: a small DER reader and the CA verification
+// ---------------------------------------------------------------------------
+
+struct Der<'a> {
+    tag: u8,
+    body: &'a [u8],
+}
+
+fn der_read(input: &[u8]) -> (Der<'_>, &[u8]) {
+    let tag = input[0];
+    let (len, offset) = if input[1] < 0x80 {
+        (input[1] as usize, 2)
+    } else {
+        let n = (input[1] & 0x7f) as usize;
+        let mut len = 0usize;
+        for byte in &input[2..2 + n] {
+            len = (len << 8) | *byte as usize;
+        }
+        (len, 2 + n)
+    };
+    (
+        Der {
+            tag,
+            body: &input[offset..offset + len],
+        },
+        &input[offset + len..],
+    )
+}
+
+fn der_children(body: &[u8]) -> Vec<Der<'_>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (item, tail) = der_read(rest);
+        out.push(item);
+        rest = tail;
+    }
+    out
+}
+
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+/// What the checks need from one certificate.
+#[derive(Debug)]
+struct CertFacts {
+    version: u8,
+    serial: Vec<u8>,
+    signature_algorithm_is_ecdsa_sha256: bool,
+    issuer_cn: String,
+    subject_cn: String,
+    issuer_der: Vec<u8>,
+    subject_der: Vec<u8>,
+    not_before: i64,
+    not_after: i64,
+    public_key: Vec<u8>,
+    key_usage: Vec<&'static str>,
+    extended_key_usage_client_auth_only: Option<bool>,
+    san_uris: Vec<String>,
+    is_ca: Option<bool>,
+}
+
+fn pem_to_der(pem: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let text = std::str::from_utf8(pem).expect("PEM is text");
+    let body: String = text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .expect("PEM body is base64")
+}
+
+fn der_name_cn(name: &Der<'_>) -> String {
+    for rdn in der_children(name.body) {
+        for attribute in der_children(rdn.body) {
+            let parts = der_children(attribute.body);
+            if parts[0].body == OID_COMMON_NAME {
+                return String::from_utf8_lossy(parts[1].body).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn der_time(item: &Der<'_>) -> i64 {
+    let text = std::str::from_utf8(item.body).expect("ASCII time");
+    let format = match item.tag {
+        0x17 => "%y%m%d%H%M%SZ",
+        0x18 => "%Y%m%d%H%M%SZ",
+        other => panic!("unexpected time tag {other:#x}"),
+    };
+    chrono::NaiveDateTime::parse_from_str(text, format)
+        .expect("a certificate time")
+        .and_utc()
+        .timestamp()
+}
+
+fn parse_cert(der: &[u8]) -> CertFacts {
+    let (certificate, _) = der_read(der);
+    let parts = der_children(certificate.body);
+    let tbs = der_children(parts[0].body);
+    let mut index = 0;
+    let mut version = 1;
+    if tbs[0].tag == 0xa0 {
+        version = der_children(tbs[0].body)[0].body[0] + 1;
+        index = 1;
+    }
+    let serial = tbs[index].body.to_vec();
+    let algorithm = der_children(tbs[index + 1].body);
+    let issuer = &tbs[index + 2];
+    let validity = der_children(tbs[index + 3].body);
+    let subject = &tbs[index + 4];
+    let spki = der_children(tbs[index + 5].body);
+    let mut facts = CertFacts {
+        version,
+        serial,
+        signature_algorithm_is_ecdsa_sha256: algorithm[0].body == OID_ECDSA_SHA256,
+        issuer_cn: der_name_cn(issuer),
+        subject_cn: der_name_cn(subject),
+        issuer_der: issuer.body.to_vec(),
+        subject_der: subject.body.to_vec(),
+        not_before: der_time(&validity[0]),
+        not_after: der_time(&validity[1]),
+        public_key: spki[1].body[1..].to_vec(),
+        key_usage: Vec::new(),
+        extended_key_usage_client_auth_only: None,
+        san_uris: Vec::new(),
+        is_ca: None,
+    };
+    for item in &tbs[index + 6..] {
+        if item.tag != 0xa3 {
+            continue;
+        }
+        let extensions = der_children(der_children(item.body)[0].body);
+        for extension in extensions {
+            let fields = der_children(extension.body);
+            let oid = fields[0].body;
+            let value = fields.last().expect("an extension value").body;
+            if oid == OID_KEY_USAGE {
+                let (bits, _) = der_read(value);
+                let names = [
+                    "digitalSignature",
+                    "nonRepudiation",
+                    "keyEncipherment",
+                    "dataEncipherment",
+                    "keyAgreement",
+                    "keyCertSign",
+                    "cRLSign",
+                    "encipherOnly",
+                    "decipherOnly",
+                ];
+                for (i, name) in names.iter().enumerate() {
+                    let byte = bits.body.get(1 + i / 8).copied().unwrap_or(0);
+                    if byte & (0x80 >> (i % 8)) != 0 {
+                        facts.key_usage.push(name);
+                    }
+                }
+            } else if oid == OID_EKU {
+                let (sequence, _) = der_read(value);
+                let usages = der_children(sequence.body);
+                facts.extended_key_usage_client_auth_only =
+                    Some(usages.len() == 1 && usages[0].body == OID_EKU_CLIENT_AUTH);
+            } else if oid == OID_SAN {
+                let (sequence, _) = der_read(value);
+                for name in der_children(sequence.body) {
+                    if name.tag == 0x86 {
+                        facts
+                            .san_uris
+                            .push(String::from_utf8_lossy(name.body).into_owned());
+                    }
+                }
+            } else if oid == OID_BASIC_CONSTRAINTS {
+                let (sequence, _) = der_read(value);
+                let inner = der_children(sequence.body);
+                facts.is_ca = Some(
+                    inner
+                        .first()
+                        .is_some_and(|b| b.tag == 0x01 && b.body == [0xff]),
+                );
+            }
+        }
+    }
+    facts
+}
+
+/// Chain verification with `webpki` against `ca_der` as the only trust anchor,
+/// at `at` (Unix seconds), for `usage`.
+fn verify_chain(
+    leaf_der: &[u8],
+    ca_der: &[u8],
+    usage: webpki::KeyUsage,
+    at: i64,
+) -> Result<(), webpki::Error> {
+    use rustls_pki_types::{CertificateDer, UnixTime};
+    let leaf = CertificateDer::from(leaf_der);
+    let ca = CertificateDer::from(ca_der);
+    let anchor = webpki::anchor_from_trusted_cert(&ca)?;
+    let end_entity = webpki::EndEntityCert::try_from(&leaf)?;
+    end_entity
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            UnixTime::since_unix_epoch(Duration::from_secs(at as u64)),
+            usage,
+            None,
+            None,
+        )
+        .map(|_| ())
+}
+
+/// A bootstrap token is `<server id>:<32 lower-case hex>`.
+fn assert_bootstrap_shape(token: &str, server: Uuid) {
+    let (id, rest) = token.split_once(':').expect("a `:` in the bootstrap token");
+    assert_eq!(id, server.to_string(), "the token names the server");
+    assert_eq!(rest.len(), 32, "{token}");
+    assert!(
+        rest.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Enrollment: probes and helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Probe {
+    servers: i64,
+    join_otps: i64,
+    reconnect_otps: i64,
+    unified_otps: i64,
+    licences: i64,
+    assignments: i64,
+    audit: i64,
+}
+
+async fn probe(world: &World, cluster: Uuid, owner: Uuid) -> Probe {
+    Probe {
+        servers: world
+            .count(&format!("SELECT count(*) FROM servers WHERE cluster_id = '{cluster}'"))
+            .await,
+        join_otps: world
+            .count(&format!(
+                "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{cluster}'"
+            ))
+            .await,
+        reconnect_otps: world
+            .count(&format!(
+                "SELECT count(*) FROM server_reconnect_otps r JOIN servers s ON s.id = r.server_id WHERE s.cluster_id = '{cluster}'"
+            ))
+            .await,
+        unified_otps: world
+            .count(&format!(
+                "SELECT count(*) FROM otps WHERE subject_id = '{cluster}' OR subject_id IN (SELECT id FROM servers WHERE cluster_id = '{cluster}')"
+            ))
+            .await,
+        licences: world
+            .count(&format!("SELECT count(*) FROM licenses WHERE customer_id = '{owner}'"))
+            .await,
+        assignments: world
+            .count(&format!(
+                "SELECT count(*) FROM server_license_assignments a JOIN servers s ON s.id = a.server_id WHERE s.cluster_id = '{cluster}'"
+            ))
+            .await,
+        audit: world
+            .count(&format!("SELECT count(*) FROM audit_log WHERE cluster_id = '{cluster}'"))
+            .await,
+    }
+}
+
+/// `servers 3 -> 4 | join otp 1 -> 0 | ...`, only what changed ("no change"
+/// when nothing did).
+fn probe_delta(before: &Probe, after: &Probe) -> String {
+    let mut parts = Vec::new();
+    for (name, b, a) in [
+        ("servers", before.servers, after.servers),
+        ("join otp rows", before.join_otps, after.join_otps),
+        (
+            "reconnect otp rows",
+            before.reconnect_otps,
+            after.reconnect_otps,
+        ),
+        ("unified otps rows", before.unified_otps, after.unified_otps),
+        ("licences of the owner", before.licences, after.licences),
+        ("licence assignments", before.assignments, after.assignments),
+        ("audit rows", before.audit, after.audit),
+    ] {
+        if b != a {
+            parts.push(format!("{name} {b} -> {a}"));
+        }
+    }
+    if parts.is_empty() {
+        "no change".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+fn owner_of(cluster: &str) -> &'static str {
+    CLUSTERS
+        .iter()
+        .find(|(c, _)| *c == cluster)
+        .map(|(_, o)| *o)
+        .expect("a seeded cluster")
+}
+
+/// One join row: seeds the OTP (when asked), calls, and describes the outcome
+/// and what the call changed in the database.
+async fn join_row(
+    world: &World,
+    client: &EnrollmentClient,
+    label: &str,
+    cluster: &str,
+    seed: Option<(&str, &str)>,
+    request: grpc::JoinWithOtpRequest,
+) -> (String, Result<grpc::JoinWithOtpResponse, tonic::Status>) {
+    let cluster_id = world.id(cluster);
+    let owner_id = world.id(owner_of(cluster));
+    if let Some((otp, expires)) = seed {
+        world.seed_join_otp(cluster, otp, expires).await;
+    }
+    let before = probe(world, cluster_id, owner_id).await;
+    let result = client.join_with_otp(request.clone()).await;
+    let after = probe(world, cluster_id, owner_id).await;
+    let outcome = match &result {
+        Ok(response) => {
+            let server: Uuid = response.server_id.parse().expect("a server id");
+            assert_bootstrap_shape(&response.bootstrap_token, server);
+            let row = world
+                .db
+                .query_one(
+                    "SELECT name, hostname, os, pinned_ip, platform_paused, ingest_mode FROM servers WHERE id = $1",
+                    &[&server],
+                )
+                .await
+                .expect("the new server row");
+            let name: String = row.get("name");
+            let hostname: String = row.get("hostname");
+            let os: String = row.get("os");
+            let shorten = |s: &str| {
+                if s.len() > 40 {
+                    format!("<{} bytes>", s.len())
+                } else {
+                    format!("{s:?}")
+                }
+            };
+            format!(
+                "OK server=<new> bootstrap=<server>:<32 hex> pinned_ip={:?} cluster_name={:?}\n    row: name={} hostname={} os={} pinned_ip={:?} paused={} ingest={}",
+                response.pinned_ip,
+                response.cluster_name,
+                shorten(&name),
+                shorten(&hostname),
+                shorten(&os),
+                row.get::<_, String>("pinned_ip"),
+                row.get::<_, bool>("platform_paused"),
+                row.get::<_, String>("ingest_mode"),
+            )
+        }
+        Err(status) => status_text(status),
+    };
+    (
+        format!(
+            "{label}\n  -> {outcome}\n  db: {}",
+            probe_delta(&before, &after)
+        ),
+        result,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ENROLLMENT: JoinWithOtp
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn enrollment_join_matrix() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let mut rows: Vec<String> = Vec::new();
+    let mut add =
+        |row: (String, Result<grpc::JoinWithOtpResponse, tonic::Status>)| rows.push(row.0);
+
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP",
+        "c_main",
+        Some(("222222", FUTURE)),
+        join_request(main, "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "the same OTP again (it was consumed)",
+        "c_main",
+        None,
+        join_request(main, "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, hostname empty (the server is named `unknown`)",
+        "c_main",
+        Some(("222222", FUTURE)),
+        {
+            let mut r = join_request(main, "222222");
+            r.hostname.clear();
+            r
+        },
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, hostname only blanks",
+        "c_main",
+        Some(("222222", FUTURE)),
+        {
+            let mut r = join_request(main, "222222");
+            r.hostname = "   ".to_string();
+            r
+        },
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, hostname 100000 bytes (no length limit)",
+        "c_main",
+        Some(("222222", FUTURE)),
+        {
+            let mut r = join_request(main, "222222");
+            r.hostname = "h".repeat(100_000);
+            r
+        },
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, hostname with a newline and markup",
+        "c_main",
+        Some(("222222", FUTURE)),
+        {
+            let mut r = join_request(main, "222222");
+            r.hostname = "a\n<b>".to_string();
+            r
+        },
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, os empty",
+        "c_main",
+        Some(("222222", FUTURE)),
+        {
+            let mut r = join_request(main, "222222");
+            r.os.clear();
+            r
+        },
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "valid OTP, cluster id in upper case",
+        "c_main",
+        Some(("222222", FUTURE)),
+        join_request(main.to_string().to_uppercase(), "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "wrong OTP (6 digits)",
+        "c_main",
+        Some(("222222", FUTURE)),
+        join_request(main, "222223"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "empty OTP",
+        "c_main",
+        None,
+        join_request(main, ""),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "OTP with a trailing space",
+        "c_main",
+        None,
+        join_request(main, "222222 "),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "OTP with a leading zero added",
+        "c_main",
+        None,
+        join_request(main, "0222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "the OTP of ANOTHER cluster of the same owner",
+        "c_main",
+        {
+            world.seed_join_otp("c_other", "444444", FUTURE).await;
+            Some(("222222", FUTURE))
+        },
+        join_request(main, "444444"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "expired OTP (one minute ago)",
+        "c_main",
+        Some(("222222", "NOW() - interval '1 minute'")),
+        join_request(main, "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "no OTP row at all",
+        "c_main",
+        {
+            world
+                .exec(&format!(
+                    "DELETE FROM cluster_join_otps WHERE cluster_id = '{main}'"
+                ))
+                .await;
+            None
+        },
+        join_request(main, "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "unknown cluster id",
+        "c_main",
+        Some(("222222", FUTURE)),
+        join_request(Uuid::new_v4(), "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "cluster id is not a UUID",
+        "c_main",
+        None,
+        join_request("not-a-uuid", "222222"),
+    )
+    .await);
+    add(join_row(
+        &world,
+        &client,
+        "cluster id empty",
+        "c_main",
+        None,
+        join_request("", "222222"),
+    )
+    .await);
+    for (label, cluster) in [
+        ("valid OTP, owner BLOCKED", "c_blocked"),
+        ("valid OTP, owner DELETED", "c_deleted"),
+        (
+            "valid OTP, owner platform-paused with a bogus licence level",
+            "c_paused",
+        ),
+        ("valid OTP, owner with the Reject IP policy", "c_reject"),
+    ] {
+        let id = world.id(cluster);
+        add(join_row(
+            &world,
+            &client,
+            label,
+            cluster,
+            Some(("555555", FUTURE)),
+            join_request(id, "555555"),
+        )
+        .await);
+    }
+    let text = format!(
+        "gRPC Enrollment/JoinWithOtp on the real server (loopback). Database: the ingress world.\n\
+         Every row: the request, the status or response, the rows the call changed (a row not\n\
+         listed did not change). `<new>` is the id of the server created.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("enrollment_join_matrix", &world.norm().text(&text));
+}
+
+// ---------------------------------------------------------------------------
+// ENROLLMENT: ReconnectWithOtp and MintCert
+// ---------------------------------------------------------------------------
+
+async fn reconnect_row(
+    world: &World,
+    client: &EnrollmentClient,
+    label: &str,
+    server: &str,
+    seed: Option<(&str, &str)>,
+    request: grpc::ReconnectWithOtpRequest,
+) -> (
+    String,
+    Result<grpc::ReconnectWithOtpResponse, tonic::Status>,
+) {
+    let cluster = SERVERS
+        .iter()
+        .find(|s| s.name == server)
+        .map(|s| s.cluster)
+        .expect("a seeded server");
+    let cluster_id = world.id(cluster);
+    let owner_id = world.id(owner_of(cluster));
+    if let Some((otp, expires)) = seed {
+        world.seed_reconnect_otp(server, otp, expires).await;
+    }
+    let before = probe(world, cluster_id, owner_id).await;
+    let result = client.reconnect_with_otp(request).await;
+    let after = probe(world, cluster_id, owner_id).await;
+    let outcome = match &result {
+        Ok(response) => {
+            assert_bootstrap_shape(&response.bootstrap_token, world.id(server));
+            "OK bootstrap=<server>:<32 hex>".to_string()
+        }
+        Err(status) => status_text(status),
+    };
+    (
+        format!(
+            "{label}\n  -> {outcome}\n  db: {}",
+            probe_delta(&before, &after)
+        ),
+        result,
+    )
+}
+
+fn reconnect_request(server: impl ToString, otp: &str) -> grpc::ReconnectWithOtpRequest {
+    grpc::ReconnectWithOtpRequest {
+        server_id: server.to_string(),
+        reconnect_otp: otp.to_string(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn enrollment_reconnect_matrix() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let total = world.id("s_total");
+    let mut rows: Vec<String> = Vec::new();
+    let mut add = |row: (
+        String,
+        Result<grpc::ReconnectWithOtpResponse, tonic::Status>,
+    )| { rows.push(row.0) };
+
+    // the OTP comes from the production route (`generate_reconnect_otp`) for the first row
+    let http_otp = world
+        .http_reconnect_otp("c_main", world.id("s_total"))
+        .await;
+    add(reconnect_row(
+        &world,
+        &client,
+        "valid OTP made by the web API route",
+        "s_total",
+        None,
+        reconnect_request(total, &http_otp),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "the same OTP again (it was consumed)",
+        "s_total",
+        None,
+        reconnect_request(total, &http_otp),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "valid OTP (seeded)",
+        "s_total",
+        Some(("111111", FUTURE)),
+        reconnect_request(total, "111111"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "valid OTP, server id in upper case",
+        "s_total",
+        Some(("111111", FUTURE)),
+        reconnect_request(total.to_string().to_uppercase(), "111111"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "wrong OTP",
+        "s_total",
+        Some(("111111", FUTURE)),
+        reconnect_request(total, "111112"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "empty OTP",
+        "s_total",
+        None,
+        reconnect_request(total, ""),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "OTP of ANOTHER server of the cluster",
+        "s_total",
+        {
+            world.seed_reconnect_otp("s_360", "777777", FUTURE).await;
+            None
+        },
+        reconnect_request(total, "777777"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "expired OTP",
+        "s_total",
+        Some(("111111", "NOW() - interval '1 second'")),
+        reconnect_request(total, "111111"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "no OTP row",
+        "s_360",
+        {
+            world
+                .exec(&format!(
+                    "DELETE FROM server_reconnect_otps WHERE server_id = '{}'",
+                    world.id("s_360")
+                ))
+                .await;
+            None
+        },
+        reconnect_request(world.id("s_360"), "777777"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "unknown server id",
+        "s_total",
+        None,
+        reconnect_request(Uuid::new_v4(), "111111"),
+    )
+    .await);
+    add(reconnect_row(
+        &world,
+        &client,
+        "server id is not a UUID",
+        "s_total",
+        None,
+        reconnect_request("nope", "111111"),
+    )
+    .await);
+    for (label, server) in [
+        ("valid OTP, owner BLOCKED", "s_blocked_owner"),
+        ("valid OTP, owner DELETED", "s_deleted_owner"),
+        (
+            "valid OTP, server of a paused platform owner",
+            "s_owner_paused",
+        ),
+        ("valid OTP, platform-paused server", "s_paused"),
+    ] {
+        let id = world.id(server);
+        add(reconnect_row(
+            &world,
+            &client,
+            label,
+            server,
+            Some(("888888", FUTURE)),
+            reconnect_request(id, "888888"),
+        )
+        .await);
+    }
+    let text = format!(
+        "gRPC Enrollment/ReconnectWithOtp on the real server (loopback). Database: the ingress world.\n\
+         Same layout as the join matrix. A reconnect changes no server row and no licence.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("enrollment_reconnect_matrix", &world.norm().text(&text));
+}
+
+/// Joins a new server of `cluster` the production way: the OTP from the web
+/// API route, `JoinWithOtp`, then `MintCert`.
+struct Enrolled {
+    server: Uuid,
+    mint: grpc::MintCertResponse,
+}
+
+async fn enrol(world: &World, client: &EnrollmentClient, cluster: &str) -> Enrolled {
+    let otp = world.http_join_otp(cluster).await;
+    let join = client
+        .join_with_otp(join_request(world.id(cluster), &otp))
+        .await
+        .expect("join with the OTP");
+    let mint = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: join.bootstrap_token.clone(),
+        })
+        .await
+        .expect("mint the certificate");
+    Enrolled {
+        server: join.server_id.parse().expect("a server id"),
+        mint,
+    }
+}
+
+async fn mint_row(
+    world: &World,
+    client: &EnrollmentClient,
+    label: &str,
+    server: Option<Uuid>,
+    token: &str,
+) -> (String, Result<grpc::MintCertResponse, tonic::Status>) {
+    let before = match server {
+        Some(id) => Some(
+            world
+                .text(&format!(
+                    "SELECT COALESCE(encode(identity_secret, 'hex'), '') FROM servers WHERE id = '{id}'"
+                ))
+                .await,
+        ),
+        None => None,
+    };
+    let result = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: token.to_string(),
+        })
+        .await;
+    let after = match server {
+        Some(id) => Some(
+            world
+                .text(&format!(
+                    "SELECT COALESCE(encode(identity_secret, 'hex'), '') FROM servers WHERE id = '{id}'"
+                ))
+                .await,
+        ),
+        None => None,
+    };
+    let outcome = match &result {
+        Ok(r) => format!(
+            "OK cert+key+ca (PEM), validity {}s, serial {} hex chars, identity secret {} hex chars",
+            r.not_after.as_ref().unwrap().seconds - r.not_before.as_ref().unwrap().seconds,
+            r.serial.len(),
+            r.identity_secret_hex.len(),
+        ),
+        Err(status) => status_text(status),
+    };
+    let secret = match (&before, &after) {
+        (Some(b), Some(a)) if b == a => "identity_secret unchanged".to_string(),
+        (Some(b), Some(a)) if b.is_empty() => {
+            assert_eq!(a.len(), 64);
+            "identity_secret none -> set (32 bytes)".to_string()
+        }
+        (Some(_), Some(_)) => "identity_secret rotated".to_string(),
+        _ => "no server to look at".to_string(),
+    };
+    (format!("{label}\n  -> {outcome}\n  db: {secret}"), result)
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn enrollment_mint_matrix() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let mut rows: Vec<String> = Vec::new();
+
+    // a token from JoinWithOtp
+    let otp = world.http_join_otp("c_main").await;
+    let join = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join");
+    let server: Uuid = join.server_id.parse().unwrap();
+    let token = join.bootstrap_token.clone();
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "token from JoinWithOtp",
+            Some(server),
+            &token,
+        )
+        .await
+        .0,
+    );
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "the same token again (it was single-use)",
+            Some(server),
+            &token,
+        )
+        .await
+        .0,
+    );
+    rows.push(
+        mint_row(&world, &client, "empty token", Some(server), "")
+            .await
+            .0,
+    );
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "unknown token (random)",
+            Some(server),
+            &format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().simple()),
+        )
+        .await
+        .0,
+    );
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "guessed token: the real server id, a random suffix",
+            Some(server),
+            &format!("{server}:{}", Uuid::new_v4().simple()),
+        )
+        .await
+        .0,
+    );
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "token without a colon",
+            Some(server),
+            "garbage",
+        )
+        .await
+        .0,
+    );
+
+    // a token from ReconnectWithOtp of a server that already has a secret: rotated
+    world.seed_reconnect_otp("s_secret", "999999", FUTURE).await;
+    let reconnect = client
+        .reconnect_with_otp(reconnect_request(world.id("s_secret"), "999999"))
+        .await
+        .expect("reconnect");
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "token from ReconnectWithOtp, the server already has an identity secret",
+            Some(world.id("s_secret")),
+            &reconnect.bootstrap_token,
+        )
+        .await
+        .0,
+    );
+
+    // the server is deleted between the OTP and the mint
+    let otp = world.http_join_otp("c_main").await;
+    let join2 = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join");
+    let gone: Uuid = join2.server_id.parse().unwrap();
+    world
+        .exec(&format!("DELETE FROM servers WHERE id = '{gone}'"))
+        .await;
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "valid token, the server was deleted meanwhile",
+            None,
+            &join2.bootstrap_token,
+        )
+        .await
+        .0,
+    );
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "the same token after that (consumed even though the mint failed)",
+            None,
+            &join2.bootstrap_token,
+        )
+        .await
+        .0,
+    );
+
+    // two mints of ONE token at the same time: the token map is behind one lock
+    let otp = world.http_join_otp("c_main").await;
+    let join3 = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await
+        .expect("join");
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let client = client.clone();
+            let token = join3.bootstrap_token.clone();
+            tokio::spawn(async move {
+                client
+                    .mint_cert(grpc::MintCertRequest {
+                        bootstrap_token: token,
+                    })
+                    .await
+            })
+        })
+        .collect();
+    let mut wins = 0;
+    let mut refused = Vec::new();
+    for racer in racers {
+        match within("a mint racer", STEP, racer).await.expect("joined") {
+            Ok(_) => wins += 1,
+            Err(status) => refused.push(status_text(&status)),
+        }
+    }
+    assert_eq!(wins, 1, "exactly one concurrent mint wins");
+    rows.push(format!(
+        "two concurrent mints of one token\n  -> exactly 1 OK, the other: {}",
+        refused.join(" / ")
+    ));
+
+    // owner blocked: nothing looks at the owner
+    world.seed_join_otp("c_blocked", "565656", FUTURE).await;
+    let join4 = client
+        .join_with_otp(join_request(world.id("c_blocked"), "565656"))
+        .await
+        .expect("join");
+    rows.push(
+        mint_row(
+            &world,
+            &client,
+            "token of a server whose owner is BLOCKED",
+            Some(join4.server_id.parse().unwrap()),
+            &join4.bootstrap_token,
+        )
+        .await
+        .0,
+    );
+
+    let text = format!(
+        "gRPC Enrollment/MintCert on the real server (loopback). Database: the ingress world.\n\
+         The token is `<server id>:<32 hex>` from JoinWithOtp / ReconnectWithOtp, kept in the\n\
+         memory of the process that issued it.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("enrollment_mint_matrix", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    assert_eq!(
+        world.count("SELECT count(*) FROM ca_credentials").await,
+        0,
+        "the CA row is created by the first mint"
+    );
+    let cluster = world.id("c_main");
+    let owner = world.id("owner");
+    let before = probe(&world, cluster, owner).await;
+    let enrolled = enrol(&world, &client, "c_main").await;
+    let after = probe(&world, cluster, owner).await;
+    let server = enrolled.server;
+    let mint = &enrolled.mint;
+    let now = chrono::Utc::now().timestamp();
+
+    // --- the CA row and the chain sent to the agent -------------------------
+    assert_eq!(world.count("SELECT count(*) FROM ca_credentials").await, 1);
+    let ca_pem = world
+        .text("SELECT cert_pem FROM ca_credentials WHERE id = 1")
+        .await;
+    assert_eq!(
+        mint.ca_chain_pem,
+        ca_pem.as_bytes(),
+        "the chain sent to the agent is the stored CA certificate"
+    );
+    let ca_der = pem_to_der(&mint.ca_chain_pem);
+    let leaf_der = pem_to_der(&mint.client_cert_pem);
+    let ca = parse_cert(&ca_der);
+    let leaf = parse_cert(&leaf_der);
+
+    // --- the CA ---------------------------------------------------------------
+    assert_eq!(ca.version, 3);
+    assert_eq!(ca.subject_cn, "Vezha Internal Agent CA");
+    assert_eq!(ca.issuer_cn, ca.subject_cn, "self-signed");
+    assert_eq!(ca.is_ca, Some(true));
+    assert_eq!(ca.key_usage, ["keyCertSign", "cRLSign"]);
+    let ca_days = (ca.not_after - ca.not_before) / 86_400;
+    assert_eq!(ca_days, 3650, "a 10-year CA");
+    assert!((ca.not_before - now).abs() < 120, "the CA starts now");
+
+    // --- the agent certificate ---------------------------------------------
+    assert_eq!(leaf.version, 3);
+    assert_eq!(leaf.subject_cn, server.to_string(), "CN is the server id");
+    assert_eq!(
+        leaf.san_uris,
+        [format!("spiffe://vezha/server/{server}")],
+        "the SPIFFE URI SAN"
+    );
+    assert_eq!(leaf.issuer_cn, "Vezha Internal Agent CA");
+    assert_eq!(
+        leaf.issuer_der, ca.subject_der,
+        "the issuer is the CA's subject"
+    );
+    assert_eq!(leaf.is_ca, None, "no basic constraints: not a CA");
+    assert_eq!(leaf.key_usage, ["digitalSignature", "keyEncipherment"]);
+    assert_eq!(leaf.extended_key_usage_client_auth_only, Some(true));
+    assert!(leaf.signature_algorithm_is_ecdsa_sha256);
+    assert_eq!((leaf.not_after - leaf.not_before) / 86_400, 30, "30 days");
+    assert!((leaf.not_before - now).abs() < 120, "valid from now");
+    // a 16-byte random serial: DER writes an INTEGER without leading zero bytes
+    // and adds one when the top bit is set, so compare the numbers
+    let significant =
+        |bytes: &[u8]| -> Vec<u8> { bytes.iter().copied().skip_while(|b| *b == 0).collect() };
+    let response_serial = hex::decode(&mint.serial).expect("a hex serial");
+    assert_eq!(
+        response_serial.len(),
+        16,
+        "a 16-byte serial in the response"
+    );
+    assert_eq!(
+        significant(&leaf.serial),
+        significant(&response_serial),
+        "the response serial is the certificate's"
+    );
+    let nb = mint.not_before.as_ref().expect("not_before");
+    let na = mint.not_after.as_ref().expect("not_after");
+    assert_eq!(
+        nb.seconds, leaf.not_before,
+        "the response window is the certificate's"
+    );
+    assert_eq!(na.seconds, leaf.not_after);
+
+    // --- the chain, with webpki ---------------------------------------------
+    use webpki::KeyUsage;
+    let inside = leaf.not_before + 3600;
+    verify_chain(&leaf_der, &ca_der, KeyUsage::client_auth(), inside)
+        .expect("the agent certificate chains to the internal CA for client auth");
+    verify_chain(
+        &leaf_der,
+        &ca_der,
+        KeyUsage::required(OID_EKU_CLIENT_AUTH),
+        inside,
+    )
+    .expect("and the client-auth usage is REQUIRED-present");
+    assert!(
+        verify_chain(&leaf_der, &ca_der, KeyUsage::server_auth(), inside).is_err(),
+        "the certificate is not valid as a TLS server certificate"
+    );
+    assert!(
+        verify_chain(
+            &leaf_der,
+            &ca_der,
+            KeyUsage::client_auth(),
+            leaf.not_before - 3600
+        )
+        .is_err(),
+        "not valid before its window"
+    );
+    assert!(
+        verify_chain(
+            &leaf_der,
+            &ca_der,
+            KeyUsage::client_auth(),
+            leaf.not_after + 3600
+        )
+        .is_err(),
+        "not valid after its window"
+    );
+    // a certificate from ANOTHER CA does not chain to this one (the control that
+    // proves the checks above can fail)
+    let foreign_ca = {
+        let keypair = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Vezha Internal Agent CA");
+        params.self_signed(&keypair).unwrap()
+    };
+    assert!(
+        verify_chain(
+            &leaf_der,
+            foreign_ca.der().as_ref(),
+            KeyUsage::client_auth(),
+            inside
+        )
+        .is_err(),
+        "a CA with the same name but another key does not verify the certificate"
+    );
+
+    // --- the key belongs to the certificate; no key material in the CA chain ---
+    let key_pem = String::from_utf8(mint.client_key_pem.clone()).expect("a PEM key");
+    assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+    let keypair = rcgen::KeyPair::from_pem(&key_pem).expect("the key parses");
+    assert_eq!(
+        keypair.public_key_raw(),
+        &leaf.public_key[..],
+        "the returned private key is the certificate's key"
+    );
+    assert!(
+        !String::from_utf8_lossy(&mint.ca_chain_pem).contains("PRIVATE KEY"),
+        "the CA key is not sent"
+    );
+    assert!(
+        !mint.ca_chain_pem.is_empty()
+            && mint
+                .client_cert_pem
+                .starts_with(b"-----BEGIN CERTIFICATE-----")
+    );
+
+    // --- a second mint: the same CA, a new key, serial and identity secret ----
+    world.seed_reconnect_otp("s_total", "121212", FUTURE).await;
+    let again = enrol_again(&client, world.id("s_total"), "121212").await;
+    assert_eq!(again.ca_chain_pem, mint.ca_chain_pem, "the CA is reused");
+    assert_ne!(again.serial, mint.serial);
+    assert_ne!(again.client_key_pem, mint.client_key_pem);
+    assert_ne!(again.identity_secret_hex, mint.identity_secret_hex);
+    assert_eq!(world.count("SELECT count(*) FROM ca_credentials").await, 1);
+
+    // --- the snapshot: structure only ---------------------------------------
+    let validity_days = (leaf.not_after - leaf.not_before) / 86_400;
+    let certificate = format!(
+        "Agent certificate minted by Enrollment/MintCert (structure; no PEM, key, serial or time is recorded)\n\n\
+         CA\n  subject CN: {}\n  issuer: self-signed\n  version: v{}\n  basic constraints: CA = true\n  key usage: {}\n  validity: {} days from creation\n  \
+         stored in: ca_credentials (id 1; cert and private key in the database)\n\n\
+         agent certificate\n  version: v{}\n  subject CN: <server id>\n  SAN URI: spiffe://vezha/server/<server id>\n  issuer: the CA subject\n  \
+         basic constraints: absent (not a CA)\n  key usage: {}\n  extended key usage: clientAuth only\n  signature: ecdsa-with-SHA256\n  \
+         validity: {validity_days} days from now\n  serial: 16 random bytes (response: 32 hex chars), equal to the response serial\n  response window == certificate window: yes\n\n\
+         verification with webpki against the CA as the only trust anchor\n  client auth, inside the window: ok\n  client auth REQUIRED-present: ok\n  \
+         as a TLS server certificate: refused\n  before not_before / after not_after: refused\n  against another CA with the same name: refused\n\n\
+         response\n  key: PKCS#8 private key of the certificate (the CA key is not sent)\n  identity secret: 64 hex chars, rotated on every mint (second mint differs)\n  CA reused by the second mint: yes",
+        ca.subject_cn,
+        ca.version,
+        ca.key_usage.join(", "),
+        ca_days,
+        leaf.version,
+        leaf.key_usage.join(", "),
+    );
+    record("enrollment_certificate", &certificate);
+
+    // --- the rows ------------------------------------------------------------
+    let row = world
+        .db
+        .query_one(
+            "SELECT name, hostname, os, pinned_ip, platform_paused, ingest_mode, ip_stick_mode, agent_version,
+                    (identity_secret IS NOT NULL) AS has_secret, octet_length(identity_secret) AS secret_len,
+                    last_ip IS NULL AS no_ip, last_seen_at IS NULL AS never_seen, has_gui
+               FROM servers WHERE id = $1",
+            &[&server],
+        )
+        .await
+        .expect("the server row");
+    let licence = world
+        .db
+        .query_one(
+            "SELECT l.level, l.duration_months, (l.end_date - l.start_date) AS days, l.start_date = CURRENT_DATE AS starts_today,
+                    l.is_active, l.customer_id = $2 AS for_owner, l.created_by_user_id = $2 AS by_owner,
+                    a.activates_at = CURRENT_DATE AS assigned_today, a.deactivated_at IS NULL AS assignment_open
+               FROM server_license_assignments a JOIN licenses l ON l.id = a.license_id WHERE a.server_id = $1",
+            &[&server, &owner],
+        )
+        .await
+        .expect("the trial licence");
+    let join_otp_left = world
+        .count(&format!(
+            "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{cluster}'"
+        ))
+        .await;
+    let unified_left = world
+        .count(&format!(
+            "SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster}'"
+        ))
+        .await;
+    let rows = format!(
+        "Rows after OTP (web API route) -> JoinWithOtp -> MintCert, read from the database\n\n\
+         servers row\n  name = hostname = {:?} (what the agent said), os = {:?}, pinned_ip = {:?}\n  platform_paused = {}, ingest_mode = {}, ip_stick_mode = {}\n  \
+         agent_version = {:?}, last_ip null: {}, last_seen_at null: {}, has_gui = {:?}\n  identity_secret: set = {} ({} bytes, written by MintCert, not by JoinWithOtp)\n\n\
+         trial licence (JoinWithOtp -> issue_trial_license)\n  level = {}, duration_months = {}, {} days, starts today: {}, active: {}\n  \
+         customer and creator = the cluster owner: {} / {}\n  assignment activates today: {}, open: {}\n\n\
+         OTP rows\n  cluster_join_otps row for the cluster: consumed ({} left)\n  unified `otps` row (written by the web route too): NOT consumed ({} left)\n\n\
+         counts for the cluster (join + mint)\n  {}\n  audit_log rows written by the enrollment: {}\n",
+        row.get::<_, String>("name"),
+        row.get::<_, String>("os"),
+        row.get::<_, String>("pinned_ip"),
+        row.get::<_, bool>("platform_paused"),
+        row.get::<_, String>("ingest_mode"),
+        row.get::<_, bool>("ip_stick_mode"),
+        row.get::<_, Option<String>>("agent_version"),
+        row.get::<_, bool>("no_ip"),
+        row.get::<_, bool>("never_seen"),
+        row.get::<_, Option<bool>>("has_gui"),
+        row.get::<_, bool>("has_secret"),
+        row.get::<_, i32>("secret_len"),
+        licence.get::<_, String>("level"),
+        licence.get::<_, i32>("duration_months"),
+        licence.get::<_, i32>("days"),
+        licence.get::<_, bool>("starts_today"),
+        licence.get::<_, bool>("is_active"),
+        licence.get::<_, bool>("for_owner"),
+        licence.get::<_, bool>("by_owner"),
+        licence.get::<_, bool>("assigned_today"),
+        licence.get::<_, bool>("assignment_open"),
+        join_otp_left,
+        unified_left,
+        probe_delta(&before, &after),
+        after.audit - before.audit,
+    );
+    record("enrollment_persisted_rows", &rows);
+    assert_eq!(join_otp_left, 0);
+    assert_eq!(unified_left, 1);
+}
+
+async fn enrol_again(client: &EnrollmentClient, server: Uuid, otp: &str) -> grpc::MintCertResponse {
+    let reconnect = client
+        .reconnect_with_otp(reconnect_request(server, otp))
+        .await
+        .expect("reconnect");
+    client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: reconnect.bootstrap_token,
+        })
+        .await
+        .expect("mint again")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+    let mut lines: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut note = |group: &str, label: &str, status: &tonic::Status| {
+        groups
+            .entry(format!("{group}: {}", status_text(status)))
+            .or_default()
+            .push(label.to_string());
+    };
+
+    // JoinWithOtp: five different reasons, one answer
+    world.seed_join_otp("c_other", "444444", FUTURE).await;
+    for (label, seed, cluster, otp) in [
+        ("wrong OTP", Some(("222222", FUTURE)), main, "222223"),
+        ("no OTP outstanding", None, main, "222222"),
+        (
+            "OTP of another cluster",
+            Some(("222222", FUTURE)),
+            main,
+            "444444",
+        ),
+        (
+            "expired OTP",
+            Some(("222222", "NOW() - interval '1 second'")),
+            main,
+            "222222",
+        ),
+        (
+            "cluster does not exist",
+            Some(("222222", FUTURE)),
+            Uuid::new_v4(),
+            "222222",
+        ),
+    ] {
+        if let Some((code, expires)) = seed {
+            world.seed_join_otp("c_main", code, expires).await;
+        } else {
+            world
+                .exec(&format!(
+                    "DELETE FROM cluster_join_otps WHERE cluster_id = '{main}'"
+                ))
+                .await;
+        }
+        let status = client
+            .join_with_otp(join_request(cluster, otp))
+            .await
+            .expect_err("every one of these is refused");
+        note("JoinWithOtp", label, &status);
+    }
+    // ReconnectWithOtp: the same
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    for (label, server, otp) in [
+        ("wrong OTP", total, "111112"),
+        ("unknown server", Uuid::new_v4(), "111111"),
+        ("OTP of another server", world.id("s_360"), "111111"),
+    ] {
+        let status = client
+            .reconnect_with_otp(reconnect_request(server, otp))
+            .await
+            .expect_err("refused");
+        note("ReconnectWithOtp", label, &status);
+    }
+    world.exec(&format!("UPDATE server_reconnect_otps SET expires_at = NOW() - interval '1 second' WHERE server_id = '{total}'")).await;
+    let status = client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("expired");
+    note("ReconnectWithOtp", "expired OTP", &status);
+    // MintCert: the same
+    for (label, token) in [
+        ("empty token", String::new()),
+        (
+            "random token",
+            format!("{}:{}", Uuid::new_v4(), Uuid::new_v4().simple()),
+        ),
+        (
+            "real server id, random suffix",
+            format!("{total}:{}", Uuid::new_v4().simple()),
+        ),
+    ] {
+        let status = client
+            .mint_cert(grpc::MintCertRequest {
+                bootstrap_token: token,
+            })
+            .await
+            .expect_err("refused");
+        note("MintCert", label, &status);
+    }
+    let mut distinct_per_method: BTreeMap<&str, usize> = BTreeMap::new();
+    for (key, labels) in &groups {
+        lines.push(format!("{key}\n    <- {}", labels.join(", ")));
+        let method = key.split(':').next().unwrap();
+        *distinct_per_method.entry(method).or_default() += 1;
+    }
+    for (method, distinct) in &distinct_per_method {
+        assert_eq!(*distinct, 1, "{method} must answer every refusal alike");
+    }
+    let text = format!(
+        "What an attacker without a valid code learns from the Enrollment error messages\n\
+         (one line per distinct answer, with every probe that produced it). The answers are\n\
+         IDENTICAL for a wrong code, an unknown cluster / server, an expired code and a code\n\
+         of another subject, so the three methods do not leak which part was wrong. A\n\
+         malformed UUID is the one difference (InvalidArgument 0x000C000C), and it tells\n\
+         only that the string is not a UUID.\n\n{}\n\n\
+         MintCert after a VALID token only: a deleted server is `NotFound [0x000C000B]` (see the mint matrix).",
+        lines.join("\n")
+    );
+    record("enrollment_error_oracle", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    // 600 wrong guesses in a row, from one client, on one connection: every one is
+    // an ordinary NotFound; nothing locks, slows (no delay is asserted: no sleep
+    // decides this test) or invalidates the code
+    for guess in 100_000..100_600 {
+        let status = client
+            .join_with_otp(join_request(main, &guess.to_string()))
+            .await
+            .expect_err("a wrong code");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "[0x000C0002] Invalid or expired OTP");
+    }
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{main}'"
+            ))
+            .await,
+        1,
+        "the outstanding code survived 600 wrong guesses"
+    );
+    // ... and the right code is still accepted (a 6-digit code has 900000
+    // values; the only limit is its 10-minute life)
+    let joined = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the right code after 600 wrong guesses");
+    assert!(!joined.server_id.is_empty());
+    // the same for reconnect codes
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    for guess in 200_000..200_300 {
+        let status = client
+            .reconnect_with_otp(reconnect_request(world.id("s_total"), &guess.to_string()))
+            .await
+            .expect_err("a wrong code");
+        assert_eq!(status.code(), tonic::Code::NotFound);
+    }
+    client
+        .reconnect_with_otp(reconnect_request(world.id("s_total"), "111111"))
+        .await
+        .expect("the right reconnect code after 300 wrong guesses");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let owner = world.id("owner_reject");
+    let cluster = "c_reject";
+    let licences_before = world
+        .count(&format!(
+            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}'"
+        ))
+        .await;
+    let servers_before = world
+        .count(&format!(
+            "SELECT count(*) FROM servers WHERE cluster_id = '{}'",
+            world.id(cluster)
+        ))
+        .await;
+    // twelve servers in a row into one cluster, each with a fresh OTP (the owner
+    // would generate these one by one); then each is deleted and re-enrolled
+    let mut joined = Vec::new();
+    for round in 0..12 {
+        world.seed_join_otp(cluster, "333333", FUTURE).await;
+        let response = client
+            .join_with_otp(join_request(world.id(cluster), "333333"))
+            .await
+            .unwrap_or_else(|e| panic!("join {round}: {e}"));
+        joined.push(response.server_id);
+    }
+    for id in &joined {
+        world
+            .exec(&format!("DELETE FROM servers WHERE id = '{id}'"))
+            .await;
+    }
+    world.seed_join_otp(cluster, "333333", FUTURE).await;
+    client
+        .join_with_otp(join_request(world.id(cluster), "333333"))
+        .await
+        .expect("a thirteenth join after the first twelve were deleted");
+    let licences_after = world
+        .count(&format!(
+            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}'"
+        ))
+        .await;
+    let trials = world
+        .count(&format!(
+            "SELECT count(*) FROM licenses WHERE customer_id = '{owner}' AND level = 'Total' AND duration_months = 1 AND end_date - start_date = 30 AND created_by_user_id = '{owner}'"
+        ))
+        .await;
+    assert_eq!(
+        licences_after - licences_before,
+        13,
+        "one new licence per join"
+    );
+    assert_eq!(
+        trials, 13,
+        "every one a 30-day Total trial created by the owner"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM servers WHERE cluster_id = '{}'",
+                world.id(cluster)
+            ))
+            .await,
+        servers_before + 1,
+        "only the last server is left; the licences of the deleted ones stay"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM licenses l WHERE customer_id = '{owner}' AND NOT EXISTS (SELECT 1 FROM server_license_assignments a WHERE a.license_id = l.id) AND created_by_user_id = '{owner}'"
+            ))
+            .await,
+        12,
+        "twelve trial licences are left with no assignment but still active"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_joins_with_one_otp_can_both_win_when_their_checks_interleave() {
+    // JoinWithOtp reads the OTP row, creates the server, THEN deletes the row,
+    // with no transaction: two requests that both read before either deletes both
+    // succeed. Forced deterministically: two Enrollment servers (two replicas, each
+    // with its own database connection) are held at their first write by a table lock
+    // on `servers`, which both reach only after their read of the still-valid OTP;
+    // then the lock is released.
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let replica_a = Enrollment::start(&world.app.state).await;
+    let pool_b = crate::PgPool::new(&url, "second-replica")
+        .await
+        .expect("a second pool");
+    let replica_b = Enrollment::start_with_pool(&world.app.state, pool_b).await;
+    let (client_a, client_b) = (replica_a.client().await, replica_b.client().await);
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+
+    let locker = connect_postgres(&url, "table-locker")
+        .await
+        .expect("a lock connection");
+    locker
+        .batch_execute("BEGIN; LOCK TABLE servers IN ACCESS EXCLUSIVE MODE;")
+        .await
+        .expect("take the table lock");
+    let spawn_join = |client: EnrollmentClient| {
+        tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
+    };
+    let (a, b) = (spawn_join(client_a), spawn_join(client_b));
+    within(
+        "both joins to wait at the INSERT into servers",
+        STEP,
+        async {
+            loop {
+                let waiting = world
+                    .count(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO servers%'",
+                    )
+                    .await;
+                if waiting == 2 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    locker
+        .batch_execute("COMMIT")
+        .await
+        .expect("release the lock");
+    let results = [
+        within("join A", STEP, a).await.expect("task A"),
+        within("join B", STEP, b).await.expect("task B"),
+    ];
+    let wins = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(wins, 2, "BOTH joins succeed with ONE otp: {results:?}");
+    let ids: Vec<String> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap().server_id.clone())
+        .collect();
+    assert_ne!(ids[0], ids[1], "two different servers");
+    let after = probe(&world, main, world.id("owner")).await;
+    assert_eq!(after.servers - before.servers, 2);
+    assert_eq!(
+        after.licences - before.licences,
+        2,
+        "and two trial licences"
+    );
+    assert_eq!(after.join_otps, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn concurrent_joins_on_one_connection_keep_the_database_consistent() {
+    // the unforced form, one Enrollment process (one database connection): the
+    // outcome of the race itself is not asserted (it depends on scheduling), only
+    // what must hold either way: at least one join wins, every win is a server and a
+    // licence, and the OTP is gone
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    for _round in 0..3 {
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        let before = probe(&world, main, world.id("owner")).await;
+        let racers: Vec<_> = (0..6)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(
+                    async move { client.join_with_otp(join_request(main, "222222")).await },
+                )
+            })
+            .collect();
+        let mut wins = 0;
+        for racer in racers {
+            if within("a join racer", STEP, racer)
+                .await
+                .expect("joined")
+                .is_ok()
+            {
+                wins += 1;
+            }
+        }
+        let after = probe(&world, main, world.id("owner")).await;
+        assert!(wins >= 1, "at least one join wins");
+        assert_eq!(after.servers - before.servers, wins);
+        assert_eq!(after.licences - before.licences, wins);
+        assert_eq!(after.join_otps, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_bootstrap_token_is_valid_only_in_the_process_that_issued_it() {
+    // JoinWithOtp consumes the OTP and creates the server, THEN returns a token that
+    // lives in this process's memory: if the mint reaches another replica (or the
+    // process restarted), the OTP is spent, the server exists, and the token is
+    // refused
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let first = Enrollment::start(&world.app.state).await;
+    let pool_b = crate::PgPool::new(&url, "second-replica")
+        .await
+        .expect("a second pool");
+    let second = Enrollment::start_with_pool(&world.app.state, pool_b).await;
+    let (client_1, client_2) = (first.client().await, second.client().await);
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+    let joined = client_1
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("join on replica 1");
+    let status = client_2
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: joined.bootstrap_token.clone(),
+        })
+        .await
+        .expect_err("replica 2 does not know the token");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    let after = probe(&world, main, world.id("owner")).await;
+    assert_eq!(after.servers - before.servers, 1, "the server exists");
+    assert_eq!(after.join_otps, 0, "the OTP is spent");
+    // the refusal did not burn the token on replica 1
+    client_1
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: joined.bootstrap_token,
+        })
+        .await
+        .expect("replica 1 still honours its own token");
+    // a restarted process forgets every token it issued
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let joined = client_1
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("join");
+    drop(first);
+    let restarted = Enrollment::start(&world.app.state).await;
+    let status = restarted
+        .client()
+        .await
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: joined.bootstrap_token,
+        })
+        .await
+        .expect_err("a new process has no tokens");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn malformed_enrollment_messages_and_unknown_methods_are_plain_grpc_errors() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    for path in [
+        "/vezha.v1.Enrollment/JoinWithOtp",
+        "/vezha.v1.Enrollment/ReconnectWithOtp",
+        "/vezha.v1.Enrollment/MintCert",
+    ] {
+        // bytes that are not a protobuf message
+        let status = client
+            .raw(path, vec![0xff, 0xff, 0xff, 0xff, 0x0f])
+            .await
+            .expect_err("not protobuf");
+        assert_eq!(status.code(), tonic::Code::Internal, "{path}: {status:?}");
+        // an empty message is a valid message with every field empty
+        let status = client
+            .raw(path, Vec::new())
+            .await
+            .expect_err("all fields empty");
+        assert!(
+            matches!(
+                status.code(),
+                tonic::Code::InvalidArgument | tonic::Code::Unauthenticated
+            ),
+            "{path}: {status:?}"
+        );
+    }
+    let status = client
+        .raw("/vezha.v1.Enrollment/NoSuchMethod", Vec::new())
+        .await
+        .expect_err("no such method");
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    // a message over the 4 MiB decode limit is refused by the framing, before any handler
+    let status = client
+        .raw(
+            "/vezha.v1.Enrollment/JoinWithOtp",
+            vec![0x0a; 5 * 1024 * 1024],
+        )
+        .await
+        .expect_err("over the decode limit");
+    assert_eq!(status.code(), tonic::Code::OutOfRange, "{status:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let enrolled = enrol(&world, &client, "c_main").await;
+    let server = enrolled.server;
+    let secret = enrolled.mint.identity_secret_hex.clone();
+
+    // an enrolled agent MUST prove its identity: without the HMAC it is refused
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
+    assert_eq!(welcome.rejection_message, "Identity proof required");
+    assert!(!hub.is_online(server).await);
+
+    // with the secret from MintCert it is admitted, on the licence the join made
+    let now = chrono::Utc::now().timestamp();
+    let signed = sign_hello(
+        default_hello(server),
+        &secret,
+        "00112233445566778899aabbccddeeff",
+        now,
+    );
+    let agent = FakeAgent::connect_as(&ingress, signed, AgentScript::Obliging).await;
+    assert_eq!(agent.welcome.ingest_mode, grpc::IngestMode::Active as i32);
+    assert_eq!(
+        agent.welcome.effective_license,
+        grpc::LicenseLevel::Total as i32
+    );
+    wait_online(&hub, server).await;
+    drop(agent);
+    wait_offline(&hub, server).await;
+
+    // the owner asks for a reconnect OTP through the web API (the production
+    // route); the agent redeems it. An OTP made for ANOTHER server does not open this one.
+    let other_otp = world
+        .http_reconnect_otp("c_main", world.id("s_total"))
+        .await;
+    let status = client
+        .reconnect_with_otp(reconnect_request(server, &other_otp))
+        .await
+        .expect_err("the OTP of s_total does not open the new server");
+    assert_eq!(status.code(), tonic::Code::NotFound);
+    let otp = world.http_reconnect_otp("c_main", server).await;
+    let reconnect = client
+        .reconnect_with_otp(reconnect_request(server, &otp))
+        .await
+        .expect("the reconnect OTP of the production route opens the enrollment");
+    let reminted = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: reconnect.bootstrap_token,
+        })
+        .await
+        .expect("mint again");
+    assert_ne!(
+        reminted.identity_secret_hex, secret,
+        "the secret was rotated"
+    );
+    // the OLD secret no longer works ...
+    let old = sign_hello(
+        default_hello(server),
+        &secret,
+        "aabbccddeeff00112233445566778899",
+        chrono::Utc::now().timestamp(),
+    );
+    let mut stream = ingress
+        .open_stream(Some(hello_message(old)), &[])
+        .await
+        .expect("open");
+    assert_eq!(
+        stream.welcome().await.rejection_message,
+        "Identity proof required"
+    );
+    // ... and the new one does
+    let new = sign_hello(
+        default_hello(server),
+        &reminted.identity_secret_hex,
+        "aabbccddeeff00112233445566778899",
+        chrono::Utc::now().timestamp(),
+    );
+    let agent = FakeAgent::connect_as(&ingress, new, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    drop(agent);
+}
+
+// ---------------------------------------------------------------------------
+// AGENTCONTROL: the hello matrices
+// ---------------------------------------------------------------------------
+
+type Hub = Arc<crate::grpc_modes::AgentHub>;
+
+async fn wait_online(hub: &Hub, server: Uuid) {
+    within("the hub to register the agent", STEP, async {
+        while !hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_offline(hub: &Hub, server: Uuid) {
+    within("the hub to deregister the agent", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+fn enum_name<T: TryFrom<i32> + std::fmt::Debug>(value: i32) -> String {
+    T::try_from(value)
+        .map(|v| format!("{v:?}"))
+        .unwrap_or_else(|_| format!("unknown({value})"))
+}
+
+fn show_ip(ip: &str) -> String {
+    if ip == "127.0.0.1" {
+        "<peer>".to_string()
+    } else if ip.is_empty() {
+        "\"\"".to_string()
+    } else {
+        ip.to_string()
+    }
+}
+
+/// One line for a `Welcome`; dates as an offset from today.
+fn render_welcome(world: &World, welcome: &grpc::Welcome) -> String {
+    if welcome.admission != grpc::AdmissionStatus::Admitted as i32 {
+        return format!(
+            "{} reason={} message={:?}",
+            enum_name::<grpc::AdmissionStatus>(welcome.admission).to_uppercase(),
+            enum_name::<grpc::RejectionReason>(welcome.rejection_reason),
+            welcome.rejection_message,
+        );
+    }
+    let expires = match &welcome.license_expires_at {
+        None => "none".to_string(),
+        Some(ts) => {
+            let at = chrono::DateTime::from_timestamp(ts.seconds, 0).expect("a timestamp");
+            format!(
+                "{} {}Z",
+                world.day_offset(at.date_naive()),
+                at.format("%H:%M:%S")
+            )
+        }
+    };
+    let config = welcome.metric_config.as_ref();
+    format!(
+        "ADMITTED ingest={} ignore={} licence={} expires={expires} ip_policy={} effective_ip={} pinned_ip={}\n      config: topn={} process_limit={} collectors={:?}",
+        enum_name::<grpc::IngestMode>(welcome.ingest_mode),
+        format!(
+            "[{}]",
+            welcome
+                .ignore_reasons
+                .iter()
+                .map(|r| enum_name::<grpc::IgnoreReason>(*r))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        enum_name::<grpc::LicenseLevel>(welcome.effective_license),
+        enum_name::<grpc::IpMismatchPolicy>(welcome.ip_mismatch_policy),
+        show_ip(&welcome.effective_ip),
+        show_ip(&welcome.pinned_ip),
+        config.map(|c| c.topn_size).unwrap_or(-1),
+        config.map(|c| c.process_entry_limit).unwrap_or(-1),
+        config
+            .map(|c| c.active_collectors.clone())
+            .unwrap_or_default(),
+    )
+}
+
+/// What the hello did to the server row.
+async fn render_hello_effects(world: &World, server: Uuid) -> String {
+    let row = world
+        .db
+        .query_one(
+            "SELECT agent_version, arch, last_ip, has_gui, last_seen_at IS NOT NULL AS seen FROM servers WHERE id = $1",
+            &[&server],
+        )
+        .await
+        .expect("the server row");
+    let version: Option<String> = row.get("agent_version");
+    let shown = |v: Option<String>| match v {
+        None => "NULL".to_string(),
+        Some(v) if v.len() > 40 => format!("<{} bytes>", v.len()),
+        Some(v) => format!("{v:?}"),
+    };
+    format!(
+        "agent_version={} arch={} last_ip={} has_gui={:?} last_seen_at={}",
+        shown(version),
+        shown(row.get("arch")),
+        row.get::<_, Option<String>>("last_ip")
+            .map(|i| show_ip(&i))
+            .unwrap_or_else(|| "NULL".to_string()),
+        row.get::<_, Option<bool>>("has_gui"),
+        if row.get::<_, bool>("seen") {
+            "set"
+        } else {
+            "NULL"
+        },
+    )
+}
+
+async fn reset_server_row(world: &World, server: Uuid) {
+    world
+        .exec(&format!(
+            "UPDATE servers SET agent_version = NULL, arch = 'seed-arch', last_ip = NULL, has_gui = NULL, last_seen_at = NULL WHERE id = '{server}'"
+        ))
+        .await;
+}
+
+/// What a hello got: the `Welcome`, or the status that ended the call, or
+/// nothing (the server closed the stream without a message).
+enum HelloOutcome {
+    Welcome(grpc::Welcome),
+    Status(tonic::Status),
+    Closed,
+}
+
+/// Opens a stream with `hello`, reads the first answer, and (for an admitted
+/// agent) waits for the hub registration, then ends the stream and waits for
+/// the deregistration, so the next row starts from an empty hub. Returns the
+/// outcome and, for an admitted agent, the effects on the server row.
+async fn run_hello(
+    world: &World,
+    ingress: &Ingress,
+    hello: grpc::Hello,
+    metadata: &[(&str, &str)],
+) -> (HelloOutcome, bool) {
+    let hub = world.app.state.agent_hub.clone();
+    let parsed = Uuid::parse_str(hello.server_id.trim()).ok();
+    match ingress
+        .open_stream(Some(hello_message(hello)), metadata)
+        .await
+    {
+        Err(status) => (HelloOutcome::Status(status), false),
+        Ok(mut stream) => match stream.next(STEP).await {
+            Inbound::Message(grpc::ServerToAgent {
+                payload: Some(grpc::server_to_agent::Payload::Welcome(welcome)),
+            }) => {
+                let admitted = welcome.admission == grpc::AdmissionStatus::Admitted as i32;
+                if admitted {
+                    wait_online(&hub, parsed.expect("an admitted server id")).await;
+                }
+                let online_now = match parsed {
+                    Some(id) => hub.is_online(id).await,
+                    None => false,
+                };
+                stream.close_send();
+                if admitted {
+                    wait_offline(&hub, parsed.unwrap()).await;
+                }
+                (HelloOutcome::Welcome(welcome), online_now)
+            }
+            Inbound::Failed(status) => (HelloOutcome::Status(status), false),
+            Inbound::Closed => (HelloOutcome::Closed, false),
+            other => panic!("unexpected first answer: {other:?}"),
+        },
+    }
+}
+
+fn render_outcome(world: &World, outcome: &HelloOutcome, online: bool) -> String {
+    match outcome {
+        HelloOutcome::Welcome(w) => format!(
+            "{}\n      hub: {}",
+            render_welcome(world, w),
+            if online {
+                "registered"
+            } else {
+                "not registered"
+            }
+        ),
+        HelloOutcome::Status(s) => format!("STATUS {}", status_text(s)),
+        HelloOutcome::Closed => "stream closed with no message".to_string(),
+    }
+}
+
+/// A row: reset, say hello, render the outcome and (when admitted) the effects.
+async fn hello_row(
+    world: &World,
+    ingress: &Ingress,
+    label: &str,
+    server: &str,
+    hello: grpc::Hello,
+    metadata: &[(&str, &str)],
+) -> String {
+    let id = world.id(server);
+    reset_server_row(world, id).await;
+    let (outcome, online) = run_hello(world, ingress, hello, metadata).await;
+    let mut text = format!("{label}\n  -> {}", render_outcome(world, &outcome, online));
+    if let HelloOutcome::Welcome(w) = &outcome {
+        if w.admission == grpc::AdmissionStatus::Admitted as i32 {
+            text.push_str(&format!(
+                "\n  db: {}",
+                render_hello_effects(world, id).await
+            ));
+        }
+    }
+    text
+}
+
+fn hello_for(world: &World, server: &str) -> grpc::Hello {
+    default_hello(world.id(server))
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_matrix() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut rows: Vec<String> = Vec::new();
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+
+    // ---- which server -------------------------------------------------------
+    {
+        let w = &world;
+        let mut section = Vec::new();
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "legacy hello (no identity proof) for a licensed server",
+                "s_total",
+                hello_for(w, "s_total"),
+                &[],
+            )
+            .await,
+        );
+        for (label, id) in [
+            ("server_id empty", String::new()),
+            ("server_id is not a UUID", "not-a-uuid".to_string()),
+            (
+                "server_id with surrounding spaces",
+                format!(" {} ", w.id("s_total")),
+            ),
+            ("server_id is the nil UUID", Uuid::nil().to_string()),
+            (
+                "server_id unknown (random UUID)",
+                Uuid::new_v4().to_string(),
+            ),
+        ] {
+            let mut hello = hello_for(w, "s_total");
+            hello.server_id = id;
+            section.push(hello_row(w, &ingress, label, "s_total", hello, &[]).await);
+        }
+        for (label, id) in [
+            (
+                "server_id in upper case",
+                w.id("s_total").to_string().to_uppercase(),
+            ),
+            (
+                "server_id without hyphens",
+                w.id("s_total").simple().to_string(),
+            ),
+            (
+                "server_id as a URN",
+                format!("urn:uuid:{}", w.id("s_total")),
+            ),
+            ("server_id in braces", format!("{{{}}}", w.id("s_total"))),
+        ] {
+            let mut hello = hello_for(w, "s_total");
+            hello.server_id = id;
+            section.push(hello_row(w, &ingress, label, "s_total", hello, &[]).await);
+        }
+        sections.push((
+            "which server (the id is the only claim of a legacy agent)".to_string(),
+            section,
+        ));
+    }
+
+    // ---- what the hello records ----------------------------------------------
+    {
+        let w = &world;
+        let mut section = Vec::new();
+        let mut hello = hello_for(w, "s_total");
+        hello.agent_version = String::new();
+        hello.arch = String::new();
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "agent_version and arch empty (arch keeps its old value, version stays NULL)",
+                "s_total",
+                hello,
+                &[],
+            )
+            .await,
+        );
+        let mut hello = hello_for(w, "s_total");
+        hello.has_gui = true;
+        section.push(hello_row(w, &ingress, "has_gui = true", "s_total", hello, &[]).await);
+        let mut hello = hello_for(w, "s_total");
+        hello.agent_version = "v".repeat(100_000);
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "agent_version of 100000 bytes (stored as sent)",
+                "s_total",
+                hello,
+                &[],
+            )
+            .await,
+        );
+        let mut hello = hello_for(w, "s_total");
+        hello.hostname = "other-host".to_string();
+        hello.os = "windows".to_string();
+        hello.os_version = "11".to_string();
+        hello.proxy_in_use = true;
+        hello.proxy_type = "socks5".to_string();
+        hello.local_ips = vec!["10.9.9.9".to_string()];
+        hello.session_id = String::new();
+        section.push(hello_row(w, &ingress, "hostname, os, os_version, proxy fields, local_ips and an empty session_id (none is stored or used)", "s_total", hello, &[]).await);
+        sections.push(("what the hello records on the server row (version, arch, last_ip, has_gui, last_seen_at only)".to_string(), section));
+    }
+
+    // ---- who the server is shown as: IP, pinning, stick mode --------------------
+    {
+        let w = &world;
+        let mut section = Vec::new();
+        let with_ip = |server: &str, ip: &str| {
+            let mut hello = hello_for(w, server);
+            hello.agent_public_ip = ip.to_string();
+            hello
+        };
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "no public IP, no forwarded header: the gRPC peer is the effective IP",
+                "s_pinned",
+                hello_for(w, "s_pinned"),
+                &[],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "pinned 203.0.113.50, the agent reports the SAME public IP (policy Allow)",
+                "s_pinned",
+                with_ip("s_pinned", "203.0.113.50"),
+                &[],
+            )
+            .await,
+        );
+        section.push(hello_row(w, &ingress, "pinned 203.0.113.50, the agent reports ANOTHER IP (policy Allow): admitted, last_ip follows the agent", "s_pinned", with_ip("s_pinned", "198.51.100.9"), &[]).await);
+        section.push(hello_row(w, &ingress, "same, owner policy REJECT: the policy is only TOLD to the agent, the ingress admits", "s_pinned_reject", with_ip("s_pinned_reject", "198.51.100.9"), &[]).await);
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "same, owner policy IGNORE",
+                "s_pinned_ignore",
+                with_ip("s_pinned_ignore", "198.51.100.9"),
+                &[],
+            )
+            .await,
+        );
+        w.exec(&format!(
+            "UPDATE servers SET ip_stick_mode = FALSE WHERE id = '{}'",
+            w.id("s_pinned_reject")
+        ))
+        .await;
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "same, ip_stick_mode = false on the server (the column is not read by the ingress)",
+                "s_pinned_reject",
+                with_ip("s_pinned_reject", "198.51.100.9"),
+                &[],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "x-forwarded-for 198.51.100.7 only",
+                "s_total",
+                hello_for(w, "s_total"),
+                &[("x-forwarded-for", "198.51.100.7")],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "x-forwarded-for with a chain: the first entry counts",
+                "s_total",
+                hello_for(w, "s_total"),
+                &[("x-forwarded-for", "198.51.100.7, 10.0.0.1, 10.0.0.2")],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "x-forwarded-for first entry garbage: ignored, the peer is used",
+                "s_total",
+                hello_for(w, "s_total"),
+                &[("x-forwarded-for", "garbage, 198.51.100.7")],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "the agent's own public IP beats x-forwarded-for",
+                "s_total",
+                with_ip("s_total", "203.0.113.9"),
+                &[("x-forwarded-for", "198.51.100.7")],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "agent_public_ip garbage: ignored",
+                "s_total",
+                with_ip("s_total", "999.1.1.1"),
+                &[],
+            )
+            .await,
+        );
+        section.push(
+            hello_row(
+                w,
+                &ingress,
+                "agent_public_ip is an IPv6 address",
+                "s_total",
+                with_ip("s_total", "2001:db8::1"),
+                &[],
+            )
+            .await,
+        );
+        sections.push(("IP: effective IP, pinned IP, the owner's mismatch policy (told to the agent, not enforced)".to_string(), section));
+    }
+
+    // ---- the owner and the server states the ingress does and does not look at --
+    {
+        let w = &world;
+        let mut section = Vec::new();
+        for (label, server) in [
+            ("owner BLOCKED", "s_blocked_owner"),
+            ("owner DELETED", "s_deleted_owner"),
+            (
+                "owner platform-paused (app_users.platform_paused) with a bogus app_users.license_level",
+                "s_owner_paused",
+            ),
+            (
+                "server platform-paused (servers.platform_paused)",
+                "s_paused",
+            ),
+            ("server ingest_mode = Ignore", "s_ignore"),
+        ] {
+            section.push(hello_row(w, &ingress, label, server, hello_for(w, server), &[]).await);
+        }
+        sections.push(("owner and server state".to_string(), section));
+    }
+
+    for (title, section) in sections {
+        rows.push(format!("== {title} ==\n\n{}", section.join("\n\n")));
+    }
+    let text = format!(
+        "gRPC AgentControl/AgentStream, the first message (Hello) and the Welcome, on the real\n\
+         ingress server over loopback, no GeoIP database, no identity secret on the servers.\n\
+         `<peer>` is the loopback address of the test client. Dates are offsets from today.\n\
+         `db:` is what the hello wrote on the server row (it is reset before each row; `arch`\n\
+         starts as \"seed-arch\"). `hub:` is whether the agent is in the hub right after the Welcome.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("handshake_matrix", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_licence_matrix() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut rows: Vec<String> = Vec::new();
+    for (label, server) in [
+        ("licence Total, 30 days left", "s_total"),
+        ("licence 360", "s_360"),
+        ("licence 720", "s_720"),
+        (
+            "licence level the ingress does not know (`Bogus`)",
+            "s_bogus",
+        ),
+        ("no licence assigned", "s_nolic"),
+        ("licence ended yesterday", "s_expired"),
+        (
+            "licence ends TODAY (still valid: no grace day, no cut-off hour)",
+            "s_ends_today",
+        ),
+        ("licence starts tomorrow", "s_not_started"),
+        ("licence is_active = false", "s_inactive"),
+        ("licence soft-deleted (deleted_at)", "s_lic_deleted"),
+        (
+            "licence PAUSED by an admin (paused_at set, is_active still true)",
+            "s_lic_paused",
+        ),
+        ("assignment deactivated yesterday", "s_assign_deactivated"),
+        (
+            "assignment that activates in 5 days (activates_at is not compared)",
+            "s_assign_future",
+        ),
+        (
+            "two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the NEWEST assignment wins)",
+            "s_two",
+        ),
+        (
+            "two licences: Total valid, a newer 720 that ended yesterday (the expired one is skipped)",
+            "s_two_expired_newer",
+        ),
+        ("server platform-paused, licensed", "s_paused"),
+        (
+            "server platform-paused AND unlicensed (both reasons, in this order)",
+            "s_paused_nolic",
+        ),
+        (
+            "server ingest_mode = Ignore, licensed (Ignore with NO reason)",
+            "s_ignore",
+        ),
+    ] {
+        rows.push(
+            hello_row(
+                &world,
+                &ingress,
+                label,
+                server,
+                hello_for(&world, server),
+                &[],
+            )
+            .await,
+        );
+    }
+    // the whole licence state of a server that has none on the owner level
+    let text = format!(
+        "gRPC AgentControl: the policy in the Welcome for every licence and server state\n\
+         (hello of a legacy agent, loopback, no GeoIP). `ingest` Ignore tells the agent to\n\
+         stop sending telemetry; the ingress itself keeps accepting it (see telemetry_acceptance).\n\
+         The proto also declares IgnoreReason IP_MISMATCH and RejectionReason INVALID_CERT /\n\
+         IP_MISMATCH_REJECTED / CLUSTER_DISABLED: none of them is ever produced.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("handshake_licence_matrix", &world.norm().text(&text));
+}
+
+fn signed_hello(
+    world: &World,
+    server: &str,
+    secret_hex: &str,
+    nonce: &str,
+    ts: i64,
+) -> grpc::Hello {
+    sign_hello(hello_for(world, server), secret_hex, nonce, ts)
+}
+
+const NONCE: &str = "00112233445566778899aabbccddeeff";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_identity_matrix() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = chrono::Utc::now().timestamp();
+    let mut rows: Vec<String> = Vec::new();
+    let s = "s_secret";
+    let row = |label: &'static str, server: &'static str, hello: grpc::Hello| {
+        let world = &world;
+        let ingress = &ingress;
+        async move { hello_row(world, ingress, label, server, hello, &[]).await }
+    };
+    rows.push(
+        row(
+            "no proof fields (a legacy agent on a server that HAS a secret)",
+            s,
+            hello_for(&world, s),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "valid proof, timestamp now",
+            s,
+            signed_hello(&world, s, SECRET_HEX, NONCE, now),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "the SAME hello again later (a replay: the nonce is never remembered)",
+            s,
+            signed_hello(&world, s, SECRET_HEX, NONCE, now),
+        )
+        .await,
+    );
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        let last = hello.identity_hmac_hex.pop().unwrap();
+        hello
+            .identity_hmac_hex
+            .push(if last == '0' { '1' } else { '0' });
+        rows.push(row("HMAC with its last hex digit changed", s, hello).await);
+    }
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.identity_hmac_hex = "zz".repeat(32);
+        rows.push(row("HMAC that is not hex", s, hello).await);
+    }
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.identity_hmac_hex = hello.identity_hmac_hex.to_uppercase();
+        rows.push(row("HMAC in upper-case hex (decoded the same)", s, hello).await);
+    }
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.identity_hmac_hex.truncate(32);
+        rows.push(row("HMAC truncated to 16 bytes", s, hello).await);
+    }
+    rows.push(
+        row(
+            "empty nonce (signed over the empty nonce)",
+            s,
+            signed_hello(&world, s, SECRET_HEX, "", now),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "timestamp 0",
+            s,
+            signed_hello(&world, s, SECRET_HEX, NONCE, 0),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "timestamp 115 s in the past",
+            s,
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                NONCE,
+                chrono::Utc::now().timestamp() - 115,
+            ),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "timestamp 125 s in the past",
+            s,
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                NONCE,
+                chrono::Utc::now().timestamp() - 125,
+            ),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "timestamp 115 s in the future",
+            s,
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                NONCE,
+                chrono::Utc::now().timestamp() + 115,
+            ),
+        )
+        .await,
+    );
+    rows.push(
+        row(
+            "timestamp 125 s in the future",
+            s,
+            signed_hello(
+                &world,
+                s,
+                SECRET_HEX,
+                NONCE,
+                chrono::Utc::now().timestamp() + 125,
+            ),
+        )
+        .await,
+    );
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.session_id = "another-session".to_string();
+        rows.push(
+            row(
+                "session_id changed after signing (the HMAC covers it)",
+                s,
+                hello,
+            )
+            .await,
+        );
+    }
+    {
+        let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+        hello.agent_version = "tampered".to_string();
+        hello.hostname = "tampered".to_string();
+        hello.agent_public_ip = "198.51.100.77".to_string();
+        rows.push(
+            row(
+                "version, hostname and PUBLIC IP changed after signing (not covered by the HMAC)",
+                s,
+                hello,
+            )
+            .await,
+        );
+    }
+    rows.push(
+        row(
+            "signed with another secret",
+            s,
+            signed_hello(&world, s, &"ab".repeat(32), NONCE, now),
+        )
+        .await,
+    );
+    rows.push(row(
+        "proof made with s_secret's secret for a server WITHOUT a secret (the proof is not looked at)",
+        "s_total",
+        {
+            let mut hello = signed_hello(&world, s, SECRET_HEX, NONCE, now);
+            hello.server_id = world.id("s_total").to_string();
+            hello
+        },
+    ).await);
+    {
+        let mut hello = hello_for(&world, "s_total");
+        hello.identity_hmac_hex = "garbage".to_string();
+        hello.identity_nonce_hex = "garbage".to_string();
+        hello.identity_timestamp = 12345;
+        rows.push(
+            row(
+                "garbage proof fields on a server without a secret (admitted: ignored)",
+                "s_total",
+                hello,
+            )
+            .await,
+        );
+    }
+    let text = format!(
+        "gRPC AgentControl: the identity proof in the Hello (HMAC-SHA256 over\n\
+         `identity_v1|server_id|session_id|nonce|timestamp`, key = the secret MintCert issued).\n\
+         Mandatory only when the server row has an `identity_secret`; s_secret has one,\n\
+         s_total has none. The window is +-120 s. Every refusal gives the SAME message, and a\n\
+         refusal does not tell whether the secret, the nonce or the clock was wrong.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("handshake_identity_matrix", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands()
+ {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    // (1) replay: the same signed hello, two live connections
+    let now = chrono::Utc::now().timestamp();
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
+    let first = FakeAgent::connect_as(&ingress, captured.clone(), AgentScript::Obliging).await;
+    let second = FakeAgent::connect_as(&ingress, captured, AgentScript::Obliging).await;
+    assert_eq!(
+        first.welcome.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+    assert_eq!(
+        second.welcome.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+    drop(first);
+    drop(second);
+    wait_offline(&hub, world.id("s_secret")).await;
+
+    // (2) a server WITHOUT a secret: the server id alone is the identity. The real
+    // agent is connected; an attacker who knows only the id connects and the hub
+    // then sends every command (a terminal's keystrokes included) to the attacker
+    // (another server than step 1: the two ended streams above each deregister
+    // the server when they end, which could remove a newer registration, VEZHA-153)
+    let server = world.id("s_360");
+    let real = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let attacker = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    // the hub registers the attacker just after its welcome: probe until a command lands there
+    let mark = attacker.mark();
+    within("the hub to route to the second stream", STEP, async {
+        loop {
+            let _ = hub
+                .fire_command(
+                    server,
+                    9,
+                    [("session_id".to_string(), "probe".to_string())].into(),
+                )
+                .await;
+            if !attacker.received_since(mark).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let mark_real = real.mark();
+    hub.send_terminal_data(server, "session-1", b"sudo secret\r".to_vec(), 1)
+        .await
+        .expect("send to the registered stream");
+    let seen = attacker
+        .wait_for("the keystrokes at the attacker", 0, STEP, |r| match r {
+            Received::TerminalData { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(seen, b"sudo secret\r");
+    assert!(
+        real.received_since(mark_real).is_empty(),
+        "the real agent receives nothing any more"
+    );
+    // and the same attacker cannot do that to a server that has a secret
+    let mut bare = hello_for(&world, "s_secret");
+    bare.session_id = "attacker".to_string();
+    let mut stream = ingress
+        .open_stream(Some(hello_message(bare)), &[])
+        .await
+        .expect("open");
+    assert_eq!(
+        stream.welcome().await.rejection_message,
+        "Identity proof required"
+    );
+    drop(real);
+    drop(attacker);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_first_message_matrix() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let server = world.id("s_total");
+    let mut rows: Vec<String> = Vec::new();
+
+    async fn first_answer(
+        ingress: &Ingress,
+        first: Option<Vec<u8>>,
+        metadata: &[(&str, &str)],
+    ) -> String {
+        match OpenStream::start_closed(ingress.channel().await, first, metadata).await {
+            Err(status) => format!("STATUS {}", status_text(&status)),
+            Ok(mut stream) => match stream.next(STEP).await {
+                Inbound::Message(m) => format!(
+                    "message {:?}",
+                    m.payload.map(|p| match p {
+                        grpc::server_to_agent::Payload::Welcome(w) =>
+                            format!("welcome admission {}", w.admission),
+                        _ => "other".to_string(),
+                    })
+                ),
+                Inbound::Closed => "stream closed with no message".to_string(),
+                Inbound::Failed(status) => format!("stream failed {}", status_text(&status)),
+                Inbound::Silent => "silence".to_string(),
+            },
+        }
+    }
+    let encode = |payload: Option<grpc::agent_to_server::Payload>| {
+        prost::Message::encode_to_vec(&grpc::AgentToServer { payload })
+    };
+    let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+        (
+            "first message is a hello",
+            Some(encode(Some(grpc::agent_to_server::Payload::Hello(
+                default_hello(server),
+            )))),
+        ),
+        ("the client sends nothing and half-closes", None),
+        (
+            "first message with no payload set (an empty AgentToServer)",
+            Some(encode(None)),
+        ),
+        ("first message with ZERO bytes", Some(Vec::new())),
+        (
+            "first message is a telemetry sample",
+            Some(encode(Some(grpc::agent_to_server::Payload::Telemetry(
+                sample_telemetry(server),
+            )))),
+        ),
+        (
+            "first message is a command result",
+            Some(encode(Some(grpc::agent_to_server::Payload::CommandResult(
+                grpc::CommandResult::default(),
+            )))),
+        ),
+        (
+            "first message is a heartbeat",
+            Some(encode(Some(grpc::agent_to_server::Payload::Heartbeat(
+                Default::default(),
+            )))),
+        ),
+        (
+            "first message is not protobuf",
+            Some(vec![0xff, 0xff, 0xff, 0xff, 0x0f]),
+        ),
+        (
+            "first message is a truncated hello",
+            Some({
+                let mut bytes = encode(Some(grpc::agent_to_server::Payload::Hello(default_hello(
+                    server,
+                ))));
+                bytes.truncate(bytes.len() / 2);
+                bytes
+            }),
+        ),
+        (
+            "first message over the 4 MiB decode limit (a 5 MiB hello)",
+            Some({
+                let mut hello = default_hello(server);
+                hello.agent_version = "x".repeat(5 * 1024 * 1024);
+                encode(Some(grpc::agent_to_server::Payload::Hello(hello)))
+            }),
+        ),
+    ];
+    for (label, bytes) in cases {
+        let answer = first_answer(&ingress, bytes, &[]).await;
+        rows.push(format!("{label}\n  -> {answer}"));
+    }
+    // the closed hello stream above ends its registration; wait so it cannot
+    // deregister the next one (suite 5, VEZHA-153)
+    wait_offline(&world.app.state.agent_hub, server).await;
+    // a second hello after the welcome is read like any other message: ignored
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(welcome.admission, grpc::AdmissionStatus::Admitted as i32);
+    stream
+        .send(hello_message(default_hello(world.id("s_360"))))
+        .await;
+    stream
+        .send(hello_message(default_hello(Uuid::new_v4())))
+        .await;
+    // a marker: a command to the first server reaches this stream after the second hellos
+    let hub = world.app.state.agent_hub.clone();
+    wait_online(&hub, server).await;
+    hub.fire_command(
+        server,
+        9,
+        [("session_id".to_string(), "marker".to_string())].into(),
+    )
+    .await
+    .expect("command");
+    let after = match stream.next(STEP).await {
+        Inbound::Message(grpc::ServerToAgent {
+            payload: Some(grpc::server_to_agent::Payload::Command(c)),
+        }) => {
+            format!(
+                "the next message is the marker command (type {})",
+                c.command_type
+            )
+        }
+        other => format!("{other:?}"),
+    };
+    rows.push(format!(
+        "two more hellos after the welcome (for another server, for an unknown one)\n  -> {after}; no second welcome; s_360 online: {}, the first server still online: {}",
+        hub.is_online(world.id("s_360")).await,
+        hub.is_online(server).await,
+    ));
+    assert!(
+        !hub.is_online(world.id("s_360")).await,
+        "a later hello registers nothing"
+    );
+    stream.close_send();
+    let text = format!(
+        "gRPC AgentControl/AgentStream: what the server does with a first message that is not\n\
+         a clean Hello. A failed first-message check is a gRPC status before any Welcome;\n\
+         a refused hello is a Welcome with REJECTED (see handshake_matrix).\n\n{}",
+        rows.join("\n\n")
+    );
+    record("handshake_first_message_matrix", &world.norm().text(&text));
+}
+
+fn geo_entries() -> Vec<(&'static str, GeoRecord)> {
+    let rec = |continent, country, subdivision, city| GeoRecord {
+        continent,
+        country,
+        subdivision,
+        city,
+    };
+    vec![
+        ("127.0.0.0/8", rec("EU", "RU", "MOW", "Moscow")),
+        ("192.0.2.0/24", rec("EU", "RU", "MOW", "Moscow")),
+        ("198.51.100.0/24", rec("EU", "DE", "BY", "Munich")),
+        ("203.0.113.0/24", rec("NA", "US", "CA", "San Francisco")),
+        ("100.64.0.0/16", rec("AS", "CN", "BJ", "Beijing")),
+        ("100.65.0.0/16", rec("AS", "KP", "", "Pyongyang")),
+        ("100.66.0.0/16", rec("EU", "FR", "IDF", "Paris")),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_geo_matrix() {
+    let world = World::create().await;
+    let reader = Arc::new(build_geoip(&geo_entries()));
+    // the hand-built database answers like a real one for the three ways the code reads it
+    {
+        let city: maxminddb::geoip2::City = reader
+            .lookup("198.51.100.7".parse().unwrap())
+            .expect("lookup")
+            .decode()
+            .expect("decode")
+            .expect("a record");
+        assert_eq!(city.country.iso_code, Some("DE"));
+        assert_eq!(city.continent.code, Some("EU"));
+        assert_eq!(
+            city.subdivisions.first().and_then(|s| s.iso_code),
+            Some("BY")
+        );
+        assert_eq!(city.city.names.english, Some("Munich"));
+    }
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: Some(reader),
+            nats: None,
+        },
+    )
+    .await;
+    let mut rows: Vec<String> = Vec::new();
+    let add = |label: &'static str,
+               server: &'static str,
+               public_ip: &'static str,
+               xff: Option<&'static str>| {
+        let world = &world;
+        let ingress = &ingress;
+        async move {
+            let mut hello = default_hello(world.id(server));
+            hello.agent_public_ip = public_ip.to_string();
+            let metadata: Vec<(&str, &str)> =
+                xff.map(|v| ("x-forwarded-for", v)).into_iter().collect();
+            hello_row(world, ingress, label, server, hello, &metadata).await
+        }
+    };
+    // the loopback peer is RU in this database, RU is blocked globally ('Ingress')
+    rows.push(
+        add(
+            "no public IP, no header: the PEER (loopback, mapped to RU) decides",
+            "s_total",
+            "",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP in DE, no owner block",
+            "s_total",
+            "198.51.100.7",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP in RU: global block type Ingress",
+            "s_total",
+            "192.0.2.5",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP in CN: global block type Total",
+            "s_total",
+            "100.64.1.1",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP in KP: global block type Business (not the ingress's)",
+            "s_total",
+            "100.65.1.1",
+            None,
+        )
+        .await,
+    );
+    rows.push(add("public IP in FR", "s_total", "100.66.0.9", None).await);
+    rows.push(
+        add(
+            "public IP in no database record at all",
+            "s_total",
+            "8.8.8.8",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP is IPv6 in an IPv4 database (the lookup fails: not blocked)",
+            "s_total",
+            "2001:db8::1",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "public IP garbage: ignored, the peer (RU) decides",
+            "s_total",
+            "999.1.1.1",
+            None,
+        )
+        .await,
+    );
+    rows.push(add("owner block Country US", "s_geo", "203.0.113.9", None).await);
+    rows.push(
+        add(
+            "owner block Subdivision BY (public IP in DE/BY)",
+            "s_geo",
+            "198.51.100.7",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "owner block City `Paris` (public IP in FR)",
+            "s_geo",
+            "100.66.0.9",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "owner with blocks, public IP in KP: no owner block, no ingress block",
+            "s_geo",
+            "100.65.1.1",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "owner block Continent AS (public IP in KP, AS)",
+            "s_geo2",
+            "100.65.1.1",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "owner block Country `de` in lower case (the code is compared as typed)",
+            "s_geo2",
+            "198.51.100.7",
+            None,
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "x-forwarded-for only: DE",
+            "s_total",
+            "",
+            Some("198.51.100.7"),
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "x-forwarded-for chain, first entry RU",
+            "s_total",
+            "",
+            Some("192.0.2.1, 198.51.100.7"),
+        )
+        .await,
+    );
+    rows.push(
+        add(
+            "x-forwarded-for first entry garbage: the peer (RU) decides",
+            "s_total",
+            "",
+            Some("garbage, 198.51.100.7"),
+        )
+        .await,
+    );
+    rows.push(add("SPOOF: the agent is in RU (header) and says it is in DE: the self-reported public IP wins", "s_total", "198.51.100.7", Some("192.0.2.1")).await);
+    let mut text_rows = rows;
+
+    // no GeoIP database configured at all: the check is skipped
+    let no_geo = Ingress::start(&world.app.state).await;
+    {
+        let mut hello = default_hello(world.id("s_geo"));
+        hello.agent_public_ip = "203.0.113.9".to_string();
+        text_rows.push(
+            hello_row(
+                &world,
+                &no_geo,
+                "NO GeoIP database loaded: an owner-blocked country is admitted",
+                "s_geo",
+                hello,
+                &[],
+            )
+            .await,
+        );
+    }
+    // the block tables cannot be read: the query error is swallowed
+    world
+        .exec("DROP TABLE geo_blocks; DROP TABLE global_geo_blocks;")
+        .await;
+    {
+        let mut hello = default_hello(world.id("s_geo"));
+        hello.agent_public_ip = "203.0.113.9".to_string();
+        text_rows.push(
+            hello_row(
+                &world,
+                &ingress,
+                "the geo block tables are unreadable (dropped): every block is gone, admitted",
+                "s_geo",
+                hello,
+                &[],
+            )
+            .await,
+        );
+    }
+    let text = format!(
+        "gRPC AgentControl: geo blocks, over a GeoIP database built by the test (7 IPv4 prefixes,\n\
+         `build_geoip`). The country comes from the IP the AGENT reports (`agent_public_ip`), else\n\
+         the first `x-forwarded-for` entry, else the gRPC peer. A blocked agent is ADMITTED with\n\
+         ingest=Ignore and reason GeoBlocked; it is never rejected.\n\
+         Blocks: global Ingress RU, global Total CN, global Business KP (ignored), global level\n\
+         Planet (matches nothing); owner_geo: Country US, Subdivision BY, City Paris;\n\
+         owner_geo2: Continent AS, Country de.\n\n{}",
+        text_rows.join("\n\n")
+    );
+    record("handshake_geo_matrix", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn duplicate_connection_and_reconnect() {
+    // suite 5 owns the defect where the OLD stream's end deregisters the NEW one
+    // (`a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends`); this
+    // records the rest of what a second stream for one server does
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let old = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    old.send_telemetry({
+        let mut t = sample_telemetry(server);
+        t.seq = 1;
+        t
+    })
+    .await;
+    within("the old stream's telemetry", STEP, async {
+        while !hub
+            .latest_telemetry(server)
+            .await
+            .is_some_and(|t| t.seq == 1)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let new = FakeAgent::connect(&ingress, server, AgentScript::Failing).await;
+    let admitted_second = new.welcome.admission == grpc::AdmissionStatus::Admitted as i32;
+    // commands go to the NEWEST registration (Failing answers success=false, Obliging success)
+    let routed_to_new = within(
+        "a command to be answered by the second stream",
+        STEP,
+        async {
+            loop {
+                match hub.send_command(server, 10, Default::default()).await {
+                    Ok(result) if !result.success => return true,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        },
+    )
+    .await;
+    assert!(routed_to_new);
+    let old_commands: usize = old
+        .received()
+        .iter()
+        .filter(|r| matches!(r, Received::Command { .. }))
+        .count();
+    // the old stream is NOT told it was replaced
+    let old_evicted = old
+        .received()
+        .iter()
+        .any(|r| matches!(r, Received::SessionEvicted(_)));
+    // and it is still alive and still believed: its telemetry overwrites the new one's slot
+    let mut from_new = sample_telemetry(server);
+    from_new.seq = 100;
+    new.send_telemetry(from_new).await;
+    within("the new stream's telemetry", STEP, async {
+        while !hub
+            .latest_telemetry(server)
+            .await
+            .is_some_and(|t| t.seq == 100)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let mut from_old = sample_telemetry(server);
+    from_old.seq = 2;
+    old.send_telemetry(from_old).await;
+    within(
+        "the old stream's telemetry to overwrite the new one's",
+        STEP,
+        async {
+            while !hub
+                .latest_telemetry(server)
+                .await
+                .is_some_and(|t| t.seq == 2)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    let old_still_open = !old.stream_ended();
+    let new_still_open = !new.stream_ended();
+    assert!(
+        admitted_second && old_commands == 0 && !old_evicted && old_still_open && new_still_open
+    );
+
+    // the reconnect, recorded: a Hello for the same server while the first is open is
+    // admitted, there is ONE hub entry (server count stays 1), and the row's last_ip /
+    // version are overwritten by the later hello
+    let connected = hub.connected_count().await;
+    assert_eq!(connected, 1);
+    let text = format!(
+        "gRPC AgentControl: a second stream for one server while the first is open\n\
+         (an agent reconnecting before the old stream is torn down, or a second agent with the\n\
+         same id on a server without an identity secret).\n\n\
+         second hello admitted: {admitted_second}\n\
+         hub entries for the server: {connected} (the newest registration replaces the old one)\n\
+         a command sent by the hub goes to: the newest stream ({routed_to_new}); the old stream received {old_commands} commands\n\
+         old stream told that it was replaced (SessionEvicted): {old_evicted}\n\
+         old stream still open and still read by the server: {old_still_open}\n\
+         telemetry of the OLD stream overwrites the hub's sample of the NEW stream (latest wins, by arrival): true\n\
+         the old stream's END deregisters the NEW registration too: see suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends\n"
+    );
+    record("duplicate_connection", &text);
+    drop(old);
+    drop(new);
+}
+
+#[test]
+fn the_vezha_153_test_of_suite_5_is_still_there() {
+    // the reconnect defect is pinned by suite 5; this suite does not duplicate it,
+    // so the reference must not rot
+    let suite_5 = include_str!("http_characterization_streaming_tests.rs");
+    assert!(
+        suite_5
+            .contains("async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends()")
+    );
+    assert!(
+        suite_5.contains(
+            "async fn tunnel_an_oversized_agent_message_tears_the_agent_connection_down()"
+        )
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AGENTCONTROL: policy refresh, telemetry, frames, commands
+// ---------------------------------------------------------------------------
+
+fn render_server_message(world: &World, message: &grpc::ServerToAgent) -> String {
+    use grpc::server_to_agent::Payload;
+    match message.payload.as_ref() {
+        None => "empty message".to_string(),
+        Some(Payload::Welcome(w)) => format!("Welcome: {}", render_welcome(world, w)),
+        Some(Payload::PolicyUpdate(p)) => {
+            let expires = match &p.license_expires_at {
+                None => "none".to_string(),
+                Some(ts) => {
+                    let at = chrono::DateTime::from_timestamp(ts.seconds, 0).expect("a timestamp");
+                    world.day_offset(at.date_naive())
+                }
+            };
+            format!(
+                "PolicyUpdate ingest={} ignore=[{}] licence={} expires={expires} ip_policy={}",
+                enum_name::<grpc::IngestMode>(p.ingest_mode),
+                p.ignore_reasons
+                    .iter()
+                    .map(|r| enum_name::<grpc::IgnoreReason>(*r))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                enum_name::<grpc::LicenseLevel>(p.effective_license),
+                enum_name::<grpc::IpMismatchPolicy>(p.ip_mismatch_policy),
+            )
+        }
+        Some(Payload::ConfigUpdate(c)) => {
+            let config = c.metric_config.clone().unwrap_or_default();
+            format!(
+                "ConfigUpdate collectors=[{}] process_entry_limit={}",
+                config
+                    .active_collectors
+                    .iter()
+                    .map(|f| enum_name::<grpc::CollectionFeature>(*f))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                config.process_entry_limit
+            )
+        }
+        Some(Payload::Command(c)) => {
+            let params: BTreeMap<_, _> = c.params.iter().collect();
+            format!("Command type={} params={params:?}", c.command_type)
+        }
+        Some(Payload::SessionEvicted(e)) => format!("SessionEvicted {:?}", e.reason),
+        Some(Payload::VncData(v)) => format!("VncData action={} {} bytes", v.action, v.data.len()),
+        Some(Payload::TerminalData(t)) => {
+            format!("TerminalData action={} {} bytes", t.action, t.data.len())
+        }
+    }
+}
+
+/// The paused clock, moved by `by`, and resumed at once so real I/O goes on
+/// (the same pattern as suite 5): a timer of the server fires, the database and
+/// the sockets are not starved.
+async fn jump_clock(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn handshake_policy_refresh() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(welcome.admission, grpc::AdmissionStatus::Admitted as i32);
+    wait_online(&hub, server).await;
+    let mut lines: Vec<String> = vec![format!(
+        "at the hello: {}",
+        render_welcome(&world, &welcome).replace("\n      ", " | ")
+    )];
+
+    // 25 s of stream time: the 30 s timer has not fired, nothing is sent
+    jump_clock(Duration::from_secs(25)).await;
+    assert!(matches!(stream.poll_now().await, Inbound::Silent));
+    lines.push("after 25 s: nothing sent".to_string());
+
+    // the database changes; the next refresh (30 s) tells the agent
+    world
+        .exec(&format!(
+            "UPDATE servers SET platform_paused = TRUE WHERE id = '{server}';
+             UPDATE clusters SET enabled_collectors_json = '[\"cpu\",\"memory\",\"bogus\"]' WHERE id = '{}';",
+            world.id("c_main")
+        ))
+        .await;
+    lines.push(
+        "database: server paused, cluster collectors = cpu, memory (and an unknown name)"
+            .to_string(),
+    );
+    jump_clock(Duration::from_secs(10)).await;
+    for step in ["first", "second"] {
+        let message = match stream.next(STEP).await {
+            Inbound::Message(m) => m,
+            other => panic!("expected a refresh message, got {other:?}"),
+        };
+        lines.push(format!(
+            "after 35 s, {step} message: {}",
+            render_server_message(&world, &message)
+        ));
+    }
+    // the hub now injects the licence days into the telemetry it stores
+    let mut sample = sample_telemetry(server);
+    sample.seq = 5;
+    stream
+        .send(grpc::AgentToServer {
+            payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
+        })
+        .await;
+    let days = within("telemetry with the licence metric", STEP, async {
+        loop {
+            if let Some(t) = hub.latest_telemetry(server).await {
+                if t.seq == 5 {
+                    return t
+                        .metrics
+                        .iter()
+                        .filter(|m| m.metric_key == "license.days_until_expiry")
+                        .map(|m| m.value)
+                        .collect::<Vec<_>>();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "telemetry stored after the first refresh carries license.days_until_expiry = {days:?} (30 days left)"
+    ));
+    assert_eq!(days, vec![30.0]);
+
+    // the licence ends; the refresh at 60 s tells the agent again
+    world
+        .exec(&format!(
+            "UPDATE licenses SET end_date = CURRENT_DATE - 1 WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{server}')"
+        ))
+        .await;
+    lines.push("database: the licence ended yesterday".to_string());
+    jump_clock(Duration::from_secs(30)).await;
+    for step in ["first", "second"] {
+        let message = match stream.next(STEP).await {
+            Inbound::Message(m) => m,
+            other => panic!("expected a refresh message, got {other:?}"),
+        };
+        lines.push(format!(
+            "after 65 s, {step} message: {}",
+            render_server_message(&world, &message)
+        ));
+    }
+    let mut sample = sample_telemetry(server);
+    sample.seq = 6;
+    stream
+        .send(grpc::AgentToServer {
+            payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
+        })
+        .await;
+    let days = within("telemetry with the licence metric", STEP, async {
+        loop {
+            if let Some(t) = hub.latest_telemetry(server).await {
+                if t.seq == 6 {
+                    return t
+                        .metrics
+                        .iter()
+                        .filter(|m| m.metric_key == "license.days_until_expiry")
+                        .map(|m| m.value)
+                        .collect::<Vec<_>>();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "telemetry after the licence ended: license.days_until_expiry = {days:?}"
+    ));
+    // the agent was never disconnected by any of it
+    lines.push(format!(
+        "stream still open, agent still in the hub: {}",
+        hub.is_online(server).await
+    ));
+    let text = format!(
+        "gRPC AgentControl: the policy refresh the ingress runs every 30 s per stream\n\
+         (`run_policy_loop`), driven by the paused tokio clock (no sleeping). The refresh sends\n\
+         a ConfigUpdate (collectors from the cluster, `bogus` dropped) and then a PolicyUpdate,\n\
+         re-reads licence, pause and geo from the database, and caches the licence days that\n\
+         the ingress adds to the telemetry. A policy that stops the agent is TOLD, never enforced.\n\n{}",
+        lines.join("\n")
+    );
+    record("handshake_policy_refresh", &world.norm().text(&text));
+}
+
+/// The ingress started with a NATS client, the alert evaluator on the same NATS
+/// stub writing to a metrics database, and the business world.
+struct Telemetry {
+    world: World,
+    pipeline: crate::alert_pipeline::Pipeline,
+    metrics: TestDb,
+    metrics_db: tokio_postgres::Client,
+    ingress: Ingress,
+}
+
+async fn telemetry_world() -> Telemetry {
+    let world = World::create().await;
+    let metrics = TestDb::create_empty().await.expect("a metrics database");
+    crate::alert_pipeline::create_metric_tables(&metrics).await;
+    let business_url = world.app.db.as_ref().unwrap().url().to_string();
+    let pipeline = crate::alert_pipeline::Pipeline::start(&business_url, metrics.url()).await;
+    let nats = async_nats::connect(pipeline.nats.url())
+        .await
+        .expect("connect to the NATS stub");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(nats),
+        },
+    )
+    .await;
+    let metrics_db = connect_postgres(metrics.url(), "grpc-telemetry-metrics")
+        .await
+        .expect("connect to the metrics database");
+    Telemetry {
+        world,
+        pipeline,
+        metrics,
+        metrics_db,
+        ingress,
+    }
+}
+
+impl Telemetry {
+    async fn rows_of(&self, server: Uuid) -> Vec<(String, f64)> {
+        let mut rows: Vec<(String, f64)> = self
+            .metrics_db
+            .query(
+                "SELECT metric_key, metric_value FROM metric_samples WHERE server_id = $1 ORDER BY metric_key, metric_value",
+                &[&server.to_string()],
+            )
+            .await
+            .expect("metric rows")
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        rows
+    }
+
+    async fn wait_rows(&self, server: Uuid, count: usize) -> Vec<(String, f64)> {
+        within("the metric rows to be written", STEP, async {
+            loop {
+                let rows = self.rows_of(server).await;
+                if rows.len() >= count {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    }
+
+    fn accepted(&self) -> Vec<crate::nats_stub::Published> {
+        self.pipeline.nats.published_on("vezha.telemetry.accepted")
+    }
+
+    async fn wait_accepted(&self, count: usize) {
+        within("the telemetry to reach NATS", STEP, async {
+            while self.accepted().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+}
+
+async fn wait_sample(hub: &Hub, server: Uuid, seq: u64) -> grpc::TelemetrySample {
+    within("the hub to hold the sample", STEP, async {
+        loop {
+            if let Some(t) = hub.latest_telemetry(server).await {
+                if t.seq == seq {
+                    return t;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+fn metric(key: &str, value: f64) -> grpc::MetricPoint {
+    grpc::MetricPoint {
+        metric_key: key.to_string(),
+        labels: Default::default(),
+        value,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn telemetry_acceptance() {
+    let t = telemetry_world().await;
+    let world = &t.world;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let other = world.id("s_360");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "before any frame: agent in the hub {}, telemetry held {}, NATS messages {}",
+        hub.is_online(server).await,
+        hub.latest_telemetry(server).await.is_some(),
+        t.accepted().len()
+    ));
+
+    // 1. a sample that CLAIMS another server's id in its body
+    let mut sample = sample_telemetry(server);
+    sample.server_id = other.to_string();
+    sample.seq = 7;
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 7).await;
+    t.wait_accepted(1).await;
+    let published = t.accepted()[0].json();
+    let rows = t.wait_rows(server, 3).await;
+    lines.push(format!(
+        "sample 1 (cpu.total 12.5, mem.used_pct 40, body server_id = ANOTHER server):\n  hub: held under the AUTHENTICATED id: {}; nothing under the claimed id: {}; the body keeps the claimed id: {}\n  NATS vezha.telemetry.accepted: server_id = the authenticated id: {}, keys = {:?}, metrics = {}\n  metrics database rows for the authenticated server: {:?}\n  metrics database rows for the claimed server: {}",
+        held.seq == 7,
+        hub.latest_telemetry(other).await.is_none(),
+        held.server_id == other.to_string(),
+        published["server_id"] == server.to_string(),
+        published.as_object().unwrap().keys().collect::<Vec<_>>(),
+        published["metrics"].as_array().unwrap().len(),
+        rows,
+        t.rows_of(other).await.len(),
+    ));
+    assert_eq!(
+        rows.len(),
+        3,
+        "two sent metrics plus the licence metric the evaluator adds"
+    );
+    assert!(
+        rows.iter()
+            .any(|(k, v)| k == "license.days_until_expiry" && *v == 30.0)
+    );
+    assert!(t.rows_of(other).await.is_empty());
+
+    // 2. out of order and replayed sequence numbers: accepted, the newest ARRIVAL wins
+    for seq in [3u64, 7, 3] {
+        let mut sample = sample_telemetry(server);
+        sample.seq = seq;
+        sample.metrics = vec![metric("cpu.total", seq as f64)];
+        agent.send_telemetry(sample).await;
+    }
+    t.wait_accepted(4).await;
+    let after = wait_sample(&hub, server, 3).await;
+    lines.push(format!(
+        "sequence numbers 3, 7, 3 after 7: all published ({} NATS messages), the hub holds seq {} (no monotonic check, no replay check)",
+        t.accepted().len() - 1,
+        after.seq
+    ));
+
+    // 3. an agent-supplied licence metric is accepted next to the real one
+    let mut sample = sample_telemetry(server);
+    sample.seq = 20;
+    sample.metrics = vec![metric("license.days_until_expiry", 9999.0)];
+    agent.send_telemetry(sample).await;
+    let rows = within("the forged licence metric", STEP, async {
+        loop {
+            let rows = t.rows_of(server).await;
+            if rows.iter().any(|(_, v)| *v == 9999.0) {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "an agent that sends metric license.days_until_expiry = 9999: stored as sent, next to the evaluator's own (rows with that key: {})",
+        rows.iter().filter(|(k, _)| k == "license.days_until_expiry").count()
+    ));
+
+    // 4. a NaN value: JSON has no NaN, the evaluator cannot read the message
+    let mut sample = sample_telemetry(server);
+    sample.seq = 30;
+    sample.metrics = vec![metric("nan.first", 1.0), metric("nan.second", f64::NAN)];
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 30).await;
+    t.wait_accepted(6).await;
+    let nan_json = t.accepted().last().unwrap().text();
+    // a marker sample proves the evaluator got past the NaN message
+    let mut marker = sample_telemetry(server);
+    marker.seq = 31;
+    marker.metrics = vec![metric("marker", 1.0)];
+    agent.send_telemetry(marker).await;
+    within("the marker row", STEP, async {
+        loop {
+            if t.rows_of(server).await.iter().any(|(k, _)| k == "marker") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let nan_rows = t
+        .rows_of(server)
+        .await
+        .iter()
+        .filter(|(k, _)| k.starts_with("nan."))
+        .count();
+    lines.push(format!(
+        "a sample whose second metric is NaN: the hub holds it ({} metrics), NATS carries `value: null` ({}), the evaluator cannot parse the message and writes NOTHING of that sample, not even the valid first metric (rows written for it: {nan_rows}; the marker sample after it is written)",
+        held.metrics.len(),
+        nan_json.contains("\"value\":null"),
+    ));
+    assert_eq!(nan_rows, 0);
+
+    // 5. rate: 300 samples back to back, no limit, nothing dropped
+    let published_before = t.accepted().len();
+    for seq in 1000..1300u64 {
+        let mut sample = sample_telemetry(server);
+        sample.seq = seq;
+        sample.metrics = vec![metric("rate.test", seq as f64)];
+        agent.send_telemetry(sample).await;
+    }
+    wait_sample(&hub, server, 1299).await;
+    t.wait_accepted(published_before + 300).await;
+    let rate_rows = within("every rate row", STEP, async {
+        loop {
+            let n = t
+                .rows_of(server)
+                .await
+                .iter()
+                .filter(|(k, _)| k == "rate.test")
+                .count();
+            if n >= 300 {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "300 samples sent back to back: all 300 reach NATS and all {rate_rows} rate rows are written; the hub ends on seq 1299 (no rate limit)"
+    ));
+
+    // 6. a server told to IGNORE telemetry is still accepted, published and stored
+    let paused = world.id("s_paused");
+    let ignored = FakeAgent::connect(&t.ingress, paused, AgentScript::Obliging).await;
+    assert_eq!(ignored.welcome.ingest_mode, grpc::IngestMode::Ignore as i32);
+    let mut sample = sample_telemetry(paused);
+    sample.seq = 77;
+    sample.metrics = vec![metric("ignored.cpu", 5.0)];
+    ignored.send_telemetry(sample).await;
+    wait_sample(&hub, paused, 77).await;
+    let rows = within("the ignored agent's row", STEP, async {
+        loop {
+            let rows = t.rows_of(paused).await;
+            if rows.iter().any(|(k, _)| k == "ignored.cpu") {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: held by the hub, published, and {} metric rows written (enforcement is the agent's)",
+        rows.len()
+    ));
+
+    // 7. what travels where: services, containers, web stats stay in the hub
+    let held = wait_sample(&hub, server, 1299).await;
+    lines.push(format!(
+        "what NATS carries of a sample: server_id, session_id, seq and the metrics only; the hub's copy also holds the {} services, {} container and {} web-stats entry of the sample",
+        held.services.len(),
+        held.containers.len(),
+        held.web_stats.len(),
+    ));
+    let text = format!(
+        "gRPC AgentControl: what happens to a telemetry sample after the Hello. Path: stream ->\n\
+         hub (latest sample per server) -> NATS `vezha.telemetry.accepted` -> the real alert\n\
+         evaluator (`alert_eval::run`, on the NATS stub) -> `metric_samples` in a plain-Postgres\n\
+         stand-in for the metrics database (no TimescaleDB). Redis is not wired (see\n\
+         UNCOVERED_BEHAVIOURS).\n\n{}",
+        lines.join("\n\n")
+    );
+    record("telemetry_acceptance", &world.norm().text(&text));
+    let _keep = (&agent, &ignored, &t.metrics);
+}
+
+/// A raw stream, hello sent, welcome read, registered in the hub.
+async fn raw_agent(world: &World, ingress: &Ingress, server: &str) -> OpenStream {
+    let id = world.id(server);
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(id))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(
+        welcome.admission,
+        grpc::AdmissionStatus::Admitted as i32,
+        "{welcome:?}"
+    );
+    wait_online(&world.app.state.agent_hub, id).await;
+    stream
+}
+
+fn telemetry_frame(server: Uuid, seq: u64) -> grpc::AgentToServer {
+    let mut sample = sample_telemetry(server);
+    sample.seq = seq;
+    grpc::AgentToServer {
+        payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn frames_matrix() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let mut stream = raw_agent(&world, &ingress, "s_total").await;
+    let mut rows: Vec<String> = Vec::new();
+    use grpc::agent_to_server::Payload;
+
+    // each frame is followed by a marker telemetry sample; once the marker is in the
+    // hub the frame before it has been read, so its effect (or none) is complete
+    let mut seq = 100u64;
+    let mut frames: Vec<(&str, Vec<u8>)> = Vec::new();
+    let msg =
+        |payload: Option<Payload>| prost::Message::encode_to_vec(&grpc::AgentToServer { payload });
+    frames.push((
+        "telemetry sample (the control)",
+        msg(Some(Payload::Telemetry({
+            let mut s = sample_telemetry(server);
+            s.seq = 50;
+            s
+        }))),
+    ));
+    frames.push((
+        "command result for a command id nobody sent",
+        msg(Some(Payload::CommandResult(grpc::CommandResult {
+            command_id: Uuid::new_v4().to_string(),
+            success: true,
+            output: "x".to_string(),
+            ..Default::default()
+        }))),
+    ));
+    frames.push((
+        "HeartbeatEvent",
+        msg(Some(Payload::Heartbeat(grpc::HeartbeatEvent {
+            server_id: server.to_string(),
+            seq: 1,
+            ..Default::default()
+        }))),
+    ));
+    frames.push((
+        "UserSessionEvent",
+        msg(Some(Payload::UserSessionEvent(Default::default()))),
+    ));
+    frames.push((
+        "RemovableStorageEvent",
+        msg(Some(Payload::RemovableStorageEvent(Default::default()))),
+    ));
+    frames.push(("an AgentToServer with no payload", msg(None)));
+    frames.push((
+        "a second Hello for ANOTHER server",
+        msg(Some(Payload::Hello(default_hello(world.id("s_360"))))),
+    ));
+    frames.push((
+        "terminal data for a session nobody opened",
+        msg(Some(Payload::TerminalData(grpc::TerminalData {
+            session_id: "nobody".to_string(),
+            data: b"x".to_vec(),
+            action: 1,
+        }))),
+    ));
+    frames.push((
+        "VNC data for a session nobody opened",
+        msg(Some(Payload::VncData(grpc::VncData {
+            session_id: "nobody".to_string(),
+            data: b"x".to_vec(),
+            action: 1,
+        }))),
+    ));
+    frames.push((
+        "a valid telemetry sample followed by an UNKNOWN protobuf field (tag 99)",
+        {
+            let mut bytes = prost::Message::encode_to_vec(&grpc::AgentToServer {
+                payload: Some(Payload::Telemetry({
+                    let mut s = sample_telemetry(server);
+                    s.seq = 51;
+                    s
+                })),
+            });
+            bytes.extend_from_slice(&[0x98, 0x06, 0x01]); // field 99, varint 1
+            bytes
+        },
+    ));
+    frames.push((
+        "a 1.5 MB telemetry sample with 50 000 metrics (under the 4 MiB limit)",
+        msg(Some(Payload::Telemetry({
+            let mut s = sample_telemetry(server);
+            s.seq = 52;
+            s.metrics = (0..50_000)
+                .map(|i| metric(&format!("bulk.metric.{i}"), i as f64))
+                .collect();
+            s
+        }))),
+    ));
+    for (label, bytes) in frames {
+        let carries_telemetry = match <grpc::AgentToServer as prost::Message>::decode(&bytes[..]) {
+            Ok(grpc::AgentToServer {
+                payload: Some(Payload::Telemetry(t)),
+            }) => Some(t),
+            _ => None,
+        };
+        stream.send_raw(bytes).await;
+        let effect = if let Some(t) = carries_telemetry {
+            // a telemetry frame: it must show up in the hub as the sample it is
+            let held = wait_sample(&hub, server, t.seq).await;
+            format!(
+                "read as telemetry: the hub holds it ({} metrics)",
+                held.metrics.len()
+            )
+        } else {
+            seq += 1;
+            stream.send(telemetry_frame(server, seq)).await;
+            wait_sample(&hub, server, seq).await;
+            "read and dropped: the next message (a marker telemetry sample) is processed, no other effect".to_string()
+        };
+        rows.push(format!(
+            "{label}\n  -> {effect}; stream open and agent registered: {}",
+            hub.is_online(server).await
+        ));
+    }
+
+    // fatal ones, each on a fresh agent of its own
+    stream.close_send();
+    wait_offline(&hub, server).await;
+    let fatal: Vec<(&str, &str, Vec<u8>)> = vec![
+        (
+            "bytes that are not protobuf in the middle of a stream",
+            "s_360",
+            vec![0xff, 0xff, 0xff, 0xff, 0x0f],
+        ),
+        ("a truncated message in the middle of a stream", "s_720", {
+            let mut bytes = msg(Some(Payload::Telemetry(sample_telemetry(
+                world.id("s_720"),
+            ))));
+            bytes.truncate(bytes.len() / 2);
+            bytes
+        }),
+    ];
+    for (label, name, bytes) in fatal {
+        let mut stream = raw_agent(&world, &ingress, name).await;
+        stream.send_raw(bytes).await;
+        let ended = match stream.next(STEP).await {
+            Inbound::Closed => "the server ends the stream normally".to_string(),
+            Inbound::Failed(status) => format!("the stream fails with {:?}", status.code()),
+            other => format!("{other:?}"),
+        };
+        wait_offline(&hub, world.id(name)).await;
+        rows.push(format!(
+            "{label}\n  -> {ended}; the agent is deregistered from the hub; no status tells it why"
+        ));
+    }
+    let text = format!(
+        "gRPC AgentControl/AgentStream: frames the agent sends after the Hello. Each non-fatal\n\
+         frame is followed by a marker telemetry sample: the marker's arrival in the hub proves the\n\
+         frame before it was read and the stream kept going. Messages over 4 MiB: suite 5\n\
+         (`tunnel_an_oversized_agent_message_tears_the_agent_connection_down`). Heartbeat, user\n\
+         session and removable storage events are read and DROPPED: the proto documents them as\n\
+         accepted in IGNORE mode, nothing stores or forwards them.\n\n{}",
+        rows.join("\n\n")
+    );
+    record("frames_matrix", &world.norm().text(&text));
+}
+
+async fn answer_hub_command(
+    hub: &Hub,
+    server: Uuid,
+    command_type: i32,
+    params: std::collections::HashMap<String, String>,
+) -> Result<grpc::CommandResult, String> {
+    within(
+        "a command round trip",
+        STEP,
+        hub.send_command(server, command_type, params),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn command_round_trip() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let mut lines: Vec<String> = Vec::new();
+
+    // success, an agent error, JSON output: three agents, three servers
+    let ok = FakeAgent::connect(&ingress, world.id("s_total"), AgentScript::Obliging).await;
+    let _failing = FakeAgent::connect(&ingress, world.id("s_360"), AgentScript::Failing).await;
+    wait_online(&hub, world.id("s_total")).await;
+    wait_online(&hub, world.id("s_360")).await;
+    let result = answer_hub_command(
+        &hub,
+        world.id("s_total"),
+        10,
+        [("service_name".to_string(), "nginx".to_string())].into(),
+    )
+    .await
+    .expect("a result");
+    let seen = ok.received();
+    let Received::Command {
+        command_id,
+        command_type,
+        params,
+    } = &seen[0]
+    else {
+        panic!("{seen:?}")
+    };
+    lines.push(format!(
+        "success: success={} output={:?} error={:?} exit_code={}\n  the agent saw: command_type={command_type}, params={params:?}, command_id is a UUID: {}",
+        result.success, result.output, result.error, result.exit_code,
+        Uuid::parse_str(command_id).is_ok(),
+    ));
+    let result = answer_hub_command(&hub, world.id("s_360"), 11, Default::default())
+        .await
+        .expect("a result");
+    lines.push(format!(
+        "agent error: success={} output={:?} error={:?} (a failed command is an Ok result of the hub, not an Err)",
+        result.success, result.output, result.error
+    ));
+
+    // what travels in a command unchanged
+    let mut params: std::collections::HashMap<String, String> = (0..100)
+        .map(|i| (format!("k{i}"), format!("v{i}")))
+        .collect();
+    params.insert(String::new(), String::new());
+    params.insert(
+        "unicode".to_string(),
+        "\u{1F600} \u{0000} \n \"quoted\" ; rm -rf /".to_string(),
+    );
+    params.insert("big".to_string(), "b".repeat(1024 * 1024));
+    let mark = ok.mark();
+    answer_hub_command(&hub, world.id("s_total"), 1, params.clone())
+        .await
+        .expect("a result");
+    let got = ok.received_since(mark);
+    let Received::Command {
+        params: seen_params,
+        ..
+    } = &got[0]
+    else {
+        panic!("{got:?}")
+    };
+    let same: bool = seen_params.len() == params.len()
+        && params.iter().all(|(k, v)| seen_params.get(k) == Some(v));
+    lines.push(format!(
+        "104 params including an empty key, control characters and a 1 MiB value reach the agent unchanged: {same}"
+    ));
+    assert!(same);
+    for ty in [0, -1, 9999, i32::MAX] {
+        let result = answer_hub_command(&hub, world.id("s_total"), ty, Default::default())
+            .await
+            .expect("a result");
+        assert!(result.success);
+    }
+    lines.push("command types 0, -1, 9999 and i32::MAX are relayed as they are (the hub validates nothing; the proto knows 0..=34)".to_string());
+
+    // ids are unique, and 20 commands at once each get their own answer
+    let mut handles = Vec::new();
+    for ty in 100..120 {
+        let hub = hub.clone();
+        let server = world.id("s_total");
+        handles.push(tokio::spawn(async move {
+            hub.send_command(server, ty, Default::default()).await
+        }));
+    }
+    let mut answers = Vec::new();
+    for h in handles {
+        answers.push(
+            within("a concurrent command", STEP, h)
+                .await
+                .unwrap()
+                .unwrap()
+                .output,
+        );
+    }
+    answers.sort();
+    let expected: Vec<String> = {
+        let mut e: Vec<String> = (100..120)
+            .map(|n| format!("agent output for command {n}"))
+            .collect();
+        e.sort();
+        e
+    };
+    assert_eq!(answers, expected);
+    let ids: std::collections::HashSet<String> = ok
+        .received()
+        .iter()
+        .filter_map(|r| match r {
+            Received::Command { command_id, .. } => Some(command_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.len(),
+        ok.received().len(),
+        "every command id is different"
+    );
+    lines.push(
+        "20 concurrent commands: each gets its own answer, every command id is unique".to_string(),
+    );
+
+    // no agent at all
+    let offline = answer_hub_command(&hub, world.id("s_720"), 10, Default::default()).await;
+    let fire_offline = hub
+        .fire_command(world.id("s_720"), 10, Default::default())
+        .await;
+    lines.push(format!(
+        "server with no agent: send_command = {offline:?}, fire_command = {fire_offline:?}"
+    ));
+    let fired = hub
+        .fire_command(world.id("s_total"), 77, Default::default())
+        .await;
+    lines.push(format!(
+        "fire_command to a connected agent: {fired:?} (no answer is awaited)"
+    ));
+
+    // a silent agent: the 30 s timeout, on the paused clock
+    let silent = FakeAgent::connect(&ingress, world.id("s_720"), AgentScript::Silent).await;
+    wait_online(&hub, world.id("s_720")).await;
+    let silent_id = world.id("s_720");
+    let mark = silent.mark();
+    let call = hub.send_command(silent_id, 1, Default::default());
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => panic!("answered before the agent got the command: {r:?}"),
+        _ = silent.wait_for("the command at the silent agent", mark, STEP, |r| matches!(r, Received::Command { .. }).then_some(())) => {}
+    }
+    let first_id = match &silent.received_since(mark)[0] {
+        Received::Command { command_id, .. } => command_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(
+        futures_util::poll!(&mut call).is_pending(),
+        "no timeout at 29 s"
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut timed_out = None;
+    for _ in 0..50 {
+        if let std::task::Poll::Ready(r) = futures_util::poll!(&mut call) {
+            timed_out = Some(r);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let timed_out = timed_out.expect("the command had not timed out at 31 s");
+    lines.push(format!(
+        "silent agent: pending at 29 s, at 31 s: {timed_out:?} (the timeout is the hub's 30 s)"
+    ));
+    assert_eq!(timed_out.unwrap_err(), "Command timed out");
+
+    // a late result after the timeout is dropped, the stream goes on
+    silent
+        .send_payload(grpc::agent_to_server::Payload::CommandResult(
+            grpc::CommandResult {
+                command_id: first_id.clone(),
+                success: true,
+                output: "too late".to_string(),
+                ..Default::default()
+            },
+        ))
+        .await;
+    silent.send_telemetry(sample_telemetry(silent_id)).await;
+    wait_sample(&hub, silent_id, 7).await;
+    lines.push(
+        "a result that arrives after the timeout: dropped silently, the stream keeps going"
+            .to_string(),
+    );
+
+    // results the hub must not accept
+    let second = hub.send_command(silent_id, 2, Default::default());
+    tokio::pin!(second);
+    let mark = silent.mark();
+    tokio::select! {
+        r = &mut second => panic!("answered early: {r:?}"),
+        _ = silent.wait_for("the second command", mark, STEP, |r| matches!(r, Received::Command { command_type: 2, .. }).then_some(())) => {}
+    }
+    let second_id = match &silent.received_since(mark)[0] {
+        Received::Command { command_id, .. } => command_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    // (a) another agent (s_total) answers with this command id
+    ok.send_payload(grpc::agent_to_server::Payload::CommandResult(
+        grpc::CommandResult {
+            command_id: second_id.clone(),
+            success: true,
+            output: "forged by another agent".to_string(),
+            ..Default::default()
+        },
+    ))
+    .await;
+    let mut marker = sample_telemetry(world.id("s_total"));
+    marker.seq = 4242;
+    ok.send_telemetry(marker).await;
+    wait_sample(&hub, world.id("s_total"), 4242).await;
+    assert!(
+        futures_util::poll!(&mut second).is_pending(),
+        "another agent's result must not resolve the command"
+    );
+    lines.push("a result for this command id from ANOTHER agent: dropped (the waiter is scoped to the server it was sent to)".to_string());
+    // (b) an unknown id from the right agent
+    silent
+        .send_payload(grpc::agent_to_server::Payload::CommandResult(
+            grpc::CommandResult {
+                command_id: Uuid::new_v4().to_string(),
+                success: true,
+                output: "unknown id".to_string(),
+                ..Default::default()
+            },
+        ))
+        .await;
+    // (c) the real one, twice, with an exit code and a 2 MiB output
+    for (output, exit_code) in [
+        ("2".repeat(2 * 1024 * 1024), 7),
+        ("duplicate".to_string(), 0),
+    ] {
+        silent
+            .send_payload(grpc::agent_to_server::Payload::CommandResult(
+                grpc::CommandResult {
+                    command_id: second_id.clone(),
+                    success: exit_code == 0,
+                    output,
+                    error: "boom".to_string(),
+                    exit_code,
+                },
+            ))
+            .await;
+    }
+    let result = within("the real result", STEP, &mut second)
+        .await
+        .expect("the real result");
+    lines.push(format!(
+        "the right agent's result: success={} exit_code={} output of {} bytes, error={:?}; the first of two results with one id wins, an unknown id was ignored",
+        result.success, result.exit_code, result.output.len(), result.error
+    ));
+    assert_eq!(result.exit_code, 7);
+    assert_eq!(result.output.len(), 2 * 1024 * 1024);
+    let text = format!(
+        "gRPC AgentControl: the command round trip hub -> agent -> hub over the real stream.\n\
+         The timeout is moved with the paused tokio clock, nothing sleeps.\n\n{}",
+        lines.join("\n\n")
+    );
+    record("command_round_trip", &world.norm().text(&text));
+}
+
+// ---------------------------------------------------------------------------
+// AGENTCONTROL: tunnel data, the NATS relay, transport, idle behaviour
+// ---------------------------------------------------------------------------
+
+async fn recv_exact(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, what: &str) -> Vec<u8> {
+    within(what, STEP, rx.recv())
+        .await
+        .expect("the tunnel channel is open")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_data() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let (a, b) = (world.id("s_total"), world.id("s_360"));
+    let agent_a = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    let agent_b = FakeAgent::connect(&ingress, b, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    wait_online(&hub, b).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+    let guard = hub
+        .register_tunnel_guarded(a, "sess-a".to_string(), tx)
+        .await;
+    let mut lines: Vec<String> = Vec::new();
+
+    // bytes unchanged: every value, nothing, 3 MiB
+    let all: Vec<u8> = (0..=255u8).collect();
+    agent_a.send_terminal("sess-a", &all, 1).await;
+    assert_eq!(recv_exact(&mut rx, "all byte values").await, all);
+    agent_a.send_terminal("sess-a", &[], 1).await;
+    assert!(recv_exact(&mut rx, "an empty frame").await.is_empty());
+    let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    agent_a.send_vnc("sess-a", &big, 1).await;
+    assert_eq!(recv_exact(&mut rx, "3 MiB").await, big);
+    lines.push("agent -> hub: every byte value, an empty frame and a 3 MiB frame arrive unchanged; a VncData frame reaches a session registered as a terminal (the kind is not checked, only the session id)".to_string());
+
+    // order
+    for i in 0..500u32 {
+        agent_a.send_terminal("sess-a", &i.to_be_bytes(), 1).await;
+    }
+    let mut ordered = true;
+    for i in 0..500u32 {
+        ordered &= recv_exact(&mut rx, "an ordered frame").await == i.to_be_bytes();
+    }
+    assert!(ordered);
+    lines.push("500 frames in a burst arrive in order".to_string());
+
+    // the action field is not looked at on the way in
+    agent_a.send_terminal("sess-a", b"x", 99).await;
+    assert_eq!(recv_exact(&mut rx, "an odd action").await, b"x");
+    lines.push("agent -> hub: the action field (1 data, 2 resize, 3 started, 4 exited, or 99) is dropped on the way in: only the bytes are delivered".to_string());
+
+    // scoping: another agent, an unknown session, a closed session
+    agent_b
+        .send_terminal("sess-a", b"from the wrong agent", 1)
+        .await;
+    agent_b.send_telemetry(sample_telemetry(b)).await;
+    wait_sample(&hub, b, 7).await;
+    agent_a.send_terminal("nobody", b"unknown session", 1).await;
+    agent_a.send_terminal("sess-a", b"marker", 1).await;
+    assert_eq!(recv_exact(&mut rx, "the marker").await, b"marker");
+    assert!(rx.try_recv().is_err(), "nothing but the marker arrived");
+    lines.push("a frame for the session from ANOTHER agent, and one for an unknown session: dropped (the next frame delivered is the marker)".to_string());
+    drop(guard);
+    agent_a.send_terminal("sess-a", b"after the guard", 1).await;
+    agent_a
+        .send_telemetry({
+            let mut t = sample_telemetry(a);
+            t.seq = 8;
+            t
+        })
+        .await;
+    wait_sample(&hub, a, 8).await;
+    assert!(rx.try_recv().is_err());
+    lines.push("a frame for a session after its guard was dropped: dropped".to_string());
+
+    // hub -> agent
+    for action in [1, 2, 99] {
+        hub.send_terminal_data(a, "s", vec![action as u8; 3], action)
+            .await
+            .expect("send");
+        hub.send_vnc_data(a, "v", vec![action as u8; 2], action)
+            .await
+            .expect("send");
+    }
+    let received = within("all six frames", STEP, async {
+        loop {
+            let r: Vec<Received> = agent_a
+                .received()
+                .into_iter()
+                .filter(|r| matches!(r, Received::TerminalData { .. } | Received::VncData { .. }))
+                .collect();
+            if r.len() >= 6 {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    lines.push(format!(
+        "hub -> agent: terminal and VNC frames with actions 1, 2 and 99 arrive with their action and bytes ({} frames, actions {:?}); the hub does not restrict the action",
+        received.len(),
+        received
+            .iter()
+            .map(|r| match r {
+                Received::TerminalData { action, .. } | Received::VncData { action, .. } => *action,
+                _ => -1,
+            })
+            .collect::<Vec<_>>()
+    ));
+    let offline = hub
+        .send_terminal_data(world.id("s_720"), "s", vec![1], 1)
+        .await;
+    lines.push(format!("hub -> a server with no agent: {offline:?}"));
+    let text = format!(
+        "gRPC AgentControl: tunnel (terminal / VNC) bytes through the stream, at the hub\n\
+         (`register_tunnel_guarded`, `deliver_tunnel_data`, `send_terminal_data`, `send_vnc_data`).\n\
+         The browser side (WebSockets, audit, close semantics) is suite 5.\n\n{}",
+        lines.join("\n\n")
+    );
+    record("tunnel_data", &world.norm().text(&text));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration() {
+    // `deliver_tunnel_data` awaits `tx.send` while holding the READ lock of the tunnel
+    // registry. A consumer that stops reading (a browser that stalls, with its channel
+    // full) stops its agent's whole inbound loop (telemetry, command results), and a
+    // tokio RwLock that has a waiting writer queues every later reader: registering ANY
+    // tunnel (a write) waits, and with it every other agent's tunnel data.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let (a, b) = (world.id("s_total"), world.id("s_360"));
+    let agent_a = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    let agent_b = FakeAgent::connect(&ingress, b, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    wait_online(&hub, b).await;
+    // capacity 1 stands for "the consumer's channel is full" (production: 2048)
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let _guard_a = hub.register_tunnel_guarded(a, "sa".to_string(), tx_a).await;
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let _guard_b = hub.register_tunnel_guarded(b, "sb".to_string(), tx_b).await;
+
+    for n in 0..3u8 {
+        agent_a.send_terminal("sa", &[n], 1).await;
+    }
+    agent_a
+        .send_telemetry({
+            let mut t = sample_telemetry(a);
+            t.seq = 901;
+            t
+        })
+        .await;
+    // let the second frame reach the full channel (absence, bounded in real time)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901),
+        "the stalled tunnel's own agent made progress"
+    );
+    // the other agent's world: a new tunnel registration, and its own tunnel data + telemetry
+    let registering = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+            let guard = hub.register_tunnel_guarded(b, "sb2".to_string(), tx).await;
+            drop(guard);
+        })
+    };
+    agent_b.send_terminal("sb", b"for b", 1).await;
+    agent_b
+        .send_telemetry({
+            let mut t = sample_telemetry(b);
+            t.seq = 902;
+            t
+        })
+        .await;
+    // absence, bounded in real time: while the consumer is stalled none of it completes
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let a_stalled = !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901);
+    let registration_stalled = !registering.is_finished();
+    let b_stalled = !hub.latest_telemetry(b).await.is_some_and(|t| t.seq == 902);
+    assert!(a_stalled, "the stalled tunnel's own agent made progress");
+    assert!(
+        registration_stalled,
+        "a new tunnel registration made progress"
+    );
+    assert!(b_stalled, "another agent's telemetry made progress");
+    // the consumer drains: everything that waited completes (the cause)
+    for _ in 0..3 {
+        recv_exact(&mut rx_a, "a stalled frame").await;
+    }
+    wait_sample(&hub, a, 901).await;
+    within("the registration", STEP, registering)
+        .await
+        .expect("registered");
+    wait_sample(&hub, b, 902).await;
+    assert_eq!(recv_exact(&mut rx_b, "b's frame").await, b"for b");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn nats_relay() {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client),
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let hub = world.app.state.agent_hub.clone();
+    let (a, b) = (world.id("s_total"), world.id("s_360"));
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    let failing = FakeAgent::connect(&ingress, b, AgentScript::Failing).await;
+    wait_online(&hub, a).await;
+    wait_online(&hub, b).await;
+    within("the relay subscriptions", STEP, async {
+        while nats
+            .subscriptions()
+            .iter()
+            .filter(|s| s.contains(&a.to_string()) || s.contains(&b.to_string()))
+            .count()
+            < 6
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let mut lines: Vec<String> = Vec::new();
+    let mut subjects: Vec<String> = nats
+        .subscriptions()
+        .into_iter()
+        .filter(|s| s.contains(&a.to_string()))
+        .collect();
+    subjects.sort();
+    lines.push(format!(
+        "per connected server the ingress subscribes to: {subjects:?}"
+    ));
+
+    async fn request(client: &async_nats::Client, subject: String, payload: &str) -> String {
+        let reply = within(
+            "a NATS request",
+            STEP,
+            client.request(subject, payload.to_string().into()),
+        )
+        .await
+        .expect("a reply");
+        String::from_utf8_lossy(&reply.payload).into_owned()
+    }
+    let reply = request(
+        &business,
+        format!("vezha.cmd.{a}"),
+        r#"{"command_type":10,"params":{"service_name":"nginx"}}"#,
+    )
+    .await;
+    lines.push(format!(
+        "request on vezha.cmd.<server> {{command_type 10}} -> {reply}"
+    ));
+    let reply = request(
+        &business,
+        format!("vezha.cmd.{b}"),
+        r#"{"command_type":11}"#,
+    )
+    .await;
+    lines.push(format!("request to an agent that refuses -> {reply}"));
+    let reply = request(
+        &business,
+        format!("vezha.cmd.{a}"),
+        r#"{"command_type":-5,"params":{},"extra":"ignored"}"#,
+    )
+    .await;
+    lines.push(format!(
+        "an unknown extra field and an odd command type are accepted -> {reply}"
+    ));
+    // a malformed request gets no reply at all (the requester would wait for its own timeout)
+    let malformed = tokio::time::timeout(
+        Duration::from_millis(400),
+        business.request(format!("vezha.cmd.{a}"), "not json".to_string().into()),
+    )
+    .await;
+    lines.push(format!(
+        "a request that is not JSON: no reply within 400 ms: {}",
+        malformed.is_err()
+    ));
+    assert!(malformed.is_err());
+
+    // tunnel subjects: to-agent
+    let mark = agent.mark();
+    for (kind, payload) in [
+        ("terminal-data", b"keys".to_vec()),
+        ("terminal-resize", br#"{"cols":80,"rows":24}"#.to_vec()),
+        ("vnc", vec![1, 2, 3]),
+        ("start-terminal", vec![]),
+        ("stop-terminal", vec![]),
+        ("start-vnc", vec![]),
+        ("stop-vnc", vec![]),
+        ("start-docker-exec", b"container-1".to_vec()),
+        ("stop-docker-exec", vec![]),
+        ("unknown-kind", vec![]),
+    ] {
+        business
+            .publish(
+                format!("vezha.tunnel.{a}.to-agent.sess1.{kind}"),
+                payload.into(),
+            )
+            .await
+            .expect("publish");
+    }
+    // too short, and the wrong direction: ignored
+    business
+        .publish(format!("vezha.tunnel.{a}.to-agent.sess1"), "x".into())
+        .await
+        .unwrap();
+    business
+        .publish(format!("vezha.tunnel.{a}.from-agent.sess1.vnc"), "x".into())
+        .await
+        .unwrap();
+    // a marker on the SAME subscription (one task handles it in order): once the agent has
+    // it, everything published before it has been handled
+    business
+        .publish(
+            format!("vezha.tunnel.{a}.to-agent.sess1.terminal-data"),
+            "marker".into(),
+        )
+        .await
+        .unwrap();
+    agent
+        .wait_for("the marker", mark, STEP, |r| match r {
+            Received::TerminalData { data, .. } if data == b"marker" => Some(()),
+            _ => None,
+        })
+        .await;
+    let mut seen = agent.received_since(mark);
+    seen.pop(); // the marker
+    let got: Vec<String> = seen
+        .iter()
+        .map(|r| match r {
+            Received::TerminalData {
+                session_id,
+                data,
+                action,
+            } => format!(
+                "TerminalData session={session_id} action={action} {} bytes",
+                data.len()
+            ),
+            Received::VncData {
+                session_id,
+                data,
+                action,
+            } => format!(
+                "VncData session={session_id} action={action} {} bytes",
+                data.len()
+            ),
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } => format!(
+                "Command type={command_type} params={:?}",
+                params.iter().collect::<BTreeMap<_, _>>()
+            ),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    lines.push(format!(
+        "vezha.tunnel.<server>.to-agent.<session>.<kind> became, in order:\n    {}",
+        got.join("\n    ")
+    ));
+
+    // config relay
+    let mark = agent.mark();
+    business
+        .publish(
+            format!("vezha.config.{a}"),
+            r#"{"active_collectors":[1,10],"process_entry_limit":50}"#.into(),
+        )
+        .await
+        .expect("publish");
+    let collectors = agent
+        .wait_for("the relayed config update", mark, STEP, |r| match r {
+            Received::ConfigUpdate { active_collectors } => Some(active_collectors.clone()),
+            _ => None,
+        })
+        .await;
+    lines.push(format!(
+        "vezha.config.<server> {{active_collectors [1, 10], process_entry_limit 50}} -> ConfigUpdate with collectors {:?} (the cluster's system collectors, all of them here, plus the on-demand Processes the message asked for)",
+        collectors.iter().map(|f| enum_name::<grpc::CollectionFeature>(*f)).collect::<Vec<_>>()
+    ));
+
+    // agent -> NATS: tunnel-out
+    agent
+        .send_terminal("any-session-at-all", b"output", 1)
+        .await;
+    agent.send_vnc("another-session", &[9, 9], 1).await;
+    within("the tunnel-out messages", STEP, async {
+        while nats.published_on("vezha.tunnel-out.").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let out: Vec<String> = nats
+        .published_on("vezha.tunnel-out.")
+        .iter()
+        .map(|p| format!("{} <- {} bytes", p.subject, p.payload.len()))
+        .collect();
+    lines.push(format!(
+        "agent -> NATS: every TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind> whatever session id the AGENT names, with no check that the session was opened for this server (the hub path checks):\n    {}",
+        out.join("\n    ")
+    ));
+
+    // the relay outlives the agent
+    drop(agent);
+    wait_offline(&hub, a).await;
+    let reply = request(
+        &business,
+        format!("vezha.cmd.{a}"),
+        r#"{"command_type":10}"#,
+    )
+    .await;
+    lines.push(format!(
+        "after the agent left, a request on its subject -> {reply} (the relay stays subscribed)"
+    ));
+    drop(failing);
+    let text = format!(
+        "gRPC AgentControl: the NATS relay the ingress runs per connected server, against the NATS\n\
+         stub, with a second client playing business-api. Authentication of NATS itself is\n\
+         infrastructure, not code (see UNCOVERED_BEHAVIOURS).\n\n{}",
+        lines.join("\n\n")
+    );
+    record("nats_relay", &world.norm().text(&text));
+}
+
+/// A TCP forwarder in front of the ingress that can be told to swallow every
+/// byte (a network that silently stops delivering): the peers never see a reset.
+struct Blackhole {
+    addr: std::net::SocketAddr,
+    frozen: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Blackhole {
+    async fn start(upstream: std::net::SocketAddr) -> Blackhole {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = frozen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let f1 = flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    while let Ok(n) = cr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !f1.load(std::sync::atomic::Ordering::SeqCst)
+                            && sw.write_all(&buf[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                let f2 = flag.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    while let Ok(n) = sr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !f2.load(std::sync::atomic::Ordering::SeqCst)
+                            && cw.write_all(&buf[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Blackhole { addr, frozen, task }
+    }
+
+    fn freeze(&self) {
+        self.frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_healthy_idle_agent_stays_registered_and_a_silent_network_is_noticed_only_by_the_h2_keepalive()
+ {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let healthy = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, healthy, AgentScript::Obliging).await;
+    wait_online(&hub, healthy).await;
+    // an hour of stream time with no message from the agent: the ingress has no idle
+    // timeout and no application heartbeat; the h2 keep-alive pings are answered by the client
+    jump_clock(Duration::from_secs(3600)).await;
+    let result = answer_hub_command(&hub, healthy, 10, Default::default())
+        .await
+        .expect("a command after an idle hour");
+    assert!(result.success);
+    assert!(hub.is_online(healthy).await);
+    assert!(!agent.stream_ended());
+
+    // a network that stops delivering: the agent's side looks alive, nothing arrives. The
+    // server notices only through its h2 keep-alive (ping every 15 s, 20 s to answer).
+    let silent = world.id("s_360");
+    let proxy = Blackhole::start(ingress.addr()).await;
+    let channel = tonic::transport::Channel::from_shared(format!("http://{}", proxy.addr))
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect through the proxy");
+    let behind = FakeAgent::connect_on(
+        channel,
+        default_hello(silent),
+        AgentScript::Obliging,
+        silent,
+    )
+    .await;
+    wait_online(&hub, silent).await;
+    proxy.freeze();
+    jump_clock(Duration::from_secs(10)).await;
+    assert!(
+        hub.is_online(silent).await,
+        "10 s of silence: no ping is due yet"
+    );
+    jump_clock(Duration::from_secs(10)).await; // 20 s: the ping went out at 15 s, unanswered
+    assert!(
+        hub.is_online(silent).await,
+        "20 s: the 20 s ping timeout has not elapsed yet"
+    );
+    jump_clock(Duration::from_secs(20)).await; // 40 s: past 15 + 20
+    wait_offline(&hub, silent).await;
+    assert!(
+        hub.is_online(healthy).await,
+        "the healthy agent is not affected"
+    );
+    drop(behind);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn connections_that_never_authenticate_are_never_timed_out_and_not_limited() {
+    // no handshake timeout, no limit on connections, streams or rejected streams per
+    // client: 40 connections that never say hello, and 40 streams whose hello was
+    // REJECTED, are all still open after an hour of stream time
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut pending: Vec<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenStream, tonic::Status>>>>,
+    > = Vec::new();
+    for _ in 0..40 {
+        let channel = ingress.channel().await;
+        pending.push(Box::pin(OpenStream::start_raw(channel, None, &[])));
+    }
+    let mut rejected: Vec<OpenStream> = Vec::new();
+    for _ in 0..40 {
+        let mut hello = default_hello(Uuid::new_v4());
+        hello.agent_version = "probe".to_string();
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("open");
+        let welcome = stream.welcome().await;
+        assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
+        rejected.push(stream);
+    }
+    for future in pending.iter_mut() {
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+    }
+    jump_clock(Duration::from_secs(3600)).await;
+    let mut still_pending = 0;
+    for future in pending.iter_mut() {
+        if futures_util::poll!(future.as_mut()).is_pending() {
+            still_pending += 1;
+        }
+    }
+    assert_eq!(
+        still_pending, 40,
+        "a connection with no hello is waited for forever"
+    );
+    for stream in rejected.iter_mut() {
+        // frames after a rejection are read and ignored; the stream is not closed
+        stream.send(telemetry_frame(Uuid::new_v4(), 1)).await;
+        assert!(
+            matches!(stream.poll_now().await, Inbound::Silent),
+            "a rejected stream stays open"
+        );
+    }
+    assert_eq!(world.app.state.agent_hub.connected_count().await, 0);
+}
+
+async fn tls_probe(addr: std::net::SocketAddr) -> &'static str {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    // the first bytes of a TLS 1.2 ClientHello record
+    let hello = [
+        0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let _ = stream.write_all(&hello).await;
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(STEP, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 && buf[0] == 0x16 => "a TLS handshake record",
+        Ok(_) => {
+            "no TLS handshake record (the server closed, reset or answered with HTTP/2 framing)"
+        }
+        Err(_) => "silence (no TLS handshake record within the bound)",
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn transport_security() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let mut lines: Vec<String> = Vec::new();
+    // how the plain listener answers a TLS hello (a close, a reset or HTTP/2 framing,
+    // by timing) is not recorded; that it never answers with a TLS record is
+    assert_ne!(tls_probe(ingress.addr()).await, "a TLS handshake record");
+    assert_ne!(tls_probe(enrollment.addr()).await, "a TLS handshake record");
+    lines.push(
+        "a TLS ClientHello sent to the ingress port, and to the enrollment port: neither answers with a TLS record (both listeners are plain h2c; the minted certificate is never presented or checked by this code; Traefik in front is assumed to terminate TLS)".to_string(),
+    );
+
+    // forwarded-certificate headers a TLS-terminating proxy could add: none is read
+    let claimed = world.id("s_360");
+    let spiffe = format!("URI=spiffe://vezha/server/{claimed};CN={claimed}");
+    let metadata = [
+        ("x-forwarded-client-cert", spiffe.as_str()),
+        ("x-ssl-client-cert", "-----BEGIN CERTIFICATE-----"),
+        ("x-ssl-client-s-dn", "CN=someone-else"),
+        ("ssl-client-subject-dn", "CN=someone-else"),
+        ("x-client-verify", "SUCCESS"),
+    ];
+    let (outcome, _) = run_hello(
+        &world,
+        &ingress,
+        default_hello(world.id("s_total")),
+        &metadata,
+    )
+    .await;
+    let HelloOutcome::Welcome(w) = outcome else {
+        panic!("no welcome")
+    };
+    assert_eq!(w.admission, grpc::AdmissionStatus::Admitted as i32);
+    lines.push(
+        "a hello for s_total with client-certificate headers (x-forwarded-client-cert naming ANOTHER server's SPIFFE id, x-ssl-client-cert, x-ssl-client-s-dn, ssl-client-subject-dn, x-client-verify = SUCCESS): admitted as the server the HELLO names; no header is read except x-forwarded-for".to_string(),
+    );
+    // and the other direction: a header naming the right server cannot save a hello that names an unknown one
+    let metadata = [(
+        "x-forwarded-client-cert",
+        format!("URI=spiffe://vezha/server/{}", world.id("s_total")),
+    )];
+    let borrowed: Vec<(&str, &str)> = metadata.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (outcome, _) = run_hello(&world, &ingress, default_hello(Uuid::new_v4()), &borrowed).await;
+    let HelloOutcome::Welcome(w) = outcome else {
+        panic!("no welcome")
+    };
+    assert_eq!(w.admission, grpc::AdmissionStatus::Rejected as i32);
+    lines.push("a hello for an unknown server with a header naming a real server's certificate: rejected as an unknown server (the header is not an identity)".to_string());
+    assert!(!hub.is_online(claimed).await);
+    lines.push("a client that holds NO certificate, key or secret connects, says a server id and is admitted when the server has no identity secret (handshake_matrix); the certificate MintCert issues authenticates nothing at this service".to_string());
+    let text = format!(
+        "gRPC transport security of the two services as this code implements it.\n\n{}",
+        lines.join("\n\n")
+    );
+    record("transport_security", &text);
+}
+
+// ---------------------------------------------------------------------------
+// The method inventory guard
+// ---------------------------------------------------------------------------
+
+const PROTO_ENROLLMENT: &str = include_str!("../../../../proto/vezha/v1/enrollment.proto");
+const PROTO_AGENT_CONTROL: &str = include_str!("../../../../proto/vezha/v1/agent_control.proto");
+const THIS_FILE: &str = include_str!("grpc_ingress_tests.rs");
+
+/// `(service, method, tests that cover it)`.
+const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
+    (
+        "Enrollment",
+        "JoinWithOtp",
+        &[
+            "enrollment_join_matrix",
+            "the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed",
+            "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards",
+            "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
+            "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
+            "concurrent_joins_on_one_connection_keep_the_database_consistent",
+            "the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted",
+        ],
+    ),
+    (
+        "Enrollment",
+        "ReconnectWithOtp",
+        &[
+            "enrollment_reconnect_matrix",
+            "the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed",
+            "an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect",
+        ],
+    ),
+    (
+        "Enrollment",
+        "MintCert",
+        &[
+            "enrollment_mint_matrix",
+            "the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted",
+            "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
+        ],
+    ),
+    (
+        "AgentControl",
+        "AgentStream",
+        &[
+            "handshake_matrix",
+            "handshake_licence_matrix",
+            "handshake_identity_matrix",
+            "handshake_geo_matrix",
+            "handshake_first_message_matrix",
+            "handshake_policy_refresh",
+            "duplicate_connection_and_reconnect",
+            "telemetry_acceptance",
+            "frames_matrix",
+            "command_round_trip",
+            "tunnel_data",
+            "nats_relay",
+            "transport_security",
+        ],
+    ),
+];
+
+/// `(service, rpc name, bidirectional streaming)` read from a proto file.
+fn rpcs_of(proto: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    let mut service = String::new();
+    for line in proto.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("service ") {
+            service = rest.trim_end_matches('{').trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("rpc ") {
+            let name = rest.split('(').next().unwrap().trim().to_string();
+            out.push((service.clone(), name, rest.contains("(stream ")));
+        }
+    }
+    out
+}
+
+#[test]
+fn every_rpc_of_the_enrollment_and_agent_control_services_is_covered_or_listed() {
+    let mut rpcs = rpcs_of(PROTO_ENROLLMENT);
+    rpcs.extend(rpcs_of(PROTO_AGENT_CONTROL));
+    let names: Vec<String> = rpcs.iter().map(|(s, m, _)| format!("{s}/{m}")).collect();
+    assert_eq!(
+        names,
+        [
+            "Enrollment/JoinWithOtp",
+            "Enrollment/ReconnectWithOtp",
+            "Enrollment/MintCert",
+            "AgentControl/AgentStream"
+        ],
+        "the services changed: cover the new method (and add it to COVERED_METHODS or UNCOVERED_BEHAVIOURS)"
+    );
+    for (service, method, _) in &rpcs {
+        let covered = COVERED_METHODS
+            .iter()
+            .find(|(s, m, _)| s == service && m == method);
+        let listed = UNCOVERED_BEHAVIOURS
+            .iter()
+            .any(|(what, _)| what.contains(&format!("{service}/{method}")));
+        assert!(
+            covered.is_some() || listed,
+            "{service}/{method} is neither covered by a test nor listed in UNCOVERED_BEHAVIOURS"
+        );
+        if let Some((_, _, tests)) = covered {
+            assert!(!tests.is_empty());
+            for test in *tests {
+                assert!(
+                    THIS_FILE.contains(&format!("async fn {test}(")),
+                    "{service}/{method}: the covering test `{test}` does not exist"
+                );
+            }
+        }
+    }
+    // the inverse: nothing is claimed for a method the protos do not have
+    for (service, method, _) in COVERED_METHODS {
+        assert!(
+            rpcs.iter().any(|(s, m, _)| s == service && m == method),
+            "COVERED_METHODS names {service}/{method}, which is not in the protos"
+        );
+    }
+    // only AgentStream streams, in both directions
+    let streaming: Vec<&str> = rpcs.iter().filter(|r| r.2).map(|r| r.1.as_str()).collect();
+    assert_eq!(streaming, ["AgentStream"]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn method_inventory() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let mut lines: Vec<String> = Vec::new();
+    let mut rpcs = rpcs_of(PROTO_ENROLLMENT);
+    rpcs.extend(rpcs_of(PROTO_AGENT_CONTROL));
+    let paths: Vec<(&'static str, String)> = rpcs
+        .iter()
+        .map(|(s, m, _)| {
+            let path: &'static str = Box::leak(format!("/vezha.v1.{s}/{m}").into_boxed_str());
+            (path, format!("{s}/{m}"))
+        })
+        .collect();
+    for (target, channel) in [
+        ("the enrollment server", enrollment.channel().await),
+        ("the ingress server", ingress.channel().await),
+    ] {
+        for (path, name) in &paths {
+            let answer = match crate::fake_agent::raw_unary(channel.clone(), path, Vec::new()).await
+            {
+                Ok(_) => "OK".to_string(),
+                Err(status) => format!("{:?} {}", status.code(), status.message()),
+            };
+            lines.push(format!("{name} on {target}: {answer}"));
+        }
+        let unknown = crate::fake_agent::raw_unary(
+            channel.clone(),
+            "/vezha.v1.Enrollment/NoSuchMethod",
+            Vec::new(),
+        )
+        .await
+        .expect_err("unknown method");
+        let other_service = crate::fake_agent::raw_unary(
+            channel.clone(),
+            "/grpc.health.v1.Health/Check",
+            Vec::new(),
+        )
+        .await
+        .expect_err("no health service");
+        let reflection = crate::fake_agent::raw_unary(
+            channel.clone(),
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            Vec::new(),
+        )
+        .await
+        .expect_err("no reflection");
+        lines.push(format!(
+            "an unknown method, the standard health service and server reflection on {target}: {:?} / {:?} / {:?}",
+            unknown.code(),
+            other_service.code(),
+            reflection.code()
+        ));
+    }
+    let text = format!(
+        "gRPC method inventory, from proto/vezha/v1/{{enrollment,agent_control}}.proto: every rpc\n\
+         is called on both real servers with an empty message. `Unimplemented` = the server does not\n\
+         serve it (each service is on its own port); anything else = routed to the handler. AgentStream\n\
+         is a bidirectional stream called here with ONE empty message.\n\n{}",
+        lines.join("\n")
+    );
+    record("method_inventory", &text);
+    assert!(lines[0].contains("InvalidArgument"), "{}", lines[0]);
+}
+
+#[test]
+fn the_snapshots_on_disk_are_exactly_the_declared_ones() {
+    let mut declared: Vec<String> = SNAPSHOTS.iter().map(|s| (*s).to_string()).collect();
+    declared.sort();
+    assert_eq!(
+        recorded_names(&snapshots_dir(), SUITE),
+        declared,
+        "a snapshot file without a test (or a test without its file)"
+    );
+    // LF only, and nothing that looks like a certificate, a key, a port or a host
+    for name in SNAPSHOTS {
+        let path = snapshots_dir().join(SUITE).join(format!("{name}.snap"));
+        let bytes = std::fs::read(&path).expect("a snapshot");
+        assert!(!bytes.contains(&b'\r'), "{name} has CR characters");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        for forbidden in [
+            "BEGIN ",
+            "PRIVATE KEY",
+            "127.0.0.1:",
+            "localhost",
+            SECRET_HEX,
+        ] {
+            assert!(!text.contains(forbidden), "{name} contains `{forbidden}`");
+        }
+    }
+}
+
+#[test]
+fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
+    for (what, why) in UNCOVERED_BEHAVIOURS.iter().chain(PINNED_QUESTIONABLE) {
+        assert!(
+            !what.is_empty() && why.len() > 40,
+            "`{what}` needs a real reason"
+        );
+    }
+    // every pinned entry names its proof: tests of this file, snapshots, or code reading
+    for (proof, text) in PINNED_QUESTIONABLE {
+        for part in proof.split(" / ") {
+            let part = part.trim();
+            assert!(
+                part.starts_with("code reading")
+                    || SNAPSHOTS.contains(&part)
+                    || THIS_FILE.contains(&format!("async fn {part}("))
+                    || THIS_FILE.contains(&format!("fn {part}(")),
+                "pinned entry proof `{part}` is neither a test, a snapshot nor `code reading`"
+            );
+        }
+        assert!(text.starts_with("SEVERITY "), "{text}");
+        assert!(
+            text.contains("Proof:"),
+            "a pinned entry states its proof level: {text}"
+        );
+        assert!(
+            !text.contains("VEZHA-1"),
+            "tracker ids are added by the orchestrator"
+        );
+    }
+}
+
+#[test]
+fn the_environment_variables_the_welcome_reads_are_unset() {
+    for var in ["VEZHA_TOPN_DEFAULT", "VEZHA_PROCESS_ENTRY_LIMIT"] {
+        assert!(
+            std::env::var(var).unwrap_or_default().trim().is_empty(),
+            "{var} changes the metric config in every Welcome the snapshots record: unset it"
+        );
+    }
+}
+
+#[test]
+fn the_geoip_builder_produces_a_database_the_reader_accepts() {
+    let reader = build_geoip(&geo_entries());
+    let lookup = |ip: &str| -> Option<String> {
+        let city: maxminddb::geoip2::City =
+            reader.lookup(ip.parse().unwrap()).ok()?.decode().ok()??;
+        city.country.iso_code.map(str::to_string)
+    };
+    assert_eq!(lookup("198.51.100.7").as_deref(), Some("DE"));
+    assert_eq!(lookup("203.0.113.1").as_deref(), Some("US"));
+    assert_eq!(lookup("127.0.0.1").as_deref(), Some("RU"));
+    assert_eq!(lookup("100.65.9.9").as_deref(), Some("KP"));
+    assert_eq!(lookup("8.8.8.8"), None, "an address with no record");
+}

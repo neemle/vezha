@@ -1,0 +1,32 @@
+gRPC AgentControl: the NATS relay the ingress runs per connected server, against the NATS
+stub, with a second client playing business-api. Authentication of NATS itself is
+infrastructure, not code (see UNCOVERED_BEHAVIOURS).
+
+per connected server the ingress subscribes to: ["vezha.cmd.<s-total>", "vezha.config.<s-total>", "vezha.tunnel.<s-total>.>"]
+
+request on vezha.cmd.<server> {command_type 10} -> {"error":"","output":"agent output for command 10","success":true}
+
+request to an agent that refuses -> {"error":"agent refused command 11","output":"","success":false}
+
+an unknown extra field and an odd command type are accepted -> {"error":"","output":"agent output for command -5","success":true}
+
+a request that is not JSON: no reply within 400 ms: true
+
+vezha.tunnel.<server>.to-agent.<session>.<kind> became, in order:
+    TerminalData session=sess1 action=1 4 bytes
+    TerminalData session=sess1 action=2 21 bytes
+    VncData session=sess1 action=2 3 bytes
+    Command type=8 params={"session_id": "sess1"}
+    Command type=9 params={"session_id": "sess1"}
+    Command type=3 params={"session_id": "sess1"}
+    Command type=4 params={"session_id": "sess1"}
+    Command type=16 params={"container_id": "container-1", "session_id": "sess1"}
+    Command type=17 params={"session_id": "sess1"}
+
+vezha.config.<server> {active_collectors [1, 10], process_entry_limit 50} -> ConfigUpdate with collectors ["Cpu", "Memory", "DiskIo", "Network", "Filesystem", "Ssl", "WebStats", "Processes"] (the cluster's system collectors, all of them here, plus the on-demand Processes the message asked for)
+
+agent -> NATS: every TerminalData / VncData is published on vezha.tunnel-out.<session>.<kind> whatever session id the AGENT names, with no check that the session was opened for this server (the hub path checks):
+    vezha.tunnel-out.any-session-at-all.terminal <- 6 bytes
+    vezha.tunnel-out.another-session.vnc <- 2 bytes
+
+after the agent left, a request on its subject -> {"error":"Agent not connected","output":"","success":false} (the relay stays subscribed)

@@ -1,0 +1,9 @@
+gRPC transport security of the two services as this code implements it.
+
+a TLS ClientHello sent to the ingress port, and to the enrollment port: neither answers with a TLS record (both listeners are plain h2c; the minted certificate is never presented or checked by this code; Traefik in front is assumed to terminate TLS)
+
+a hello for s_total with client-certificate headers (x-forwarded-client-cert naming ANOTHER server's SPIFFE id, x-ssl-client-cert, x-ssl-client-s-dn, ssl-client-subject-dn, x-client-verify = SUCCESS): admitted as the server the HELLO names; no header is read except x-forwarded-for
+
+a hello for an unknown server with a header naming a real server's certificate: rejected as an unknown server (the header is not an identity)
+
+a client that holds NO certificate, key or secret connects, says a server id and is admitted when the server has no identity secret (handshake_matrix); the certificate MintCert issues authenticates nothing at this service

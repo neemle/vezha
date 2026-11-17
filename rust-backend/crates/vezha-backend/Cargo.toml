@@ -58,3 +58,10 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 # tryhard / async-nats), so this line changes nothing for non-test builds either;
 # it only states that the tests rely on it.
 tokio = { workspace = true, features = ["test-util"] }
+# TEST ONLY (VEZHA-49): verifies the agent certificate the Enrollment service
+# mints against the internal CA (chain, key usage, validity). Both crates are
+# ALREADY in Cargo.lock (rustls-webpki 0.103.13 with its `ring` backend and
+# rustls-pki-types, pulled in by reqwest's rustls), so the dependency tree gains
+# no crate; only this package's list of dependencies in the lock file grows.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
+rustls-pki-types = "1"
