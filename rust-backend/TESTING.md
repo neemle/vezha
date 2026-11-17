@@ -4,7 +4,7 @@ Most backend tests need no database and run with a plain `cargo test`. The tests
 that do need one are marked `#[ignore]` and run only on request, against a
 **disposable** Postgres server that you start with one command. (VEZHA-42)
 
-CI wiring for this is **not done here**; it is tracked as VEZHA-50 / VEZHA-54.
+CI runs both tiers since VEZHA-50 / VEZHA-54; see "6. CI" at the end of this file.
 
 ## 1. Start a disposable Postgres (one command)
 
@@ -252,7 +252,8 @@ How the runner behaves (details in the `characterization.rs` header):
   vezha-backend http_characterization`. Two different switches exist:
   `VEZHA_UPDATE_SNAPSHOTS` (this suite, `snapshots/`) and `VEZHA_UPDATE_SNAPSHOT`
   (singular; the transitional route inventory, `src/route_inventory.snap`).
-- CI (VEZHA-50/54): assert `VEZHA_UPDATE_SNAPSHOTS` is unset, and run
+- CI (VEZHA-50/54, done: `scripts/ci/backend-tests.sh`, section 6) asserts
+  `VEZHA_UPDATE_SNAPSHOTS` is unset, and runs
   `git diff --exit-code -- '*.snap'` after the tests, because update mode makes
   every comparison pass. The snapshot directory is located with
   `CARGO_MANIFEST_DIR` at compile time, so run the tests from the same checkout
@@ -695,3 +696,39 @@ trust auth, user `postgres`:
 Consequence: pg.lite is fine for the business schema (plain Postgres SQL, no
 extensions), but any test that needs an extension must use the `postgres:18` fallback
 above, or a TimescaleDB image for the metrics database.
+
+## 6. CI (VEZHA-50, VEZHA-54)
+
+`.github/workflows/ci.yml` runs this document's requirements for real; the logic is in
+`scripts/ci/` and is described, with how to run it locally and in a container, in
+[`ci/README.md`](../ci/README.md).
+
+| Job | Steps |
+|-----|-------|
+| `test-backend` | pinned toolchain (`ci/RUST_VERSION`) -> `scripts/ci/backend-tests.sh plain` (`cargo test --workspace`) -> `scripts/ci/start-postgres.sh` (the digest-pinned pg.lite container of section 4, trust auth, `127.0.0.1:54330` only) -> `scripts/ci/wait-for-tcp.sh 127.0.0.1 54330 60 --postgres` (TCP + protocol handshake, bounded, never hangs) -> `scripts/ci/backend-tests.sh db` (`cargo test -p vezha-backend -- --ignored --test-threads 8`, `VEZHA_TEST_DATABASE_URL` set to the container, `NO_PROXY=127.0.0.1`) -> the container is stopped (its log is printed on failure) |
+| `lint-rust` | `cargo fmt --all --check` (backend, strict), the agent against `ci/baselines/fmt-agent.txt`, `cargo clippy --all-targets` of backend and agent against `ci/baselines/clippy-*.txt` |
+| `audit-rust` | `cargo audit` of both lockfiles against `ci/baselines/audit-*.txt` |
+
+What `backend-tests.sh` enforces beyond running the tests (the points of this document):
+
+- fails at once if `VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_UPDATE_SNAPSHOT`, `VEZHA_CASE`,
+  `VEZHA_TOPN_DEFAULT`, `VEZHA_PROCESS_ENTRY_LIMIT`, `INSECURE_DEV_COOKIES`,
+  `ALLOW_SELF_SERVE_REGISTRATION`, `PROMETHEUS_BEARER_TOKEN` or
+  `VEZHA_TIMESCALE_RETENTION_DAYS` is set;
+- admin URL = the superuser `postgres` of the throw-away container, always the same
+  database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
+- after the tests: `git diff --exit-code -- '*.snap'` and no untracked `.snap` file. A run
+  in update mode (or a test that rewrites a snapshot) therefore fails even though every
+  comparison passed.
+
+Numbers from the verification of VEZHA-50 (clean `rust:1.93` Linux container, Postgres
+container on a Docker network, 24-core development machine; a hosted runner will differ):
+plain tier 205 tests (152 ignored), DB tier 152 tests, DB tier test time about 87 s
+(86-93 s over four runs; compile not included).
+
+Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
+tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
+are compared with committed baselines (`ci/README.md` explains how to refresh them).
+`Dockerfile.tests` (musl, plain tier only) is no longer built by `ci.yml`; its final stage now
+depends on the test stage, so building it runs the tests (VEZHA-54), and `release.yml` and the
+docker-compose `test` profile still use it.

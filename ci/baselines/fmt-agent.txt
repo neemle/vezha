@@ -1,0 +1,32 @@
+# rustfmt baseline of agent/ (VEZHA-50): '<diff lines> rustfmt <file>' per file that 'cargo fmt --check' flags.
+# Toolchain: see ci/RUST_VERSION. Refresh: scripts/ci/fmt-gate.sh --refresh agent (see ci/README.md).
+6 rustfmt src/events/login.rs
+36 rustfmt src/events/mod.rs
+26 rustfmt src/events/storage.rs
+26 rustfmt src/grpc/client.rs
+307 rustfmt src/grpc/stream.rs
+154 rustfmt src/integrity.rs
+49 rustfmt src/main.rs
+4 rustfmt src/metrics/cpu.rs
+14 rustfmt src/metrics/disk.rs
+40 rustfmt src/metrics/filesystem.rs
+6 rustfmt src/metrics/memory.rs
+148 rustfmt src/metrics/mod.rs
+37 rustfmt src/metrics/ssl.rs
+77 rustfmt src/metrics/streamweb.rs
+257 rustfmt src/metrics/webstats.rs
+59 rustfmt src/process/docker.rs
+63 rustfmt src/process/mod.rs
+19 rustfmt src/process/services.rs
+47 rustfmt src/service/linux.rs
+9 rustfmt src/service/windows.rs
+79 rustfmt src/terminal/mod.rs
+87 rustfmt src/terminal/pty_session.rs
+23 rustfmt src/upgrade.rs
+120 rustfmt src/vnc/capture.rs
+2 rustfmt src/vnc/input.rs
+68 rustfmt src/vnc/mod.rs
+231 rustfmt src/vnc/rdp.rs
+25 rustfmt src/vnc/rdp_host.rs
+5 rustfmt src/vnc/win_desktop.rs
+9 rustfmt src/wake_lock.rs

@@ -1,0 +1,129 @@
+# cargo audit baseline of agent (VEZHA-50): advisories the owner has accepted. One '<RUSTSEC id> <crate>'
+# per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
+# an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent
+#
+# Baseline of 2026-11-17: agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of
+# 2026-11-15 (1509 advisories): 24 vulnerability entries (VEZHA-52 counted the same 24; an advisory
+# that hits two versions of a crate, e.g. rustls 0.22.4 and 0.23.39, is one '<id> <crate>' entry
+# here, so 21 entries), plus 5 unmaintained and 4 unsound warnings = 30 entries.
+# Remediation: VEZHA-52.
+
+# [unsound] Unsoundness in `Error::downcast_mut()`
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0190 anyhow
+
+# [unmaintained] atomic-polyfill is unmaintained
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2023-0089 atomic-polyfill
+
+# [vulnerability] Invalid pointer dereference in `fmt::Pointer` impl for `Atomic` and `Shared` when the underlying pointer is invalid
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0204 crossbeam-epoch
+
+# [vulnerability] h2 unbounded empty DATA frames
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0258 h2
+
+# [unsound] Unchecked pointer offset in crate `memmap2`
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0186 memmap2
+
+# [unmaintained] `pin-utils` is unmaintained
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0441 pin-utils
+
+# [unmaintained] proc-macro-error2 is unmaintained
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0173 proc-macro-error2
+
+# [vulnerability]  Remote memory exhaustion in quinn-proto from unbounded out-of-order stream reassembly
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0185 quinn-proto
+
+# [vulnerability] Remote peer can panic quinn-proto with zero-length STREAM frames during unordered reads
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0338 quinn-proto
+
+# [vulnerability] Unbounded growth of pending connection ID retirements in quinn-proto
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0339 quinn-proto
+
+# [vulnerability] Peer minimum ACK delay can panic quinn-proto when ACK_FREQUENCY transmission is enabled
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0340 quinn-proto
+
+# [vulnerability] Zero-length DATAGRAM frames bypass the receive buffer limit in quinn-proto
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0342 quinn-proto
+
+# [vulnerability] MAX_STREAM_DATA frame can open streams beyond the stream limit
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0523 quinn-proto
+
+# [vulnerability] Long Retry token can panic or exhaust memory in a QUIC client
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0524 quinn-proto
+
+# [vulnerability] Receive loop can spin after a truncated datagram
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0538 quinn-udp
+
+# [vulnerability] Marvin Attack: potential key recovery through timing sidechannels
+# Reason: rsa 0.10.0-rc.18 came in with the IronRDP / sspi dependencies (commit ba20452), CVSS medium (AV:N/AC:H). The agent uses RDP only over loopback to its own host; whether a private-key operation is reachable is still to be assessed (VEZHA-52 criterion 2, VEZHA-26). Not covered by the old ci.yml ignore list.
+RUSTSEC-2023-0071 rsa
+
+# [unsound] xattr functions mark unwritten bytes as initialized when given a zero-length buffer
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0486 rustix
+
+# [vulnerability] TLS 1.3 handshake messages incorrectly accepted across encryption level boundaries
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0285 rustls
+
+# [vulnerability] `Debug` impls for client session values expose TLS secrets
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0346 rustls
+
+# [vulnerability] Brotli certificate decompression can allocate up to 1 GiB before authentication
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0348 rustls
+
+# [vulnerability] Unauthenticated ServerHello can downgrade later connections to classical key exchange
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0349 rustls
+
+# [unmaintained] rustls-pemfile is unmaintained
+# Reason (carried over from ci.yml): unmaintained (informational warning only).
+RUSTSEC-2025-0134 rustls-pemfile
+
+# [vulnerability] CRLs not considered authoritative by Distribution Point due to faulty matching logic
+# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
+RUSTSEC-2026-0049 rustls-webpki
+
+# [vulnerability] Name constraints for URI names were incorrectly accepted
+# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
+RUSTSEC-2026-0098 rustls-webpki
+
+# [vulnerability] Name constraints were accepted for certificates asserting a wildcard name
+# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
+RUSTSEC-2026-0099 rustls-webpki
+
+# [vulnerability] Reachable panic in certificate revocation list parsing
+# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
+RUSTSEC-2026-0104 rustls-webpki
+
+# [vulnerability] Certificate verification may accept distrusted intermediates
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0382 rustls-webpki
+
+# [unmaintained] `serial` crate is unmaintained
+# Reason (carried over from ci.yml): `serial` (via portable-pty) is unmaintained (informational warning only); the terminal feature only runs on the agent host and the PTY creation path is tiny and audited.
+RUSTSEC-2017-0008 serial
+
+# [unsound] `AsyncFd::new` and related constructors violate I/O safety
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0386 tokio
+
+# [vulnerability] Bundled root certificates allow trust in distrusted emSign intermediates
+# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+RUSTSEC-2026-0381 webpki-roots

@@ -1,0 +1,25 @@
+# clippy baseline of agent (VEZHA-50): '<count> <lint> <file>' = warnings of cargo clippy --all-targets.
+# Toolchain: see ci/RUST_VERSION (linux). Refresh: scripts/ci/clippy-gate.sh --refresh agent (see ci/README.md).
+1 clippy::manual_inspect src/grpc/client.rs
+1 clippy::doc_lazy_continuation src/grpc/stream.rs
+1 clippy::manual_is_multiple_of src/grpc/stream.rs
+4 clippy::doc_lazy_continuation src/integrity.rs
+2 clippy::lines_filter_map_ok src/integrity.rs
+1 clippy::manual_pattern_char_comparison src/integrity.rs
+1 clippy::redundant_closure src/integrity.rs
+1 clippy::single_match src/integrity.rs
+1 clippy::manual_is_multiple_of src/metrics/mod.rs
+1 clippy::too_many_arguments src/metrics/mod.rs
+1 clippy::implicit_saturating_sub src/metrics/ssl.rs
+1 clippy::single_match src/metrics/streamweb.rs
+3 clippy::doc_lazy_continuation src/metrics/webstats.rs
+1 clippy::if_same_then_else src/metrics/webstats.rs
+1 clippy::lines_filter_map_ok src/metrics/webstats.rs
+1 clippy::manual_range_contains src/metrics/webstats.rs
+1 clippy::manual_is_multiple_of src/tls/mod.rs
+1 clippy::type_complexity src/tls/mod.rs
+1 clippy::manual_is_multiple_of src/upgrade.rs
+1 clippy::useless_conversion src/vnc/capture.rs
+1 dead_code src/vnc/capture.rs
+1 dead_code src/vnc/mod.rs
+1 clippy::doc_lazy_continuation src/wake_lock.rs

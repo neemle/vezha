@@ -1,3 +1,8 @@
 # HTTP characterization snapshots (VEZHA-44) are compared as LF text on every
 # platform; the test code also LF-normalises on read and write.
 rust-backend/crates/vezha-backend/snapshots/**/*.snap text eol=lf
+
+# CI scripts and baselines (VEZHA-50) run on Linux runners and in Linux containers, so they
+# are always checked out with LF (a CRLF shebang line fails with "bash\r: No such file").
+scripts/ci/** text eol=lf
+ci/** text eol=lf

@@ -1,10 +1,18 @@
 # syntax=docker/dockerfile:1.7
 #
-# Backend tests. Runs cargo test at *build* time (not at `docker run` time)
-# so BuildKit cache mounts can persist the cargo registry and the target/
-# directory across CI runs via the GHA buildx cache. An empty scratch
-# stage is exported so the image is still runnable — `docker run` of it
-# is a no-op and succeeds iff the build (i.e. the test run) succeeded.
+# Backend PLAIN-tier tests on Alpine/musl (the libc of the production binary). Runs
+# `cargo test` at *build* time so BuildKit cache mounts can persist the cargo registry and
+# the target/ directory across runs.
+#
+# VEZHA-54: the final stage below copies a marker file out of the `test` stage. Without
+# that dependency BuildKit never builds the `test` stage (it is not the last stage and
+# nothing references it), so `docker build` succeeded without running a single test.
+# Now the build of the default target fails iff `cargo test` fails.
+#
+# What this image does NOT run: the #[ignore]d database tier. That needs a disposable
+# Postgres and runs in the `test-backend` job of .github/workflows/ci.yml (scripts/ci/,
+# rust-backend/TESTING.md). CI no longer builds this file; it is kept for release.yml and
+# the docker-compose `test` profile.
 
 FROM rust:1.93-alpine AS test
 
@@ -28,9 +36,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/rust-backend/target,id=backend-test-target \
     cargo test --manifest-path rust-backend/Cargo.toml
 
-# Final stage: empty image so `docker run` from CI still succeeds. The
-# test pass/fail signal comes from the build step above — if it fails,
-# `docker build` exits non-zero and CI stops there.
-FROM alpine:3.22
+# Reached only when cargo test succeeded.
 RUN echo "Tests passed during image build" > /tests.ok
+
+# Final stage: tiny image so `docker run` still succeeds. It DEPENDS on the test stage
+# (COPY --from=test), so building it runs the tests; a failure stops `docker build`.
+FROM alpine:3.22
+COPY --from=test /tests.ok /tests.ok
 ENTRYPOINT ["cat", "/tests.ok"]

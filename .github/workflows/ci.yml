@@ -10,32 +10,94 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only token for every job. No job here pushes, comments or publishes, and no job
+# uses a secret or any production credential (the integration tests run against a
+# throw-away Postgres container started inside the job).
+permissions:
+  contents: read
+
 jobs:
-  # ── Backend tests (Rust, Docker-based) ──────────────────────────────
+  # ── Backend tests (Rust, native on the runner) ──────────────────────
+  # VEZHA-54: the old job built Dockerfile.tests, whose test stage BuildKit skipped, so
+  # no backend test ever ran. This job runs cargo test for real, in two tiers
+  # (rust-backend/TESTING.md): the plain tests, then the #[ignore]d integration tests
+  # against a disposable Postgres (digest-pinned neemle/pg.lite, trust auth, loopback
+  # only). Logic lives in scripts/ci/ so it can be run (and was verified) in a clean
+  # Linux container outside GitHub; see ci/README.md.
   test-backend:
-    name: Backend tests
+    name: Backend tests (unit + integration)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure .docker-certs exists
-        run: mkdir -p .docker-certs
+      - name: Install pinned Rust toolchain
+        run: scripts/ci/setup-rust.sh
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build test image
-        uses: docker/build-push-action@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          context: .
-          file: Dockerfile.tests
-          tags: vezha-tests:ci
-          load: true
-          cache-from: type=gha,scope=tests
-          cache-to: type=gha,mode=max,scope=tests
+          workspaces: rust-backend
+          key: backend-tests
 
-      - name: Run backend tests
-        run: docker run --rm vezha-tests:ci
+      - name: Unit tests (no database)
+        run: scripts/ci/backend-tests.sh plain
+
+      - name: Start disposable Postgres
+        run: scripts/ci/start-postgres.sh
+
+      - name: Wait for Postgres (TCP + protocol handshake)
+        run: scripts/ci/wait-for-tcp.sh 127.0.0.1 54330 60 --postgres
+
+      - name: Integration tests (database tier)
+        env:
+          VEZHA_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54330/postgres
+        run: scripts/ci/backend-tests.sh db
+
+      - name: Postgres container log
+        if: failure()
+        run: docker logs vezha-ci-pg
+
+      - name: Stop Postgres
+        if: always()
+        run: docker stop vezha-ci-pg || true
+
+  # ── Rust format + lint gates ────────────────────────────────────────
+  # fmt: strict for the backend, baseline for the agent (not formatted yet).
+  # clippy: compared with ci/baselines/clippy-*.txt; a NEW warning fails.
+  lint-rust:
+    name: Rust fmt + clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Install protoc (agent build script)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust-backend
+            agent
+          key: lint
+
+      - name: rustfmt (backend, strict)
+        run: scripts/ci/fmt-gate.sh backend
+
+      - name: rustfmt (agent, baseline)
+        if: ${{ !cancelled() }}
+        run: scripts/ci/fmt-gate.sh agent
+
+      - name: clippy (backend, baseline)
+        if: ${{ !cancelled() }}
+        run: scripts/ci/clippy-gate.sh backend
+
+      - name: clippy (agent, baseline)
+        if: ${{ !cancelled() }}
+        run: scripts/ci/clippy-gate.sh agent
 
   # ── Frontend tests (Angular + Vitest) ───────────────────────────────
   test-frontend:
@@ -205,46 +267,22 @@ jobs:
 
   # ── Security audits ─────────────────────────────────────────────────
   #
-  # Ignored advisories are listed below with the reason each is safe
-  # for our deployment. These jobs are treated as gating (no more
-  # continue-on-error), so a new CVE in our dep tree breaks CI rather
-  # than silently showing red in history.
-  #
-  # rustls-webpki 0.102.x advisories (pinned by tonic 0.11 → rustls 0.22):
-  #   RUSTSEC-2026-0049 / 0098 / 0099 / 0104 — CRL parsing + name
-  #   constraint evaluation. We use fixed-cert mTLS minted by rcgen,
-  #   no CRLs fetched, no URI SAN constraints. Not reachable here.
-  #   Upgrading away requires tonic 0.12+ (API break, out of scope).
-  # RUSTSEC-2023-0071 — rsa crate Marvin attack, backend only, timing
-  #   side-channel only exploitable with attacker-controlled oracle.
-  # RUSTSEC-2026-0097 — idna punycode difference, not reachable from
-  #   our code paths (we don't decode user-supplied punycode).
-  # RUSTSEC-2025-0134 — rustls-pemfile unmaintained (warning only).
-  # RUSTSEC-2017-0008 — `serial` crate (via portable-pty) unmaintained
-  #   (warning only; terminal feature only used on agent host, PTY
-  #   creation path is tiny and audited).
+  # Gating (no continue-on-error). VEZHA-50: instead of a growing --ignore list,
+  # the accepted advisories are committed in ci/baselines/audit-backend.txt and
+  # audit-agent.txt, one '<RUSTSEC id> <crate>' per entry with the reason as a
+  # comment (the reasons that used to live in this file moved there). A NEW
+  # advisory fails the job; a fixed one is tolerated. The owner-accepted set at
+  # the baseline date is tracked for remediation in VEZHA-52.
   audit-rust:
     name: Rust security audit
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-audit
-      - name: audit rust-backend
-        run: |
-          cd rust-backend && cargo audit \
-            --ignore RUSTSEC-2023-0071 \
-            --ignore RUSTSEC-2026-0097
-      - name: audit agent
-        run: |
-          cd agent && cargo audit \
-            --ignore RUSTSEC-2026-0097 \
-            --ignore RUSTSEC-2026-0049 \
-            --ignore RUSTSEC-2026-0098 \
-            --ignore RUSTSEC-2026-0099 \
-            --ignore RUSTSEC-2026-0104 \
-            --ignore RUSTSEC-2025-0134 \
-            --ignore RUSTSEC-2017-0008
+      - name: Install pinned Rust toolchain
+        run: scripts/ci/setup-rust.sh
+      - name: cargo audit against the committed baselines
+        run: scripts/ci/audit-gate.sh all
 
   audit-node:
     name: Node security audit
