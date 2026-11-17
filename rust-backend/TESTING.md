@@ -117,7 +117,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
-| `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 138 snapshots (126 cases, 12 matrices), 36 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
@@ -257,7 +257,7 @@ How the runner behaves (details in the `characterization.rs` header):
 - Pinned behaviour that looks wrong is listed in `PINNED_QUESTIONABLE` in the
   suite file (suite 1: tracked as VEZHA-64, auth items VEZHA-55; suite 2: listed
   in the VEZHA-45 report for tracking, VEZHA-65..76; suite 3: VEZHA-79..100;
-  suite 4: VEZHA-102..135 and VEZHA-94; each entry ends with its tracker id). The follow-ups of the VEZHA-44 TL review
+  suite 4: VEZHA-102..135 and VEZHA-94; suite 5: VEZHA-137..156; each entry ends with its tracker id). The follow-ups of the VEZHA-44 TL review
   are done in VEZHA-45: the case runner is its own module, the 4 s Windows
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and
@@ -376,7 +376,7 @@ an agent that is really connected to the hub.
   deregisters the new one), the terminal audit parser (backspace, Ctrl+C, escape
   sequences, a pasted block that cannot be split) and the whole open / close audit
   row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
-  the 5 s collector-stop debounce as lower / upper bounds, the web-stats viewer flags,
+  the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
   the NATS relay of the service / container / logs / prune commands and of the
   terminal's typed-line audit, and a server whose first metric sample is 30 s into a
   minute (`server-late`, the one server the suite adds to the fixture).

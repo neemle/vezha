@@ -127,7 +127,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 
 /// Pinned behaviour that looks wrong. Snapshots and tests record it as is;
 /// changing it is a deliberate decision. Each entry names the proof and a
-/// severity guess (no tracker id: the orchestrator adds them).
+/// severity guess; every entry ends with its tracker id.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "control_service_viewer_can_restart_a_service / control_container_viewer_can_restart_a_container / prune_images_viewer_can_prune_images / matrix_post_control_service / matrix_post_control_container / matrix_post_prune_images",
@@ -147,7 +147,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it",
-        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); a block pasted in ONE frame (`one\rtwo\r`) is stored as one line `onetwo` (`tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`);the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test (VEZHA-138)",
+        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`); the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test (VEZHA-138)",
     ),
     (
         "tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership / tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership / sse_live_telemetry_keeps_streaming_after_the_user_is_blocked",
@@ -2156,10 +2156,11 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
     };
     let waited = started.elapsed();
     assert_eq!(second["totalUsers"].as_i64().unwrap(), before + 1);
-    // 3 s cadence: not immediate, not far beyond it (bounds are generous: a
-    // loaded machine, and the insert above takes part of the interval)
+    // 3 s cadence: not immediate, not far beyond it. The lower bound is 2.4 s so
+    // that a 2 s cadence is caught (TL review mutation); the insert above takes
+    // part of the 3 s interval, which is why it is not closer to 3 s.
     assert!(
-        waited > Duration::from_millis(1500) && waited < Duration::from_secs(8),
+        waited > Duration::from_millis(2400) && waited < Duration::from_secs(8),
         "the second snapshot came after {waited:?}"
     );
     // a client close ends the stream: the loop sees the close frame
