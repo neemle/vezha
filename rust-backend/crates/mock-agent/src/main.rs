@@ -24,8 +24,8 @@ mod proto {
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use proto::{
-    agent_to_server, AgentToServer, Hello, JoinWithOtpRequest, MetricPoint, MintCertRequest,
-    ReconnectWithOtpRequest, TelemetrySample,
+    AgentToServer, Hello, JoinWithOtpRequest, MetricPoint, MintCertRequest,
+    ReconnectWithOtpRequest, TelemetrySample, agent_to_server,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -286,8 +286,7 @@ fn sign_identity(server_id: &str, session_id: &str, secret_hex: &str) -> (String
     };
     let timestamp = chrono::Utc::now().timestamp();
     let nonce_hex = random_hex(16);
-    let payload =
-        format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
+    let payload = format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
     use hmac::{Hmac, Mac};
     let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
         Ok(m) => m,

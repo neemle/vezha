@@ -140,11 +140,7 @@ impl AgentHub {
 
     /// Decrement viewer count for a feature. If count reaches 0,
     /// debounce for 5 seconds before sending ConfigUpdate to stop collector.
-    pub async fn decrement_viewers(
-        self: &Arc<Self>,
-        server_id: Uuid,
-        feature: &'static str,
-    ) {
+    pub async fn decrement_viewers(self: &Arc<Self>, server_id: Uuid, feature: &'static str) {
         let counts = self.get_viewer_counts(server_id).await;
         let counter = match feature {
             "processes" => &counts.processes,
@@ -229,17 +225,23 @@ impl AgentHub {
         drop(remote);
 
         if counts.processes.load(Ordering::Relaxed) > 0
-            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Processes as i32))
+            || remote_cfg
+                .active_features
+                .contains(&(grpc::CollectionFeature::Processes as i32))
         {
             active.push(grpc::CollectionFeature::Processes as i32);
         }
         if counts.containers.load(Ordering::Relaxed) > 0
-            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Containers as i32))
+            || remote_cfg
+                .active_features
+                .contains(&(grpc::CollectionFeature::Containers as i32))
         {
             active.push(grpc::CollectionFeature::Containers as i32);
         }
         if counts.services.load(Ordering::Relaxed) > 0
-            || remote_cfg.active_features.contains(&(grpc::CollectionFeature::Services as i32))
+            || remote_cfg
+                .active_features
+                .contains(&(grpc::CollectionFeature::Services as i32))
         {
             active.push(grpc::CollectionFeature::Services as i32);
         }
@@ -275,17 +277,22 @@ impl AgentHub {
                     "process_entry_limit": proc_limit,
                 });
                 let subject = format!("vezha.config.{server_id}");
-                let _ = nats.publish(
-                    subject,
-                    serde_json::to_vec(&payload).unwrap_or_default().into(),
-                ).await;
+                let _ = nats
+                    .publish(
+                        subject,
+                        serde_json::to_vec(&payload).unwrap_or_default().into(),
+                    )
+                    .await;
             }
         }
     }
 
     /// Store cluster-level enabled collectors for a server.
     pub async fn set_cluster_collectors(&self, server_id: Uuid, collectors: Vec<String>) {
-        self.cluster_collectors.write().await.insert(server_id, collectors);
+        self.cluster_collectors
+            .write()
+            .await
+            .insert(server_id, collectors);
     }
 
     /// Set the NATS client for config relay (called during init).
@@ -462,10 +469,15 @@ impl AgentHub {
         payload: grpc::server_to_agent::Payload,
     ) -> Result<(), String> {
         let conns = self.connections.read().await;
-        let tx = conns.get(&server_id)
+        let tx = conns
+            .get(&server_id)
             .ok_or_else(|| "Agent not connected".to_string())?;
-        let msg = grpc::ServerToAgent { payload: Some(payload) };
-        tx.send(Ok(msg)).await.map_err(|_| "Send to agent failed".to_string())
+        let msg = grpc::ServerToAgent {
+            payload: Some(payload),
+        };
+        tx.send(Ok(msg))
+            .await
+            .map_err(|_| "Send to agent failed".to_string())
     }
 
     async fn await_result(
@@ -519,12 +531,7 @@ impl AgentHub {
     /// A docker-exec or terminal session_id learned by another agent
     /// can't be used to inject keystroke output into the legitimate
     /// session.
-    async fn deliver_tunnel_data(
-        &self,
-        session_id: &str,
-        data: Vec<u8>,
-        from_server_id: Uuid,
-    ) {
+    async fn deliver_tunnel_data(&self, session_id: &str, data: Vec<u8>, from_server_id: Uuid) {
         let tunnels = self.tunnel_senders.read().await;
         match tunnels.get(session_id) {
             Some((expected, tx)) if *expected == from_server_id => {
@@ -640,7 +647,6 @@ impl GrpcRuntimeState {
             .cloned()
     }
 
-
     /// Get a working DB client, reconnecting transparently if needed.
     async fn db(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Client>, Status> {
         self.business_db
@@ -747,33 +753,18 @@ impl EnrollmentGrpcService {
     ) -> Result<Response<grpc::JoinWithOtpResponse>, Status> {
         let cluster_id = parse_uuid(&payload.cluster_id, "cluster_id")?;
         let db = self.state.db().await?;
-        let valid =
-            validate_join_otp(&db, cluster_id, payload.otp.as_str()).await?;
+        let valid = validate_join_otp(&db, cluster_id, payload.otp.as_str()).await?;
         if !valid {
             return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
         }
 
-        let (cluster_name, owner_id) =
-            fetch_cluster_info(&db, cluster_id).await?;
+        let (cluster_name, owner_id) = fetch_cluster_info(&db, cluster_id).await?;
         let hostname = non_empty_or(payload.hostname.clone(), "unknown");
         let server_id = Uuid::new_v4();
-        create_server_record(
-            &db,
-            server_id,
-            cluster_id,
-            &hostname,
-            payload.os.as_str(),
-        )
-        .await?;
+        create_server_record(&db, server_id, cluster_id, &hostname, payload.os.as_str()).await?;
         consume_join_otp(&db, cluster_id).await?;
 
-        if let Err(err) = issue_trial_license(
-            &db,
-            server_id,
-            owner_id,
-        )
-        .await
-        {
+        if let Err(err) = issue_trial_license(&db, server_id, owner_id).await {
             warn!(%server_id, ?err, "failed to issue trial license");
         }
 
@@ -794,12 +785,7 @@ impl EnrollmentGrpcService {
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
         let server_id = parse_uuid(&payload.server_id, "server_id")?;
         let db = self.state.db().await?;
-        let valid = validate_reconnect_otp(
-            &db,
-            server_id,
-            payload.reconnect_otp.as_str(),
-        )
-        .await?;
+        let valid = validate_reconnect_otp(&db, server_id, payload.reconnect_otp.as_str()).await?;
         if !valid {
             return Err(Status::not_found("[0x000C0003] Invalid or expired OTP"));
         }
@@ -859,7 +845,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             .consume_bootstrap_token(payload.bootstrap_token.as_str())
             .await
         else {
-            return Err(Status::unauthenticated("[0x000C0004] Invalid bootstrap token"));
+            return Err(Status::unauthenticated(
+                "[0x000C0004] Invalid bootstrap token",
+            ));
         };
 
         // Confirm the server still exists (the bootstrap window may
@@ -1009,8 +997,12 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let cancel_clone = cancel.clone();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
-                        &policy_db, &policy_hub, sid, geo_ip,
-                        geo.as_deref(), &policy_tx,
+                        &policy_db,
+                        &policy_hub,
+                        sid,
+                        geo_ip,
+                        geo.as_deref(),
+                        &policy_tx,
                         cancel_clone,
                     )
                     .await;
@@ -1085,9 +1077,7 @@ fn effective_ip_for_record(
             return Some(hello.agent_public_ip.clone());
         }
     }
-    forwarded_ip
-        .or(peer_ip)
-        .map(|ip| ip.to_string())
+    forwarded_ip.or(peer_ip).map(|ip| ip.to_string())
 }
 
 /// Read the first IP from an `x-forwarded-for` gRPC metadata entry.
@@ -1141,9 +1131,7 @@ async fn resolve_admission(
     };
     // `last_ip` — prefer the agent's self-reported public IP over the
     // raw gRPC peer (the peer is the ingress proxy in hosted deploys).
-    let record_ip: Option<String> = effective_ip_for_record(
-        hello, peer_ip, forwarded_ip,
-    );
+    let record_ip: Option<String> = effective_ip_for_record(hello, peer_ip, forwarded_ip);
     // `has_gui` — the agent always sends a concrete bool, but legacy
     // agents still send the proto default (false). We don't have a
     // way to distinguish "no GUI" from "old agent", so the UI treats
@@ -1160,8 +1148,7 @@ async fn resolve_admission(
         )
         .await;
     let geo_ip = effective_ip_for_geo(hello, peer_ip, forwarded_ip);
-    let policy = resolve_server_policy(db, server_id, geo_ip, geoip)
-        .await?;
+    let policy = resolve_server_policy(db, server_id, geo_ip, geoip).await?;
     let welcome = grpc::Welcome {
         admission: 1,
         rejection_reason: 0,
@@ -1178,10 +1165,7 @@ async fn resolve_admission(
             metric_windows: HashMap::new(),
             watches: Vec::new(),
             watch_ttl_seconds: 0,
-            process_entry_limit: parse_env_i32(
-                "VEZHA_PROCESS_ENTRY_LIMIT",
-                200,
-            ),
+            process_entry_limit: parse_env_i32("VEZHA_PROCESS_ENTRY_LIMIT", 200),
             favorite_cmdlines: Vec::new(),
             active_collectors: Vec::new(), // empty = collect all (initial state)
         }),
@@ -1196,7 +1180,9 @@ async fn send_welcome(
     let msg = grpc::ServerToAgent {
         payload: Some(grpc::server_to_agent::Payload::Welcome(welcome)),
     };
-    tx.send(Ok(msg)).await.map_err(|_| Status::internal("[0x000C0008] send failed"))
+    tx.send(Ok(msg))
+        .await
+        .map_err(|_| Status::internal("[0x000C0008] send failed"))
 }
 
 fn wrap_stream(
@@ -1273,11 +1259,13 @@ async fn handle_agent_message(
         }
         grpc::agent_to_server::Payload::TerminalData(td) => {
             relay_tunnel_to_nats(nats, &td.session_id, "terminal", &td.data).await;
-            hub.deliver_tunnel_data(&td.session_id, td.data, server_id).await;
+            hub.deliver_tunnel_data(&td.session_id, td.data, server_id)
+                .await;
         }
         grpc::agent_to_server::Payload::VncData(vd) => {
             relay_tunnel_to_nats(nats, &vd.session_id, "vnc", &vd.data).await;
-            hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id).await;
+            hub.deliver_tunnel_data(&vd.session_id, vd.data, server_id)
+                .await;
         }
         _ => {}
     }
@@ -1359,15 +1347,19 @@ async fn run_nats_command_listener(
     };
     let cmd_cancel = cancel.clone();
     let cfg_cancel = cancel.clone();
-    let cmd_task = tokio::spawn(
-        run_nats_cmd_sub(nats.clone(), hub.clone(), server_id, cmd_cancel),
-    );
-    let tun_task = tokio::spawn(
-        run_nats_tunnel_sub(nats.clone(), hub.clone(), server_id, cancel),
-    );
-    let cfg_task = tokio::spawn(
-        run_nats_config_sub(nats, hub, server_id, cfg_cancel),
-    );
+    let cmd_task = tokio::spawn(run_nats_cmd_sub(
+        nats.clone(),
+        hub.clone(),
+        server_id,
+        cmd_cancel,
+    ));
+    let tun_task = tokio::spawn(run_nats_tunnel_sub(
+        nats.clone(),
+        hub.clone(),
+        server_id,
+        cancel,
+    ));
+    let cfg_task = tokio::spawn(run_nats_config_sub(nats, hub, server_id, cfg_cancel));
     let _ = cmd_task.await;
     let _ = tun_task.await;
     let _ = cfg_task.await;
@@ -1497,7 +1489,9 @@ async fn handle_nats_command(
     let Ok(req) = serde_json::from_slice::<CmdReq>(&msg.payload) else {
         return;
     };
-    let result = hub.send_command(server_id, req.command_type, req.params).await;
+    let result = hub
+        .send_command(server_id, req.command_type, req.params)
+        .await;
     let reply_json = match result {
         Ok(r) => serde_json::json!({
             "success": r.success, "output": r.output, "error": r.error,
@@ -1520,8 +1514,12 @@ async fn handle_nats_tunnel(
 ) {
     // Subject: vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}
     let parts: Vec<&str> = msg.subject.as_str().split('.').collect();
-    if parts.len() < 6 { return; }
-    if parts[3] != "to-agent" { return; }
+    if parts.len() < 6 {
+        return;
+    }
+    if parts[3] != "to-agent" {
+        return;
+    }
     let session_id = parts[4];
     let kind = parts[5];
     dispatch_tunnel_action(hub, server_id, session_id, kind, msg.payload.to_vec()).await;
@@ -1536,10 +1534,14 @@ async fn dispatch_tunnel_action(
 ) {
     match kind {
         "terminal-data" => {
-            let _ = hub.send_terminal_data(server_id, session_id, payload, 1).await;
+            let _ = hub
+                .send_terminal_data(server_id, session_id, payload, 1)
+                .await;
         }
         "terminal-resize" => {
-            let _ = hub.send_terminal_data(server_id, session_id, payload, 2).await;
+            let _ = hub
+                .send_terminal_data(server_id, session_id, payload, 2)
+                .await;
         }
         "vnc" => {
             let _ = hub.send_vnc_data(server_id, session_id, payload, 2).await;
@@ -1632,14 +1634,9 @@ async fn resolve_server_policy(
         mode = 2;
     }
 
-    let effective_ip = peer_ip
-        .map(|ip| ip.to_string())
-        .unwrap_or_default();
+    let effective_ip = peer_ip.map(|ip| ip.to_string()).unwrap_or_default();
 
-    check_geo_blocks(
-        db, geoip, peer_ip, owner_id, &mut mode, &mut reasons,
-    )
-    .await;
+    check_geo_blocks(db, geoip, peer_ip, owner_id, &mut mode, &mut reasons).await;
 
     let ip_policy = resolve_ip_policy(db, owner_id).await;
 
@@ -1713,7 +1710,8 @@ async fn check_geo_blocks(
         info!("geo check skipped: no reader or no peer ip");
         return;
     };
-    let city: maxminddb::geoip2::City = match reader.lookup(ip)
+    let city: maxminddb::geoip2::City = match reader
+        .lookup(ip)
         .and_then(|r| r.decode().map(|opt| opt.unwrap_or_default()))
     {
         Ok(c) => c,
@@ -1727,8 +1725,7 @@ async fn check_geo_blocks(
     let continent = city.continent.code.unwrap_or("??");
     info!(%ip, %country, %continent, "geo lookup result");
 
-    let owner_blocked =
-        is_owner_geo_blocked(db, owner_id, &city).await;
+    let owner_blocked = is_owner_geo_blocked(db, owner_id, &city).await;
     let global_blocked = is_global_geo_blocked(db, &city).await;
 
     if owner_blocked || global_blocked {
@@ -1761,10 +1758,7 @@ async fn is_owner_geo_blocked(
     })
 }
 
-async fn is_global_geo_blocked(
-    db: &Client,
-    city: &maxminddb::geoip2::City<'_>,
-) -> bool {
+async fn is_global_geo_blocked(db: &Client, city: &maxminddb::geoip2::City<'_>) -> bool {
     let rows = db
         .query(
             "SELECT level, code FROM global_geo_blocks \
@@ -1780,30 +1774,16 @@ async fn is_global_geo_blocked(
     })
 }
 
-fn matches_geo(
-    level: &str,
-    code: &str,
-    city: &maxminddb::geoip2::City<'_>,
-) -> bool {
+fn matches_geo(level: &str, code: &str, city: &maxminddb::geoip2::City<'_>) -> bool {
     match level {
-        "Continent" => city
-            .continent
-            .code
-            .map_or(false, |c| c == code),
-        "Country" => city
-            .country
-            .iso_code
-            .map_or(false, |c| c == code),
+        "Continent" => city.continent.code.map_or(false, |c| c == code),
+        "Country" => city.country.iso_code.map_or(false, |c| c == code),
         "Subdivision" => city
             .subdivisions
             .first()
             .and_then(|s| s.iso_code)
             .map_or(false, |c| c == code),
-        "City" => city
-            .city
-            .names
-            .english
-            .map_or(false, |c| c == code),
+        "City" => city.city.names.english.map_or(false, |c| c == code),
         _ => false,
     }
 }
@@ -1837,8 +1817,7 @@ async fn run_policy_loop(
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let mut interval =
-        tokio::time::interval(StdDuration::from_secs(30));
+    let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
     loop {
         tokio::select! {
@@ -1852,11 +1831,7 @@ async fn run_policy_loop(
                 continue;
             }
         };
-        let policy = match resolve_server_policy(
-            &db, server_id, peer_ip, geoip,
-        )
-        .await
-        {
+        let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
             Ok(p) => p,
             Err(e) => {
                 warn!(%server_id, ?e, "policy refresh failed");
@@ -1869,7 +1844,8 @@ async fn run_policy_loop(
         hub.set_license_days(server_id, days).await;
 
         // Update cluster-level enabled collectors and push config if changed
-        hub.set_cluster_collectors(server_id, policy.enabled_collectors.clone()).await;
+        hub.set_cluster_collectors(server_id, policy.enabled_collectors.clone())
+            .await;
         hub.push_collection_config(server_id).await;
 
         let update = grpc::PolicyUpdate {
@@ -1880,9 +1856,7 @@ async fn run_policy_loop(
             ip_mismatch_policy: policy.ip_mismatch_policy,
         };
         let msg = grpc::ServerToAgent {
-            payload: Some(
-                grpc::server_to_agent::Payload::PolicyUpdate(update),
-            ),
+            payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(update)),
         };
         if tx.send(Ok(msg)).await.is_err() {
             break;
@@ -1972,10 +1946,7 @@ async fn validate_reconnect_otp(
     Ok(saved_otp == otp && expires_at > Utc::now())
 }
 
-async fn fetch_cluster_info(
-    client: &Client,
-    cluster_id: Uuid,
-) -> Result<(String, Uuid), Status> {
+async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String, Uuid), Status> {
     let row = client
         .query_opt(
             "SELECT name, owner_id FROM clusters WHERE id = $1",
@@ -2149,9 +2120,7 @@ async fn verify_hello_identity(
 
     let payload = format!(
         "identity_v1|{server_id}|{}|{}|{}",
-        hello.session_id,
-        hello.identity_nonce_hex,
-        hello.identity_timestamp,
+        hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
     );
 
     use hmac::{Hmac, Mac};
@@ -2168,7 +2137,8 @@ async fn verify_hello_identity(
 }
 
 fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value).map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
+    Uuid::parse_str(value)
+        .map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
 }
 
 fn to_prost_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
@@ -2203,8 +2173,7 @@ fn db_status(err: tokio_postgres::Error) -> Status {
 /// retry after force-reconnecting the pool. The message must match what
 /// `db_status` emits.
 fn is_transient_closed(status: &Status) -> bool {
-    status.code() == Code::Internal
-        && status.message() == "[0x000C000D] database operation failed"
+    status.code() == Code::Internal && status.message() == "[0x000C000D] database operation failed"
 }
 
 fn is_undefined_column(err: &tokio_postgres::Error) -> bool {

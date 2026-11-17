@@ -73,8 +73,8 @@
 
 use super::pg_test_harness::TestDb;
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Realm path segment of the stub issuer (`<origin>/realms/vezha-test`).
 pub(crate) const REALM: &str = "vezha-test";

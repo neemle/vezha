@@ -47,19 +47,19 @@
 //!   developer's environment.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
-use axum::Router;
 use tower::ServiceExt;
 
-use crate::oidc_stub::{OidcStub, CLIENT_ID};
+use crate::oidc_stub::{CLIENT_ID, OidcStub};
 use crate::pg_test_harness::TestDb;
 // The only coupling to `main.rs`: when VEZHA-37 splits it, repoint this one
 // block (the router and state builders and the gRPC hub).
-use crate::{build_app_state_from, build_router, grpc_modes, AppConfig, AppState};
+use crate::{AppConfig, AppState, build_app_state_from, build_router, grpc_modes};
 
 /// What the router answered: status, ALL headers, raw body bytes.
 #[derive(Debug, Clone)]
@@ -211,7 +211,9 @@ impl TestRequest {
             headers.push(("cookie".to_string(), joined));
         }
         match &self.client_ip {
-            ClientIp::AppDefault => headers.push(("x-forwarded-for".to_string(), app_ip.to_string())),
+            ClientIp::AppDefault => {
+                headers.push(("x-forwarded-for".to_string(), app_ip.to_string()))
+            }
             ClientIp::Fixed(ip) => headers.push(("x-forwarded-for".to_string(), ip.clone())),
             ClientIp::Absent => {}
         }

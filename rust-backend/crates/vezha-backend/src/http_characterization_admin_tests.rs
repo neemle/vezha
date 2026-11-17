@@ -89,8 +89,8 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case,
-    code_of, matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
+    matrix, read_matrix as shared_read_matrix, run_suite, scalar, token_spec,
     write_matrix as own_write_matrix,
 };
 use super::cluster_fixture;

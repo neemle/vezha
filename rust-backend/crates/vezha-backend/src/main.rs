@@ -15,7 +15,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
-use chrono::{Datelike, DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use futures_util::{SinkExt, StreamExt, stream};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
@@ -29,55 +29,55 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 mod alert_eval;
-mod ca;
-mod grpc_modes;
-mod metrics;
-mod notify;
-mod proto;
 #[cfg(test)]
 mod alert_pipeline;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
 mod auth_tests;
+mod ca;
 #[cfg(test)]
 mod characterization;
 #[cfg(test)]
 mod cluster_fixture;
 #[cfg(test)]
-mod http_characterization_admin_tests;
-#[cfg(test)]
-mod http_characterization_clusters_tests;
-#[cfg(test)]
-mod http_characterization_tests;
-#[cfg(test)]
-mod http_characterization_alerts_tests;
-#[cfg(test)]
-mod http_characterization_streaming_tests;
-#[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
+mod grpc_modes;
 #[cfg(test)]
-mod socket_harness;
+mod http_characterization_admin_tests;
+#[cfg(test)]
+mod http_characterization_alerts_tests;
+#[cfg(test)]
+mod http_characterization_clusters_tests;
+#[cfg(test)]
+mod http_characterization_streaming_tests;
+#[cfg(test)]
+mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
 #[cfg(test)]
 mod mail_stub;
+mod metrics;
 #[cfg(test)]
 mod nats_stub;
+mod notify;
 #[cfg(test)]
 mod oidc_stub;
 #[cfg(test)]
-mod redis_stub;
-#[cfg(test)]
-mod telegram_stub;
-#[cfg(test)]
 mod pg_test_harness;
+mod proto;
+#[cfg(test)]
+mod redis_stub;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
 mod snapshot;
+#[cfg(test)]
+mod socket_harness;
+#[cfg(test)]
+mod telegram_stub;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
@@ -162,7 +162,9 @@ impl PgPool {
     }
 
     /// Get a working client, reconnecting if the connection was lost.
-    async fn get(&self) -> Result<tokio::sync::RwLockReadGuard<'_, tokio_postgres::Client>, ApiError> {
+    async fn get(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, tokio_postgres::Client>, ApiError> {
         // Fast path: connection alive
         {
             let guard = self.client.read().await;
@@ -181,7 +183,10 @@ impl PgPool {
                 }
                 Err(e) => {
                     error!(%e, "database reconnect failed");
-                    return Err(ApiError::internal(0x00090001, "database temporarily unavailable"));
+                    return Err(ApiError::internal(
+                        0x00090001,
+                        "database temporarily unavailable",
+                    ));
                 }
             }
         }
@@ -420,8 +425,6 @@ struct ApiError {
     code: u64,
     message: String,
 }
-
-
 
 #[derive(Clone)]
 struct AuthContext {
@@ -1314,8 +1317,11 @@ fn run_healthcheck() -> Result<()> {
     stream.set_read_timeout(Some(StdDuration::from_secs(3)))?;
 
     // Try HTTP health endpoint first (business-api mode)
-    write!(stream, "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
-        .context("healthcheck write failed")?;
+    write!(
+        stream,
+        "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    )
+    .context("healthcheck write failed")?;
 
     let mut buf = vec![0u8; 256];
     let n = stream.read(&mut buf).unwrap_or(0);
@@ -1412,12 +1418,8 @@ async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::A
         state.nats_client.clone(),
     ));
     tokio::spawn(async move {
-        if let Err(e) = grpc_modes::run_ingress_server(
-            grpc_addr,
-            grpc_state,
-            shutdown_signal(),
-        )
-        .await
+        if let Err(e) =
+            grpc_modes::run_ingress_server(grpc_addr, grpc_state, shutdown_signal()).await
         {
             error!(?e, "embedded gRPC ingress server failed");
         }
@@ -1474,29 +1476,36 @@ fn parse_keycloak_base_and_realm(issuer: &str) -> (String, String) {
 
 async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError> {
     // Prefer service account (client credentials) over admin user/password
-    let (token_url, form_params) =
-        if let (Some(cid), Some(csecret)) = (&oidc.service_client_id, &oidc.service_client_secret) {
-            let url = format!(
-                "{}/realms/{}/protocol/openid-connect/token",
-                oidc.admin_base_url, oidc.realm,
-            );
-            (url, vec![
+    let (token_url, form_params) = if let (Some(cid), Some(csecret)) =
+        (&oidc.service_client_id, &oidc.service_client_secret)
+    {
+        let url = format!(
+            "{}/realms/{}/protocol/openid-connect/token",
+            oidc.admin_base_url, oidc.realm,
+        );
+        (
+            url,
+            vec![
                 ("grant_type", "client_credentials"),
                 ("client_id", cid.as_str()),
                 ("client_secret", csecret.as_str()),
-            ])
-        } else {
-            let url = format!(
-                "{}/realms/master/protocol/openid-connect/token",
-                oidc.admin_base_url,
-            );
-            (url, vec![
+            ],
+        )
+    } else {
+        let url = format!(
+            "{}/realms/master/protocol/openid-connect/token",
+            oidc.admin_base_url,
+        );
+        (
+            url,
+            vec![
                 ("grant_type", "password"),
                 ("client_id", "admin-cli"),
                 ("username", oidc.admin_username.as_str()),
                 ("password", oidc.admin_password.as_str()),
-            ])
-        };
+            ],
+        )
+    };
 
     let response = oidc
         .http_client
@@ -1516,7 +1525,10 @@ async fn get_keycloak_admin_token(oidc: &OidcConfig) -> Result<String, ApiError>
         // for ops debugging; the rest is leak surface.
         let _ = response.text().await;
         error!(%status, "Keycloak admin token request failed");
-        return Err(ApiError::internal(0x00010002, "failed to authenticate with identity provider admin"));
+        return Err(ApiError::internal(
+            0x00010002,
+            "failed to authenticate with identity provider admin",
+        ));
     }
     let body: serde_json::Value = response.json().await.map_err(|err| {
         error!(?err, "failed to parse Keycloak admin token response");
@@ -1552,10 +1564,7 @@ async fn create_keycloak_user(
         "lastName": last,
     });
 
-    let users_url = format!(
-        "{}/admin/realms/{}/users",
-        oidc.admin_base_url, oidc.realm,
-    );
+    let users_url = format!("{}/admin/realms/{}/users", oidc.admin_base_url, oidc.realm,);
     let response = oidc
         .http_client
         .post(&users_url)
@@ -1570,13 +1579,19 @@ async fn create_keycloak_user(
 
     let status = response.status();
     if status == reqwest::StatusCode::CONFLICT {
-        return Err(ApiError::conflict(0x00010006, "user with this email already exists"));
+        return Err(ApiError::conflict(
+            0x00010006,
+            "user with this email already exists",
+        ));
     }
     if !status.is_success() {
         // See keycloak admin token error above — body kept out of logs.
         let _ = response.text().await;
         error!(status = %status.as_u16(), "Keycloak user creation failed");
-        return Err(ApiError::internal(0x00010007, "failed to create user in identity provider"));
+        return Err(ApiError::internal(
+            0x00010007,
+            "failed to create user in identity provider",
+        ));
     }
 
     let location = response
@@ -1584,12 +1599,12 @@ async fn create_keycloak_user(
         .get("location")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let kc_user_id = location
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
+    let kc_user_id = location.rsplit('/').next().unwrap_or("");
     if kc_user_id.is_empty() {
-        return Err(ApiError::internal(0x00010008, "identity provider did not return user id"));
+        return Err(ApiError::internal(
+            0x00010008,
+            "identity provider did not return user id",
+        ));
     }
 
     let pwd_url = format!(
@@ -1618,7 +1633,10 @@ async fn create_keycloak_user(
         // back in an echoed error envelope on misconfigured Keycloak builds.
         let _ = pwd_response.text().await;
         error!(status = %status.as_u16(), "Keycloak password reset failed");
-        return Err(ApiError::internal(0x0001000A, "failed to set password in identity provider"));
+        return Err(ApiError::internal(
+            0x0001000A,
+            "failed to set password in identity provider",
+        ));
     }
 
     Ok(())
@@ -1662,7 +1680,8 @@ async fn keycloak_set_user_enabled(
             status = %status.as_u16(),
             "Keycloak set user enabled failed",
         );
-        return Err(ApiError::internal(0x0001000C,
+        return Err(ApiError::internal(
+            0x0001000C,
             "failed to update user in identity provider",
         ));
     }
@@ -1701,7 +1720,8 @@ async fn keycloak_delete_user(
             status = %status.as_u16(),
             "Keycloak delete user failed",
         );
-        return Err(ApiError::internal(0x0001000E,
+        return Err(ApiError::internal(
+            0x0001000E,
             "failed to delete user in identity provider",
         ));
     }
@@ -1766,7 +1786,10 @@ async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
     }
 
     if missing > 0 {
-        info!(missing, "Keycloak sync found users missing from identity provider");
+        info!(
+            missing,
+            "Keycloak sync found users missing from identity provider"
+        );
     }
     Ok(())
 }
@@ -1805,7 +1828,8 @@ async fn keycloak_user_exists(
             status = %status.as_u16(),
             "Keycloak user lookup failed",
         );
-        return Err(ApiError::internal(0x00010010,
+        return Err(ApiError::internal(
+            0x00010010,
             "failed to query user in identity provider",
         ));
     }
@@ -1852,8 +1876,7 @@ impl OidcSettings {
             service_client_id: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_ID"]),
             service_client_secret: first_present(lookup, &["KEYCLOAK_SERVICE_CLIENT_SECRET"]),
             admin_username: first_present(lookup, &["KEYCLOAK_ADMIN"]).unwrap_or_default(),
-            admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"])
-                .unwrap_or_default(),
+            admin_password: first_present(lookup, &["KEYCLOAK_ADMIN_PASSWORD"]).unwrap_or_default(),
         })
     }
 }
@@ -1876,8 +1899,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
 
     let issuer = issuer_url.trim_end_matches('/');
     let external_issuer_url = external_issuer_url.unwrap_or_else(|| issuer.to_string());
-    let token_url =
-        token_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
+    let token_url = token_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/token"));
     let userinfo_url =
         userinfo_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
     let jwks_url = jwks_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
@@ -1887,7 +1909,9 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         .context("failed to build OIDC HTTP client")?;
 
     if service_client_id.is_none() && admin_username.is_empty() {
-        return Err(anyhow!("missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"));
+        return Err(anyhow!(
+            "missing KEYCLOAK_SERVICE_CLIENT_ID or KEYCLOAK_ADMIN"
+        ));
     }
 
     let (admin_base_url, realm) = parse_keycloak_base_and_realm(issuer);
@@ -1945,7 +1969,10 @@ async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()>
     Ok(())
 }
 
-pub(crate) async fn connect_postgres(connection: &str, label: &str) -> Result<tokio_postgres::Client> {
+pub(crate) async fn connect_postgres(
+    connection: &str,
+    label: &str,
+) -> Result<tokio_postgres::Client> {
     let normalized = normalize_pg_connection_string(connection)?;
     let (client, task) = tokio_postgres::connect(&normalized, NoTls)
         .await
@@ -3526,7 +3553,9 @@ async fn hydrate_store_from_business_db(
             otp: row.get("otp"),
             expires_at: row.get("expires_at"),
         };
-        store.otps.insert(("cluster_join".to_string(), cluster_id), record);
+        store
+            .otps
+            .insert(("cluster_join".to_string(), cluster_id), record);
     }
 
     // Backwards-compat: hydrate from legacy server_reconnect_otps table
@@ -3543,7 +3572,9 @@ async fn hydrate_store_from_business_db(
             otp: row.get("otp"),
             expires_at: row.get("expires_at"),
         };
-        store.otps.insert(("server_reconnect".to_string(), server_id), record);
+        store
+            .otps
+            .insert(("server_reconnect".to_string(), server_id), record);
     }
 
     // Hydrate from unified otps table (overwrites legacy if present)
@@ -3695,8 +3726,14 @@ async fn serve_agent_download(
 async fn serve_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<(StatusCode, [(axum::http::header::HeaderName, &'static str); 1], String), ApiError>
-{
+) -> Result<
+    (
+        StatusCode,
+        [(axum::http::header::HeaderName, &'static str); 1],
+        String,
+    ),
+    ApiError,
+> {
     // TASK-039-L — gate /metrics behind the same auth as the per-user
     // Prometheus endpoints. Previously unauthenticated; exposed total
     // user/server/cluster counts and per-server gauges to anyone with
@@ -3820,12 +3857,14 @@ async fn register(
     let name = payload.name.trim();
 
     if email.is_empty() || password.is_empty() || name.is_empty() {
-        return Err(ApiError::bad_request(0x00010011,
+        return Err(ApiError::bad_request(
+            0x00010011,
             "email, password and name are required",
         ));
     }
     if password.len() < 8 {
-        return Err(ApiError::bad_request(0x00010012, 
+        return Err(ApiError::bad_request(
+            0x00010012,
             "password must be at least 8 characters",
         ));
     }
@@ -3922,9 +3961,7 @@ async fn auth_me(
 
 /// Returns the OIDC configuration the frontend needs for Authorization Code + PKCE.
 /// This endpoint is unauthenticated so the login page can call it.
-async fn oidc_config(
-    State(state): State<Arc<AppState>>,
-) -> Json<OidcConfigResponse> {
+async fn oidc_config(State(state): State<Arc<AppState>>) -> Json<OidcConfigResponse> {
     Json(OidcConfigResponse {
         issuer_url: state.oidc.external_issuer_url.clone(),
         client_id: state.oidc.client_id.clone(),
@@ -3934,7 +3971,10 @@ async fn oidc_config(
 async fn login_oidc(state: &AppState, payload: &LoginRequest) -> Result<AuthResponse, ApiError> {
     let email = payload.email.trim().to_lowercase();
     if email.is_empty() || payload.password.trim().is_empty() {
-        return Err(ApiError::bad_request(0x00010014, "email and password are required"));
+        return Err(ApiError::bad_request(
+            0x00010014,
+            "email and password are required",
+        ));
     }
 
     let oidc = &state.oidc;
@@ -4003,10 +4043,8 @@ async fn oidc_exchange(
         ("code_verifier".to_string(), payload.code_verifier.clone()),
         ("redirect_uri".to_string(), payload.redirect_uri.clone()),
     ];
-    let token_response =
-        exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
-    let user =
-        ensure_oidc_user_for_access_token(&state, &token_response.access_token).await?;
+    let token_response = exchange_oidc_token(oidc, &mut form, "code exchange failed").await?;
+    let user = ensure_oidc_user_for_access_token(&state, &token_response.access_token).await?;
     reject_if_blocked_or_deleted(&state, &user.id).await?;
 
     let auth_resp = oidc_token_to_auth_response(token_response);
@@ -4046,10 +4084,7 @@ async fn refresh_oidc(
 /// Refuse authentication flows for users whose `app_users` row is marked
 /// blocked or deleted. Called from login and refresh so both paths honour
 /// the flags.
-async fn reject_if_blocked_or_deleted(
-    state: &AppState,
-    user_id: &Uuid,
-) -> Result<(), ApiError> {
+async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
     if let Some(ref pool) = state.business_db {
         if let Ok(guard) = pool.get().await {
             let client: &tokio_postgres::Client = &*guard;
@@ -4107,7 +4142,8 @@ async fn exchange_oidc_token(
             status = %status.as_u16(),
             "OIDC token endpoint returned non-success"
         );
-        return Err(ApiError::internal(0x0001001A,
+        return Err(ApiError::internal(
+            0x0001001A,
             "identity provider token exchange failed",
         ));
     }
@@ -4120,7 +4156,8 @@ async fn exchange_oidc_token(
     if token_response.access_token.trim().is_empty()
         || token_response.refresh_token.trim().is_empty()
     {
-        return Err(ApiError::internal(0x0001001C, 
+        return Err(ApiError::internal(
+            0x0001001C,
             "identity provider returned incomplete token payload",
         ));
     }
@@ -4145,8 +4182,9 @@ async fn ensure_oidc_user_for_access_token(
     let oidc = &state.oidc;
     let profile = fetch_oidc_profile(oidc, token).await?;
 
-    let user = if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    let user = if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         ensure_oidc_user_db(client, oidc, &profile, token).await?
     } else {
         ensure_oidc_user_in_memory(state, &profile, token).await?
@@ -4198,7 +4236,8 @@ async fn fetch_oidc_profile(
     profile.email = profile.email.trim().to_lowercase();
 
     if profile.email.is_empty() {
-        return Err(ApiError::unauthorized(0x00010021, 
+        return Err(ApiError::unauthorized(
+            0x00010021,
             "access token email claim is required",
         ));
     }
@@ -4410,10 +4449,7 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> bool {
 /// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
 /// JWKS once and look again. Returns `None` if either the key isn't
 /// available or the JWKS endpoint is unreachable.
-async fn get_jwks_key(
-    oidc: &OidcConfig,
-    kid: &str,
-) -> Option<jsonwebtoken::DecodingKey> {
+async fn get_jwks_key(oidc: &OidcConfig, kid: &str) -> Option<jsonwebtoken::DecodingKey> {
     {
         let cache = oidc.jwks_cache.read().await;
         let fresh = cache
@@ -4472,20 +4508,22 @@ async fn refresh_jwks(
         n: Option<String>,
         e: Option<String>,
     }
-    let response = http
-        .get(url)
-        .send()
-        .await
-        .context("fetch JWKS")?;
+    let response = http.get(url).send().await.context("fetch JWKS")?;
     if !response.status().is_success() {
         return Err(anyhow!("JWKS HTTP {}", response.status()));
     }
     let jwks: Jwks = response.json().await.context("parse JWKS body")?;
     let mut out = HashMap::new();
     for jwk in jwks.keys {
-        let (Some(kid), Some(kty)) = (jwk.kid, jwk.kty) else { continue };
-        if kty != "RSA" { continue; }
-        let (Some(n), Some(e)) = (jwk.n, jwk.e) else { continue };
+        let (Some(kid), Some(kty)) = (jwk.kid, jwk.kty) else {
+            continue;
+        };
+        if kty != "RSA" {
+            continue;
+        }
+        let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
+            continue;
+        };
         if let Ok(key) = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e) {
             out.insert(kid, key);
         }
@@ -4500,8 +4538,9 @@ async fn create_cluster(
 ) -> Result<(StatusCode, Json<ClusterResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster = Cluster {
             id: Uuid::new_v4(),
             owner_id: auth.user_id,
@@ -4567,8 +4606,9 @@ async fn list_clusters(
         .filter(|value| !value.is_empty())
         .map(escape_like);
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = match client
             .query(
                 "SELECT DISTINCT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
@@ -4633,8 +4673,9 @@ async fn get_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = match client
             .query_opt(
                 "SELECT c.id, c.owner_id, c.name, c.offline_threshold_seconds, \
@@ -4663,7 +4704,8 @@ async fn get_cluster(
             Err(err) => return Err(db_error("failed to load cluster", err)),
         };
 
-        let cluster = row.ok_or_else(|| ApiError::forbidden(0x00020001, "cluster access denied"))?;
+        let cluster =
+            row.ok_or_else(|| ApiError::forbidden(0x00020001, "cluster access denied"))?;
         let cluster = cluster_from_row(&cluster);
         return Ok(Json(cluster_to_response(&cluster)));
     }
@@ -4701,24 +4743,35 @@ async fn update_cluster(
         .map(find_invalid_chart_ids)
         .unwrap_or_default();
     if !invalid_chart_ids.is_empty() {
-        return Err(ApiError::bad_request(0x00020004, format!(
-            "Invalid chart ids: {}",
-            invalid_chart_ids.join(", ")
-        )));
+        return Err(ApiError::bad_request(
+            0x00020004,
+            format!("Invalid chart ids: {}", invalid_chart_ids.join(", ")),
+        ));
     }
     let selected_charts_json = selected_charts
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
-        .map_err(|err| ApiError::internal(0x00020005, format!("failed to serialize selected charts: {err}")))?;
+        .map_err(|err| {
+            ApiError::internal(
+                0x00020005,
+                format!("failed to serialize selected charts: {err}"),
+            )
+        })?;
     let enabled_collectors_json = enabled_collectors
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
-        .map_err(|err| ApiError::internal(0x00020006, format!("failed to serialize enabled collectors: {err}")))?;
+        .map_err(|err| {
+            ApiError::internal(
+                0x00020006,
+                format!("failed to serialize enabled collectors: {err}"),
+            )
+        })?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT owner_id FROM clusters WHERE id = $1",
@@ -4814,8 +4867,9 @@ async fn delete_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT owner_id FROM clusters WHERE id = $1",
@@ -4839,7 +4893,8 @@ async fn delete_cluster(
             .map_err(|err| db_error("failed to check cluster servers for delete", err))?
             .is_some();
         if has_server {
-            return Err(ApiError::conflict(0x0002000D, 
+            return Err(ApiError::conflict(
+                0x0002000D,
                 "Cannot delete cluster with existing servers. Remove all servers first.",
             ));
         }
@@ -4877,7 +4932,8 @@ async fn delete_cluster(
         .values()
         .any(|server| server.cluster_id == cluster_id);
     if has_server {
-        return Err(ApiError::conflict(0x00020010, 
+        return Err(ApiError::conflict(
+            0x00020010,
             "Cannot delete cluster with existing servers. Remove all servers first.",
         ));
     }
@@ -4909,28 +4965,28 @@ async fn add_cluster_member(
 
     let requested_rank = cluster_role_rank(&payload.role);
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(0x00020013, 
+            return Err(ApiError::forbidden(
+                0x00020013,
                 "cluster membership change denied",
             ));
         }
         if requested_rank < caller_rank {
-            return Err(ApiError::forbidden(0x00020014, 
+            return Err(ApiError::forbidden(
+                0x00020014,
                 "cannot grant role higher than own",
             ));
         }
 
         let email = payload.email.trim().to_lowercase();
         let member_row = client
-            .query_opt(
-                "SELECT id FROM app_users WHERE email = $1",
-                &[&email],
-            )
+            .query_opt("SELECT id FROM app_users WHERE email = $1", &[&email])
             .await
             .map_err(|e| db_error("failed to load member user", e))?;
 
@@ -4969,22 +5025,16 @@ async fn add_cluster_member(
                 "INSERT INTO cluster_invitations \
                  (id, cluster_id, email, role, invited_by_user_id) \
                  VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &inv_id,
-                    &cluster_id,
-                    &email,
-                    &payload.role,
-                    &auth.user_id,
-                ],
+                &[&inv_id, &cluster_id, &email, &payload.role, &auth.user_id],
             )
             .await;
         match insert {
             Ok(_) => {
-                return Ok(Json(serde_json::json!({ "invited": true }))
-                    .into_response());
+                return Ok(Json(serde_json::json!({ "invited": true })).into_response());
             }
             Err(err) if is_unique_violation(&err) => {
-                return Err(ApiError::conflict(0x00020016, 
+                return Err(ApiError::conflict(
+                    0x00020016,
                     "invitation already pending for this email",
                 ));
             }
@@ -4996,16 +5046,17 @@ async fn add_cluster_member(
 
     // In-memory fallback path
     let mut store = state.store.write().await;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::not_found(0x00020017, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020018, 
+        return Err(ApiError::forbidden(
+            0x00020018,
             "cluster membership change denied",
         ));
     }
     if requested_rank < caller_rank {
-        return Err(ApiError::forbidden(0x00020019, 
+        return Err(ApiError::forbidden(
+            0x00020019,
             "cannot grant role higher than own",
         ));
     }
@@ -5035,13 +5086,15 @@ async fn remove_cluster_member(
     let cluster_id = parse_uuid(&cluster_id)?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(0x0002001D, 
+            return Err(ApiError::forbidden(
+                0x0002001D,
                 "cluster membership change denied",
             ));
         }
@@ -5056,9 +5109,7 @@ async fn remove_cluster_member(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002001E, 
-                "owner cannot be removed",
-            ));
+            return Err(ApiError::forbidden(0x0002001E, "owner cannot be removed"));
         }
 
         // Check target role — cannot remove equal or higher role
@@ -5075,7 +5126,8 @@ async fn remove_cluster_member(
         let target_role: String = target_row.get("role");
         let target_rank = cluster_role_rank(&target_role);
         if target_rank <= caller_rank && user_id != auth.user_id {
-            return Err(ApiError::forbidden(0x00020020, 
+            return Err(ApiError::forbidden(
+                0x00020020,
                 "cannot remove member with equal or higher role",
             ));
         }
@@ -5098,11 +5150,11 @@ async fn remove_cluster_member(
 
     // In-memory fallback
     let mut store = state.store.write().await;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::not_found(0x00020021, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x00020022, 
+        return Err(ApiError::forbidden(
+            0x00020022,
             "cluster membership change denied",
         ));
     }
@@ -5121,7 +5173,8 @@ async fn remove_cluster_member(
         .ok_or_else(|| ApiError::not_found(0x00020025, "cluster member not found"))?;
     let target_rank = cluster_role_rank(target_role);
     if target_rank <= caller_rank && user_id != auth.user_id {
-        return Err(ApiError::forbidden(0x00020026, 
+        return Err(ApiError::forbidden(
+            0x00020026,
             "cannot remove member with equal or higher role",
         ));
     }
@@ -5147,13 +5200,15 @@ async fn update_member_role(
     }
     let new_rank = cluster_role_rank(&payload.role);
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
             .await?
             .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
         if caller_rank > cluster_role_rank("Admin") {
-            return Err(ApiError::forbidden(0x00020029, 
+            return Err(ApiError::forbidden(
+                0x00020029,
                 "cluster membership change denied",
             ));
         }
@@ -5168,14 +5223,13 @@ async fn update_member_role(
             .map_err(|e| db_error("failed to load cluster owner", e))?
             .get("owner_id");
         if user_id == owner_id {
-            return Err(ApiError::forbidden(0x0002002A, 
-                "cannot change owner role",
-            ));
+            return Err(ApiError::forbidden(0x0002002A, "cannot change owner role"));
         }
 
         // Cannot assign role higher than own
         if new_rank < caller_rank {
-            return Err(ApiError::forbidden(0x0002002B, 
+            return Err(ApiError::forbidden(
+                0x0002002B,
                 "cannot assign role higher than own",
             ));
         }
@@ -5212,11 +5266,11 @@ async fn update_member_role(
 
     // In-memory fallback
     let mut store = state.store.write().await;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::not_found(0x0002002E, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
-        return Err(ApiError::forbidden(0x0002002F, 
+        return Err(ApiError::forbidden(
+            0x0002002F,
             "cluster membership change denied",
         ));
     }
@@ -5228,7 +5282,8 @@ async fn update_member_role(
         return Err(ApiError::forbidden(0x00020031, "cannot change owner role"));
     }
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(0x00020032, 
+        return Err(ApiError::forbidden(
+            0x00020032,
             "cannot assign role higher than own",
         ));
     }
@@ -5260,8 +5315,9 @@ async fn list_servers_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -5292,8 +5348,7 @@ async fn list_servers_by_cluster(
         for row in &rows {
             let server = server_from_row(row);
             let mut resp = server_to_response(&server);
-            resp.effective_license_level =
-                resolve_effective_license_level(client, server.id).await;
+            resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
             servers.push(resp);
         }
         return Ok(Json(servers));
@@ -5327,13 +5382,11 @@ async fn get_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let server_row = client
-            .query_opt(
-                "SELECT * FROM servers WHERE id = $1",
-                &[&server_id],
-            )
+            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
             .await
             .map_err(|err| db_error("failed to load server", err))?;
         let Some(server_row) = server_row else {
@@ -5391,8 +5444,9 @@ async fn generate_join_otp(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -5482,13 +5536,11 @@ async fn generate_reconnect_otp(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let server_row = client
-            .query_opt(
-                "SELECT * FROM servers WHERE id = $1",
-                &[&server_id],
-            )
+            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
             .await
             .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
         let Some(server_row) = server_row else {
@@ -5592,8 +5644,9 @@ async fn create_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -5722,8 +5775,9 @@ async fn list_my_alert_rules(
 ) -> Result<Json<Vec<AlertRuleResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT * FROM alert_rules WHERE user_id = $1 ORDER BY created_at ASC",
@@ -5761,13 +5815,11 @@ async fn update_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let existing = client
-            .query_opt(
-                "SELECT * FROM alert_rules WHERE id = $1",
-                &[&rule_id],
-            )
+            .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
             .await
             .map_err(|err| db_error("failed to load alert rule", err))?;
         let Some(existing) = existing else {
@@ -5917,8 +5969,9 @@ async fn delete_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt("SELECT user_id FROM alert_rules WHERE id = $1", &[&rule_id])
             .await
@@ -5964,8 +6017,9 @@ async fn list_alert_rules_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -6033,8 +6087,9 @@ async fn list_incidents_by_cluster(
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let offset = (page - 1) * page_size;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -6212,13 +6267,11 @@ async fn get_incident(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
-            .query_opt(
-                "SELECT * FROM incidents WHERE id = $1",
-                &[&incident_id],
-            )
+            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
@@ -6235,7 +6288,10 @@ async fn get_incident(
             .await
             .map_err(|err| db_error("failed to load incident cluster", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x00040006, "incident cluster not found"));
+            return Err(ApiError::not_found(
+                0x00040006,
+                "incident cluster not found",
+            ));
         };
         let cluster = cluster_from_row(&cluster_row);
 
@@ -6283,13 +6339,11 @@ async fn get_incident_events(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let incident_row = client
-            .query_opt(
-                "SELECT * FROM incidents WHERE id = $1",
-                &[&incident_id],
-            )
+            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
             .await
             .map_err(|err| db_error("failed to load incident for events", err))?;
         let Some(incident_row) = incident_row else {
@@ -6306,7 +6360,10 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident cluster for events", err))?;
         let Some(cluster_row) = cluster_row else {
-            return Err(ApiError::not_found(0x0004000C, "incident cluster not found"));
+            return Err(ApiError::not_found(
+                0x0004000C,
+                "incident cluster not found",
+            ));
         };
         let cluster = cluster_from_row(&cluster_row);
 
@@ -6371,10 +6428,7 @@ async fn get_incident_metric_snapshots(
     let client: &tokio_postgres::Client = &*_pool_guard;
 
     let incident_row = client
-        .query_opt(
-            "SELECT * FROM incidents WHERE id = $1",
-            &[&incident_id],
-        )
+        .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
         .await
         .map_err(|e| db_error("load incident for metrics", e))?;
     let Some(incident_row) = incident_row else {
@@ -6395,10 +6449,7 @@ async fn get_incident_metric_snapshots(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(
-        client, cluster.id, cluster.owner_id, &auth,
-    )
-    .await?;
+    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
@@ -6445,10 +6496,13 @@ async fn get_incident_metric_snapshots(
         .metadata_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .and_then(|meta| meta.get("metric_key").and_then(|v| v.as_str()).map(|s| s.to_string()));
+        .and_then(|meta| {
+            meta.get("metric_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
 
-    if let (Some(met_pool), Some(sid), Some(mk)) =
-        (&state.metrics_db, &server_id_str, &metric_key)
+    if let (Some(met_pool), Some(sid), Some(mk)) = (&state.metrics_db, &server_id_str, &metric_key)
     {
         if let Ok(met_client) = met_pool.get().await {
             let rows = met_client
@@ -6536,8 +6590,10 @@ async fn acknowledge_incident(
 
     // Load the incident
     let incident_row = client
-        .query_opt("SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
-            &[&incident_id, &cluster_id])
+        .query_opt(
+            "SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
+            &[&incident_id, &cluster_id],
+        )
         .await
         .map_err(|err| db_error("failed to load incident", err))?;
     let Some(incident_row) = incident_row else {
@@ -6551,9 +6607,17 @@ async fn acknowledge_incident(
     // (i.e. their own server incidents based on target_user_id rules)
     // Viewer cannot acknowledge
     match role.as_str() {
-        "Viewer" => return Err(ApiError::forbidden(0x00040019, "viewers cannot acknowledge incidents")),
+        "Viewer" => {
+            return Err(ApiError::forbidden(
+                0x00040019,
+                "viewers cannot acknowledge incidents",
+            ));
+        }
         "Manager" if incident.is_global => {
-            return Err(ApiError::forbidden(0x0004001A, "managers cannot acknowledge global incidents"));
+            return Err(ApiError::forbidden(
+                0x0004001A,
+                "managers cannot acknowledge global incidents",
+            ));
         }
         _ => {}
     }
@@ -6577,10 +6641,16 @@ async fn acknowledge_incident(
     // Audit log
     let ip = extract_client_ip(&headers);
     write_audit_log(
-        client, cluster_id, auth.user_id,
-        "AcknowledgeIncident", "Incident",
-        Some(incident_id), None, ip.as_deref(),
-    ).await;
+        client,
+        cluster_id,
+        auth.user_id,
+        "AcknowledgeIncident",
+        "Incident",
+        Some(incident_id),
+        None,
+        ip.as_deref(),
+    )
+    .await;
 
     Ok(Json(incident_to_response(&updated)))
 }
@@ -6655,13 +6725,16 @@ async fn get_cluster_stats(
     if !sids.is_empty() {
         if let Some(ref met_pool) = state.metrics_db {
             if let Ok(mdb) = met_pool.get().await {
-                match mdb.query_one(
-                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
+                match mdb
+                    .query_one(
+                        "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
                      FROM metric_samples \
                      WHERE server_id = ANY($1) \
                      AND recorded_at > NOW() - make_interval(secs => $2)",
-                    &[&sids, &threshold],
-                ).await {
+                        &[&sids, &threshold],
+                    )
+                    .await
+                {
                     Ok(r) => {
                         online_count = r.get("cnt");
                         metrics_query_ok = true;
@@ -6676,13 +6749,18 @@ async fn get_cluster_stats(
         // Fallback: use last_seen_at from the business DB when metrics DB
         // is unavailable or the metrics query failed.
         if !metrics_query_ok {
-            match client.query_one(
-                "SELECT COUNT(*)::BIGINT AS cnt FROM servers \
+            match client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT AS cnt FROM servers \
                  WHERE cluster_id = $1 \
                  AND last_seen_at > NOW() - make_interval(secs => $2)",
-                &[&cluster_id, &threshold],
-            ).await {
-                Ok(r) => { online_count = r.get("cnt"); }
+                    &[&cluster_id, &threshold],
+                )
+                .await
+            {
+                Ok(r) => {
+                    online_count = r.get("cnt");
+                }
                 Err(e) => {
                     warn!(%e, "last_seen_at fallback query failed");
                 }
@@ -6706,7 +6784,10 @@ async fn create_notification_channel(
     let auth = require_user(&headers, &state).await?;
 
     if !is_valid_channel_type(&payload.channel_type) {
-        return Err(ApiError::bad_request(0x00060001, "invalid notification channel type"));
+        return Err(ApiError::bad_request(
+            0x00060001,
+            "invalid notification channel type",
+        ));
     }
 
     // For Email channels, auto-build config_json from email field
@@ -6724,7 +6805,8 @@ async fn create_notification_channel(
         } else if !payload.config_json.is_empty() {
             payload.config_json.clone()
         } else {
-            return Err(ApiError::bad_request(0x00060003, 
+            return Err(ApiError::bad_request(
+                0x00060003,
                 "email address is required for Email channels",
             ));
         }
@@ -6732,8 +6814,9 @@ async fn create_notification_channel(
         payload.config_json.clone()
     };
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         ensure_legacy_user_row(client, auth.user_id).await?;
         let channel = NotificationChannel {
             id: Uuid::new_v4(),
@@ -6880,7 +6963,8 @@ async fn create_notification_channel(
                     .map_err(|err| db_error("failed to create notification channel", err))?;
             }
         } else {
-            return Err(ApiError::internal(0x00060004, 
+            return Err(ApiError::internal(
+                0x00060004,
                 "notification_channels table is missing config/config_json column",
             ));
         }
@@ -6918,8 +7002,9 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannelResponse>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
@@ -6956,8 +7041,9 @@ async fn delete_notification_channel(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let owner_row = client
             .query_opt(
                 "SELECT user_id FROM notification_channels WHERE id = $1",
@@ -7010,8 +7096,9 @@ async fn create_telegram_link(
     let token = Uuid::new_v4().simple().to_string();
     let id = Uuid::new_v4();
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         client
             .execute(
                 "INSERT INTO telegram_link_tokens \
@@ -7020,9 +7107,7 @@ async fn create_telegram_link(
                 &[&id, &auth.user_id, &token, &expires_at],
             )
             .await
-            .map_err(|err| {
-                db_error("failed to persist telegram link token", err)
-            })?;
+            .map_err(|err| db_error("failed to persist telegram link token", err))?;
     }
 
     Ok(Json(TelegramLinkResponse {
@@ -7049,13 +7134,15 @@ async fn send_channel_otp(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    let smtp_config = state.smtp_config.as_ref().ok_or_else(|| {
-        ApiError::internal(0x00060009, "SMTP not configured".to_string())
-    })?;
+    let smtp_config = state
+        .smtp_config
+        .as_ref()
+        .ok_or_else(|| ApiError::internal(0x00060009, "SMTP not configured".to_string()))?;
 
-    let pool = state.business_db.as_ref().ok_or_else(|| {
-        ApiError::internal(0x0006000A, "database not available".to_string())
-    })?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(|| ApiError::internal(0x0006000A, "database not available".to_string()))?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -7076,13 +7163,17 @@ async fn send_channel_otp(
     }
     let ch_type: String = row.get("type");
     if ch_type != "Email" {
-        return Err(ApiError::bad_request(0x0006000D, 
+        return Err(ApiError::bad_request(
+            0x0006000D,
             "OTP verification only for Email channels",
         ));
     }
     let verified: bool = row.get("verified");
     if verified {
-        return Err(ApiError::bad_request(0x0006000E, "channel already verified"));
+        return Err(ApiError::bad_request(
+            0x0006000E,
+            "channel already verified",
+        ));
     }
     let config_json: String = row.get("config_json");
 
@@ -7093,7 +7184,8 @@ async fn send_channel_otp(
         if let Some(existing) = store.otps.get(&key) {
             let cooldown = existing.expires_at - Duration::minutes(8);
             if Utc::now() < cooldown {
-                return Err(ApiError::bad_request(0x0006000F, 
+                return Err(ApiError::bad_request(
+                    0x0006000F,
                     "verification code already sent, please wait",
                 ));
             }
@@ -7101,14 +7193,10 @@ async fn send_channel_otp(
     }
 
     // Extract email from config_json
-    let email: String = serde_json::from_str::<serde_json::Value>(
-        &config_json,
-    )
-    .ok()
-    .and_then(|v| v.get("email")?.as_str().map(String::from))
-    .ok_or_else(|| {
-        ApiError::bad_request(0x00060010, "no email in channel config")
-    })?;
+    let email: String = serde_json::from_str::<serde_json::Value>(&config_json)
+        .ok()
+        .and_then(|v| v.get("email")?.as_str().map(String::from))
+        .ok_or_else(|| ApiError::bad_request(0x00060010, "no email in channel config"))?;
 
     let otp = generate_numeric_otp();
     let expires_at = Utc::now() + Duration::minutes(10);
@@ -7141,8 +7229,7 @@ async fn send_channel_otp(
         "Your Vezha verification code is: {otp}\n\n\
          This code expires in 10 minutes."
     );
-    send_email(smtp_config, &email, "Vezha Email Verification", &body)
-        .await?;
+    send_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
 
     Ok(Json(MessageResponse {
         message: "Verification code sent".to_string(),
@@ -7158,9 +7245,10 @@ async fn verify_channel_otp(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    let pool = state.business_db.as_ref().ok_or_else(|| {
-        ApiError::internal(0x00060011, "database not available".to_string())
-    })?;
+    let pool = state
+        .business_db
+        .as_ref()
+        .ok_or_else(|| ApiError::internal(0x00060011, "database not available".to_string()))?;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
@@ -7194,7 +7282,8 @@ async fn verify_channel_otp(
     };
 
     if !valid {
-        return Err(ApiError::bad_request(0x00060014, 
+        return Err(ApiError::bad_request(
+            0x00060014,
             "invalid or expired verification code",
         ));
     }
@@ -7220,9 +7309,7 @@ async fn verify_channel_otp(
 
     {
         let mut store = state.store.write().await;
-        store
-            .otps
-            .remove(&("email_verify".to_string(), channel_id));
+        store.otps.remove(&("email_verify".to_string(), channel_id));
         if let Some(ch) = store.notification_channels.get_mut(&channel_id) {
             ch.verified = true;
         }
@@ -7231,8 +7318,7 @@ async fn verify_channel_otp(
     // Return updated channel
     let ch_type: String = row.get("type");
     let config_json: String = row.get("config_json");
-    let display_name: Option<String> =
-        row.try_get("display_name").ok().flatten();
+    let display_name: Option<String> = row.try_get("display_name").ok().flatten();
     let created_at: DateTime<Utc> = row.get("created_at");
 
     Ok(Json(NotificationChannelResponse {
@@ -7255,8 +7341,9 @@ async fn get_audit_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
@@ -7382,8 +7469,9 @@ async fn list_admin_users(
 ) -> Result<Json<Vec<UserLicenseResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, email, password, name, is_admin, created_at, license_level, \
@@ -7425,8 +7513,9 @@ async fn list_admin_clusters(
 
     let owner_id = query.owner_id.as_deref();
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         return list_admin_clusters_db(client, owner_id).await;
     }
 
@@ -7495,32 +7584,24 @@ async fn list_admin_clusters_db(
     }
     .map_err(|e| db_error("failed to list admin clusters", e))?;
 
-    let cluster_ids: Vec<Uuid> =
-        cluster_rows.iter().map(|r| r.get::<_, Uuid>("id")).collect();
+    let cluster_ids: Vec<Uuid> = cluster_rows
+        .iter()
+        .map(|r| r.get::<_, Uuid>("id"))
+        .collect();
 
-    let incident_map =
-        load_latest_incidents(client, &cluster_ids).await?;
+    let incident_map = load_latest_incidents(client, &cluster_ids).await?;
 
     let mut clusters = Vec::with_capacity(cluster_rows.len());
     let mut indices = HashMap::with_capacity(cluster_rows.len());
     for row in &cluster_rows {
         let cid: Uuid = row.get("id");
-        let charts_json: Option<String> =
-            row.try_get("selected_charts_json").ok().flatten();
-        let charts = deserialize_selected_charts(
-            charts_json.as_deref(),
-        )
-        .unwrap_or_default();
+        let charts_json: Option<String> = row.try_get("selected_charts_json").ok().flatten();
+        let charts = deserialize_selected_charts(charts_json.as_deref()).unwrap_or_default();
 
-        let (inc_title, inc_started, inc_ended) =
-            match incident_map.get(&cid) {
-                Some(inc) => (
-                    Some(inc.0.clone()),
-                    Some(inc.1.clone()),
-                    inc.2.clone(),
-                ),
-                None => (None, None, None),
-            };
+        let (inc_title, inc_started, inc_ended) = match incident_map.get(&cid) {
+            Some(inc) => (Some(inc.0.clone()), Some(inc.1.clone()), inc.2.clone()),
+            None => (None, None, None),
+        };
 
         let index = clusters.len();
         indices.insert(cid, index);
@@ -7536,8 +7617,7 @@ async fn list_admin_clusters_db(
             servers: Vec::new(),
             selected_charts: charts,
             server_count: row.get::<_, i64>("server_count"),
-            active_license_count: row
-                .get::<_, i64>("active_license_count"),
+            active_license_count: row.get::<_, i64>("active_license_count"),
             alert_count: row.get::<_, i64>("alert_count"),
             last_incident_title: inc_title,
             last_incident_started_at: inc_started,
@@ -7548,9 +7628,7 @@ async fn list_admin_clusters_db(
     let server_rows = client
         .query("SELECT * FROM servers ORDER BY name ASC", &[])
         .await
-        .map_err(|e| {
-            db_error("failed to list admin cluster servers", e)
-        })?;
+        .map_err(|e| db_error("failed to list admin cluster servers", e))?;
 
     for row in &server_rows {
         let server = server_from_row(row);
@@ -7567,10 +7645,7 @@ async fn list_admin_clusters_db(
 async fn load_latest_incidents(
     client: &tokio_postgres::Client,
     cluster_ids: &[Uuid],
-) -> Result<
-    HashMap<Uuid, (String, String, Option<String>)>,
-    ApiError,
-> {
+) -> Result<HashMap<Uuid, (String, String, Option<String>)>, ApiError> {
     if cluster_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -7584,25 +7659,19 @@ async fn load_latest_incidents(
             &[&cluster_ids],
         )
         .await
-        .map_err(|e| {
-            db_error("failed to load latest incidents", e)
-        })?;
+        .map_err(|e| db_error("failed to load latest incidents", e))?;
 
     let mut map = HashMap::with_capacity(rows.len());
     for row in &rows {
         let cid: Uuid = row.get("cluster_id");
         let title: String = row.get("title");
-        let started_at: Option<DateTime<Utc>> =
-            row.try_get("started_at").ok().flatten();
-        let ended_at: Option<DateTime<Utc>> =
-            row.try_get("ended_at").ok().flatten();
+        let started_at: Option<DateTime<Utc>> = row.try_get("started_at").ok().flatten();
+        let ended_at: Option<DateTime<Utc>> = row.try_get("ended_at").ok().flatten();
         map.insert(
             cid,
             (
                 title,
-                started_at
-                    .map(to_rfc3339)
-                    .unwrap_or_default(),
+                started_at.map(to_rfc3339).unwrap_or_default(),
                 ended_at.map(to_rfc3339),
             ),
         );
@@ -7658,10 +7727,8 @@ async fn list_admin_clusters_in_memory(
             .filter(|r| r.cluster_id == cluster.id)
             .count() as i64;
 
-        let charts = deserialize_selected_charts(
-            cluster.selected_charts_json.as_deref(),
-        )
-        .unwrap_or_default();
+        let charts = deserialize_selected_charts(cluster.selected_charts_json.as_deref())
+            .unwrap_or_default();
 
         let latest_incident = store
             .incidents
@@ -7669,15 +7736,14 @@ async fn list_admin_clusters_in_memory(
             .filter(|i| i.cluster_id == cluster.id)
             .max_by_key(|i| i.created_at);
 
-        let (inc_title, inc_started, inc_ended) =
-            match latest_incident {
-                Some(inc) => (
-                    Some(inc.title.clone()),
-                    inc.started_at.map(to_rfc3339),
-                    inc.ended_at.map(to_rfc3339),
-                ),
-                None => (None, None, None),
-            };
+        let (inc_title, inc_started, inc_ended) = match latest_incident {
+            Some(inc) => (
+                Some(inc.title.clone()),
+                inc.started_at.map(to_rfc3339),
+                inc.ended_at.map(to_rfc3339),
+            ),
+            None => (None, None, None),
+        };
 
         clusters.push(AdminClusterDetailResponse {
             id: cluster.id.to_string(),
@@ -7713,18 +7779,13 @@ async fn list_admin_servers(
     let owner_id = query.owner_id.as_deref();
     let cluster_id = query.cluster_id.as_deref();
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-        return list_admin_servers_db(
-            client, owner_id, cluster_id,
-        )
-        .await;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
+        return list_admin_servers_db(client, owner_id, cluster_id).await;
     }
 
-    list_admin_servers_in_memory(
-        state, owner_id, cluster_id,
-    )
-    .await
+    list_admin_servers_in_memory(state, owner_id, cluster_id).await
 }
 
 async fn list_admin_servers_db(
@@ -7735,10 +7796,7 @@ async fn list_admin_servers_db(
     let owner_uuid = parse_optional_uuid(owner_id)?;
     let cluster_uuid = parse_optional_uuid(cluster_id)?;
 
-    let (where_clause, params) =
-        build_admin_server_where(
-            &owner_uuid, &cluster_uuid,
-        );
+    let (where_clause, params) = build_admin_server_where(&owner_uuid, &cluster_uuid);
 
     let sql = format!(
         "SELECT s.id, s.name, s.alias, s.hostname, s.os, \
@@ -7787,9 +7845,7 @@ async fn list_admin_servers_db(
     let rows = client
         .query(&sql, &params)
         .await
-        .map_err(|e| {
-            db_error("failed to list admin servers", e)
-        })?;
+        .map_err(|e| db_error("failed to list admin servers", e))?;
 
     let results = rows
         .iter()
@@ -7798,64 +7854,39 @@ async fn list_admin_servers_db(
     Ok(Json(results))
 }
 
-fn admin_server_row_from_db(
-    row: &tokio_postgres::Row,
-) -> AdminServerRow {
+fn admin_server_row_from_db(row: &tokio_postgres::Row) -> AdminServerRow {
     AdminServerRow {
         id: row.get::<_, Uuid>("id").to_string(),
         name: row.get::<_, String>("name"),
-        alias: row
-            .try_get::<_, String>("alias")
-            .ok(),
-        hostname: row
-            .try_get::<_, String>("hostname")
-            .ok(),
+        alias: row.try_get::<_, String>("alias").ok(),
+        hostname: row.try_get::<_, String>("hostname").ok(),
         os: row.try_get::<_, String>("os").ok(),
-        cluster_id: row
-            .get::<_, Uuid>("cluster_id")
-            .to_string(),
+        cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
         cluster_name: row.get("cluster_name"),
-        owner_id: row
-            .get::<_, Uuid>("owner_id")
-            .to_string(),
+        owner_id: row.get::<_, Uuid>("owner_id").to_string(),
         owner_email: row.get("owner_email"),
-        platform_paused: row
-            .try_get("platform_paused")
-            .unwrap_or(false),
-        ip_stick_mode: row
-            .try_get("ip_stick_mode")
-            .unwrap_or(true),
+        platform_paused: row.try_get("platform_paused").unwrap_or(false),
+        ip_stick_mode: row.try_get("ip_stick_mode").unwrap_or(true),
         ingest_mode: row
             .try_get("ingest_mode")
             .unwrap_or_else(|_| "Active".to_string()),
-        active_license_level: row
-            .try_get("active_license_level")
-            .ok()
-            .flatten(),
+        active_license_level: row.try_get("active_license_level").ok().flatten(),
         active_license_id: row
             .try_get::<_, Uuid>("active_license_id")
             .ok()
             .map(|id| id.to_string()),
-        license_days_remaining: row
-            .try_get("license_days_remaining")
-            .ok()
-            .flatten(),
+        license_days_remaining: row.try_get("license_days_remaining").ok().flatten(),
         active_ssh_session: false,
         active_vnc_session: false,
         created_at: to_rfc3339(row.get("created_at")),
     }
 }
 
-fn parse_optional_uuid(
-    value: Option<&str>,
-) -> Result<Option<Uuid>, ApiError> {
+fn parse_optional_uuid(value: Option<&str>) -> Result<Option<Uuid>, ApiError> {
     match value {
-        Some(v) => Ok(Some(
-            Uuid::parse_str(v)
-                .map_err(|_| ApiError::bad_request(0x00FF0001, 
-                    "invalid UUID parameter",
-                ))?,
-        )),
+        Some(v) => Ok(Some(Uuid::parse_str(v).map_err(|_| {
+            ApiError::bad_request(0x00FF0001, "invalid UUID parameter")
+        })?)),
         None => Ok(None),
     }
 }
@@ -7863,28 +7894,17 @@ fn parse_optional_uuid(
 fn build_admin_server_where<'a>(
     owner_uuid: &'a Option<Uuid>,
     cluster_uuid: &'a Option<Uuid>,
-) -> (
-    String,
-    Vec<&'a (dyn tokio_postgres::types::ToSql + Sync)>,
-) {
+) -> (String, Vec<&'a (dyn tokio_postgres::types::ToSql + Sync)>) {
     let mut clauses = Vec::new();
-    let mut params: Vec<
-        &(dyn tokio_postgres::types::ToSql + Sync),
-    > = Vec::new();
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
 
     if let Some(uid) = owner_uuid {
         params.push(uid);
-        clauses.push(format!(
-            "c.owner_id = ${}",
-            params.len()
-        ));
+        clauses.push(format!("c.owner_id = ${}", params.len()));
     }
     if let Some(cid) = cluster_uuid {
         params.push(cid);
-        clauses.push(format!(
-            "s.cluster_id = ${}",
-            params.len()
-        ));
+        clauses.push(format!("s.cluster_id = ${}", params.len()));
     }
 
     let where_clause = if clauses.is_empty() {
@@ -7913,8 +7933,7 @@ async fn list_admin_servers_in_memory(
                 continue;
             }
         }
-        let cluster =
-            store.clusters.get(&server.cluster_id);
+        let cluster = store.clusters.get(&server.cluster_id);
         let cluster = match cluster {
             Some(c) => c,
             None => continue,
@@ -7984,8 +8003,9 @@ async fn set_server_platform_paused(
     server_id: Uuid,
     paused: bool,
 ) -> Result<(), ApiError> {
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE servers SET platform_paused = $2 \
@@ -7994,9 +8014,7 @@ async fn set_server_platform_paused(
                 &[&server_id, &paused],
             )
             .await
-            .map_err(|e| {
-                db_error("failed to update server", e)
-            })?;
+            .map_err(|e| db_error("failed to update server", e))?;
         if row.is_none() {
             return Err(ApiError::not_found(0x00080003, "server not found"));
         }
@@ -8025,8 +8043,9 @@ async fn admin_set_ip_stick_mode(
     let _ = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE servers SET ip_stick_mode = $2 \
@@ -8034,9 +8053,7 @@ async fn admin_set_ip_stick_mode(
                 &[&server_id, &payload.enabled],
             )
             .await
-            .map_err(|e| {
-                db_error("failed to set ip stick mode", e)
-            })?;
+            .map_err(|e| db_error("failed to set ip stick mode", e))?;
         if row.is_none() {
             return Err(ApiError::not_found(0x00080005, "server not found"));
         }
@@ -8060,8 +8077,7 @@ async fn admin_list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(server_id): AxumPath<String>,
-) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError>
-{
+) -> Result<Json<Vec<ServerLicenseAssignmentResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
@@ -8083,9 +8099,7 @@ async fn admin_list_server_license_assignments(
             &[&server_id],
         )
         .await
-        .map_err(|e| {
-            db_error("failed to list license assignments", e)
-        })?;
+        .map_err(|e| db_error("failed to list license assignments", e))?;
 
     let today = Utc::now().date_naive();
     let results = rows
@@ -8120,7 +8134,8 @@ async fn cancel_license(
     let license_id = parse_uuid(&license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(0x00080007, 
+        return Err(ApiError::bad_request(
+            0x00080007,
             "cancel requires database mode",
         ));
     };
@@ -8135,16 +8150,11 @@ async fn cancel_license(
         )
         .await
         .map_err(|e| db_error("failed to look up license", e))?
-        .ok_or_else(|| {
-            ApiError::not_found(0x00080008, "license not found")
-        })?;
+        .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
 
-    let already: Option<DateTime<Utc>> =
-        existing.try_get("cancelled_at").ok().flatten();
+    let already: Option<DateTime<Utc>> = existing.try_get("cancelled_at").ok().flatten();
     if already.is_some() {
-        return Err(ApiError::conflict(0x00080009, 
-            "license already cancelled",
-        ));
+        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
     }
 
     let reason = payload
@@ -8175,9 +8185,7 @@ async fn cancel_license(
             &[&license_id],
         )
         .await
-        .map_err(|e| {
-            db_error("failed to deactivate assignments", e)
-        })?;
+        .map_err(|e| db_error("failed to deactivate assignments", e))?;
 
     let today = Utc::now().date_naive();
     Ok(Json(license_response_from_row(&row, today)))
@@ -8210,8 +8218,9 @@ async fn list_admin_customers(
 ) -> Result<Json<CustomerListResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         return list_admin_customers_db(client, &query).await;
     }
 
@@ -8226,7 +8235,11 @@ async fn list_admin_customers_db(
     let page_size = query.page_size.unwrap_or(50).max(1).min(200);
     let limit = i64::from(page_size);
     let offset = i64::from(page.saturating_sub(1)) * limit;
-    let search: Option<String> = query.search.as_deref().filter(|s| !s.is_empty()).map(escape_like);
+    let search: Option<String> = query
+        .search
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(escape_like);
     let search = search.as_deref();
     let from: Option<DateTime<Utc>> = query
         .from
@@ -8378,8 +8391,7 @@ async fn list_admin_customers_mem(
         .filter(|u| include_deleted || u.deleted_at.is_none())
         .filter(|u| {
             if let Some(ref term) = search_lower {
-                u.email.to_lowercase().contains(term)
-                    || u.name.to_lowercase().contains(term)
+                u.email.to_lowercase().contains(term) || u.name.to_lowercase().contains(term)
             } else {
                 true
             }
@@ -8406,8 +8418,11 @@ async fn list_admin_customers_mem(
 
     let total = users.len() as u32;
     let skip = ((page - 1) * page_size) as usize;
-    let page_users: Vec<&User> =
-        users.into_iter().skip(skip).take(page_size as usize).collect();
+    let page_users: Vec<&User> = users
+        .into_iter()
+        .skip(skip)
+        .take(page_size as usize)
+        .collect();
 
     let items = page_users
         .into_iter()
@@ -8461,8 +8476,9 @@ async fn list_customer_licenses(
     let _ = require_admin(&headers, &state).await?;
     let customer_id = parse_uuid(&customer_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         if !table_exists(client, "licenses").await? {
             return Ok(Json(Vec::new()));
         }
@@ -8501,18 +8517,23 @@ async fn stream_admin_dashboard(
         .ok_or_else(|| ApiError::unauthorized(0x0008000A, "missing bearer token"))?;
     let auth = require_user_from_token(&state, token).await?;
     if !auth.is_admin {
-        return Err(ApiError::forbidden(0x0008000B, "platform admin role is required"));
+        return Err(ApiError::forbidden(
+            0x0008000B,
+            "platform admin role is required",
+        ));
     }
 
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let app_state = state.clone();
     Ok(ws
-        .on_upgrade(move |socket| run_ws_with_session_watchdog(
-            watchdog_state,
-            user_id,
-            stream_admin_dashboard_socket(socket, app_state),
-        ))
+        .on_upgrade(move |socket| {
+            run_ws_with_session_watchdog(
+                watchdog_state,
+                user_id,
+                stream_admin_dashboard_socket(socket, app_state),
+            )
+        })
         .into_response())
 }
 
@@ -8569,16 +8590,15 @@ async fn stream_admin_dashboard_socket(mut socket: WebSocket, state: Arc<AppStat
 async fn build_admin_dashboard_snapshot(
     state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         return build_admin_dashboard_snapshot_db(client, state).await;
     }
 
     let store = state.store.read().await;
     let total_users = usize_to_i64(store.users.len());
-    let total_admins = usize_to_i64(
-        store.users.values().filter(|u| u.is_admin).count(),
-    );
+    let total_admins = usize_to_i64(store.users.values().filter(|u| u.is_admin).count());
     let total_clusters = usize_to_i64(store.clusters.len());
     let total_servers = usize_to_i64(store.servers.len());
     let mut servers_by_license: HashMap<String, i64> = HashMap::new();
@@ -8614,26 +8634,14 @@ async fn build_admin_dashboard_snapshot_db(
     client: &tokio_postgres::Client,
     state: &AppState,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
-    let total_users = query_count(
-        client,
-        "SELECT COUNT(*)::BIGINT FROM app_users",
-    )
-    .await?;
+    let total_users = query_count(client, "SELECT COUNT(*)::BIGINT FROM app_users").await?;
     let total_admins = query_count(
         client,
         "SELECT COUNT(*)::BIGINT FROM app_users WHERE is_admin = TRUE",
     )
     .await?;
-    let total_clusters = query_count(
-        client,
-        "SELECT COUNT(*)::BIGINT FROM clusters",
-    )
-    .await?;
-    let total_servers = query_count(
-        client,
-        "SELECT COUNT(*)::BIGINT FROM servers",
-    )
-    .await?;
+    let total_clusters = query_count(client, "SELECT COUNT(*)::BIGINT FROM clusters").await?;
+    let total_servers = query_count(client, "SELECT COUNT(*)::BIGINT FROM servers").await?;
     let total_customers = total_users - total_admins;
 
     let rows = client
@@ -8660,8 +8668,8 @@ async fn build_admin_dashboard_snapshot_db(
     // Count online servers from metrics DB (recent activity within 120s)
     let online_servers = if let Some(ref met_pool) = state.metrics_db {
         match met_pool.get().await {
-            Ok(mdb) => {
-                mdb.query_one(
+            Ok(mdb) => mdb
+                .query_one(
                     "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
                      FROM metric_samples \
                      WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
@@ -8669,8 +8677,7 @@ async fn build_admin_dashboard_snapshot_db(
                 )
                 .await
                 .map(|r| r.get::<_, i64>("cnt"))
-                .unwrap_or(0)
-            }
+                .unwrap_or(0),
             Err(_) => 0,
         }
     } else {
@@ -8731,8 +8738,9 @@ async fn get_geo_blocks_by_user(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, customer_id, level, code, created_at \
@@ -8776,14 +8784,18 @@ async fn create_geo_block_by_user(
         return Err(ApiError::bad_request(0x0008000C, "invalid geo block level"));
     }
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let user_exists = client
             .query_opt("SELECT 1 FROM app_users WHERE id = $1", &[&user_id])
             .await
             .map_err(|err| db_error("failed to check geo block user", err))?;
         if user_exists.is_none() {
-            return Err(ApiError::bad_request(0x0008000D, "user for geo block was not found"));
+            return Err(ApiError::bad_request(
+                0x0008000D,
+                "user for geo block was not found",
+            ));
         }
 
         ensure_legacy_user_row(client, user_id).await?;
@@ -8820,7 +8832,10 @@ async fn create_geo_block_by_user(
 
     let mut store = state.store.write().await;
     if !store.users.contains_key(&user_id) {
-        return Err(ApiError::bad_request(0x0008000E, "user for geo block was not found"));
+        return Err(ApiError::bad_request(
+            0x0008000E,
+            "user for geo block was not found",
+        ));
     }
 
     let block = GeoBlock {
@@ -8845,8 +8860,9 @@ async fn delete_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let geo_block_id = parse_uuid(&geo_block_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let removed = client
             .execute("DELETE FROM geo_blocks WHERE id = $1", &[&geo_block_id])
             .await
@@ -8874,8 +8890,9 @@ async fn list_global_geo_blocks(
 ) -> Result<Json<Vec<GlobalGeoBlockResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let rows = client
             .query(
                 "SELECT id, level, code, block_type, created_at \
@@ -8924,8 +8941,9 @@ async fn create_global_geo_block(
         created_at: Utc::now(),
     };
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         client
             .execute(
                 "INSERT INTO global_geo_blocks \
@@ -8965,17 +8983,18 @@ async fn delete_global_geo_block(
     let _ = require_admin(&headers, &state).await?;
     let id = parse_uuid(&id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let removed = client
-            .execute(
-                "DELETE FROM global_geo_blocks WHERE id = $1",
-                &[&id],
-            )
+            .execute("DELETE FROM global_geo_blocks WHERE id = $1", &[&id])
             .await
             .map_err(|e| db_error("failed to delete global geo block", e))?;
         if removed == 0 {
-            return Err(ApiError::not_found(0x00080013, "global geo block not found"));
+            return Err(ApiError::not_found(
+                0x00080013,
+                "global geo block not found",
+            ));
         }
 
         let mut store = state.store.write().await;
@@ -8985,7 +9004,10 @@ async fn delete_global_geo_block(
 
     let mut store = state.store.write().await;
     if store.global_geo_blocks.remove(&id).is_none() {
-        return Err(ApiError::not_found(0x00080014, "global geo block not found"));
+        return Err(ApiError::not_found(
+            0x00080014,
+            "global geo block not found",
+        ));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -9005,8 +9027,9 @@ async fn update_user_license(
     }
 
     let license_expires_at = parse_optional_datetime(payload.license_expires_at.as_deref())?;
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -9052,8 +9075,9 @@ async fn update_user_pause(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -9098,11 +9122,15 @@ async fn update_user_ip_policy(
     let user_id = parse_uuid(&user_id)?;
 
     if !is_valid_ip_policy(&payload.ip_mismatch_policy) {
-        return Err(ApiError::bad_request(0x0008001A, "invalid ip mismatch policy"));
+        return Err(ApiError::bad_request(
+            0x0008001A,
+            "invalid ip mismatch policy",
+        ));
     }
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users \
@@ -9150,8 +9178,9 @@ async fn update_user_role(
         return Err(ApiError::bad_request(0x0008001D, "cannot demote yourself"));
     }
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE app_users SET is_admin = $2 \
@@ -9221,13 +9250,7 @@ async fn admin_block_customer(
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(
-        &state.oidc,
-        &admin_token,
-        &customer_id.to_string(),
-        false,
-    )
-    .await?;
+    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), false).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -9262,13 +9285,7 @@ async fn admin_unblock_customer(
     }
 
     let admin_token = get_keycloak_admin_token(&state.oidc).await?;
-    keycloak_set_user_enabled(
-        &state.oidc,
-        &admin_token,
-        &customer_id.to_string(),
-        true,
-    )
-    .await?;
+    keycloak_set_user_enabled(&state.oidc, &admin_token, &customer_id.to_string(), true).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -9408,8 +9425,7 @@ async fn admin_server_disk_usage(
         } else {
             150.0
         };
-        let estimated_bytes =
-            (rows_per_sec * retention_secs as f64 * bytes_per_row) as i64;
+        let estimated_bytes = (rows_per_sec * retention_secs as f64 * bytes_per_row) as i64;
 
         result.push(ServerDiskUsage {
             server_id,
@@ -9432,7 +9448,9 @@ async fn admin_clear_server_metrics(
 ) -> Result<StatusCode, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    let met_pool = state.metrics_db.as_ref()
+    let met_pool = state
+        .metrics_db
+        .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080028, "metrics DB not available"))?;
     let met_client = met_pool.get().await?;
 
@@ -9464,7 +9482,9 @@ async fn admin_vacuum_metrics(
 ) -> Result<StatusCode, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    let met_pool = state.metrics_db.as_ref()
+    let met_pool = state
+        .metrics_db
+        .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080029, "metrics DB not available"))?;
     let pool_clone = met_pool.clone();
     tokio::spawn(async move {
@@ -9515,7 +9535,6 @@ async fn require_prometheus_auth(
     // Fall back to normal OIDC auth
     require_user_from_token(state, token).await
 }
-
 
 async fn get_prometheus_user_metrics(
     State(state): State<Arc<AppState>>,
@@ -9585,8 +9604,7 @@ async fn get_prometheus_user_metrics(
 
             // 3) Build Prometheus exposition format with timestamps
             let mut out = String::new();
-            let mut seen_keys: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
             for row in &metric_rows {
                 let server_id: String = row.get("server_id");
@@ -9595,10 +9613,7 @@ async fn get_prometheus_user_metrics(
                 let value: f64 = row.get("metric_value");
                 let ts_ms: i64 = row.get("ts_ms");
 
-                let prom_key = format!(
-                    "vezha_{}",
-                    metric_key.replace(['.', '-', '/'], "_")
-                );
+                let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
 
                 if !seen_keys.contains(&prom_key) {
                     out.push_str(&format!(
@@ -9620,8 +9635,9 @@ async fn get_prometheus_user_metrics(
                 ];
 
                 if !labels_json.is_empty() {
-                    if let Ok(labels) =
-                        serde_json::from_str::<std::collections::HashMap<String, String>>(&labels_json)
+                    if let Ok(labels) = serde_json::from_str::<
+                        std::collections::HashMap<String, String>,
+                    >(&labels_json)
                     {
                         let mut sorted: Vec<_> = labels.into_iter().collect();
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -9725,10 +9741,7 @@ async fn get_prometheus_server_metrics(
             let value: f64 = row.get("metric_value");
             let ts_ms: i64 = row.get("ts_ms");
 
-            let prom_key = format!(
-                "vezha_{}",
-                metric_key.replace(['.', '-', '/'], "_")
-            );
+            let prom_key = format!("vezha_{}", metric_key.replace(['.', '-', '/'], "_"));
 
             if !seen_keys.contains(&prom_key) {
                 out.push_str(&format!(
@@ -9796,10 +9809,14 @@ async fn get_cluster_my_role(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
-            .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+            .query_opt(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
             .await
             .map_err(|e| db_error("failed to load cluster", e))?;
         let owner_id = cluster_row
@@ -9863,17 +9880,20 @@ async fn list_cluster_members(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let cluster_row = client
-            .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+            .query_opt(
+                "SELECT owner_id FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
             .await
             .map_err(|e| db_error("failed to load cluster", e))?;
         let owner_id = cluster_row
             .map(|r| r.get::<_, Uuid>("owner_id"))
             .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
-        let has_access =
-            has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+        let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
         if !has_access {
             return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
         }
@@ -10019,7 +10039,8 @@ async fn update_cluster_invitation(
     }
     let new_rank = cluster_role_rank(&payload.role);
     if new_rank < caller_rank {
-        return Err(ApiError::forbidden(0x00020043, 
+        return Err(ApiError::forbidden(
+            0x00020043,
             "cannot assign role higher than own",
         ));
     }
@@ -10098,19 +10119,20 @@ async fn update_server(
     }
 
     // Normalize empty alias to None
-    let alias_value: Option<Option<String>> = payload.alias.map(|a| {
-        if a.is_empty() { None } else { Some(a) }
-    });
+    let alias_value: Option<Option<String>> = payload
+        .alias
+        .map(|a| if a.is_empty() { None } else { Some(a) });
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
 
         // Build nullable alias for SQL
         let alias_param: Option<&str> = match &alias_value {
             Some(Some(a)) => Some(a.as_str()),
-            Some(None) => None,  // explicit null
-            None => None,        // no change
+            Some(None) => None, // explicit null
+            None => None,       // no change
         };
         let set_alias_null = matches!(&alias_value, Some(None));
 
@@ -10159,9 +10181,8 @@ async fn update_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030016, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden(0x00030017, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::forbidden(0x00030017, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(ApiError::forbidden(0x00030018, "server access denied"));
     }
@@ -10188,8 +10209,9 @@ async fn pause_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
         let row = client
             .query_one(
@@ -10213,9 +10235,8 @@ async fn pause_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x00030019, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden(0x0003001A, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::forbidden(0x0003001A, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(ApiError::forbidden(0x0003001B, "server access denied"));
     }
@@ -10232,8 +10253,9 @@ async fn delete_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         require_server_cluster_admin_db(client, server_id, &auth).await?;
 
         // Cascade: delete dependent rows before server
@@ -10255,18 +10277,11 @@ async fn delete_server(
                     &[&incident_ids],
                 )
                 .await
-                .map_err(|e| {
-                    db_error("failed to cascade delete incident events", e)
-                })?;
+                .map_err(|e| db_error("failed to cascade delete incident events", e))?;
             client
-                .execute(
-                    "DELETE FROM incidents WHERE server_id = $1",
-                    &[&server_id],
-                )
+                .execute("DELETE FROM incidents WHERE server_id = $1", &[&server_id])
                 .await
-                .map_err(|e| {
-                    db_error("failed to cascade delete incidents", e)
-                })?;
+                .map_err(|e| db_error("failed to cascade delete incidents", e))?;
         }
         // Ignore errors for optional tables (may not exist)
         let _ = client
@@ -10289,7 +10304,9 @@ async fn delete_server(
 
         let mut store = state.store.write().await;
         store.servers.remove(&server_id);
-        store.otps.remove(&("server_reconnect".to_string(), server_id));
+        store
+            .otps
+            .remove(&("server_reconnect".to_string(), server_id));
         store
             .incidents
             .retain(|_, inc| inc.server_id != Some(server_id));
@@ -10303,14 +10320,15 @@ async fn delete_server(
         .get(&server_id)
         .ok_or_else(|| ApiError::not_found(0x0003001C, "server not found"))?;
     let cluster_id = server.cluster_id;
-    let caller_rank =
-        get_caller_cluster_role_mem(&store, cluster_id, &auth)
-            .ok_or_else(|| ApiError::forbidden(0x0003001D, "server access denied"))?;
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth)
+        .ok_or_else(|| ApiError::forbidden(0x0003001D, "server access denied"))?;
     if caller_rank > cluster_role_rank("Admin") {
         return Err(ApiError::forbidden(0x0003001E, "server access denied"));
     }
     store.servers.remove(&server_id);
-    store.otps.remove(&("server_reconnect".to_string(), server_id));
+    store
+        .otps
+        .remove(&("server_reconnect".to_string(), server_id));
     store
         .incidents
         .retain(|_, inc| inc.server_id != Some(server_id));
@@ -10328,8 +10346,9 @@ async fn update_channel_display_name(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
             .query_opt(
                 "UPDATE notification_channels SET display_name = $3 \
@@ -10378,14 +10397,16 @@ async fn list_alert_rule_groups(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster_row = client
-        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = cluster_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
         .ok_or_else(|| ApiError::not_found(0x00050011, "cluster not found"))?;
-    let has_access =
-        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050012, "cluster access denied"));
     }
@@ -10465,8 +10486,7 @@ async fn get_alert_rule_group(
 
     let owner_id: Uuid = row.get("owner_id");
     let cluster_id: Uuid = row.get("cluster_id");
-    let has_access =
-        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
@@ -10518,14 +10538,16 @@ async fn create_alert_rule_group(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let owner_row = client
-        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = owner_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
         .ok_or_else(|| ApiError::not_found(0x00050017, "cluster not found"))?;
-    let has_access =
-        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050018, "cluster access denied"));
     }
@@ -10600,10 +10622,7 @@ async fn update_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
-    if group_user_id != auth.user_id
-        && owner_id != auth.user_id
-        && !auth.is_admin
-    {
+    if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001B, "group update denied"));
     }
 
@@ -10664,10 +10683,7 @@ async fn delete_alert_rule_group(
 
     let group_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
-    if group_user_id != auth.user_id
-        && owner_id != auth.user_id
-        && !auth.is_admin
-    {
+    if group_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x0005001E, "group delete denied"));
     }
 
@@ -10702,14 +10718,16 @@ async fn list_process_favorites(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let cluster_row = client
-        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = cluster_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
         .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
-    let has_access =
-        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
     }
@@ -10755,14 +10773,16 @@ async fn create_process_favorite(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let owner_row = client
-        .query_opt("SELECT owner_id FROM clusters WHERE id = $1", &[&cluster_id])
+        .query_opt(
+            "SELECT owner_id FROM clusters WHERE id = $1",
+            &[&cluster_id],
+        )
         .await
         .map_err(|e| db_error("failed to load cluster", e))?;
     let owner_id = owner_row
         .map(|r| r.get::<_, Uuid>("owner_id"))
         .ok_or_else(|| ApiError::not_found(0x000F0004, "cluster not found"))?;
-    let has_access =
-        has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x000F0005, "cluster access denied"));
     }
@@ -10847,10 +10867,7 @@ async fn delete_process_favorite(
 
     let fav_user_id: Uuid = meta.get("user_id");
     let owner_id: Uuid = meta.get("owner_id");
-    if fav_user_id != auth.user_id
-        && owner_id != auth.user_id
-        && !auth.is_admin
-    {
+    if fav_user_id != auth.user_id && owner_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x000F0009, "favorite delete denied"));
     }
 
@@ -10925,7 +10942,10 @@ async fn create_license(
         .map_err(|e| db_error("failed to load license", e))?;
 
     let today = Utc::now().date_naive();
-    Ok((StatusCode::CREATED, Json(license_response_from_row(&row, today))))
+    Ok((
+        StatusCode::CREATED,
+        Json(license_response_from_row(&row, today)),
+    ))
 }
 
 async fn pause_license(
@@ -11051,10 +11071,9 @@ async fn issue_license_to_server(
         .map_err(|_| ApiError::bad_request(0x00080035, "invalid start_date"))?;
     let end_date = NaiveDate::parse_from_str(&payload.end_date, "%Y-%m-%d")
         .map_err(|_| ApiError::bad_request(0x00080036, "invalid end_date"))?;
-    let duration_months =
-        ((end_date.year() - start_date.year()) * 12
-            + (end_date.month() as i32 - start_date.month() as i32))
-            .max(0);
+    let duration_months = ((end_date.year() - start_date.year()) * 12
+        + (end_date.month() as i32 - start_date.month() as i32))
+        .max(0);
 
     let license_id = Uuid::new_v4();
     client
@@ -11109,7 +11128,10 @@ async fn issue_license_to_server(
         .map_err(|e| db_error("failed to load license", e))?;
 
     let today = Utc::now().date_naive();
-    Ok((StatusCode::CREATED, Json(license_response_from_row(&row, today))))
+    Ok((
+        StatusCode::CREATED,
+        Json(license_response_from_row(&row, today)),
+    ))
 }
 
 // ── TASK-029-C: Server license assignments + log ────────────────
@@ -11178,7 +11200,8 @@ async fn assign_license_to_server(
     let license_id = parse_uuid(&payload.license_id)?;
 
     let Some(ref pool) = state.business_db else {
-        return Err(ApiError::bad_request(0x00080037, 
+        return Err(ApiError::bad_request(
+            0x00080037,
             "license assignments require database",
         ));
     };
@@ -11188,8 +11211,7 @@ async fn assign_license_to_server(
     require_server_cluster_admin_db(client, server_id, &auth).await?;
 
     // Deactivate existing pending assignments
-    let tomorrow = (Utc::now() + chrono::Duration::days(1))
-        .date_naive();
+    let tomorrow = (Utc::now() + chrono::Duration::days(1)).date_naive();
     client
         .execute(
             "UPDATE server_license_assignments \
@@ -11198,9 +11220,7 @@ async fn assign_license_to_server(
             &[&server_id],
         )
         .await
-        .map_err(|e| {
-            db_error("failed to deactivate pending assignments", e)
-        })?;
+        .map_err(|e| db_error("failed to deactivate pending assignments", e))?;
 
     // Create new assignment
     let assignment_id = Uuid::new_v4();
@@ -11330,9 +11350,7 @@ async fn get_server_license_log(
             license_id: row
                 .get::<_, Option<Uuid>>("license_id")
                 .map(|u| u.to_string()),
-            date: row
-                .get::<_, chrono::NaiveDate>("date")
-                .to_string(),
+            date: row.get::<_, chrono::NaiveDate>("date").to_string(),
             level: row.get("level"),
         })
         .collect();
@@ -11436,8 +11454,7 @@ async fn get_historical_metrics(
         chrono::DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&Utc))
             .or_else(|_| {
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
-                    .map(|d| d.and_utc())
+                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").map(|d| d.and_utc())
             })
             .map_err(|_| ApiError::bad_request(0x000A0003, "invalid datetime"))
     };
@@ -11582,7 +11599,14 @@ async fn stream_historical_metrics(
     let server_id_owned = server_id_str.clone();
 
     let s = stream::unfold(
-        (0usize, chunks, met_pool_clone, server_id_owned, interval, total_chunks),
+        (
+            0usize,
+            chunks,
+            met_pool_clone,
+            server_id_owned,
+            interval,
+            total_chunks,
+        ),
         move |(idx, chunks, pool, sid, interval, total)| async move {
             if idx > chunks.len() {
                 return None;
@@ -11598,7 +11622,10 @@ async fn stream_historical_metrics(
                 let event = SseEvent::default()
                     .json_data(&chunk)
                     .unwrap_or_else(|_| SseEvent::default().data("{\"done\":true}"));
-                return Some((Ok::<_, Infallible>(event), (idx + 1, chunks, pool, sid, interval, total)));
+                return Some((
+                    Ok::<_, Infallible>(event),
+                    (idx + 1, chunks, pool, sid, interval, total),
+                ));
             }
 
             let (chunk_start, chunk_end) = chunks[idx];
@@ -11631,7 +11658,8 @@ async fn stream_historical_metrics(
                         .map_err(|e| {
                             error!(%e, "historical stream chunk query failed");
                         })
-                }.await;
+                }
+                .await;
                 match query_result {
                     Ok(rows) => rows
                         .iter()
@@ -11683,7 +11711,10 @@ async fn require_user_from_token(state: &AppState, token: &str) -> Result<AuthCo
 async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, ApiError> {
     let auth = require_user(headers, state).await?;
     if !auth.is_admin {
-        return Err(ApiError::forbidden(0x00080038, "platform admin role is required"));
+        return Err(ApiError::forbidden(
+            0x00080038,
+            "platform admin role is required",
+        ));
     }
 
     Ok(auth)
@@ -11724,9 +11755,7 @@ static AUTH_RATE_LIMIT: std::sync::OnceLock<
     std::sync::Mutex<HashMap<(&'static str, String), Instant>>,
 > = std::sync::OnceLock::new();
 
-fn auth_rate_limit_map()
-    -> &'static std::sync::Mutex<HashMap<(&'static str, String), Instant>>
-{
+fn auth_rate_limit_map() -> &'static std::sync::Mutex<HashMap<(&'static str, String), Instant>> {
     AUTH_RATE_LIMIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -11739,10 +11768,7 @@ fn auth_rate_limit_map()
 /// x-real-ip, no peer info) — defensive: better to let a request
 /// through than to hard-block all unauthenticated traffic when the
 /// reverse-proxy header config is wrong on a fresh install.
-fn enforce_auth_rate_limit(
-    headers: &HeaderMap,
-    route: &'static str,
-) -> Result<(), ApiError> {
+fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
     let Some(ip) = extract_client_ip(headers) else {
         return Ok(());
     };
@@ -11759,12 +11785,11 @@ fn enforce_auth_rate_limit(
         // Hard cap as a backstop against an attacker rotating IPs to
         // skip eviction. Drop oldest first.
         while map.len() >= AUTH_RATE_LIMIT_MAX_ENTRIES {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, t)| **t)
-                .map(|(k, _)| k.clone());
+            let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
             match oldest {
-                Some(k) => { map.remove(&k); }
+                Some(k) => {
+                    map.remove(&k);
+                }
                 None => break,
             }
         }
@@ -11793,15 +11818,21 @@ async fn write_audit_log(
     ip: Option<&str>,
 ) {
     let result = exec_audit_insert(
-        db, cluster_id, actor_id, action, resource_type,
-        resource_id, metadata_json, ip,
-    ).await;
+        db,
+        cluster_id,
+        actor_id,
+        action,
+        resource_type,
+        resource_id,
+        metadata_json,
+        ip,
+    )
+    .await;
 
     if let Err(e) = result {
         warn!(%e, %action, "audit_log write failed on primary connection");
     }
 }
-
 
 async fn exec_audit_insert(
     db: &tokio_postgres::Client,
@@ -11831,7 +11862,8 @@ async fn exec_audit_insert(
             &metadata_str,
             &ip_str,
         ],
-    ).await
+    )
+    .await
 }
 
 fn decode_legacy_password_hash(
@@ -12136,9 +12168,9 @@ async fn ensure_legacy_user_row(
         return Ok(());
     }
 
-    let user = load_user_by_id(client, user_id)
-        .await?
-        .ok_or_else(|| ApiError::internal(0x00010024, "authenticated user is missing from app_users"))?;
+    let user = load_user_by_id(client, user_id).await?.ok_or_else(|| {
+        ApiError::internal(0x00010024, "authenticated user is missing from app_users")
+    })?;
     let legacy_password_hash = ensure_legacy_password_hash(&user.password);
 
     client
@@ -12240,7 +12272,10 @@ fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
 
 /// Escape special LIKE/ILIKE pattern characters so user input is treated as literal text.
 fn escape_like(input: &str) -> String {
-    input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Pull the access token from either the Authorization header (legacy
@@ -12308,9 +12343,7 @@ fn extract_cookie_token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option
 /// default stays Secure even if someone forgets to set it.
 fn set_auth_cookies(resp: &AuthResponse) -> HeaderMap {
     let mut h = HeaderMap::new();
-    let secure = !is_truthy_env_flag(
-        &std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default(),
-    );
+    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
     let secure_attr = if secure { "; Secure" } else { "" };
     // Compute access-token Max-Age from the AuthResponse's
     // `expires_at` (RFC 3339). Falls back to 5 minutes if parsing
@@ -12366,18 +12399,15 @@ fn generate_csrf_token() -> String {
 /// by logout. Same attributes as `set_auth_cookies` plus `Max-Age=0`.
 fn clear_auth_cookies() -> HeaderMap {
     let mut h = HeaderMap::new();
-    let secure = !is_truthy_env_flag(
-        &std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default(),
-    );
+    let secure = !is_truthy_env_flag(&std::env::var("INSECURE_DEV_COOKIES").unwrap_or_default());
     let secure_attr = if secure { "; Secure" } else { "" };
     for (name, path, http_only) in [
         ("auth_token", "/", "HttpOnly; "),
         ("auth_refresh_token", "/api/auth", "HttpOnly; "),
         ("csrf_token", "/", ""),
     ] {
-        let v = format!(
-            "{name}=; {http_only}SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",
-        );
+        let v =
+            format!("{name}=; {http_only}SameSite=Strict; Path={path}; Max-Age=0{secure_attr}",);
         if let Ok(value) = HeaderValue::from_str(&v) {
             h.append(header::SET_COOKIE, value);
         }
@@ -12591,11 +12621,7 @@ async fn get_caller_cluster_role_db(
 }
 
 /// Returns the caller's cluster role rank from the in-memory store.
-fn get_caller_cluster_role_mem(
-    store: &Store,
-    cluster_id: Uuid,
-    auth: &AuthContext,
-) -> Option<u8> {
+fn get_caller_cluster_role_mem(store: &Store, cluster_id: Uuid, auth: &AuthContext) -> Option<u8> {
     let cluster = store.clusters.get(&cluster_id)?;
     if auth.is_admin || cluster.owner_id == auth.user_id {
         return Some(cluster_role_rank("Owner"));
@@ -12670,38 +12696,29 @@ async fn send_email(
     use lettre::message::header::ContentType;
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    let email = lettre::Message::builder()
-        .from(config.from.parse().map_err(|e| {
-            ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
-        })?)
-        .to(to.parse().map_err(|e| {
-            ApiError::internal(0x00FF0009, format!("invalid to address: {e}"))
-        })?)
-        .subject(subject)
-        .header(ContentType::TEXT_PLAIN)
-        .body(body.to_string())
-        .map_err(|e| {
-            ApiError::internal(0x00FF000A, format!("failed to build email: {e}"))
-        })?;
-    let creds = Credentials::new(
-        config.user.clone(),
-        config.pass.clone(),
-    );
+    let email =
+        lettre::Message::builder()
+            .from(config.from.parse().map_err(|e| {
+                ApiError::internal(0x00FF0008, format!("invalid from address: {e}"))
+            })?)
+            .to(to
+                .parse()
+                .map_err(|e| ApiError::internal(0x00FF0009, format!("invalid to address: {e}")))?)
+            .subject(subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(body.to_string())
+            .map_err(|e| ApiError::internal(0x00FF000A, format!("failed to build email: {e}")))?;
+    let creds = Credentials::new(config.user.clone(), config.pass.clone());
     #[cfg(not(test))]
     let relay = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-        .map_err(|e| {
-            ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}"))
-        })?;
+        .map_err(|e| ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")))?;
     // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
     // and for loopback hosts only; see `mail_stub`. Production is unchanged.
     #[cfg(test)]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
-        mail_stub::checked_host(&config.host)?,
-    );
-    let mailer = relay
-        .port(config.port)
-        .credentials(creds)
-        .build();
+    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(mail_stub::checked_host(
+        &config.host,
+    )?);
+    let mailer = relay.port(config.port).credentials(creds).build();
     mailer.send(email).await.map_err(|e| {
         error!(%to, %subject, %e, "failed to send email");
         ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))
@@ -12717,7 +12734,9 @@ fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
         name: cluster.name.clone(),
         offline_threshold_seconds: cluster.offline_threshold_seconds,
         selected_charts: deserialize_selected_charts(cluster.selected_charts_json.as_deref()),
-        enabled_collectors: cluster.enabled_collectors_json.as_deref()
+        enabled_collectors: cluster
+            .enabled_collectors_json
+            .as_deref()
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
         created_at: to_rfc3339(cluster.created_at),
     }
@@ -13154,16 +13173,32 @@ async fn stream_live_telemetry(
     // classic Web Stats share the same agent-side collector feature flag
     // ("web_stats") — the agent runs both tailers when it's enabled.
     let mut features: Vec<&'static str> = Vec::new();
-    if incl_proc { features.push("processes"); }
-    if incl_svc { features.push("services"); }
-    if incl_ctr { features.push("containers"); }
-    if incl_ws || incl_sw { features.push("web_stats"); }
+    if incl_proc {
+        features.push("processes");
+    }
+    if incl_svc {
+        features.push("services");
+    }
+    if incl_ctr {
+        features.push("containers");
+    }
+    if incl_ws || incl_sw {
+        features.push("web_stats");
+    }
     for &f in &features {
         hub.increment_viewers(server_id, f).await;
     }
 
     let s = telemetry_event_stream(
-        hub.clone(), redis, server_id, incl_svc, incl_ctr, incl_ws, incl_sw, features, server_id,
+        hub.clone(),
+        redis,
+        server_id,
+        incl_svc,
+        incl_ctr,
+        incl_ws,
+        incl_sw,
+        features,
+        server_id,
     );
     Ok(Sse::new(s).keep_alive(KeepAlive::default()))
 }
@@ -13207,8 +13242,13 @@ fn telemetry_event_stream(
     stream::unfold((hub, redis, guard), move |(hub, redis, guard)| async move {
         tokio::time::sleep(StdDuration::from_secs(1)).await;
         let event = build_sse_event(
-            &hub, &redis, server_id, include_services, include_containers,
-            include_web_stats, include_stream_web,
+            &hub,
+            &redis,
+            server_id,
+            include_services,
+            include_containers,
+            include_web_stats,
+            include_stream_web,
         )
         .await;
         Some((Ok(event), (hub, redis, guard)))
@@ -13232,7 +13272,11 @@ async fn build_sse_event(
         return SseEvent::default().comment("no data");
     };
     let dto = build_telemetry_dto(
-        &sample, include_services, include_containers, include_web_stats, include_stream_web,
+        &sample,
+        include_services,
+        include_containers,
+        include_web_stats,
+        include_stream_web,
     );
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
@@ -13261,7 +13305,9 @@ fn build_telemetry_dto(
     include_web_stats: bool,
     include_stream_web: bool,
 ) -> TelemetryEventDto {
-    let ts = sample.timestamp.as_ref()
+    let ts = sample
+        .timestamp
+        .as_ref()
         .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
@@ -13269,25 +13315,55 @@ fn build_telemetry_dto(
         seq: sample.seq,
         timestamp: ts,
         metrics: sample.metrics.iter().map(convert_metric_point).collect(),
-        process_groups: Some(sample.process_groups.iter().map(convert_process_group).collect()),
-        process_entries: Some(sample.process_entries.iter().map(convert_process_entry).collect()),
+        process_groups: Some(
+            sample
+                .process_groups
+                .iter()
+                .map(convert_process_group)
+                .collect(),
+        ),
+        process_entries: Some(
+            sample
+                .process_entries
+                .iter()
+                .map(convert_process_entry)
+                .collect(),
+        ),
         services: if include_services {
             Some(sample.services.iter().map(convert_service_info).collect())
         } else {
             None
         },
         containers: if include_containers {
-            Some(sample.containers.iter().map(convert_container_info).collect())
+            Some(
+                sample
+                    .containers
+                    .iter()
+                    .map(convert_container_info)
+                    .collect(),
+            )
         } else {
             None
         },
         web_stats: if include_web_stats && !sample.web_stats.is_empty() {
-            Some(sample.web_stats.iter().map(convert_web_stats_entry).collect())
+            Some(
+                sample
+                    .web_stats
+                    .iter()
+                    .map(convert_web_stats_entry)
+                    .collect(),
+            )
         } else {
             None
         },
         stream_web: if include_stream_web && !sample.stream_web.is_empty() {
-            Some(sample.stream_web.iter().map(convert_stream_web_entry).collect())
+            Some(
+                sample
+                    .stream_web
+                    .iter()
+                    .map(convert_stream_web_entry)
+                    .collect(),
+            )
         } else {
             None
         },
@@ -13319,14 +13395,20 @@ fn convert_web_offender(o: &proto::v1::WebOffenderIp) -> WebOffenderDto {
         count_5xx: o.count_5xx,
         total: o.total,
         error_rate_pct: o.error_rate_pct,
-        last_seen: o.last_seen.as_ref()
+        last_seen: o
+            .last_seen
+            .as_ref()
             .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
             .map(|t| t.to_rfc3339()),
     }
 }
 
 fn convert_metric_point(p: &proto::v1::MetricPoint) -> MetricPointDto {
-    MetricPointDto { key: p.metric_key.clone(), labels: p.labels.clone(), value: p.value }
+    MetricPointDto {
+        key: p.metric_key.clone(),
+        labels: p.labels.clone(),
+        value: p.value,
+    }
 }
 
 fn convert_process_group(g: &proto::v1::ProcessGroupSample) -> ProcessGroupDto {
@@ -13341,7 +13423,11 @@ fn convert_process_group(g: &proto::v1::ProcessGroupSample) -> ProcessGroupDto {
 
 fn process_group_kind_str(kind: i32) -> String {
     match kind {
-        1 => "Exe", 2 => "SystemdUnit", 3 => "Docker", 4 => "Podman", _ => "Unknown",
+        1 => "Exe",
+        2 => "SystemdUnit",
+        3 => "Docker",
+        4 => "Podman",
+        _ => "Unknown",
     }
     .to_string()
 }
@@ -13398,8 +13484,14 @@ fn convert_container_info(c: &proto::v1::ContainerInfo) -> ContainerInfoDto {
 
 fn container_state_str(state: i32) -> String {
     match state {
-        1 => "running", 2 => "exited", 3 => "paused", 4 => "restarting",
-        5 => "created", 6 => "removing", 7 => "dead", _ => "unknown",
+        1 => "running",
+        2 => "exited",
+        3 => "paused",
+        4 => "restarting",
+        5 => "created",
+        6 => "removing",
+        7 => "dead",
+        _ => "unknown",
     }
     .to_string()
 }
@@ -13469,18 +13561,31 @@ async fn list_services(
 async fn control_service(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, service_name, action)): AxumPath<(String, Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, service_name, action)): AxumPath<(
+        String,
+        Uuid,
+        String,
+        String,
+    )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     if is_agent_service(&state, server_id, &service_name).await {
-        return Err(ApiError::forbidden(0x0003001F, "Cannot control agent service"));
+        return Err(ApiError::forbidden(
+            0x0003001F,
+            "Cannot control agent service",
+        ));
     }
     let cmd_type = match action.as_str() {
         "start" => 10,
         "stop" => 11,
         "restart" => 1,
-        _ => return Err(ApiError::bad_request(0x00030020, "Invalid action; use start, stop, or restart")),
+        _ => {
+            return Err(ApiError::bad_request(
+                0x00030020,
+                "Invalid action; use start, stop, or restart",
+            ));
+        }
     };
     let params = HashMap::from([("service_name".to_string(), service_name)]);
     execute_agent_command(&state, server_id, cmd_type, params).await
@@ -13513,7 +13618,12 @@ async fn list_containers(
 async fn control_container(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, container_id, action)): AxumPath<(String, Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, container_id, action)): AxumPath<(
+        String,
+        Uuid,
+        String,
+        String,
+    )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -13521,7 +13631,12 @@ async fn control_container(
         "start" => 12,
         "stop" => 13,
         "restart" => 14,
-        _ => return Err(ApiError::bad_request(0x00030021, "Invalid action; use start, stop, or restart")),
+        _ => {
+            return Err(ApiError::bad_request(
+                0x00030021,
+                "Invalid action; use start, stop, or restart",
+            ));
+        }
     };
     let params = HashMap::from([("container_id".to_string(), container_id)]);
     execute_agent_command(&state, server_id, cmd_type, params).await
@@ -13535,7 +13650,10 @@ async fn get_container_logs(
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
-    let tail = query.get("tail").cloned().unwrap_or_else(|| "1000".to_string());
+    let tail = query
+        .get("tail")
+        .cloned()
+        .unwrap_or_else(|| "1000".to_string());
     let params = HashMap::from([
         ("container_id".to_string(), container_id),
         ("tail".to_string(), tail),
@@ -13615,7 +13733,10 @@ async fn forensic_fetch(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
-    let max_bytes = query.max_bytes.unwrap_or(256 * 1024).clamp(1, 2 * 1024 * 1024);
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(256 * 1024)
+        .clamp(1, 2 * 1024 * 1024);
     let params = HashMap::from([
         ("report_id".to_string(), report_id),
         ("offset".to_string(), offset.to_string()),
@@ -13711,7 +13832,7 @@ async fn integrity_watch_get(
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
-    validate_report_id(&watch_id)?;  // same char set as a report id
+    validate_report_id(&watch_id)?; // same char set as a report id
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
     run_agent_json_command(&state, server_id, 24, params).await
 }
@@ -13807,8 +13928,12 @@ async fn integrity_diff_start(
 async fn integrity_diff_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
-        AxumPath<(String, Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+        String,
+        Uuid,
+        String,
+        String,
+    )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -13821,8 +13946,12 @@ async fn integrity_diff_status(
 async fn integrity_diff_fetch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
-        AxumPath<(String, Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+        String,
+        Uuid,
+        String,
+        String,
+    )>,
     Query(query): Query<IntegrityDiffFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
@@ -13830,7 +13959,10 @@ async fn integrity_diff_fetch(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
-    let max_bytes = query.max_bytes.unwrap_or(256 * 1024).clamp(1, 2 * 1024 * 1024);
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(256 * 1024)
+        .clamp(1, 2 * 1024 * 1024);
     let params = HashMap::from([
         ("report_id".to_string(), report_id),
         ("offset".to_string(), offset.to_string()),
@@ -13842,8 +13974,12 @@ async fn integrity_diff_fetch(
 async fn integrity_diff_delete(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((_cluster_id, server_id, _watch_id, report_id)):
-        AxumPath<(String, Uuid, String, String)>,
+    AxumPath((_cluster_id, server_id, _watch_id, report_id)): AxumPath<(
+        String,
+        Uuid,
+        String,
+        String,
+    )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     verify_server_access(&state, server_id, &auth).await?;
@@ -13890,11 +14026,12 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
         return Err(ApiError::bad_request(0x000D0041, "path too long"));
     }
     if path.contains('\0') || path.contains('\n') {
-        return Err(ApiError::bad_request(0x000D0042, "path contains illegal byte"));
+        return Err(ApiError::bad_request(
+            0x000D0042,
+            "path contains illegal byte",
+        ));
     }
-    if !(path.starts_with('/')
-        || (path.len() >= 3 && path.as_bytes()[1] == b':'))
-    {
+    if !(path.starts_with('/') || (path.len() >= 3 && path.as_bytes()[1] == b':')) {
         return Err(ApiError::bad_request(0x000D0043, "path must be absolute"));
     }
     Ok(())
@@ -13908,11 +14045,19 @@ fn validate_snapshot_ts(ts: &str) -> Result<(), ApiError> {
         return Ok(());
     }
     if ts.len() != 16 {
-        return Err(ApiError::bad_request(0x000D0044, "invalid snapshot timestamp"));
+        return Err(ApiError::bad_request(
+            0x000D0044,
+            "invalid snapshot timestamp",
+        ));
     }
-    let valid = ts.bytes().all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z');
+    let valid = ts
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z');
     if !valid {
-        return Err(ApiError::bad_request(0x000D0045, "invalid snapshot timestamp"));
+        return Err(ApiError::bad_request(
+            0x000D0045,
+            "invalid snapshot timestamp",
+        ));
     }
     Ok(())
 }
@@ -13936,7 +14081,8 @@ async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), 
     };
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
-    let level = resolve_effective_license_level(client, server_id).await
+    let level = resolve_effective_license_level(client, server_id)
+        .await
         .unwrap_or_else(|| "Free".to_string());
     if level == "Total" {
         Ok(())
@@ -13960,7 +14106,9 @@ async fn run_agent_json_command(
     if !result.success {
         return Err(ApiError::internal(
             0x000D0033,
-            result.error.unwrap_or_else(|| "agent command failed".into()),
+            result
+                .error
+                .unwrap_or_else(|| "agent command failed".into()),
         ));
     }
     let raw = result.output.unwrap_or_else(|| "{}".into());
@@ -14003,10 +14151,7 @@ async fn upgrade_agent(
             let client: &tokio_postgres::Client = &*client_guard;
             require_server_cluster_admin_db(client, server_id, &auth).await?;
             let row_opt = client
-                .query_opt(
-                    "SELECT * FROM servers WHERE id = $1",
-                    &[&server_id],
-                )
+                .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
                 .await
                 .map_err(|e| db_error("failed to load server", e))?;
             match row_opt {
@@ -14036,10 +14181,13 @@ async fn upgrade_agent(
         server.arch.as_deref().unwrap_or(""),
     )
     .ok_or_else(|| {
-        ApiError::bad_request(0x000D0005, format!(
-            "no agent binary available for os={:?} arch={:?}",
-            server.os, server.arch
-        ))
+        ApiError::bad_request(
+            0x000D0005,
+            format!(
+                "no agent binary available for os={:?} arch={:?}",
+                server.os, server.arch
+            ),
+        )
     })?;
 
     let (sha, size) = state
@@ -14047,9 +14195,10 @@ async fn upgrade_agent(
         .get(filename)
         .cloned()
         .ok_or_else(|| {
-            ApiError::internal(0x000D0006, format!(
-                "agent binary {filename} is not installed on the server"
-            ))
+            ApiError::internal(
+                0x000D0006,
+                format!("agent binary {filename} is not installed on the server"),
+            )
         })?;
 
     // Build external download URL from request headers (behind Traefik).
@@ -14059,7 +14208,10 @@ async fn upgrade_agent(
     let mut params: HashMap<String, String> = HashMap::new();
     params.insert("download_url".to_string(), download_url.clone());
     params.insert("expected_sha256".to_string(), sha.clone());
-    params.insert("target_version".to_string(), LATEST_AGENT_VERSION.to_string());
+    params.insert(
+        "target_version".to_string(),
+        LATEST_AGENT_VERSION.to_string(),
+    );
 
     // TASK-040-B — sidecar Ed25519 signature over the SHA256 bytes.
     // The release pipeline (or the operator manually) signs each
@@ -14168,7 +14320,11 @@ async fn execute_agent_command(
     if let Some(nats) = &state.nats_client {
         return execute_command_via_nats(nats, server_id, cmd_type, params).await;
     }
-    Err(ApiError { status: StatusCode::BAD_GATEWAY, code: 0x000D0011, message: "Agent not connected".into() })
+    Err(ApiError {
+        status: StatusCode::BAD_GATEWAY,
+        code: 0x000D0011,
+        message: "Agent not connected".into(),
+    })
 }
 
 async fn execute_agent_command_local(
@@ -14177,19 +14333,34 @@ async fn execute_agent_command_local(
     cmd_type: i32,
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
-    let result = state.agent_hub.send_command(server_id, cmd_type, params).await;
+    let result = state
+        .agent_hub
+        .send_command(server_id, cmd_type, params)
+        .await;
     match result {
         Ok(r) => Ok(Json(CommandResultDto {
             success: r.success,
-            output: if r.output.is_empty() { None } else { Some(r.output) },
-            error: if r.error.is_empty() { None } else { Some(r.error) },
+            output: if r.output.is_empty() {
+                None
+            } else {
+                Some(r.output)
+            },
+            error: if r.error.is_empty() {
+                None
+            } else {
+                Some(r.error)
+            },
         })),
-        Err(e) if e.contains("not connected") => {
-            Err(ApiError { status: StatusCode::BAD_GATEWAY, code: 0x000D0012, message: e })
-        }
-        Err(e) if e.contains("timed out") => {
-            Err(ApiError { status: StatusCode::GATEWAY_TIMEOUT, code: 0x000D0013, message: e })
-        }
+        Err(e) if e.contains("not connected") => Err(ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            code: 0x000D0012,
+            message: e,
+        }),
+        Err(e) if e.contains("timed out") => Err(ApiError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: 0x000D0013,
+            message: e,
+        }),
         Err(e) => Err(ApiError::internal(0x000D0008, e)),
     }
 }
@@ -14201,12 +14372,15 @@ async fn execute_command_via_nats(
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let inbox = nats.new_inbox();
-    let mut sub = nats.subscribe(inbox.clone()).await
+    let mut sub = nats
+        .subscribe(inbox.clone())
+        .await
         .map_err(|e| ApiError::internal(0x000D0009, format!("NATS subscribe: {e}")))?;
 
     // Use a closure so that early-return errors still unsubscribe.
     let result = async {
-        nats.flush().await
+        nats.flush()
+            .await
             .map_err(|e| ApiError::internal(0x000D000A, format!("NATS flush: {e}")))?;
         let payload = serde_json::json!({
             "command_type": cmd_type,
@@ -14214,19 +14388,25 @@ async fn execute_command_via_nats(
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let subject = format!("vezha.cmd.{server_id}");
-        nats.publish_with_reply(subject, inbox, bytes.into()).await
+        nats.publish_with_reply(subject, inbox, bytes.into())
+            .await
             .map_err(|e| ApiError::internal(0x000D000B, format!("NATS publish: {e}")))?;
         let result = tokio::time::timeout(StdDuration::from_secs(30), sub.next()).await;
         match result {
             Ok(Some(msg)) => parse_nats_command_reply(&msg.payload),
             Ok(None) => Err(ApiError {
-                status: StatusCode::BAD_GATEWAY, code: 0x000D0014, message: "Agent not connected".into(),
+                status: StatusCode::BAD_GATEWAY,
+                code: 0x000D0014,
+                message: "Agent not connected".into(),
             }),
             Err(_) => Err(ApiError {
-                status: StatusCode::GATEWAY_TIMEOUT, code: 0x000D0015, message: "Command timed out".into(),
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: 0x000D0015,
+                message: "Command timed out".into(),
             }),
         }
-    }.await;
+    }
+    .await;
 
     let _ = sub.unsubscribe().await;
     result
@@ -14234,13 +14414,25 @@ async fn execute_command_via_nats(
 
 fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {
     #[derive(Deserialize)]
-    struct R { success: bool, output: String, error: String }
+    struct R {
+        success: bool,
+        output: String,
+        error: String,
+    }
     let r: R = serde_json::from_slice(data)
         .map_err(|e| ApiError::internal(0x00FF000D, format!("bad NATS result: {e}")))?;
     Ok(Json(CommandResultDto {
         success: r.success,
-        output: if r.output.is_empty() { None } else { Some(r.output) },
-        error: if r.error.is_empty() { None } else { Some(r.error) },
+        output: if r.output.is_empty() {
+            None
+        } else {
+            Some(r.output)
+        },
+        error: if r.error.is_empty() {
+            None
+        } else {
+            Some(r.error)
+        },
     }))
 }
 
@@ -14265,58 +14457,68 @@ async fn ws_terminal(
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();
-    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(watchdog_state, user_id, async move {
-        // Resolve user email for audit metadata
-        let user_email = if let Some(ref pool) = biz_pool {
-            match pool.get().await {
-                Ok(db) => db.query_opt(
-                    "SELECT email FROM app_users WHERE id = $1",
-                    &[&user_id],
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|r| r.get::<_, String>("email"))
-                .unwrap_or_else(|| user_id.to_string()),
-                Err(_) => user_id.to_string(),
+    Ok(ws.on_upgrade(move |socket| {
+        run_ws_with_session_watchdog(watchdog_state, user_id, async move {
+            // Resolve user email for audit metadata
+            let user_email = if let Some(ref pool) = biz_pool {
+                match pool.get().await {
+                    Ok(db) => db
+                        .query_opt("SELECT email FROM app_users WHERE id = $1", &[&user_id])
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| r.get::<_, String>("email"))
+                        .unwrap_or_else(|| user_id.to_string()),
+                    Err(_) => user_id.to_string(),
+                }
+            } else {
+                user_id.to_string()
+            };
+            let audit_ctx = TerminalAuditCtx {
+                pool: biz_pool.clone(),
+                cluster_id: cluster_uuid,
+                user_id,
+                server_id,
+                ip: ip.clone(),
+                user_email: user_email.clone(),
+                cmd_buf: String::new(),
+                in_escape: false,
+            };
+            let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
+            if let Some(ref pool) = biz_pool {
+                if let Ok(db) = pool.get().await {
+                    write_audit_log(
+                        &db,
+                        cluster_uuid,
+                        user_id,
+                        "TerminalOpen",
+                        "Server",
+                        Some(server_id),
+                        Some(&open_meta),
+                        ip.as_deref(),
+                    )
+                    .await;
+                }
             }
-        } else {
-            user_id.to_string()
-        };
-        let audit_ctx = TerminalAuditCtx {
-            pool: biz_pool.clone(),
-            cluster_id: cluster_uuid,
-            user_id,
-            server_id,
-            ip: ip.clone(),
-            user_email: user_email.clone(),
-            cmd_buf: String::new(),
-            in_escape: false,
-        };
-        let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
-        if let Some(ref pool) = biz_pool {
-            if let Ok(db) = pool.get().await {
-                write_audit_log(
-                    &db, cluster_uuid, user_id,
-                    "TerminalOpen", "Server",
-                    Some(server_id), Some(&open_meta), ip.as_deref(),
-                ).await;
+            run_terminal_session_with_audit(hub, nats, server_id, socket, audit_ctx).await;
+            let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
+            if let Some(ref pool) = biz_pool {
+                if let Ok(db) = pool.get().await {
+                    write_audit_log(
+                        &db,
+                        cluster_uuid,
+                        user_id,
+                        "TerminalClose",
+                        "Server",
+                        Some(server_id),
+                        Some(&close_meta),
+                        ip.as_deref(),
+                    )
+                    .await;
+                }
             }
-        }
-        run_terminal_session_with_audit(
-            hub, nats, server_id, socket, audit_ctx,
-        ).await;
-        let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
-        if let Some(ref pool) = biz_pool {
-            if let Ok(db) = pool.get().await {
-                write_audit_log(
-                    &db, cluster_uuid, user_id,
-                    "TerminalClose", "Server",
-                    Some(server_id), Some(&close_meta), ip.as_deref(),
-                ).await;
-            }
-        }
-    })))
+        })
+    }))
 }
 
 // ───── WebSocket: VNC ─────
@@ -14337,11 +14539,13 @@ async fn ws_vnc(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
-        watchdog_state,
-        user_id,
-        run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
-    )))
+    Ok(ws.on_upgrade(move |socket| {
+        run_ws_with_session_watchdog(
+            watchdog_state,
+            user_id,
+            run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
+        )
+    }))
 }
 
 // ───── WebSocket: Docker Exec ─────
@@ -14362,11 +14566,13 @@ async fn ws_docker_exec(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    Ok(ws.on_upgrade(move |socket| run_ws_with_session_watchdog(
-        watchdog_state,
-        user_id,
-        run_docker_exec_session(hub, nats, server_id, container_id, socket),
-    )))
+    Ok(ws.on_upgrade(move |socket| {
+        run_ws_with_session_watchdog(
+            watchdog_state,
+            user_id,
+            run_docker_exec_session(hub, nats, server_id, container_id, socket),
+        )
+    }))
 }
 
 // ───── Terminal command audit ─────
@@ -14387,7 +14593,9 @@ impl TerminalAuditCtx {
     fn flush_command(&mut self) {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
-        if cmd.is_empty() { return; }
+        if cmd.is_empty() {
+            return;
+        }
         let Some(ref pool) = self.pool else { return };
 
         let pool = pool.clone();
@@ -14402,16 +14610,21 @@ impl TerminalAuditCtx {
             let metadata = serde_json::json!({
                 "command": cmd,
                 "user_email": email,
-            }).to_string();
+            })
+            .to_string();
 
             if let Ok(db) = pool.get().await {
                 write_audit_log(
-                    &db, cluster_id, user_id,
-                    "TerminalCommand", "Server",
+                    &db,
+                    cluster_id,
+                    user_id,
+                    "TerminalCommand",
+                    "Server",
                     Some(server_id),
                     Some(&metadata),
                     ip.as_deref(),
-                ).await;
+                )
+                .await;
             }
         });
     }
@@ -14429,8 +14642,12 @@ impl TerminalAuditCtx {
                     continue;
                 }
                 // Still in params (digits, ;, ?, <, >, =)
-                if b.is_ascii_digit() || b == b';' || b == b'?'
-                    || b == b'<' || b == b'>' || b == b'='
+                if b.is_ascii_digit()
+                    || b == b';'
+                    || b == b'?'
+                    || b == b'<'
+                    || b == b'>'
+                    || b == b'='
                 {
                     continue;
                 }
@@ -14473,13 +14690,9 @@ async fn run_terminal_session_with_audit(
         "ws_terminal: dispatching session",
     );
     if online {
-        run_terminal_local_with_audit(
-            &hub, server_id, &mut socket, &mut audit,
-        ).await;
+        run_terminal_local_with_audit(&hub, server_id, &mut socket, &mut audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(
-            &nats, server_id, &mut socket, &mut audit,
-        ).await;
+        run_terminal_nats_with_audit(&nats, server_id, &mut socket, &mut audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -14518,7 +14731,9 @@ async fn run_terminal_local_with_audit(
     // RAII guard: clears tunnel_senders on drop (normal return OR panic
     // unwind). Replaces the explicit deregister_tunnel call below so a
     // panic in the relay loop can't leak the session entry.
-    let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
+    let _tunnel_guard = hub
+        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let fire_result = hub.fire_command(server_id, 8, params).await;
     if let Err(ref err) = fire_result {
@@ -14538,9 +14753,7 @@ async fn run_terminal_local_with_audit(
         // many L7 ingresses default to. Browsers auto-Pong these, so
         // it doesn't surface to the user — it just resets the
         // middle-box read timer on both legs of the hop.
-        let mut ping_interval = tokio::time::interval(
-            tokio::time::Duration::from_secs(10),
-        );
+        let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
         ping_interval.tick().await;
         // Reason that broke us out of the relay loop. Set right before
         // each `break` and logged once at loop exit. Avoids 5+ separate
@@ -14662,9 +14875,7 @@ async fn run_terminal_nats_with_audit(
         let _ = socket.close().await;
         return;
     };
-    let start_subj = format!(
-        "vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal"
-    );
+    let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal");
     if nats.publish(start_subj, Vec::new().into()).await.is_err() {
         let _ = sub.unsubscribe().await;
         let _ = socket.close().await;
@@ -14672,9 +14883,7 @@ async fn run_terminal_nats_with_audit(
     }
     // Relay loop with command capture. 10 s keeps us under the 60 s
     // idle-timeout used by typical L7 ingresses.
-    let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(10),
-    );
+    let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await;
     // Sub-refresh watchdog. NATS auto-reconnects but messages
     // published *during* a reconnect window are lost (non-JetStream
@@ -14682,9 +14891,7 @@ async fn run_terminal_nats_with_audit(
     // ~25 s of silence on the tunnel-out subject means we're
     // downstream of a NATS hiccup — unsubscribe + re-subscribe
     // unconditionally so any queued activity we can see reaches us.
-    let mut refresh_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(5),
-    );
+    let mut refresh_interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     refresh_interval.tick().await;
     let mut last_rx_at = std::time::Instant::now();
     let silence_threshold = std::time::Duration::from_secs(25);
@@ -14789,9 +14996,7 @@ async fn run_terminal_nats_with_audit(
             }
         }
     }
-    let stop_subj = format!(
-        "vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal"
-    );
+    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
     let _ = sub.unsubscribe().await;
 }
@@ -14812,18 +15017,35 @@ async fn run_tunnel_session(
     } else if let Some(nats) = nats {
         let start_kind = nats_start_kind(start_cmd);
         let stop_kind = nats_stop_kind(stop_cmd);
-        run_tunnel_via_nats(&nats, server_id, &mut socket, kind, start_kind, stop_kind, &[]).await;
+        run_tunnel_via_nats(
+            &nats,
+            server_id,
+            &mut socket,
+            kind,
+            start_kind,
+            stop_kind,
+            &[],
+        )
+        .await;
     } else {
         let _ = socket.close().await;
     }
 }
 
 fn nats_start_kind(cmd: i32) -> &'static str {
-    match cmd { 3 => "start-vnc", 16 => "start-docker-exec", _ => "start-terminal" }
+    match cmd {
+        3 => "start-vnc",
+        16 => "start-docker-exec",
+        _ => "start-terminal",
+    }
 }
 
 fn nats_stop_kind(cmd: i32) -> &'static str {
-    match cmd { 4 => "stop-vnc", 17 => "stop-docker-exec", _ => "stop-terminal" }
+    match cmd {
+        4 => "stop-vnc",
+        17 => "stop-docker-exec",
+        _ => "stop-terminal",
+    }
 }
 
 async fn run_tunnel_local(
@@ -14838,9 +15060,15 @@ async fn run_tunnel_local(
     // See run_terminal_local_with_audit for buffer-size rationale.
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
-    let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
+    let _tunnel_guard = hub
+        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .await;
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    if hub.fire_command(server_id, start_cmd, params).await.is_err() {
+    if hub
+        .fire_command(server_id, start_cmd, params)
+        .await
+        .is_err()
+    {
         let _ = socket.close().await;
     } else {
         relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, kind).await;
@@ -14859,9 +15087,7 @@ async fn relay_local_loop(
     kind: &str,
 ) {
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
-    let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(10),
-    );
+    let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await; // skip immediate first tick
     loop {
         tokio::select! {
@@ -14893,14 +15119,18 @@ async fn handle_ws_to_local(
     match msg {
         Some(Ok(Message::Binary(data))) => {
             if kind == "vnc" {
-                hub.send_vnc_data(server_id, session_id, data.to_vec(), 2).await.is_ok()
+                hub.send_vnc_data(server_id, session_id, data.to_vec(), 2)
+                    .await
+                    .is_ok()
             } else if is_resize_json(&data) {
-                let _ = hub.send_terminal_data(
-                    server_id, session_id, data.to_vec(), 2,
-                ).await;
+                let _ = hub
+                    .send_terminal_data(server_id, session_id, data.to_vec(), 2)
+                    .await;
                 true
             } else {
-                hub.send_terminal_data(server_id, session_id, data.to_vec(), 1).await.is_ok()
+                hub.send_terminal_data(server_id, session_id, data.to_vec(), 1)
+                    .await
+                    .is_ok()
             }
         }
         Some(Ok(Message::Text(text))) => {
@@ -14919,12 +15149,14 @@ async fn handle_ws_text_to_local(
     kind: &str,
 ) -> bool {
     if kind == "vnc" {
-        let _ = hub.send_vnc_data(server_id, session_id, text.as_bytes().to_vec(), 2).await;
+        let _ = hub
+            .send_vnc_data(server_id, session_id, text.as_bytes().to_vec(), 2)
+            .await;
     } else if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
         if r.action == "resize" {
-            let _ = hub.send_terminal_data(
-                server_id, session_id, text.as_bytes().to_vec(), 2,
-            ).await;
+            let _ = hub
+                .send_terminal_data(server_id, session_id, text.as_bytes().to_vec(), 2)
+                .await;
         }
     }
     true
@@ -14946,17 +15178,22 @@ async fn run_tunnel_via_nats(
         return;
     };
     let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{start_kind}");
-    if nats.publish(start_subj, start_payload.to_vec().into()).await.is_err() {
+    if nats
+        .publish(start_subj, start_payload.to_vec().into())
+        .await
+        .is_err()
+    {
         let _ = sub.unsubscribe().await;
         let _ = socket.close().await;
         return;
     }
-    let final_sub = relay_nats_loop(
-        nats, server_id, &session_id, kind, socket, sub, out_subject,
-    ).await;
+    let final_sub =
+        relay_nats_loop(nats, server_id, &session_id, kind, socket, sub, out_subject).await;
     let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
-    if let Some(mut s) = final_sub { let _ = s.unsubscribe().await; }
+    if let Some(mut s) = final_sub {
+        let _ = s.unsubscribe().await;
+    }
 }
 
 async fn relay_nats_loop(
@@ -14969,18 +15206,14 @@ async fn relay_nats_loop(
     out_subject: String,
 ) -> Option<async_nats::Subscriber> {
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
-    let mut ping_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(10),
-    );
+    let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await;
     // Re-subscribe if the NATS tunnel-out subject goes quiet — same
     // reason as run_terminal_nats_with_audit (non-JetStream publishes
     // during a NATS reconnect are dropped). Terminal agents emit a
     // heartbeat every 15 s, VNC fires ~10 fps; 25 s of silence on
     // either is evidence the sub missed traffic.
-    let mut refresh_interval = tokio::time::interval(
-        tokio::time::Duration::from_secs(5),
-    );
+    let mut refresh_interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     refresh_interval.tick().await;
     let mut last_rx_at = std::time::Instant::now();
     let silence_threshold = std::time::Duration::from_secs(25);
@@ -15071,7 +15304,11 @@ async fn handle_ws_to_nats(
     match msg {
         Some(Ok(Message::Binary(data))) => {
             let suffix = if kind == "terminal" {
-                if is_resize_json(&data) { "terminal-resize" } else { "terminal-data" }
+                if is_resize_json(&data) {
+                    "terminal-resize"
+                } else {
+                    "terminal-data"
+                }
             } else {
                 kind
             };
@@ -15096,9 +15333,8 @@ async fn handle_ws_text_to_nats(
     if kind == "terminal" {
         if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
             if r.action == "resize" {
-                let subj = format!(
-                    "vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize"
-                );
+                let subj =
+                    format!("vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize");
                 let _ = nats.publish(subj, text.as_bytes().to_vec().into()).await;
             }
         }
@@ -15120,9 +15356,15 @@ async fn run_docker_exec_session(
         run_docker_exec_local(&hub, server_id, container_id, &mut socket).await;
     } else if let Some(nats) = nats {
         run_tunnel_via_nats(
-            &nats, server_id, &mut socket, "terminal",
-            "start-docker-exec", "stop-docker-exec", container_id.as_bytes(),
-        ).await;
+            &nats,
+            server_id,
+            &mut socket,
+            "terminal",
+            "start-docker-exec",
+            "stop-docker-exec",
+            container_id.as_bytes(),
+        )
+        .await;
     } else {
         let _ = socket.close().await;
     }
@@ -15138,7 +15380,9 @@ async fn run_docker_exec_local(
     // See run_terminal_local_with_audit for buffer-size rationale.
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
-    let _tunnel_guard = hub.register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx).await;
+    let _tunnel_guard = hub
+        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .await;
     let params = HashMap::from([
         ("session_id".to_string(), session_id.clone()),
         ("container_id".to_string(), container_id),
@@ -15192,11 +15436,8 @@ fn extract_streaming_token<'a>(
 /// for the resources they had access to at upgrade time.
 const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
-async fn run_ws_with_session_watchdog<F>(
-    state: Arc<AppState>,
-    user_id: Uuid,
-    session: F,
-) where
+async fn run_ws_with_session_watchdog<F>(state: Arc<AppState>, user_id: Uuid, session: F)
+where
     F: std::future::Future<Output = ()>,
 {
     let watchdog = async move {
@@ -15281,10 +15522,14 @@ async fn verify_server_admin_access(
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {
-    if let Some(ref pool) = state.business_db { let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    if let Some(ref pool) = state.business_db {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
         let row = client
-            .query_opt("SELECT cluster_id FROM servers WHERE id = $1", &[&server_id])
+            .query_opt(
+                "SELECT cluster_id FROM servers WHERE id = $1",
+                &[&server_id],
+            )
             .await
             .map_err(|e| {
                 error!(?e, "db error looking up server");
@@ -15504,7 +15749,9 @@ fn is_hashed_asset(path: &Path) -> bool {
         Some(i) => &name[..i],
         None => return false,
     };
-    let Some(dash) = stem.rfind('-') else { return false };
+    let Some(dash) = stem.rfind('-') else {
+        return false;
+    };
     let hash = &stem[dash + 1..];
     hash.len() >= 6
         && hash
@@ -15526,11 +15773,17 @@ fn apply_security_headers(response: &mut Response, is_html: bool) {
     // No MIME-sniffing — Content-Type is authoritative, browsers
     // shouldn't guess based on body bytes.
     if !h.contains_key("X-Content-Type-Options") {
-        h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+        h.insert(
+            "X-Content-Type-Options",
+            HeaderValue::from_static("nosniff"),
+        );
     }
     // Don't leak full referers cross-origin.
     if !h.contains_key("Referrer-Policy") {
-        h.insert("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
+        h.insert(
+            "Referrer-Policy",
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
     }
     if is_html {
         // Tight CSP for HTML responses.
@@ -15985,11 +16238,9 @@ mod tests {
 
     #[test]
     fn forensic_start_request_accepts_days_only() {
-        let r: ForensicStartRequest =
-            serde_json::from_str(r#"{"days":7}"#).expect("deserialises");
+        let r: ForensicStartRequest = serde_json::from_str(r#"{"days":7}"#).expect("deserialises");
         assert_eq!(r.days, Some(7));
-        let r: ForensicStartRequest =
-            serde_json::from_str(r#"{}"#).expect("deserialises");
+        let r: ForensicStartRequest = serde_json::from_str(r#"{}"#).expect("deserialises");
         assert_eq!(r.days, None);
     }
 }

@@ -73,25 +73,25 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{self, StreamExt};
-use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::fake_agent::{self, AgentScript, FakeAgent, Ingress, Received};
-use crate::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
+use crate::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use crate::is_truthy_env_flag;
 use crate::mail_stub::{MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 use crate::oidc_stub::{
-    AdminCall, AdminMode, AuthFixture, TokenMode, TokenSpec, UserinfoMode, ADMIN_ACCESS_TOKEN,
+    ADMIN_ACCESS_TOKEN, AdminCall, AdminMode, AuthFixture, TokenMode, TokenSpec, UserinfoMode,
 };
 use crate::pg_test_harness::TestDb;
-use crate::socket_harness::{self, SocketServer, WsEvent, WsOutcome, STEP};
 use crate::snapshot::{
-    recorded_names, render_named, snapshots_dir, verify_snapshot, BodyView, Normalizer, SnapCase,
+    BodyView, Normalizer, SnapCase, recorded_names, render_named, snapshots_dir, verify_snapshot,
 };
+use crate::socket_harness::{self, STEP, SocketServer, WsEvent, WsOutcome};
 
 /// How many independent units (own-database cases, shared-database lanes)
 /// run at the same time. The runtime is single-threaded; this overlaps the
@@ -961,11 +961,7 @@ async fn start_stubs(env: Env) -> Stubs {
     stubs
 }
 
-fn builder_for(
-    env: Env,
-    dirs: &TestDirs,
-    stubs: &Stubs,
-) -> crate::http_harness::TestAppBuilder {
+fn builder_for(env: Env, dirs: &TestDirs, stubs: &Stubs) -> crate::http_harness::TestAppBuilder {
     let builder = TestApp::builder();
     match env {
         Env::Plain | Env::Metrics | Env::Agent(_) => builder,
@@ -1094,10 +1090,14 @@ fn describe_creds(case: &Case) -> Option<String> {
         Creds::BasicScheme => "auth: Authorization header with the Basic scheme".to_string(),
         Creds::Cookie => format!("auth: auth_token cookie of a {who}, no CSRF token"),
         Creds::CookieCsrf => {
-            format!("auth: auth_token cookie of a {who}, X-CSRF-Token header equal to the csrf_token cookie")
+            format!(
+                "auth: auth_token cookie of a {who}, X-CSRF-Token header equal to the csrf_token cookie"
+            )
         }
         Creds::CookieMismatchedCsrf => {
-            format!("auth: auth_token cookie of a {who}, X-CSRF-Token header different from the csrf_token cookie")
+            format!(
+                "auth: auth_token cookie of a {who}, X-CSRF-Token header different from the csrf_token cookie"
+            )
         }
         Creds::BearerAndCookie => {
             format!("auth: bearer token and auth_token cookie of a {who}, no CSRF token")
@@ -1172,9 +1172,9 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
     match env {
         Env::Plain => Vec::new(),
         Env::Swagger => vec!["router: expose_swagger = true".to_string()],
-        Env::SpaFiles => vec![
-            "web root: a directory with index.html, main-3BWOMYVS.js and logo.svg".to_string(),
-        ],
+        Env::SpaFiles => {
+            vec!["web root: a directory with index.html, main-3BWOMYVS.js and logo.svg".to_string()]
+        }
         Env::SpaEmpty => vec!["web root: an empty directory".to_string()],
         Env::AgentOffline => {
             vec!["agent: a Linux agent binary is installed, no agent is connected".to_string()]
@@ -1209,9 +1209,12 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
         Env::Agent(script) => vec![format!(
             "agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and {}; the hub holds its telemetry sample (2 services, 1 container)",
             match script {
-                AgentScript::Obliging => "answers every command with success and `agent output for command <type>`",
-                AgentScript::Failing => "answers every command with success=false and `agent refused command <type>`",
-                AgentScript::Json => "answers every command with success and the JSON output `{\"stub\":true,\"commandType\":<type>}`",
+                AgentScript::Obliging =>
+                    "answers every command with success and `agent output for command <type>`",
+                AgentScript::Failing =>
+                    "answers every command with success=false and `agent refused command <type>`",
+                AgentScript::Json =>
+                    "answers every command with success and the JSON output `{\"stub\":true,\"commandType\":<type>}`",
                 AgentScript::Silent => "never answers a command",
             }
         )],
@@ -1268,11 +1271,7 @@ fn mask_six_digit_codes(text: &str) -> String {
 
 /// The stub effects of one call as snapshot text: the mail delivered and the
 /// agent commands relayed over NATS since `since`.
-fn render_stub_effects(
-    built: &Built,
-    since: StubMarks,
-    names: &[(String, String)],
-) -> String {
+fn render_stub_effects(built: &Built, since: StubMarks, names: &[(String, String)]) -> String {
     let mut n = Normalizer::with_names(names);
     let mut out = String::new();
     if let Some(mail) = &built.mail {
@@ -1300,8 +1299,16 @@ fn render_stub_effects(
             .map(|c| match &c.login {
                 Some((user, pass)) => format!(
                     "logged in as {}/{}",
-                    if user == MAIL_USER { "<configured user>" } else { "<other user>" },
-                    if pass == MAIL_PASS { "<configured password>" } else { "<other password>" },
+                    if user == MAIL_USER {
+                        "<configured user>"
+                    } else {
+                        "<other user>"
+                    },
+                    if pass == MAIL_PASS {
+                        "<configured password>"
+                    } else {
+                        "<other password>"
+                    },
                 ),
                 None => "no login".to_string(),
             })
@@ -1512,7 +1519,9 @@ fn describe_ws_event(n: &mut Normalizer, event: &WsEvent) -> String {
         },
         WsEvent::Ping(b) => format!("ping, {} bytes", b.len()),
         WsEvent::Pong(b) => format!("pong, {} bytes", b.len()),
-        WsEvent::Close(Some((code, reason))) => format!("close frame, code {code}, reason {reason:?}"),
+        WsEvent::Close(Some((code, reason))) => {
+            format!("close frame, code {code}, reason {reason:?}")
+        }
         WsEvent::Close(None) => "close frame without a code".to_string(),
         // an EOF and a reset are the same fact (the other side dropped the TCP
         // connection without a closing handshake); their wording differs per OS
@@ -1567,7 +1576,8 @@ async fn deliver(
                         extra.push_str(&format!("  {index}.\n"));
                         for line in event {
                             let shown = match line.strip_prefix("data: ") {
-                                Some(json) => match serde_json::from_str::<serde_json::Value>(json) {
+                                Some(json) => match serde_json::from_str::<serde_json::Value>(json)
+                                {
                                     Ok(value) => format!("data (JSON): {}", n.json(&value)),
                                     Err(_) => format!("data: {}", n.text(json)),
                                 },
@@ -1644,16 +1654,25 @@ async fn deliver(
                     for index in 1..=frames {
                         match ws.next_event(STEP).await {
                             Some(event @ (WsEvent::Text(_) | WsEvent::Binary(_))) => {
-                                extra.push_str(&format!("  frame {index}: {}\n", describe_ws_event(&mut n, &event)));
+                                extra.push_str(&format!(
+                                    "  frame {index}: {}\n",
+                                    describe_ws_event(&mut n, &event)
+                                ));
                             }
                             Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => {}
                             Some(other) => {
-                                extra.push_str(&format!("  frame {index}: {}\n", describe_ws_event(&mut n, &other)));
+                                extra.push_str(&format!(
+                                    "  frame {index}: {}\n",
+                                    describe_ws_event(&mut n, &other)
+                                ));
                                 over = true;
                                 break;
                             }
                             None => {
-                                extra.push_str(&format!("  frame {index}: nothing within {} s\n", STEP.as_secs()));
+                                extra.push_str(&format!(
+                                    "  frame {index}: nothing within {} s\n",
+                                    STEP.as_secs()
+                                ));
                                 break;
                             }
                         }
@@ -1669,7 +1688,9 @@ async fn deliver(
                                     extra.push_str("  after the upgrade: the server kept the socket open (it answered a ping)\n");
                                     break;
                                 }
-                                Some(WsEvent::Ping(_) | WsEvent::Text(_) | WsEvent::Binary(_)) => continue,
+                                Some(WsEvent::Ping(_) | WsEvent::Text(_) | WsEvent::Binary(_)) => {
+                                    continue;
+                                }
                                 Some(other) => {
                                     extra.push_str(&format!(
                                         "  after the upgrade the server closed the socket itself: {}\n",
@@ -1716,7 +1737,8 @@ async fn deliver(
 /// and policy updates arrive on timers and are not part of a call's effect).
 fn render_agent_effects(agent: &FakeAgent, mark: usize, names: &[(String, String)]) -> String {
     let mut n = Normalizer::with_names(names);
-    let mut out = String::from("\nmessages the agent received over its gRPC stream during the call:\n");
+    let mut out =
+        String::from("\nmessages the agent received over its gRPC stream during the call:\n");
     let mut any = false;
     for received in agent.received_since(mark) {
         let line = match received {
@@ -1746,9 +1768,9 @@ fn render_agent_effects(agent: &FakeAgent, mark: usize, names: &[(String, String
                 n.text(&session_id),
                 hex(&data)
             ),
-            Received::ConfigUpdate { .. } | Received::PolicyUpdate | Received::SessionEvicted(_) => {
-                continue
-            }
+            Received::ConfigUpdate { .. }
+            | Received::PolicyUpdate
+            | Received::SessionEvicted(_) => continue,
         };
         any = true;
         out.push_str(&format!("  {line}\n"));
@@ -1986,7 +2008,8 @@ async fn render_matrix(
                     } else {
                         build_database_app(suite, matrix.env, dirs).await
                     };
-                    let line = matrix_row(route, *actor, &built, matrix.kc_calls, matrix.transport).await;
+                    let line =
+                        matrix_row(route, *actor, &built, matrix.kc_calls, matrix.transport).await;
                     retire(built).await;
                     line
                 }
@@ -2371,9 +2394,9 @@ fn inventory_key_for(inventory: &[(String, String)], method: &str, path: &str) -
         .iter()
         .filter(|(m, p)| m == method && p.split('/').count() == requested.len())
         .filter(|(_, p)| {
-            p.split('/')
-                .zip(&requested)
-                .all(|(route, got)| (route.starts_with('{') && route.ends_with('}')) || route == *got)
+            p.split('/').zip(&requested).all(|(route, got)| {
+                (route.starts_with('{') && route.ends_with('}')) || route == *got
+            })
         })
         .min_by_key(|(_, p)| p.split('/').filter(|s| s.starts_with('{')).count())
         .map(|(m, p)| route_key(m, p))
@@ -2711,10 +2734,10 @@ pub(crate) type PathPredicate = fn(&str) -> bool;
 /// the agent or stream (live telemetry, the historical-metrics stream, services,
 /// docker, terminal, vnc) moved to the streaming suite; what is left is the
 /// prometheus scrape endpoints.
-pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[(
-    "prometheus scrape endpoints",
-    |p| p.starts_with("/api/prometheus/"),
-)];
+pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] =
+    &[("prometheus scrape endpoints", |p| {
+        p.starts_with("/api/prometheus/")
+    })];
 
 #[cfg(test)]
 mod tests {
@@ -2842,7 +2865,9 @@ mod tests {
         assert_eq!(deferred, vec!["prometheus scrape endpoints"]);
         let (_, matches) = DEFERRED_GROUPS[0];
         assert!(matches("/api/prometheus/user/{user_id}"));
-        assert!(!matches("/api/clusters/{cluster_id}/servers/{server_id}/terminal"));
+        assert!(!matches(
+            "/api/clusters/{cluster_id}/servers/{server_id}/terminal"
+        ));
     }
 
     fn dummy_auth() -> AuthFixture {

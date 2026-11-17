@@ -73,10 +73,12 @@ fn blank_values_count_as_absent_and_values_are_trimmed() {
 fn smtp_needs_host_and_from_and_defaults_the_port() {
     let mut pairs: Vec<(&str, &str)> = MIN_OIDC.to_vec();
     pairs.push(("SMTP_HOST", "mail.test"));
-    assert!(AppConfig::from_lookup(&lookup_from(&pairs))
-        .unwrap()
-        .smtp
-        .is_none());
+    assert!(
+        AppConfig::from_lookup(&lookup_from(&pairs))
+            .unwrap()
+            .smtp
+            .is_none()
+    );
 
     pairs.push(("SMTP_FROM", "\"Vezha <v@test>\""));
     let smtp = AppConfig::from_lookup(&lookup_from(&pairs))

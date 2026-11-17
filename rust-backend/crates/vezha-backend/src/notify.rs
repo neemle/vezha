@@ -54,12 +54,11 @@ pub async fn run(
         match req.channel_type.as_str() {
             "Email" => {
                 if let Some(ref config) = smtp_config {
-                    let email = resolve_email(&req.config_json)
-                        .or_else(|| {
-                            // lookup_user_email is a no-op currently;
-                            // if needed, acquire pool client here.
-                            None
-                        });
+                    let email = resolve_email(&req.config_json).or_else(|| {
+                        // lookup_user_email is a no-op currently;
+                        // if needed, acquire pool client here.
+                        None
+                    });
                     if let Some(email) = email {
                         if let Err(e) =
                             crate::send_email(config, &email, &req.subject, &req.body).await
@@ -78,9 +77,7 @@ pub async fn run(
                     let chat_id = resolve_telegram_chat_id(&req.config_json);
                     if let Some(chat_id) = chat_id {
                         let text = format_telegram_html(&req.subject, &req.body);
-                        if let Err(e) =
-                            send_telegram(&http, token, chat_id, &text).await
-                        {
+                        if let Err(e) = send_telegram(&http, token, chat_id, &text).await {
                             error!(%e, %chat_id, "[0x00060003] failed to send telegram notification");
                         }
                     } else {
@@ -164,15 +161,9 @@ fn format_telegram_html(subject: &str, body: &str) -> String {
                     ));
                     // Extract avg and threshold
                     let rest = &details[avg_pos..];
-                    html.push_str(&format!(
-                        "📈 <b>Values:</b> {}\n",
-                        escape_html(rest)
-                    ));
+                    html.push_str(&format!("📈 <b>Values:</b> {}\n", escape_html(rest)));
                 } else {
-                    html.push_str(&format!(
-                        "📊 {}\n",
-                        escape_html(details)
-                    ));
+                    html.push_str(&format!("📊 {}\n", escape_html(details)));
                 }
             } else {
                 html.push_str(&format!("🖥 {}\n", escape_html(line)));
@@ -227,10 +218,7 @@ async fn send_telegram(
 }
 
 /// Telegram bot long-poller — handles `/link <token>` commands.
-pub async fn telegram_poll(
-    business_pool: PgPool,
-    telegram_bot_token: Option<String>,
-) {
+pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<String>) {
     let Some(bot_token) = telegram_bot_token else {
         warn!("Telegram bot token not configured, polling disabled");
         return;

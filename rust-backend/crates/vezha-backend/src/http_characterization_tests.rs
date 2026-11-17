@@ -59,15 +59,15 @@
 //! client IP per request.
 
 use super::characterization::{
-    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
-    assert_every_case_has_a_recorded_snapshot, assert_in_scope_routes_covered_or_listed,
-    assert_no_orphan_snapshots, assert_reasons_documented, case, inventory_routes, route_key,
-    run_suite, seed_auth_fixture, Case, Creds, Env, Idp, Matrix, Suite, Tier, Who,
+    Case, Creds, Env, Idp, Matrix, Suite, Tier, Who, assert_case_names_unique_and_snapshot_safe,
+    assert_clean_environment, assert_every_case_has_a_recorded_snapshot,
+    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
+    assert_reasons_documented, case, inventory_routes, route_key, run_suite, seed_auth_fixture,
 };
-use super::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
+use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{TokenMode, TokenSpec};
 use super::pg_test_harness::TestDb;
-use super::snapshot::{render, verify_snapshot, BodyView, SnapCase};
+use super::snapshot::{BodyView, SnapCase, render, verify_snapshot};
 use super::*;
 
 const SUITE_NAME: &str = "health_auth";
@@ -865,8 +865,8 @@ async fn rate_limit_does_not_apply_to_refresh_cookie_oidc_exchange_or_logout() {
 }
 
 #[tokio::test]
-async fn rate_limit_keys_on_the_first_forwarded_for_entry_then_x_real_ip_and_fails_open_without_either(
-) {
+async fn rate_limit_keys_on_the_first_forwarded_for_entry_then_x_real_ip_and_fails_open_without_either()
+ {
     assert_clean_environment();
     let app = TestApp::in_memory().await;
 

@@ -4,10 +4,10 @@
 //! against windowed metric averages, and fires incidents when thresholds
 //! are breached.
 
-use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -149,93 +149,88 @@ pub async fn run(
     // the orchestrator restarts the binary.
     'outer: loop {
         while let Some(msg) = sub.next().await {
-        let mut telemetry: TelemetryAccepted = match serde_json::from_slice(&msg.payload) {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(%e, "failed to deserialize telemetry");
-                continue;
-            }
-        };
-
-        // Acquire DB clients for this iteration (auto-reconnects if needed)
-        let business_db = match business_pool.get().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(?e, "alert_eval: business DB unavailable, skipping");
-                continue;
-            }
-        };
-        let metrics_db = match metrics_pool.get().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(?e, "alert_eval: metrics DB unavailable, skipping");
-                continue;
-            }
-        };
-
-        // Resolve cluster_id from server_id if not provided
-        if telemetry.cluster_id.is_none() {
-            let cid = if let Some(cached) = server_cluster_cache.get(&telemetry.server_id) {
-                Some(*cached)
-            } else {
-                resolve_server_cluster(&business_db, telemetry.server_id).await
+            let mut telemetry: TelemetryAccepted = match serde_json::from_slice(&msg.payload) {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(%e, "failed to deserialize telemetry");
+                    continue;
+                }
             };
-            if let Some(cid) = cid {
-                // Bound the cache so churning servers (autoscaling,
-                // re-enrollments) can't slowly OOM the evaluator.
-                // Hourly sweep also prunes entries for servers that
-                // no longer report telemetry.
-                if last_cache_sweep.elapsed() > cache_sweep_interval {
-                    server_cluster_cache.clear();
-                    last_cache_sweep = std::time::Instant::now();
+
+            // Acquire DB clients for this iteration (auto-reconnects if needed)
+            let business_db = match business_pool.get().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(?e, "alert_eval: business DB unavailable, skipping");
+                    continue;
                 }
-                if server_cluster_cache.len() >= SERVER_CACHE_MAX {
-                    // Drop a single arbitrary entry to make room.
-                    if let Some(k) = server_cluster_cache.keys().next().copied() {
-                        server_cluster_cache.remove(&k);
+            };
+            let metrics_db = match metrics_pool.get().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(?e, "alert_eval: metrics DB unavailable, skipping");
+                    continue;
+                }
+            };
+
+            // Resolve cluster_id from server_id if not provided
+            if telemetry.cluster_id.is_none() {
+                let cid = if let Some(cached) = server_cluster_cache.get(&telemetry.server_id) {
+                    Some(*cached)
+                } else {
+                    resolve_server_cluster(&business_db, telemetry.server_id).await
+                };
+                if let Some(cid) = cid {
+                    // Bound the cache so churning servers (autoscaling,
+                    // re-enrollments) can't slowly OOM the evaluator.
+                    // Hourly sweep also prunes entries for servers that
+                    // no longer report telemetry.
+                    if last_cache_sweep.elapsed() > cache_sweep_interval {
+                        server_cluster_cache.clear();
+                        last_cache_sweep = std::time::Instant::now();
                     }
+                    if server_cluster_cache.len() >= SERVER_CACHE_MAX {
+                        // Drop a single arbitrary entry to make room.
+                        if let Some(k) = server_cluster_cache.keys().next().copied() {
+                            server_cluster_cache.remove(&k);
+                        }
+                    }
+                    server_cluster_cache.insert(telemetry.server_id, cid);
+                    telemetry.cluster_id = Some(cid);
+                } else {
+                    continue;
                 }
-                server_cluster_cache.insert(telemetry.server_id, cid);
-                telemetry.cluster_id = Some(cid);
-            } else {
+            }
+            let cluster_id = telemetry.cluster_id.unwrap();
+
+            // Inject synthetic license metric (computed server-side)
+            inject_license_metric(&business_db, &mut telemetry).await;
+
+            // Write metrics to metrics DB (including synthetic ones)
+            if let Err(e) = write_metrics(&metrics_db, &telemetry).await {
+                warn!(%e, "failed to write metrics");
+            }
+
+            // Load alert rules (cached for 30s per cluster)
+            let rules = load_rules_cached(&business_db, cluster_id, &mut rule_cache).await;
+
+            if rules.is_empty() {
                 continue;
             }
-        }
-        let cluster_id = telemetry.cluster_id.unwrap();
 
-        // Inject synthetic license metric (computed server-side)
-        inject_license_metric(&business_db, &mut telemetry).await;
-
-        // Write metrics to metrics DB (including synthetic ones)
-        if let Err(e) = write_metrics(&metrics_db, &telemetry).await {
-            warn!(%e, "failed to write metrics");
-        }
-
-        // Load alert rules (cached for 30s per cluster)
-        let rules = load_rules_cached(
-            &business_db,
-            cluster_id,
-            &mut rule_cache,
-        )
-        .await;
-
-        if rules.is_empty() {
-            continue;
-        }
-
-        // Evaluate
-        if let Err(e) = evaluate(
-            &business_db,
-            &metrics_db,
-            &mut redis,
-            &nats,
-            &telemetry,
-            &rules,
-        )
-        .await
-        {
-            warn!(%e, "alert evaluation failed");
-        }
+            // Evaluate
+            if let Err(e) = evaluate(
+                &business_db,
+                &metrics_db,
+                &mut redis,
+                &nats,
+                &telemetry,
+                &rules,
+            )
+            .await
+            {
+                warn!(%e, "alert evaluation failed");
+            }
         }
 
         // Inner stream ended — re-subscribe and try again. If the
@@ -257,10 +252,7 @@ pub async fn run(
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
 /// Computes days remaining from the server's active license assignment end_date.
-async fn inject_license_metric(
-    db: &PgClient,
-    telemetry: &mut TelemetryAccepted,
-) {
+async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
     let row = db
         .query_opt(
             "SELECT MIN(l.end_date) AS min_end \
@@ -295,10 +287,7 @@ async fn inject_license_metric(
     });
 }
 
-async fn resolve_server_cluster(
-    db: &PgClient,
-    server_id: Uuid,
-) -> Option<Uuid> {
+async fn resolve_server_cluster(db: &PgClient, server_id: Uuid) -> Option<Uuid> {
     let row = db
         .query_opt(
             "SELECT cluster_id FROM servers WHERE id = $1",
@@ -349,8 +338,7 @@ async fn write_metrics(
     const MAX_ROWS_PER_BATCH: usize = 8000;
 
     for chunk_start in (0..telemetry.metrics.len()).step_by(MAX_ROWS_PER_BATCH) {
-        let chunk_end =
-            (chunk_start + MAX_ROWS_PER_BATCH).min(telemetry.metrics.len());
+        let chunk_end = (chunk_start + MAX_ROWS_PER_BATCH).min(telemetry.metrics.len());
         let rows = &telemetry.metrics[chunk_start..chunk_end];
         let labels = &labels_jsons[chunk_start..chunk_end];
 
@@ -388,9 +376,7 @@ async fn load_rules_cached(
     cache: &mut Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)>,
 ) -> Vec<AlertRule> {
     if let Some((cached_id, fetched_at, rules)) = cache.as_ref() {
-        if *cached_id == cluster_id
-            && Utc::now() - *fetched_at < chrono::Duration::seconds(30)
-        {
+        if *cached_id == cluster_id && Utc::now() - *fetched_at < chrono::Duration::seconds(30) {
             return rules.clone();
         }
     }
@@ -459,8 +445,10 @@ async fn evaluate(
         let dim_hash = compute_dim_hash(&metric.labels);
         let win_key = format!(
             "win:{}:{}:{}:{}",
-            telemetry.cluster_id.unwrap_or_default(), telemetry.server_id,
-            metric.metric_key, dim_hash
+            telemetry.cluster_id.unwrap_or_default(),
+            telemetry.server_id,
+            metric.metric_key,
+            dim_hash
         );
 
         let avg = update_window_and_get_avg(
@@ -479,10 +467,7 @@ async fn evaluate(
             if rule.metric_key != metric.metric_key {
                 continue;
             }
-            if !matches_dimension_filter(
-                rule.dimension_filter_json.as_deref(),
-                &metric.labels,
-            ) {
+            if !matches_dimension_filter(rule.dimension_filter_json.as_deref(), &metric.labels) {
                 continue;
             }
             if let Some(severity) = evaluate_threshold(rule, avg) {
@@ -547,31 +532,21 @@ async fn update_window_and_get_avg(
         .await?;
 
     let stored_session = vals[4].as_deref().unwrap_or("");
-    let stored_seq: u64 = vals[5]
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let stored_seq: u64 = vals[5].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
 
     // Reset if session changed or sequence gap
     let mut sum: f64 = vals[0]
         .as_deref()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
-    let mut count: usize = vals[1]
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let mut idx: usize = vals[2]
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let mut count: usize = vals[1].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut idx: usize = vals[2].as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut ring: Vec<f64> = vals[3]
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let need_reset = stored_session != session_id
-        || (stored_seq > 0 && seq != stored_seq + 1);
+    let need_reset = stored_session != session_id || (stored_seq > 0 && seq != stored_seq + 1);
 
     if need_reset || ring.len() != window_size {
         ring = vec![0.0; window_size];
@@ -781,7 +756,11 @@ async fn fire_incident(
 
     // Copy recent metric samples to business DB for incident context
     copy_metric_snapshots(
-        db, metrics_db, incident_id, server_id, &rule.metric_key,
+        db,
+        metrics_db,
+        incident_id,
+        server_id,
+        &rule.metric_key,
         rule.cooldown_seconds,
     )
     .await;
@@ -858,9 +837,7 @@ async fn evaluate_groups(
 
     for (group_id, rules_in_group) in &groups {
         // ALL rules must have triggered
-        let all_triggered = rules_in_group
-            .iter()
-            .all(|r| triggers.contains_key(&r.id));
+        let all_triggered = rules_in_group.iter().all(|r| triggers.contains_key(&r.id));
         if !all_triggered {
             continue;
         }
@@ -882,22 +859,11 @@ async fn evaluate_groups(
             .unwrap_or(Severity::Warn);
 
         let cid = telemetry.cluster_id.unwrap_or_default();
-        fire_group_incident(
-            db,
-            nats,
-            &group,
-            telemetry.server_id,
-            cid,
-            worst,
-        )
-        .await;
+        fire_group_incident(db, nats, &group, telemetry.server_id, cid, worst).await;
     }
 }
 
-async fn load_rule_group(
-    db: &PgClient,
-    group_id: Uuid,
-) -> Option<AlertRuleGroup> {
+async fn load_rule_group(db: &PgClient, group_id: Uuid) -> Option<AlertRuleGroup> {
     let row = db
         .query_opt(
             "SELECT id, user_id, name, cooldown_seconds, channels_json \
@@ -1053,14 +1019,16 @@ async fn resolve_stale_incidents(
         // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
         if let Some(rule_id) = rule_id {
             if let Ok(Some(rr)) = db
-                .query_opt("SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1", &[&rule_id])
+                .query_opt(
+                    "SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1",
+                    &[&rule_id],
+                )
                 .await
             {
                 let mk: String = rr.get("metric_key");
                 let cd: i32 = rr.try_get("cooldown_seconds").unwrap_or(300);
-                copy_metric_snapshots(
-                    db, metrics_db, incident_id, telemetry.server_id, &mk, cd,
-                ).await;
+                copy_metric_snapshots(db, metrics_db, incident_id, telemetry.server_id, &mk, cd)
+                    .await;
             }
         }
 
@@ -1176,10 +1144,7 @@ fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
     hex::encode(&hash[..8])
 }
 
-fn matches_dimension_filter(
-    filter_json: Option<&str>,
-    labels: &HashMap<String, String>,
-) -> bool {
+fn matches_dimension_filter(filter_json: Option<&str>, labels: &HashMap<String, String>) -> bool {
     let Some(json) = filter_json else {
         return true;
     };

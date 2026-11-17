@@ -1,8 +1,8 @@
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
-use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 
 pub struct VezhaMetrics {
     registry: Registry,
@@ -36,11 +36,7 @@ impl VezhaMetrics {
             "Total clusters",
             total_clusters.clone(),
         );
-        registry.register(
-            "vezha_total_users",
-            "Total users",
-            total_users.clone(),
-        );
+        registry.register("vezha_total_users", "Total users", total_users.clone());
 
         Arc::new(Self {
             registry,

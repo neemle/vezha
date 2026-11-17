@@ -68,15 +68,14 @@ use axum::http::StatusCode;
 use sha2::{Digest, Sha256};
 
 use super::characterization::{
+    Actor, Case, Db, Env, FAKE_AGENT_BINARY, LINUX_AGENT_FILE, Matrix, Suite, TestDirs, Tier, Who,
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
     assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
     assert_reasons_documented, build_database_app, call, case, matrix, run_suite, scalar,
-    Actor, Case, Db, Env, Matrix, Suite, TestDirs, Tier, Who, FAKE_AGENT_BINARY,
-    LINUX_AGENT_FILE,
 };
 use super::cluster_fixture;
-use super::http_harness::{next_client_ip, TestRequest};
+use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
 
 const SUITE_NAME: &str = "clusters_servers";
@@ -1584,7 +1583,12 @@ fn write_matrices() -> Vec<Matrix> {
             )],
         ),
         with_probes(
-            write_matrix("delete_cluster", "DELETE", "/api/clusters/{empty_cluster_id}", None),
+            write_matrix(
+                "delete_cluster",
+                "DELETE",
+                "/api/clusters/{empty_cluster_id}",
+                None,
+            ),
             &[P_CLUSTERS],
         ),
         with_probes(
@@ -1647,7 +1651,12 @@ fn write_matrices() -> Vec<Matrix> {
         ),
         write_matrix("post_upgrade", "POST", UPGRADE, None).env(Env::AgentOnline),
         with_probes(
-            write_matrix("post_license_assignment", "POST", ASSIGNMENTS, Some(ASSIGN_SPARE)),
+            write_matrix(
+                "post_license_assignment",
+                "POST",
+                ASSIGNMENTS,
+                Some(ASSIGN_SPARE),
+            ),
             &[(
                 "license assignments of server web",
                 "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",

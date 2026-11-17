@@ -111,15 +111,11 @@ fn parse_ca_pem(cert_pem: &str, key_pem: &str) -> Result<CaMaterial> {
     //      to them as `ca_chain_pem`); chain validation works because
     //      issuer DN + child signature are consistent with that
     //      stored cert.
-    let ca_keypair =
-        KeyPair::from_pem(key_pem).map_err(|e| anyhow!("parse CA key PEM: {e}"))?;
+    let ca_keypair = KeyPair::from_pem(key_pem).map_err(|e| anyhow!("parse CA key PEM: {e}"))?;
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|e| anyhow!("rebuild CA params: {e}"))?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params
         .distinguished_name
         .push(DnType::CommonName, CA_COMMON_NAME);
@@ -135,13 +131,10 @@ fn parse_ca_pem(cert_pem: &str, key_pem: &str) -> Result<CaMaterial> {
 
 fn generate_ca() -> Result<(String, String)> {
     let ca_keypair = KeyPair::generate().map_err(|e| anyhow!("generate CA keypair: {e}"))?;
-    let mut params =
-        CertificateParams::new(Vec::<String>::new()).map_err(|e| anyhow!("build CA params: {e}"))?;
+    let mut params = CertificateParams::new(Vec::<String>::new())
+        .map_err(|e| anyhow!("build CA params: {e}"))?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params
         .distinguished_name
         .push(DnType::CommonName, CA_COMMON_NAME);
