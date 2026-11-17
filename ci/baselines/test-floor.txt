@@ -1,0 +1,9 @@
+# Zero-test floor of scripts/ci/backend-tests.sh (VEZHA-50 QA round): the minimum number of
+# passed tests a tier must report, summed over all test binaries. A tier below its floor fails
+# (tests compiled out, a deleted module, a filter that matched nothing; the VEZHA-54 failure
+# class was a green job that ran none). More tests never fail.
+#   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -- --ignored`
+# Raise a floor when tests are added (the gate prints the exact line); lower it only in the
+# same commit that removes tests on purpose.
+plain 205
+db 152

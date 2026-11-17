@@ -717,14 +717,20 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
   `VEZHA_TIMESCALE_RETENTION_DAYS` is set;
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
+- a tier is green only if it ran tests: the `test result:` lines must exist and the summed
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 205, DB tier 152;
+  higher never fails, the script prints the line to raise it to), so a run that compiles the
+  tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
+- each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):
+  a Postgres that accepts connections and never answers fails with "TIMED OUT", it does not hang;
 - after the tests: `git diff --exit-code -- '*.snap'` and no untracked `.snap` file. A run
   in update mode (or a test that rewrites a snapshot) therefore fails even though every
   comparison passed.
 
 Numbers from the verification of VEZHA-50 (clean `rust:1.93` Linux container, Postgres
 container on a Docker network, 24-core development machine; a hosted runner will differ):
-plain tier 205 tests (152 ignored), DB tier 152 tests, DB tier test time about 87 s
-(86-93 s over four runs; compile not included).
+plain tier 205 tests (152 ignored), DB tier 152 tests, DB tier test time about 90 s
+(86-96 s over five runs; compile not included).
 
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit

@@ -20,17 +20,39 @@ database tier (a `docker build` cannot reach a database). `Dockerfile.tests` is 
 marker out of the `test` stage, so building it really runs the plain tier on Alpine/musl and fails
 when a test fails. `release.yml` itself is not touched.
 
-The toolchain is pinned in `ci/RUST_VERSION` (the baselines are only valid for it; it matches
-the `rust:1.93` of `Dockerfile.tests`). The workflow has `permissions: contents: read`, uses no
-secret and no production credential or data; the only database is a throw-away container.
+The toolchain is pinned in `ci/RUST_VERSION` (the baselines are only valid for it). The workflow
+has `permissions: contents: read`, uses no secret and no production credential or data; the only
+database is a throw-away container. Every script is bash (`#!/usr/bin/env bash`, `set -euo
+pipefail`, and a guard that says so when it is started with `sh`); the workflow calls them as
+`bash scripts/ci/<name>.sh`.
+
+**Rust version drift.** `ci/RUST_VERSION` (1.93.1) pins only what these scripts run: tests,
+fmt, clippy and audit. `Dockerfile.tests` uses `rust:1.93-alpine` (the patch version floats),
+and the macOS and Windows agent jobs of `ci.yml` and `release.yml` use
+`dtolnay/rust-toolchain@stable`. A new stable can therefore change what those builds compile
+(and, with a toolchain bump here, the clippy and rustfmt baselines, see below).
 
 ### The database tier
 
 `start-postgres.sh` runs `neemle/pg.lite:18` **pinned by digest** (PostgreSQL 18.6, one static
-executable, no shell), `POSTGRES_HOST_AUTH_METHOD=trust`, published on `127.0.0.1:54330` only.
-The image has no `pg_isready`, so `wait-for-tcp.sh 127.0.0.1 54330 60 --postgres` waits by TCP
+executable, no shell; the digest is the manifest list, i.e. the multi-arch index, with a
+linux/amd64 and a linux/arm64 manifest), `POSTGRES_HOST_AUTH_METHOD=trust`, published on
+`127.0.0.1:$PG_PORT` only, with `--rm`. The workflow names the container once, at job level:
+`PG_CONTAINER=vezha-ci-pg-<run id>-<attempt>` and `PG_PORT=54330`; the start, the wait, the test
+URL, the log step and the `docker stop` at the end (`if: always()`) all read those two values, and
+a re-run or a reused self-hosted runner cannot hit "name in use". Without `PG_CONTAINER` the script
+uses `vezha-ci-pg-<run id or pid>-<attempt>`.
+The image has no `pg_isready`, so `wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres` waits by TCP
 and then performs a Postgres protocol handshake (the port can be open while the server is still
 starting); it fails with a clear message after the timeout and never hangs.
+
+**Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
+`test result:` lines must exist and the summed `passed` count must reach the committed floor in
+`ci/baselines/test-floor.txt` (`plain 205`, `db 152`; a higher count never fails and the script
+prints the line to raise the floor to). Each tier runs under GNU `timeout`
+(`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
+and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
+the workflow also sets `timeout-minutes` on every long step.
 `backend-tests.sh` refuses to run when an environment switch that changes what the tests record
 is set (`VEZHA_UPDATE_SNAPSHOTS`, `VEZHA_UPDATE_SNAPSHOT`, `VEZHA_CASE`, `VEZHA_TOPN_DEFAULT`,
 `VEZHA_PROCESS_ENTRY_LIMIT`, `INSECURE_DEV_COOKIES`, `ALLOW_SELF_SERVE_REGISTRATION`,
@@ -48,9 +70,17 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `clippy-backend.txt`, `clippy-agent.txt` | `<count> <lint> <file>`: warnings of `cargo clippy --all-targets` on Linux (unique locations; line numbers dropped) | a (lint, file) group is new or has more warnings |
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
 | `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
+| `test-floor.txt` | `plain <n>` / `db <n>`: minimum passed tests per tier | a tier ran fewer tests, none, or printed no `test result:` line |
+
+The gates fail closed: a missing baseline file or a duplicated baseline entry is an error with one
+clear line, and `clippy-gate.sh` rejects a report that is empty, not cargo JSON, or has no successful
+`build-finished` / any `compiler-artifact` message (an exit-0 run that checked nothing is not "all
+warnings fixed").
 
 The backend is formatted (strict `cargo fmt --all --check`). Limitations: a fix and a new
-warning of the same lint in the same file cancel out in the clippy count; the baselines
+warning of the same lint in the same file cancel out in the clippy count (a NOTICE for "same
+count, different lines" would need a per-warning fingerprint in the baseline that changes with
+every edit of the offending line, so it was deliberately not built); the baselines
 describe Linux only (code under `cfg(windows)` / `cfg(target_os = "macos")` of the agent is not
 linted). The accepted advisories are tracked for remediation in VEZHA-52.
 
@@ -79,7 +109,7 @@ Linux; on Windows run them in a Linux container:
 ```sh
 # 1. a disposable Postgres on a Docker network
 docker network create vezha-ci
-PG_CONTAINER=vezha-ci-pg PG_NETWORK=vezha-ci scripts/ci/start-postgres.sh
+PG_CONTAINER=vezha-ci-pg PG_NETWORK=vezha-ci bash scripts/ci/start-postgres.sh
 # prints postgres://postgres@vezha-ci-pg:5432/postgres
 
 # 2. the COMMITTED tree (autocrlf off: a Windows checkout would bring CRLF) streamed into a
@@ -89,9 +119,9 @@ git -c core.autocrlf=false archive HEAD | docker run -i --rm --network vezha-ci 
   rust:1.93 bash -c '
     mkdir /work && tar -x -C /work && cd /work &&
     git init -q && git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm checkout &&
-    scripts/ci/setup-rust.sh &&
-    scripts/ci/wait-for-tcp.sh vezha-ci-pg 5432 60 --postgres &&
-    scripts/ci/backend-tests.sh all'
+    bash scripts/ci/setup-rust.sh &&
+    bash scripts/ci/wait-for-tcp.sh vezha-ci-pg 5432 60 --postgres &&
+    bash scripts/ci/backend-tests.sh all'
 
 # 3. clean up: stop the Postgres container (the owner of the machine removes it)
 docker stop vezha-ci-pg
@@ -113,26 +143,44 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 - **Triggers and concurrency**: the unchanged `push` (every branch) and `pull_request` triggers,
   the `ci-${{ github.ref }}` concurrency group (the double run push + PR is VEZHA-62).
 - **Hosted-runner behaviour of `docker run`**: that `docker` is present and can pull the image
-  anonymously from Docker Hub, that `127.0.0.1:54330` is free, that the container gets the
-  pinned digest on the runner's architecture (the digest is the linux/amd64 one; an arm64
-  digest is unconfirmed; `ubuntu-latest` is amd64), and the startup time on that machine.
+  anonymously from Docker Hub, that `127.0.0.1:54330` is free, that the manifest-list digest
+  resolves to the runner's architecture (it lists linux/amd64 and linux/arm64, checked with
+  `docker buildx imagetools inspect`; `ubuntu-latest` is amd64, the arm64 image was never run),
+  and the startup time on that machine.
+- **The DB-tier time bound and the zero-test floor**: both were proven in containers (a TCP
+  tarpit stands in for the silent Postgres; `#![cfg(not(test))]` for compiled-out tests), but
+  GNU `timeout` semantics on `ubuntu-latest`, the step-level `timeout-minutes`, and the
+  interplay of the script bound (20 min) with the step and job limits were not run on a runner.
 - **Permissions**: that `permissions: contents: read` is enough for every job (the macOS and
   Windows jobs pass `secrets.GITHUB_TOKEN` to `arduino/setup-protoc`; read access to releases of
   a public repo needs no extra scope).
 - **Caches**: `Swatinem/rust-cache@v2` keys and hit rates (`workspaces`, `key`), the effect of
-  the cache on timing; `cargo install cargo-audit` is not cached (compile time on a 4-core runner
-  is unmeasured, about 70 s on the 24-core development machine).
-- **Runner timing**: the DB tier took about 87 s of test time (86-93 s over four runs, plain
-  tier 5-10 s warm) in the container on a 24-core machine;
-  a hosted runner has fewer cores. The job limit is 30 minutes (`timeout-minutes`).
-- **Ubuntu specifics**: `sudo apt-get install protobuf-compiler` on `ubuntu-latest` (verified
-  on Debian only), the preinstalled `rustup`, `python3`, `timeout`.
+  the cache on timing. `cargo install cargo-audit` runs uncached on every `audit-rust` run (about
+  70 s on the 24-core development machine, unmeasured on a 4-core runner); it could be cached
+  (`actions/cache` on `~/.cargo/bin/cargo-audit`, keyed by the pinned version in `audit-gate.sh`),
+  which was not done to avoid an unproven cache.
+- **Runner timing**: the DB tier took about 90 s of test time (86-96 s over five runs, plain
+  tier 5-10 s warm) in the container on a 24-core machine; a hosted runner has fewer cores.
+  Job limits: `test-backend` 50 minutes, `lint-rust` 40, `audit-rust` 30, each long step has its
+  own `timeout-minutes`.
+- **Ubuntu specifics**: the container used for verification is Debian 13 (`rust:1.93`), the runner
+  is Ubuntu: `sudo apt-get install protobuf-compiler` (the protoc version may differ; the
+  agent's `tonic-build` only needs a protoc that reads the 4 proto files, verified here with
+  libprotoc 3.21.12), the preinstalled `rustup`, and the `python3` (standard library only; Debian 13's 3.13 was used here)
+  and coreutils `timeout` that the scripts call.
+- **The real `docker build -f Dockerfile.tests`** in CI: its `apk add` and crates.io steps and the
+  BuildKit cache mount were run locally (Alpine, no corporate proxy), not on a GitHub runner,
+  and `release.yml` is the only workflow that builds it.
 - **Advisory database**: `cargo audit` fetches the RustSec database from GitHub at run time; a
   new advisory published after the baseline date fails the job by design.
 - **Branch protection**: which of these checks are *required* is repository configuration.
-- **`release.yml`** was not changed and not run: its `test-backend` job still builds
-  `Dockerfile.tests` (now meaningful, verified here only by a local `docker build`; it still does not
-  run the database tier). The pre-existing `actionlint` style note SC2129 in `release.yml` remains.
+- **`release.yml`** was not changed and not run. Its `test-backend` job builds `Dockerfile.tests`,
+  which now runs real tests for the first time (plain tier only, no DB tier), so the next tag can
+  fail on a test that has never run in CI before. Also, `release.yml` decides what to rebuild from
+  `git ls-tree -r HEAD -- rust-backend/ proto/ Dockerfile.production`; the formatting commit
+  changed the tree of `rust-backend/`, so the **next release rebuilds the server image** even
+  though nothing behavioural changed (expected). The pre-existing `actionlint` style note SC2129
+  in `release.yml` remains.
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).

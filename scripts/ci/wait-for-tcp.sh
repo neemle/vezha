@@ -11,6 +11,7 @@
 #
 # Never hangs: every connect and every read is bounded (timeout 2), the loop is bounded
 # by TIMEOUT_SECONDS (default 60). Exit 0 = ready, 1 = timed out, 2 = usage.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 host=${1:-}

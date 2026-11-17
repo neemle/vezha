@@ -26,9 +26,17 @@ def die(message, code=2):
 # --------------------------------------------------------------------------- counted
 
 
+def open_baseline(path):
+    """Open a baseline file, or stop with ONE clear line (no traceback) when it is missing."""
+    try:
+        return open(path, encoding="utf-8")
+    except OSError as error:
+        die(f"baseline file {path} cannot be read ({error.strerror}); create it with the gate's --refresh option (ci/README.md)")
+
+
 def read_counted(path):
     entries = {}
-    with open(path, encoding="utf-8") as handle:
+    with open_baseline(path) as handle:
         for number, raw in enumerate(handle, 1):
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -36,7 +44,10 @@ def read_counted(path):
             parts = line.split(None, 2)
             if len(parts) != 3 or not parts[0].isdigit():
                 die(f"{path}:{number}: expected '<count> <lint> <file>', got: {line}")
-            entries[(parts[1], parts[2])] = int(parts[0])
+            key = (parts[1], parts[2])
+            if key in entries:
+                die(f"{path}:{number}: duplicate entry for '{parts[1]} {parts[2]}' (a duplicate would silently replace the earlier count)")
+            entries[key] = int(parts[0])
     return entries
 
 
@@ -52,11 +63,21 @@ def clippy_summary(stream):
     """
     seen = set()
     counts = collections.Counter()
-    for line in stream:
+    finished = None  # the success flag of cargo's `build-finished` message
+    artifacts = 0
+    for number, line in enumerate(stream, 1):
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except ValueError:
-            continue
+            die(f"clippy output is not cargo JSON (line {number}: {line.strip()[:80]!r}): refusing to read it as 'no warnings'", 1)
+        if not isinstance(record, dict):
+            die(f"clippy output is not cargo JSON (line {number} is not an object): refusing to read it as 'no warnings'", 1)
+        if record.get("reason") == "compiler-artifact":
+            artifacts += 1
+        elif record.get("reason") == "build-finished":
+            finished = record.get("success")
         if record.get("reason") != "compiler-message":
             continue
         message = record["message"]
@@ -72,6 +93,12 @@ def clippy_summary(stream):
             continue
         seen.add(key)
         counts[(code, span["file_name"])] += 1
+    # Fail closed: an empty, truncated or garbled report must never look like "all warnings fixed".
+    if finished is not True:
+        die("clippy produced no usable report: no `build-finished` message with success=true "
+            f"(got {finished!r}; {artifacts} compiler-artifact messages): refusing to read it as 'no warnings'", 1)
+    if artifacts == 0:
+        die("clippy produced no usable report: no `compiler-artifact` message, nothing was checked", 1)
     return counts
 
 
@@ -126,7 +153,7 @@ def compare_counted(baseline, current, label, refresh_hint):
         print("Fix them. Only if the owner accepts the new finding(s), refresh the baseline and commit it:")
         print(f"  {refresh_hint}")
         return 1
-    print(f"OK: nothing new relative to the baseline.")
+    print("OK: nothing new relative to the baseline.")
     return 0
 
 
@@ -167,7 +194,7 @@ def read_audit_baseline(path):
     """-> {(id, crate): [comment lines]} in file order."""
     entries = collections.OrderedDict()
     pending = []
-    with open(path, encoding="utf-8") as handle:
+    with open_baseline(path) as handle:
         for number, raw in enumerate(handle, 1):
             line = raw.rstrip("\n")
             if not line.strip():
@@ -178,6 +205,8 @@ def read_audit_baseline(path):
                 parts = line.split()
                 if len(parts) != 2:
                     die(f"{path}:{number}: expected '<ID> <crate>', got: {line}")
+                if (parts[0], parts[1]) in entries:
+                    die(f"{path}:{number}: duplicate entry '{parts[0]} {parts[1]}'")
                 entries[(parts[0], parts[1])] = pending
                 pending = []
     return entries

@@ -12,6 +12,7 @@
 # --refresh rewrites the baseline from the current tree: review the diff and commit it.
 #
 # Linux only: code under cfg(windows) / cfg(target_os = "macos") of the agent is not linted.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 refresh=0

@@ -12,10 +12,19 @@
 # is set, and finally checks that no snapshot file changed (update mode makes every
 # comparison pass, so a green run alone proves nothing about snapshots).
 #
+# A tier is only green when it really ran tests (the VEZHA-54 failure class was a "green"
+# job that ran none): the `test result:` lines must exist and the summed `passed` count must
+# reach the floor in ci/baselines/test-floor.txt. Higher counts never fail.
+#
+# Every tier is bounded by `timeout` (VEZHA_CI_PLAIN_TIMEOUT, default 1200 s; VEZHA_CI_DB_TIMEOUT,
+# default 1200 s), so a Postgres that accepts connections and never answers cannot hang the
+# job until the CI job limit.
+#
 # Requirements for the db tier (TESTING.md section 2): VEZHA_TEST_DATABASE_URL is an
 # ADMIN URL (superuser, direct session connection, always the same database); plain
 # `cargo test`, not nextest; NO_PROXY must cover 127.0.0.1 or the in-process servers are
 # reached through a proxy and answer 401 (set here).
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 mode=${1:-all}
@@ -23,6 +32,7 @@ case "$mode" in plain | db | all) ;; *) echo "usage: $0 [plain|db|all]" >&2; exi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
+floor_file="$root/ci/baselines/test-floor.txt"
 
 # --- guards -------------------------------------------------------------------------
 # VEZHA_UPDATE_SNAPSHOTS / VEZHA_UPDATE_SNAPSHOT: update mode (the second is the route
@@ -45,6 +55,22 @@ if [ "$mode" != plain ] && [ -z "${VEZHA_TEST_DATABASE_URL:-}" ]; then
   exit 1
 fi
 
+if [ ! -f "$floor_file" ]; then
+  echo "backend-tests: FAIL: ${floor_file} is missing (the zero-test floor)." >&2
+  exit 1
+fi
+
+# GNU timeout is part of coreutils (always on ubuntu-latest). Without it (e.g. macOS) a local run
+# is unbounded, but CI must never be.
+if ! command -v timeout >/dev/null 2>&1; then
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "backend-tests: FAIL: GNU timeout not found on this runner; refusing to run the tiers unbounded." >&2
+    exit 1
+  fi
+  echo "backend-tests: WARNING: no 'timeout' command; the tiers are NOT time-bounded in this run." >&2
+  timeout() { shift 2; "$@"; } # drop '--kill-after=N' and the duration, run unbounded
+fi
+
 # Loopback must bypass any proxy of the runner (the production HTTP client honours it).
 export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,${NO_PROXY}}"
 export no_proxy="$NO_PROXY"
@@ -52,30 +78,74 @@ export no_proxy="$NO_PROXY"
 log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 
-# run_tier NAME COMMAND...: run, tee into a log, print the summed `test result:` counts.
-run_tier() {
-  local name=$1
-  shift
-  local started=$SECONDS
-  echo "::group::backend-tests: ${name}" 2>/dev/null || true
-  echo "backend-tests: ${name}: $*"
-  if ! (cd rust-backend && "$@") 2>&1 | tee "$log_dir/${name}.log"; then
-    echo "backend-tests: ${name}: FAILED after $((SECONDS - started)) s" >&2
-    echo "::endgroup::" 2>/dev/null || true
+# floor_of TIER: the committed minimum of passed tests ('plain 205' / 'db 152' lines).
+floor_of() {
+  awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
+}
+
+# check_floor TIER LOG: fail unless the tier really ran at least the floor of tests.
+check_floor() {
+  local tier=$1 log=$2 floor results passed
+  if ! floor=$(floor_of "$tier"); then
+    echo "backend-tests: FAIL: no '${tier} <number>' line in ${floor_file}." >&2
     return 1
   fi
+  # `test result: ok. 205 passed; 0 failed; 152 ignored; ...` once per test binary.
+  results=$(grep -c '^test result:' "$log" || true)
+  if [ "$results" -eq 0 ]; then
+    echo "backend-tests: FAIL: ${tier} tier printed no 'test result:' line at all: no test ran (the VEZHA-54 failure class)." >&2
+    return 1
+  fi
+  passed=$(awk '/^test result:/ { if (match($0, /[0-9]+ passed/)) p += substr($0, RSTART, RLENGTH - 7) } END { print p + 0 }' "$log")
+  if [ "$passed" -eq 0 ]; then
+    echo "backend-tests: FAIL: ${tier} tier ran 0 tests (${results} test binaries reported)." >&2
+    return 1
+  fi
+  if [ "$passed" -lt "$floor" ]; then
+    echo "backend-tests: FAIL: ${tier} tier passed ${passed} tests, below the committed floor of ${floor} (ci/baselines/test-floor.txt)." >&2
+    echo "  Tests went missing (a cfg that compiles them out, a deleted module, a failed filter). If tests were removed ON PURPOSE," >&2
+    echo "  lower '${tier} ${floor}' in ci/baselines/test-floor.txt in the same commit." >&2
+    return 1
+  fi
+  if [ "$passed" -gt "$floor" ]; then
+    echo "backend-tests: NOTICE: ${tier} tier passed ${passed} tests, above the floor of ${floor}; raise it: set '${tier} ${passed}' in ci/baselines/test-floor.txt."
+  fi
+  echo "backend-tests: ${tier}: ${passed} passed (floor ${floor}) in ${results} test binaries."
+}
+
+# run_tier NAME BOUND_SECONDS COMMAND...: run (bounded), tee into a log, report the counts, check the floor.
+run_tier() {
+  local name=$1 bound=$2 started=$SECONDS rc
+  shift 2
+  echo "::group::backend-tests: ${name}" 2>/dev/null || true
+  echo "backend-tests: ${name}: (timeout ${bound} s) $*"
+  set +e
+  (cd rust-backend && timeout --kill-after=15 "$bound" "$@") 2>&1 | tee "$log_dir/${name}.log"
+  rc=${PIPESTATUS[0]}
+  set -e
   echo "::endgroup::" 2>/dev/null || true
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "backend-tests: ${name}: FAIL: TIMED OUT after ${bound} s (exit ${rc})." >&2
+    echo "  A test is hanging. For the db tier the usual cause is a Postgres that accepts TCP connections but never answers:" >&2
+    echo "  check the container log (docker logs) and VEZHA_TEST_DATABASE_URL. Bound: VEZHA_CI_PLAIN_TIMEOUT / VEZHA_CI_DB_TIMEOUT." >&2
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "backend-tests: ${name}: FAILED (exit ${rc}) after $((SECONDS - started)) s" >&2
+    return 1
+  fi
   awk -v tier="$name" -v secs="$((SECONDS - started))" '
     /^test result:/ { p += $4; f += $6; i += $8 }
     END { printf "backend-tests: %s: %d passed, %d failed, %d ignored (summed over test binaries) in %d s\n", tier, p, f, i, secs }
   ' "$log_dir/${name}.log"
+  check_floor "$name" "$log_dir/${name}.log"
 }
 
 if [ "$mode" = plain ] || [ "$mode" = all ]; then
-  run_tier plain cargo test --workspace --locked
+  run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db cargo test -p vezha-backend --locked -- --ignored --test-threads 8
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-1200}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------

@@ -27,12 +27,22 @@ jobs:
   test-backend:
     name: Backend tests (unit + integration)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The scripts bound each test tier themselves (VEZHA_CI_PLAIN_TIMEOUT / VEZHA_CI_DB_TIMEOUT,
+    # 20 min each, with a clear message); the step limits below sit just above those bounds and
+    # the job limit above all of them.
+    timeout-minutes: 50
+    env:
+      # One place for the disposable Postgres: start-postgres.sh publishes PG_PORT on 127.0.0.1
+      # and names the container PG_CONTAINER (unique per run and attempt); the wait, the test
+      # URL and the cleanup below all read these.
+      PG_PORT: "54330"
+      PG_CONTAINER: vezha-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain
-        run: scripts/ci/setup-rust.sh
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -40,26 +50,32 @@ jobs:
           key: backend-tests
 
       - name: Unit tests (no database)
-        run: scripts/ci/backend-tests.sh plain
+        timeout-minutes: 25
+        run: bash scripts/ci/backend-tests.sh plain
 
       - name: Start disposable Postgres
-        run: scripts/ci/start-postgres.sh
+        timeout-minutes: 5
+        run: bash scripts/ci/start-postgres.sh
 
       - name: Wait for Postgres (TCP + protocol handshake)
-        run: scripts/ci/wait-for-tcp.sh 127.0.0.1 54330 60 --postgres
+        timeout-minutes: 3
+        run: bash scripts/ci/wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres
 
       - name: Integration tests (database tier)
+        timeout-minutes: 25
         env:
-          VEZHA_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54330/postgres
-        run: scripts/ci/backend-tests.sh db
+          VEZHA_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ env.PG_PORT }}/postgres
+        run: bash scripts/ci/backend-tests.sh db
 
       - name: Postgres container log
         if: failure()
-        run: docker logs vezha-ci-pg
+        timeout-minutes: 2
+        run: docker logs "$PG_CONTAINER" || true
 
       - name: Stop Postgres
         if: always()
-        run: docker stop vezha-ci-pg || true
+        timeout-minutes: 2
+        run: docker stop "$PG_CONTAINER" || true
 
   # ── Rust format + lint gates ────────────────────────────────────────
   # fmt: strict for the backend, baseline for the agent (not formatted yet).
@@ -67,14 +83,16 @@ jobs:
   lint-rust:
     name: Rust fmt + clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain
-        run: scripts/ci/setup-rust.sh
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
 
       - name: Install protoc (agent build script)
+        timeout-minutes: 5
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - uses: Swatinem/rust-cache@v2
@@ -85,19 +103,23 @@ jobs:
           key: lint
 
       - name: rustfmt (backend, strict)
-        run: scripts/ci/fmt-gate.sh backend
+        timeout-minutes: 5
+        run: bash scripts/ci/fmt-gate.sh backend
 
       - name: rustfmt (agent, baseline)
         if: ${{ !cancelled() }}
-        run: scripts/ci/fmt-gate.sh agent
+        timeout-minutes: 5
+        run: bash scripts/ci/fmt-gate.sh agent
 
       - name: clippy (backend, baseline)
         if: ${{ !cancelled() }}
-        run: scripts/ci/clippy-gate.sh backend
+        timeout-minutes: 20
+        run: bash scripts/ci/clippy-gate.sh backend
 
       - name: clippy (agent, baseline)
         if: ${{ !cancelled() }}
-        run: scripts/ci/clippy-gate.sh agent
+        timeout-minutes: 20
+        run: bash scripts/ci/clippy-gate.sh agent
 
   # ── Frontend tests (Angular + Vitest) ───────────────────────────────
   test-frontend:
@@ -280,9 +302,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
-        run: scripts/ci/setup-rust.sh
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
       - name: cargo audit against the committed baselines
-        run: scripts/ci/audit-gate.sh all
+        timeout-minutes: 20
+        run: bash scripts/ci/audit-gate.sh all
 
   audit-node:
     name: Node security audit

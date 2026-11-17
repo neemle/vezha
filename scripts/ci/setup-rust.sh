@@ -7,6 +7,7 @@
 # the toolchain that produced them, so CI must not float with `stable`. Uses the rustup that
 # is preinstalled on GitHub-hosted runners (and in the rust:* Docker images); components
 # clippy and rustfmt are installed with it.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)

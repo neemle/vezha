@@ -11,6 +11,7 @@
 #          is tolerated.
 #          `fmt-gate.sh --refresh agent` rewrites the baseline. When the agent is
 #          formatted, switch it to strict here.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 refresh=0
@@ -41,6 +42,7 @@ case "$target" in
     rc=0
     out=$(cargo fmt --check -- --color never 2>&1) || rc=$?
     if [ "$rc" -ne 0 ]; then
+      # (`$'\n'` is bash ANSI-C quoting; this script requires bash, see the guard at the top)
       case "$out" in
         "Diff in "* | *$'\n'"Diff in "*) ;; # a formatting difference: the expected case
         *)

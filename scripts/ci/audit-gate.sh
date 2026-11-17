@@ -12,6 +12,7 @@
 #
 # cargo audit needs the RustSec advisory database (fetched from GitHub on every run): without
 # network the gate FAILS rather than passing blind. cargo-audit is installed pinned if missing.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 CARGO_AUDIT_VERSION=0.23.0

@@ -10,7 +10,9 @@
 # and is thrown away with the runner.
 #
 # Environment (all optional):
-#   PG_CONTAINER  container name                           (default vezha-ci-pg)
+#   PG_CONTAINER  container name; unique per run so a re-run on a reused (self-hosted) runner
+#                 never fails with "name in use"; the workflow sets it once at job level and
+#                 stops that same name at the end   (default vezha-ci-pg-<run id or pid>-<attempt>)
 #   PG_PORT       published port on 127.0.0.1              (default 54330)
 #   PG_NETWORK    Docker network to attach to; when set, nothing is published on the
 #                 host and the URL names the container (local verification only)
@@ -19,13 +21,16 @@
 #
 # Update the digest here, in scripts/test-db.sh, scripts/test-db.ps1 and rust-backend/TESTING.md
 # together (see section 4 there).
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
 IMAGE='neemle/pg.lite@sha256:a35ad90536c2666dd382c780ff51fcb3ff5d45be926ea2e1b868dbeb72159193'
-name=${PG_CONTAINER:-vezha-ci-pg}
+# GITHUB_RUN_ID is set on Actions runners; the pid is the fallback for local runs.
+name=${PG_CONTAINER:-vezha-ci-pg-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}}
 port=${PG_PORT:-54330}
 
-args=(run -d --name "$name" -e POSTGRES_HOST_AUTH_METHOD=trust)
+# --rm: `docker stop` also removes the container, nothing is left behind on a reused runner.
+args=(run -d --rm --name "$name" -e POSTGRES_HOST_AUTH_METHOD=trust)
 if [ -n "${PG_NETWORK:-}" ]; then
   args+=(--network "$PG_NETWORK")
   host=$name
