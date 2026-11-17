@@ -39,6 +39,8 @@ jobs:
       PG_CONTAINER: vezha-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
@@ -48,6 +50,9 @@ jobs:
         with:
           workspaces: rust-backend
           key: backend-tests
+          # a failing test or gate must not make every retry cold; only main writes the cache
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests (no database)
         timeout-minutes: 25
@@ -86,6 +91,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
@@ -101,6 +108,8 @@ jobs:
             rust-backend
             agent
           key: lint
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: rustfmt (backend, strict)
         timeout-minutes: 5
@@ -301,6 +310,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh

@@ -2,7 +2,7 @@
 #
 # Backend PLAIN-tier tests on Alpine/musl (the libc of the production binary). Runs
 # `cargo test` at *build* time so BuildKit cache mounts can persist the cargo registry and
-# the target/ directory across runs.
+# the target/ directory across runs on a machine that keeps its BuildKit cache. NOTE (TL review of VEZHA-50): `cache-to type=gha` does not export `RUN --mount=type=cache` targets, so on a hosted runner the release build compiles all dependencies cold (roughly +6-10 min); only an unchanged rust-backend/ COPY layer is reused.
 #
 # VEZHA-54: the final stage below copies a marker file out of the `test` stage. Without
 # that dependency BuildKit never builds the `test` stage (it is not the last stage and

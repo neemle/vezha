@@ -100,6 +100,37 @@ comment for each new one: replace it with the reason before committing. A toolch
 (`ci/RUST_VERSION`) needs a refresh of the clippy and fmt baselines in the same commit.
 Refresh with the pinned toolchain (see "Running locally") so the result matches CI.
 
+### Known limits of the baselines (TL review of VEZHA-50)
+
+- **Churn during refactors.** The clippy and agent-fmt baselines are keyed by file path. When
+  code moves to another file (VEZHA-33..39) its warnings become new groups in the new file:
+  refresh the baseline in the same commit. A move-invariant key or a check that the PR's
+  per-lint totals do not rise against the base branch is tracked as a follow-up.
+- **Slack.** An improvement is tolerated and printed but not locked in: a file that drops from
+  10 warnings to 0 leaves room for 10 new ones until the baseline is refreshed. Refresh
+  after a clean-up.
+- **Equal count, different warnings.** A fix and a new warning of the same lint in the same
+  file cancel out.
+- **No guard on baseline edits.** Nothing stops a PR from running `--refresh` to hide new
+  warnings or advisories (a new audit entry gets a `TODO(owner)` reason, which no check
+  rejects yet). Review every change under `ci/baselines/` by hand; a CODEOWNERS entry for
+  `/ci/`, `/scripts/ci/` and `/.github/` plus a baseline-guard check is a follow-up.
+- **Audit key is `(RUSTSEC id, crate)`, not the version:** a second vulnerable version of an
+  already accepted crate is invisible, and so is a second yanked version.
+- **Test floors** (`test-floor.txt`) sum every `test result:` line (doc-tests and multiple
+  binaries included). An equal count with different tests is not detected, and the "raise
+  the floor" notice does not fail, so the floors lag until someone raises them.
+- **Agent lint coverage** is Linux without the `enigo` feature and without
+  `cfg(windows/macos)` code.
+- **Rust version.** `ci/RUST_VERSION` also pins the lint set: a bump changes the clippy and fmt
+  results, refresh both baselines in the same commit. `Dockerfile.production`,
+  `docker/Dockerfile.agent-linux` and `Dockerfile.tests` use `rust:1.93`; keep major.minor in
+  step by hand.
+- **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
+  never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
+  in-flight branch can be replayed with
+  `git rebase -x "cargo fmt --all && git commit -a --amend --no-edit"`.
+
 ## Running the scripts locally
 
 They need bash, `cargo` (pinned toolchain), `python3` (standard library only) and, for the
