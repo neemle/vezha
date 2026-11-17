@@ -462,8 +462,9 @@ contains a certificate, a key, the test identity secret or a port.
   sample, not protobuf, over 4 MiB, a second hello), geo blocks (21 rows over a
   MaxMind database BUILT BY THE TEST from the format specification: continent,
   country, subdivision, city levels, the global `Ingress` / `Total` / `Business`
-  block types, no database, an unreadable block table), the 30 s policy refresh on
-  the paused clock. The mTLS question is answered by `transport_security`: the
+  block types, no database, an unreadable block table), the ~30 s policy refresh on
+  the paused clock (pinned only between 26 s and 35 s; its geo recheck is NOT
+  exercised: that ingress has no GeoIP reader, TL review of VEZHA-49). The mTLS question is answered by `transport_security`: the
   ingress is plain h2c, no client certificate is requested or checked, and no
   forwarded-certificate header is read.
 - **Telemetry** (`telemetry_acceptance`): the ingress gets a NATS client, the real

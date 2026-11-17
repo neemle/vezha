@@ -88,6 +88,10 @@ const SNAPSHOTS: &[&str] = &[
 /// Branches that are deliberately NOT characterised, as `(what, why)`.
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
+        "the geo recheck inside the 30 s policy refresh (`run_policy_loop` with a GeoIP reader) and the exact policy refresh period",
+        "found by the TL review's mutations (policy loop with its geo reader replaced by None, and the period changed from 30 s to 31 s, both survive): the policy test runs without a GeoIP reader and is silent at 25 s and fired by 35 s, so the period is pinned only between 26 s and 35 s; a follow-up should add a geo-refresh case and a 29 s / +2 s step",
+    ),
+    (
         "`Enrollment/MintCert`: the `ca_credentials` first-use race between two replicas",
         "needs two processes racing on an empty `ca_credentials` table; by code reading (`ensure_ca_credentials`, `ON CONFLICT DO NOTHING` and a re-select). The 30-minute token expiry IS tested: the lifetime is wall-clock, so `a_bootstrap_token_expires_thirty_minutes_after_it_was_issued` moves it with a cfg(test)-only seam (`GrpcRuntimeState::age_bootstrap_tokens`)",
     ),
@@ -153,7 +157,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
-        "SEVERITY MEDIUM-HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test (VEZHA-160)",
+        "SEVERITY HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test (VEZHA-160)",
     ),
     (
         "handshake_geo_matrix / handshake_matrix",
@@ -165,27 +169,27 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY LOW-MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows (VEZHA-163)",
+        "SEVERITY MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows (VEZHA-163)",
     ),
     (
         "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
-        "SEVERITY MEDIUM-HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
+        "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
     (
         "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards / code reading (validate_join_otp compares with `==`)",
-        "SEVERITY MEDIUM. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison (VEZHA-165)",
+        "SEVERITY HIGH. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison (VEZHA-165)",
     ),
     (
         "two_joins_with_one_otp_can_both_win_when_their_checks_interleave / concurrent_joins_on_one_connection_keep_the_database_consistent",
-        "SEVERITY LOW-MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test (VEZHA-166)",
+        "SEVERITY MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test (VEZHA-166)",
     ),
     (
         "enrollment_persisted_rows",
-        "SEVERITY LOW-MEDIUM. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
+        "SEVERITY LOW. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
     ),
     (
         "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
-        "SEVERITY LOW-MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
+        "SEVERITY MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
     ),
     (
         "enrollment_join_matrix / handshake_matrix",
@@ -193,7 +197,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "connections_that_never_authenticate_are_never_timed_out_and_not_limited",
-        "SEVERITY LOW-MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
+        "SEVERITY MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
     ),
     (
         "a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration",
@@ -201,7 +205,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "telemetry_acceptance",
-        "SEVERITY LOW-MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot (VEZHA-172)",
+        "SEVERITY MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot (VEZHA-172)",
     ),
     (
         "frames_matrix / code reading (last_seen_at is written only by the hello)",
@@ -209,11 +213,11 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "nats_relay",
-        "SEVERITY LOW-MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side) (VEZHA-174)",
+        "SEVERITY MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side) (VEZHA-174)",
     ),
     (
         "duplicate_connection_and_reconnect",
-        "SEVERITY LOW-MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the newer registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test (VEZHA-175)",
+        "SEVERITY MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the newer registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test (VEZHA-175)",
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
@@ -221,7 +225,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "transport_security / code reading (run_ingress_server, ca::mint_agent_cert)",
-        "SEVERITY MEDIUM (a misleading control). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation) (VEZHA-177)",
+        "SEVERITY HIGH (a misleading control, tied to VEZHA-158: the committed stack.yml has no client-certificate TLS option for the ingress router, code reading). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation) (VEZHA-177)",
     ),
     (
         "enrollment_mint_matrix / code reading (agent/src/grpc/stream.rs try_renew_cert)",
@@ -233,7 +237,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "the_database_time_zone_decides_which_licences_count_today / code reading (grpc_modes.rs resolve_license, compute_license_days, issue_trial_license)",
-        "SEVERITY MEDIUM. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`Utc::now()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
+        "SEVERITY LOW. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`Utc::now()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
     ),
     (
         "code reading (grpc_modes.rs mint_cert)",
@@ -4551,7 +4555,8 @@ async fn handshake_policy_refresh() {
         "gRPC AgentControl: the policy refresh the ingress runs every 30 s per stream\n\
          (`run_policy_loop`), driven by the paused tokio clock (no sleeping). The refresh sends\n\
          a ConfigUpdate (collectors from the cluster, `bogus` dropped) and then a PolicyUpdate,\n\
-         re-reads licence, pause and geo from the database, and caches the licence days that\n\
+         re-reads licence and pause from the database (the geo recheck is NOT exercised here:\n\
+         this ingress has no GeoIP reader), and caches the licence days that\n\
          the ingress adds to the telemetry. A policy that stops the agent is TOLD, never enforced.\n\n{}",
         lines.join("\n")
     );
@@ -6064,10 +6069,19 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
     // database whose zone is not UTC disagrees with itself for hours every day. The
     // zone is picked so that its calendar day differs from UTC's right now.
     use chrono::Timelike;
-    let behind = chrono::Utc::now().hour() < 12;
-    let zone = if behind { "Etc/GMT+12" } else { "Etc/GMT-14" };
-    let world = World::create_in_zone(zone).await;
-    let utc_today = chrono::Utc::now().date_naive();
+    // Near 00:00 and 12:00 UTC the zone chosen from the hour can stop differing from UTC
+    // while the world is being created (a second or two): pick again, at most twice.
+    let mut attempt = 0;
+    let (behind, zone, world, utc_today) = loop {
+        let behind = chrono::Utc::now().hour() < 12;
+        let zone = if behind { "Etc/GMT+12" } else { "Etc/GMT-14" };
+        let world = World::create_in_zone(zone).await;
+        let utc_today = chrono::Utc::now().date_naive();
+        if world.today != utc_today || attempt >= 2 {
+            break (behind, zone, world, utc_today);
+        }
+        attempt += 1;
+    };
     assert_ne!(
         world.today, utc_today,
         "the zone {zone} shows another day than UTC"
@@ -6246,7 +6260,7 @@ async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
         .await
         .expect("join");
     enrollment
-        .age_bootstrap_tokens(Duration::from_secs(29 * 60))
+        .age_bootstrap_tokens(Duration::from_secs(29 * 60 + 59))
         .await;
     client
         .mint_cert(grpc::MintCertRequest {
@@ -6260,7 +6274,7 @@ async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
         .await
         .expect("join");
     enrollment
-        .age_bootstrap_tokens(Duration::from_secs(31 * 60))
+        .age_bootstrap_tokens(Duration::from_secs(30 * 60 + 1))
         .await;
     let status = client
         .mint_cert(grpc::MintCertRequest {
