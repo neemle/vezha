@@ -242,6 +242,7 @@ pub(crate) struct Enrollment {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    runtime: Arc<crate::grpc_modes::GrpcRuntimeState>,
 }
 
 impl Enrollment {
@@ -277,11 +278,21 @@ impl Enrollment {
             addr,
             shutdown: Some(tx),
             task,
+            runtime,
         }
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Moves every bootstrap token this process issued `by` closer to its
+    /// 30-minute expiry (the lifetime is wall-clock; see the test seam in
+    /// `grpc_modes`).
+    pub(crate) async fn age_bootstrap_tokens(&self, by: Duration) {
+        self.runtime
+            .age_bootstrap_tokens(chrono::Duration::from_std(by).expect("a small duration"))
+            .await;
     }
 
     pub(crate) async fn channel(&self) -> Channel {

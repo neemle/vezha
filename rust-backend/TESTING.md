@@ -120,7 +120,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 138 snapshots (126 cases, 12 matrices), 36 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
-| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 36 tests (30 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
+| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 43 tests (37 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
@@ -156,9 +156,9 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 36 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (145 tests since suite 6: the suites' tiers, suite 4's and suite
-  5's dedicated tests, suite 6's 30 database tests (about 8 s on their own at 8
-  threads), the evaluator tests and the notification worker tests; 123-126 s
+  Windows development machine (152 tests since suite 6: the suites' tiers, suite 4's and suite
+  5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
+  threads), the evaluator tests and the notification worker tests; 127-129 s
   measured at 8 threads, about the same at 16);
   the plain `cargo test` suite (205 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
@@ -404,9 +404,9 @@ an agent that is really connected to the hub.
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
-matrix rows), 36 tests: 6 run in every `cargo test` (the method inventory guard,
+matrix rows), 43 tests: 6 run in every `cargo test` (the method inventory guard,
 the snapshot-files guard, the pinned / uncovered documentation guard, the
-environment guard, the GeoIP builder, the VEZHA-153 reference guard), 30 need the
+environment guard, the GeoIP builder, the VEZHA-153 reference guard), 37 need the
 database. Not a route suite: it drives the REAL gRPC servers
 (`run_enrollment_server`, `run_ingress_server`) over loopback, no production
 change. Dedicated tests write their snapshots through `record()`, which goes
@@ -442,9 +442,17 @@ contains a certificate, a key, the test identity secret or a port.
   the returned private key matches the certificate's public key; a second mint
   reuses the CA and rotates key, serial and identity secret. The snapshot
   (`enrollment_certificate`) records the structure only: no PEM, key, serial or
-  time. Two dev-dependencies, `rustls-webpki` (feature `ring`) and
-  `rustls-pki-types`, are already in `Cargo.lock`: only this package's dependency
-  list in the lock file grows.
+  time. Notes: `webpki` does NOT check keyUsage (only the extended key usage), so
+  the keyUsage bits rest on the DER reader alone; the CA is created by the first
+  mint a moment before the leaf, so the row one hour BEFORE the leaf's window is also
+  before the CA's window (it shows only that the chain is refused outside validity),
+  while the row one hour AFTER it is inside the CA's 10 years and isolates the leaf;
+  the CA has no path length constraint and the leaf's SAN is exactly one URI (no
+  DNS, IP or e-mail name). Two dev-dependencies, `rustls-webpki` (feature `ring`)
+  and `rustls-pki-types`, are already in the NORMAL dependency graph, but only
+  transitively (async-nats, reqwest, lettre; the same versions and features), so no
+  crate is added to the tree; the direct edge of this package is dev-only and only
+  its dependency list in `Cargo.lock` grows.
 - **The handshake matrices** (`handshake_*`, one row per Hello variant, 99 rows):
   which server (empty, malformed, unknown, nil, upper case, simple, URN, braced),
   what the hello records, IP (peer, `x-forwarded-for`, the agent's public IP,
@@ -487,15 +495,32 @@ contains a certificate, a key, the test identity secret or a port.
   (the three methods and raw calls), `Ingress::start_with` (a GeoIP reader, a NATS
   client), `OpenStream` (a raw `AgentStream`: any hello, any bytes, half-close,
   poll without a timeout), `FakeAgent::connect_as` / `connect_on`, `sign_hello`
-  (the real agent's HMAC), `default_hello`. No production file changed.
-- **Time-dependent rows**: dates come from the database's `CURRENT_DATE` and
-  licences are seeded relative to it; a run that straddles midnight (database
-  time) can flip the `ends today` row. The identity window rows use +-115 / 125 s
-  from the moment of the call, so they hold for a call that takes under 5 s.
+  (the real agent's HMAC), `default_hello`. No production file changed (see the cfg(test) seam below).
+- **Time zone and time-dependent rows**: the ingress compares licence dates with the
+  database's `CURRENT_DATE` (its session time zone) but writes the trial licence
+  from the UTC date, so a database zone other than UTC makes licence results depend
+  on the hour (VEZHA-180). `World::create` therefore sets `ALTER DATABASE ... SET
+  timezone TO 'UTC'` on each clone before anything connects, whatever the zone of
+  the server (the local test Postgres runs in Europe/Paris), so the suite is
+  deterministic; the one test that needs the mismatch,
+  `the_database_time_zone_decides_which_licences_count_today`, picks a zone whose day
+  differs from UTC's right now and asserts the wrong result. Dates are seeded
+  relative to the database's today (UTC in this suite), so a run that straddles
+  UTC midnight can still flip the `ends today` row. The identity window rows use
+  +-115 / 125 s from the moment of the call, so they hold for a call that takes
+  under 5 s (the +-120 s edge itself is listed in `UNCOVERED_BEHAVIOURS`).
+- **One test seam in production code, `cfg(test)` only**: `GrpcRuntimeState::
+  age_bootstrap_tokens` (in `grpc_modes.rs`, not compiled outside tests, no
+  production caller) moves a bootstrap token's wall-clock expiry nearer so the
+  30-minute lifetime can be tested. Everything else in this suite is test code.
+- **Method inventory guard note**: a new `rpc` in the protos fails the BUILD first
+  (E0046, the generated server trait gets a method the service lacks), so the
+  guard's new-method branch is effectively unreachable; what works is its table
+  check (every covering test exists, nothing is claimed for a method the protos lack).
 - Run just the suite: `cargo test -p vezha-backend grpc_ingress_tests -- --include-ignored`
-  (about 8 s, 36 tests); one test by name as usual.
-- `PINNED_QUESTIONABLE` lists 21 findings with severity guess and proof level (test,
-  snapshot, code reading); no tracker ids yet.
+  (about 9 s, 43 tests); one test by name as usual.
+- `PINNED_QUESTIONABLE` lists 24 findings with severity guess, proof level (test,
+  snapshot, code reading) and tracker id (VEZHA-158 .. 181).
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 

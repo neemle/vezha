@@ -4,7 +4,7 @@
 //! Pins what the REAL servers (`grpc_modes::run_enrollment_server` and
 //! `run_ingress_server`, the ones `MODE=enrollment` and `MODE=ingress` run) answer
 //! TODAY. Nothing here says the behaviour is right: what looks wrong is left alone
-//! and listed in [`PINNED_QUESTIONABLE`]. No production code changed; the test
+//! and listed in [`PINNED_QUESTIONABLE`]. No production behaviour changed (one cfg(test) seam in `grpc_modes`); the test
 //! support is `fake_agent` (an Enrollment client, a raw `AgentStream` that sends
 //! any hello and any bytes, `Ingress::start_with` for a GeoIP reader and a NATS
 //! client) and this file.
@@ -88,8 +88,16 @@ const SNAPSHOTS: &[&str] = &[
 /// Branches that are deliberately NOT characterised, as `(what, why)`.
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
-        "`Enrollment/MintCert`: the 30-minute bootstrap token expiry and the `ca_credentials` first-use race between two replicas",
-        "the token lifetime is read from the wall clock (`Utc::now()`), not from the tokio clock, so the paused clock cannot move it, and a real 30-minute wait is not a test; the CA row race needs two processes. Both by code reading (`consume_bootstrap_token`, `ensure_ca_credentials`)",
+        "`Enrollment/MintCert`: the `ca_credentials` first-use race between two replicas",
+        "needs two processes racing on an empty `ca_credentials` table; by code reading (`ensure_ca_credentials`, `ON CONFLICT DO NOTHING` and a re-select). The 30-minute token expiry IS tested: the lifetime is wall-clock, so `a_bootstrap_token_expires_thirty_minutes_after_it_was_issued` moves it with a cfg(test)-only seam (`GrpcRuntimeState::age_bootstrap_tokens`)",
+    ),
+    (
+        "the exact edge of the identity proof's +-120 s window (a boundary of one second)",
+        "the check compares the agent's timestamp with the server's wall clock in whole seconds (`Utc::now().timestamp()`), not the tokio clock, so a row at exactly 120 s is decided by which second the call lands in. The test pins the window from both sides at +-115 / 125 s; a window of 119 or 121 s survives it. Making the edge deterministic would need a clock seam in production code",
+    ),
+    (
+        "the method inventory guard's branch for a NEW proto rpc",
+        "a new `rpc` in the protos fails the BUILD first (the generated server trait gets a method the service does not implement, E0046), so the guard's new-method assertion is effectively unreachable; what it does check is the table against the tests: every covering test must exist and the table may not name a method the protos lack",
     ),
     (
         "`AgentControl/AgentStream`: the Redis publish of every telemetry sample (`vezha:telemetry:<server>` with a 30 s expiry)",
@@ -130,91 +138,106 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 ];
 
 /// Pinned behaviour that looks wrong. Each entry names the test or snapshot that
-/// proves it, a severity guess and the proof level. No tracker ids (the
-/// orchestrator adds them).
+/// proves it, a severity guess and the proof level, and ends with its tracker id.
 ///
 /// The first element lists the proofs, separated by ` / `: tests of this file,
 /// snapshot names, or `code reading`. A guard checks that each exists.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
-        "a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
-        "SEVERITY HIGH (while any server has no identity secret; every server JoinWithOtp creates has none until its agent runs MintCert). For such a server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows",
+        "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
+        "SEVERITY HIGH, but only for a server whose `identity_secret` is NULL: a legacy server, or one whose MintCert never completed (JoinWithOtp creates the server with no secret; MintCert writes it). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
     ),
     (
-        "a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_identity_matrix",
-        "SEVERITY MEDIUM. The identity proof can be replayed: the nonce is never remembered, so a captured Hello is accepted again and on two live connections at once for 120 s either side of its timestamp; the HMAC covers only server id, session id, nonce and timestamp, so the public IP, version and every other field can be changed after signing (the public IP decides the geo check). Proof: test and snapshot rows",
+        "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_identity_matrix",
+        "SEVERITY MEDIUM. The identity proof can be replayed: the nonce is never remembered, so a captured Hello is accepted again, and on two live connections at once (both streams are admitted; the hub then keeps only the newer registration), for 120 s either side of its timestamp; the HMAC covers only server id, session id, nonce and timestamp, so the public IP, version and every other field can be changed after signing (the public IP decides the geo check). Proof: test and snapshot rows (VEZHA-159)",
     ),
     (
         "handshake_matrix / handshake_licence_matrix / handshake_geo_matrix / telemetry_acceptance / handshake_policy_refresh",
-        "SEVERITY MEDIUM-HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test",
+        "SEVERITY MEDIUM-HIGH. Every policy the ingress computes (unlicensed, platform-paused, ingest mode Ignore, geo-blocked, the owner's IP mismatch policy Reject / Ignore, the server's pinned IP, `ip_stick_mode`) is only TOLD to the agent in the Welcome and every 30 s in a PolicyUpdate; nothing is enforced here. An agent that ignores it is admitted, registered, and its telemetry is held by the hub, published to NATS and written to the metrics database; a pinned server reached from another IP is admitted and `last_ip` follows it; `ip_stick_mode` is never read; RejectionReason INVALID_CERT / IP_MISMATCH_REJECTED / CLUSTER_DISABLED and IgnoreReason IP_MISMATCH exist in the proto and are never produced. Proof: snapshots and test (VEZHA-160)",
     ),
     (
         "handshake_geo_matrix / handshake_matrix",
-        "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows)",
+        "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows) (VEZHA-161)",
     ),
     (
         "handshake_licence_matrix",
-        "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows",
+        "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows (VEZHA-162)",
     ),
     (
         "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY LOW-MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows",
+        "SEVERITY LOW-MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows (VEZHA-163)",
     ),
     (
         "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
-        "SEVERITY MEDIUM-HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test",
+        "SEVERITY MEDIUM-HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
     (
         "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards / code reading (validate_join_otp compares with `==`)",
-        "SEVERITY MEDIUM. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison",
+        "SEVERITY MEDIUM. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison (VEZHA-165)",
     ),
     (
         "two_joins_with_one_otp_can_both_win_when_their_checks_interleave / concurrent_joins_on_one_connection_keep_the_database_consistent",
-        "SEVERITY LOW-MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test",
+        "SEVERITY LOW-MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test (VEZHA-166)",
     ),
     (
         "enrollment_persisted_rows",
-        "SEVERITY LOW-MEDIUM. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot",
+        "SEVERITY LOW-MEDIUM. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
     ),
     (
         "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
-        "SEVERITY LOW-MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test",
+        "SEVERITY LOW-MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
     ),
     (
         "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY LOW. Agent-supplied text is stored verbatim with no length or character limit: a 100 000-byte hostname becomes the server's name and hostname, a hostname with a newline and markup is stored as is, a 100 000-byte agent_version is written to `servers.agent_version` (up to the 4 MiB message limit per hello, per server). Proof: snapshot rows",
+        "SEVERITY LOW. Agent-supplied text is stored verbatim with no length or character limit: a 100 000-byte hostname becomes the server's name and hostname, a hostname with a newline and markup is stored as is, a 100 000-byte agent_version is written to `servers.agent_version` (up to the 4 MiB message limit per hello, per server). Proof: snapshot rows (VEZHA-169)",
     ),
     (
         "connections_that_never_authenticate_are_never_timed_out_and_not_limited",
-        "SEVERITY LOW-MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test",
+        "SEVERITY LOW-MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
     ),
     (
         "a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration",
-        "SEVERITY MEDIUM (DoS across users, severity depends on the 2048-frame channel filling). `deliver_tunnel_data` awaits the send into a tunnel's channel while holding the read lock of the tunnel registry: when a consumer stops reading, its agent's whole inbound loop stops (telemetry and command results), a waiting writer then blocks every later reader, so registering ANY tunnel for any server and delivering any other agent's tunnel data and telemetry waits until the stalled consumer drains. Proof: test (channel capacity 1 stands for a full 2048-slot channel)",
+        "SEVERITY MEDIUM (DoS across users, severity depends on the 2048-frame channel filling). `deliver_tunnel_data` awaits the send into a tunnel's channel while holding the read lock of the tunnel registry: when a consumer stops reading, its own agent's whole inbound loop stops (telemetry and command results), and a waiting writer then blocks every later reader, so registering ANY new tunnel for any server and delivering any OTHER agent's tunnel data waits until the stalled consumer drains. Another agent's telemetry or command results stall only when they queue on its own stream behind a tunnel frame (the test shows its telemetry alone progressing). Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
     ),
     (
         "telemetry_acceptance",
-        "SEVERITY LOW-MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot",
+        "SEVERITY LOW-MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot (VEZHA-172)",
     ),
     (
         "frames_matrix / code reading (last_seen_at is written only by the hello)",
-        "SEVERITY LOW. HeartbeatEvent, UserSessionEvent and RemovableStorageEvent are read and dropped (the proto says events are accepted in IGNORE mode), so no removable-storage incident can come from an agent through this path and a heartbeat refreshes nothing; `servers.last_seen_at` is written only by the hello, so it does not move while the agent stays connected. A malformed frame in the middle of a stream ends it with a normal end and no status. Proof: snapshot (the frames), code reading (last_seen_at)",
+        "SEVERITY LOW. HeartbeatEvent, UserSessionEvent and RemovableStorageEvent are read and dropped (the proto says events are accepted in IGNORE mode), so no removable-storage incident can come from an agent through this path and a heartbeat refreshes nothing; `servers.last_seen_at` is written only by the hello, so it does not move while the agent stays connected. A malformed frame in the middle of a stream ends it with a normal end and no status. Proof: snapshot (the frames), code reading (last_seen_at) (VEZHA-173)",
     ),
     (
         "nats_relay",
-        "SEVERITY LOW-MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side)",
+        "SEVERITY LOW-MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side) (VEZHA-174)",
     ),
     (
         "duplicate_connection_and_reconnect",
-        "SEVERITY LOW-MEDIUM. A second stream for a server replaces the first in the hub but the first is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the NEWER registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test",
+        "SEVERITY LOW-MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the newer registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test (VEZHA-175)",
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
-        "SEVERITY LOW. What a caller who knows only a server id learns: `Invalid server_id` (not a UUID) vs `Server not found` vs `Identity proof required` (the server exists AND is enrolled with a secret) vs an admission (it exists and is legacy), so an id is checkable and its protection level visible; every identity failure is reported with RejectionReason SERVER_NOT_FOUND although the server exists; a first message that cannot be decoded returns the nested tonic status as Debug text (`status: Internal, message: ..., details: [], metadata: MetadataMap { ... }`). Proof: snapshot rows",
+        "SEVERITY LOW. What a caller who knows only a server id learns: `Invalid server_id` (not a UUID) vs `Server not found` vs `Identity proof required` (the server exists AND is enrolled with a secret) vs an admission (it exists and is legacy), so an id is checkable and its protection level visible; every identity failure is reported with RejectionReason SERVER_NOT_FOUND although the server exists; a first message that cannot be decoded returns the nested tonic status as Debug text (`status: Internal, message: ..., details: [], metadata: MetadataMap { ... }`). Proof: snapshot rows (VEZHA-176)",
     ),
     (
         "transport_security / code reading (run_ingress_server, ca::mint_agent_cert)",
-        "SEVERITY MEDIUM (a misleading control). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation)",
+        "SEVERITY MEDIUM (a misleading control). The agent certificate MintCert issues (30 days, CN and SPIFFE URI of the server, client-auth) is not used by anything in this code: both servers are plain h2c, no client certificate is requested or checked, no forwarded-certificate header is read, and nothing can revoke a certificate (no CRL, deleting the server revokes nothing; the CA is a 10-year key kept in the `ca_credentials` table). Identity rests on the server id and the optional HMAC alone. Proof: test (no TLS, headers ignored), code reading (no revocation) (VEZHA-177)",
+    ),
+    (
+        "enrollment_mint_matrix / code reading (agent/src/grpc/stream.rs try_renew_cert)",
+        "SEVERITY MEDIUM (certificate renewal can never succeed). MintCert accepts only a bootstrap token that an OTP join or reconnect issued and that this process remembers, once. The agent's renewal (`try_renew_cert`, code reading, agent side) builds its token as `<server id>:<random uuid>` and calls MintCert, which refuses every such token (`Unauthenticated [0x000C0004]`, the random-suffix row of the mint matrix): a certificate near its 30-day expiry cannot be renewed and the agent keeps the old one; nothing at the ingress checks the certificate, so it goes unnoticed. Proof: snapshot (the refusal), code reading (the agent's token) (VEZHA-178)",
+    ),
+    (
+        "a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out / otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards",
+        "SEVERITY HIGH. A reconnect OTP (6 digits, 10 minutes, no attempt limit) is enough to take over an ALREADY ENROLLED server that has an identity secret: whoever guesses it gets a bootstrap token, MintCert issues a certificate and a NEW identity secret and replaces the stored one, so the real agent's secret stops working (`Identity proof required`) and only the attacker authenticates. The only input besides the code is the server id. Proof: test (a window of 41 guesses around the real code stands for the 900 000 values) (VEZHA-179)",
+    ),
+    (
+        "the_database_time_zone_decides_which_licences_count_today / code reading (grpc_modes.rs resolve_license, compute_license_days, issue_trial_license)",
+        "SEVERITY MEDIUM. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`Utc::now()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
+    ),
+    (
+        "code reading (grpc_modes.rs mint_cert)",
+        "SEVERITY LOW. MintCert writes the new identity secret to `servers.identity_secret` BEFORE the response that carries it is sent: a response lost on the way leaves the agent with its old secret and the server with a new one, so the agent can no longer authenticate until a new reconnect OTP is made, and the bootstrap token that would retry is already consumed. Proof: code reading only (the response cannot be dropped deterministically in process) (VEZHA-181)",
     ),
 ];
 
@@ -445,6 +468,13 @@ const SERVERS: &[Srv] = &[
         ..SRV
     },
     Srv {
+        name: "s_secret_pinned",
+        cluster: "c_geo",
+        secret: true,
+        pinned: "203.0.113.77",
+        ..SRV
+    },
+    Srv {
         name: "s_geo2",
         cluster: "c_geo2",
         ..SRV
@@ -478,8 +508,31 @@ struct World {
 }
 
 impl World {
+    /// The world with the database's time zone fixed to UTC: the ingress compares
+    /// licence dates with the database's `CURRENT_DATE` but computes the trial
+    /// licence and the licence-days metric from the UTC date (a defect pinned in
+    /// `the_database_time_zone_decides_which_licences_count_today`), so a database
+    /// that runs in any other zone would make this suite depend on the hour it runs.
     async fn create() -> World {
+        Self::create_in_zone("UTC").await
+    }
+
+    async fn create_in_zone(zone: &str) -> World {
         let test_db = TestDb::create().await.expect("create the test database");
+        {
+            // a database-level setting applies to every NEW session, which includes
+            // the ingress's own pool and the probes
+            let admin = connect_postgres(test_db.url(), "grpc-ingress-zone")
+                .await
+                .expect("connect to the test database");
+            admin
+                .batch_execute(&format!(
+                    "ALTER DATABASE \"{}\" SET timezone TO '{zone}'",
+                    test_db.name()
+                ))
+                .await
+                .expect("set the database time zone");
+        }
         let db = connect_postgres(test_db.url(), "grpc-ingress-world")
             .await
             .expect("connect to the test database");
@@ -599,6 +652,12 @@ impl World {
         db.batch_execute(&sql)
             .await
             .expect("seed the ingress world");
+        let zone_in_force: String = db
+            .query_one("SHOW timezone", &[])
+            .await
+            .expect("the session time zone")
+            .get(0);
+        assert_eq!(zone_in_force, zone, "the database zone setting took effect");
         let today: NaiveDate = db
             .query_one("SELECT CURRENT_DATE", &[])
             .await
@@ -1010,7 +1069,11 @@ struct CertFacts {
     key_usage: Vec<&'static str>,
     extended_key_usage_client_auth_only: Option<bool>,
     san_uris: Vec<String>,
+    /// Subject alternative names that are not URIs (DNS, IP, e-mail, ...).
+    san_other_names: usize,
     is_ca: Option<bool>,
+    /// `pathLenConstraint` of the basic constraints, when present.
+    path_len: Option<u8>,
 }
 
 fn pem_to_der(pem: &[u8]) -> Vec<u8> {
@@ -1080,7 +1143,9 @@ fn parse_cert(der: &[u8]) -> CertFacts {
         key_usage: Vec::new(),
         extended_key_usage_client_auth_only: None,
         san_uris: Vec::new(),
+        san_other_names: 0,
         is_ca: None,
+        path_len: None,
     };
     for item in &tbs[index + 6..] {
         if item.tag != 0xa3 {
@@ -1122,6 +1187,8 @@ fn parse_cert(der: &[u8]) -> CertFacts {
                         facts
                             .san_uris
                             .push(String::from_utf8_lossy(name.body).into_owned());
+                    } else {
+                        facts.san_other_names += 1;
                     }
                 }
             } else if oid == OID_BASIC_CONSTRAINTS {
@@ -1132,6 +1199,10 @@ fn parse_cert(der: &[u8]) -> CertFacts {
                         .first()
                         .is_some_and(|b| b.tag == 0x01 && b.body == [0xff]),
                 );
+                facts.path_len = inner
+                    .iter()
+                    .find(|b| b.tag == 0x02)
+                    .map(|b| *b.body.last().expect("a path length"));
             }
         }
     }
@@ -2071,6 +2142,7 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
     assert_eq!(ca.subject_cn, "Vezha Internal Agent CA");
     assert_eq!(ca.issuer_cn, ca.subject_cn, "self-signed");
     assert_eq!(ca.is_ca, Some(true));
+    assert_eq!(ca.path_len, None, "no path length constraint on the CA");
     assert_eq!(ca.key_usage, ["keyCertSign", "cRLSign"]);
     let ca_days = (ca.not_after - ca.not_before) / 86_400;
     assert_eq!(ca_days, 3650, "a 10-year CA");
@@ -2083,6 +2155,10 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
         leaf.san_uris,
         [format!("spiffe://vezha/server/{server}")],
         "the SPIFFE URI SAN"
+    );
+    assert_eq!(
+        leaf.san_other_names, 0,
+        "no DNS, IP or e-mail name next to the SPIFFE URI"
     );
     assert_eq!(leaf.issuer_cn, "Vezha Internal Agent CA");
     assert_eq!(
@@ -2134,6 +2210,10 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
         verify_chain(&leaf_der, &ca_der, KeyUsage::server_auth(), inside).is_err(),
         "the certificate is not valid as a TLS server certificate"
     );
+    // NOTE: the CA is created by the first mint, a moment before the leaf, so one
+    // hour before the leaf's window is also before the CA's: that row shows only
+    // that the chain is refused outside the validity window. One hour AFTER the
+    // leaf's window is inside the CA's 10 years, so that row isolates the leaf.
     assert!(
         verify_chain(
             &leaf_der,
@@ -2142,7 +2222,12 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
             leaf.not_before - 3600
         )
         .is_err(),
-        "not valid before its window"
+        "not valid before its window (and before the CA's)"
+    );
+    assert!(ca.not_before <= leaf.not_before, "the CA is the older one");
+    assert!(
+        leaf.not_after + 3600 > ca.not_before && leaf.not_after + 3600 < ca.not_after,
+        "the after-window time is inside the CA's validity"
     );
     assert!(
         verify_chain(
@@ -2152,7 +2237,7 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
             leaf.not_after + 3600
         )
         .is_err(),
-        "not valid after its window"
+        "not valid after its window (the CA is still valid: the leaf alone is refused)"
     );
     // a certificate from ANOTHER CA does not chain to this one (the control that
     // proves the checks above can fail)
@@ -2209,13 +2294,13 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
     let validity_days = (leaf.not_after - leaf.not_before) / 86_400;
     let certificate = format!(
         "Agent certificate minted by Enrollment/MintCert (structure; no PEM, key, serial or time is recorded)\n\n\
-         CA\n  subject CN: {}\n  issuer: self-signed\n  version: v{}\n  basic constraints: CA = true\n  key usage: {}\n  validity: {} days from creation\n  \
+         CA\n  subject CN: {}\n  issuer: self-signed\n  version: v{}\n  basic constraints: CA = true, no path length constraint\n  key usage: {}\n  validity: {} days from creation\n  \
          stored in: ca_credentials (id 1; cert and private key in the database)\n\n\
-         agent certificate\n  version: v{}\n  subject CN: <server id>\n  SAN URI: spiffe://vezha/server/<server id>\n  issuer: the CA subject\n  \
+         agent certificate\n  version: v{}\n  subject CN: <server id>\n  SAN: exactly one name, the URI spiffe://vezha/server/<server id> (no DNS, IP or e-mail name)\n  issuer: the CA subject\n  \
          basic constraints: absent (not a CA)\n  key usage: {}\n  extended key usage: clientAuth only\n  signature: ecdsa-with-SHA256\n  \
          validity: {validity_days} days from now\n  serial: 16 random bytes (response: 32 hex chars), equal to the response serial\n  response window == certificate window: yes\n\n\
-         verification with webpki against the CA as the only trust anchor\n  client auth, inside the window: ok\n  client auth REQUIRED-present: ok\n  \
-         as a TLS server certificate: refused\n  before not_before / after not_after: refused\n  against another CA with the same name: refused\n\n\
+         verification with webpki against the CA as the only trust anchor (webpki does not check keyUsage: those bits above rest on the DER reader of the test; it does check the extended key usage)\n  client auth, inside the window: ok\n  client auth REQUIRED-present: ok\n  \
+         as a TLS server certificate: refused\n  before not_before (also before the CA window) / after not_after (inside the CA window: isolates the leaf): refused\n  against another CA with the same name: refused\n\n\
          response\n  key: PKCS#8 private key of the certificate (the CA key is not sent)\n  identity secret: 64 hex chars, rotated on every mint (second mint differs)\n  CA reused by the second mint: yes",
         ca.subject_cn,
         ca.version,
@@ -3654,7 +3739,7 @@ async fn handshake_identity_matrix() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_captured_hello_registers_two_agents_at_once_and_a_legacy_server_id_alone_takes_over_the_commands()
+async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands()
  {
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
@@ -5376,7 +5461,9 @@ async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_regi
     // registry. A consumer that stops reading (a browser that stalls, with its channel
     // full) stops its agent's whole inbound loop (telemetry, command results), and a
     // tokio RwLock that has a waiting writer queues every later reader: registering ANY
-    // tunnel (a write) waits, and with it every other agent's tunnel data.
+    // tunnel (a write) waits, and with it every other agent's tunnel data. Another
+    // agent's telemetry or command results are NOT touched unless they queue on that
+    // agent's own stream behind a tunnel frame.
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
@@ -5416,6 +5503,17 @@ async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_regi
             drop(guard);
         })
     };
+    // another agent's TELEMETRY alone is not affected: it does not touch the tunnel registry
+    agent_b
+        .send_telemetry({
+            let mut t = sample_telemetry(b);
+            t.seq = 903;
+            t
+        })
+        .await;
+    wait_sample(&hub, b, 903).await;
+    // but a TUNNEL frame of that agent queues behind the waiting writer, and its stream,
+    // telemetry included, waits behind that frame
     agent_b.send_terminal("sb", b"for b", 1).await;
     agent_b
         .send_telemetry({
@@ -5434,7 +5532,10 @@ async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_regi
         registration_stalled,
         "a new tunnel registration made progress"
     );
-    assert!(b_stalled, "another agent's telemetry made progress");
+    assert!(
+        b_stalled,
+        "another agent's telemetry queued behind its own tunnel frame made progress"
+    );
     // the consumer drains: everything that waited completes (the cause)
     for _ in 0..3 {
         recv_exact(&mut rx_a, "a stalled frame").await;
@@ -5951,6 +6052,462 @@ async fn transport_security() {
 }
 
 // ---------------------------------------------------------------------------
+// QA round: time zone, takeover by a guessed reconnect OTP, token expiry,
+// connection loss, rejected Welcome, relay duplicates, departed agent
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_database_time_zone_decides_which_licences_count_today() {
+    // The ingress compares licence dates with the database's CURRENT_DATE (its session
+    // time zone) but writes the trial licence from the UTC date (`Utc::now()`): a
+    // database whose zone is not UTC disagrees with itself for hours every day. The
+    // zone is picked so that its calendar day differs from UTC's right now.
+    use chrono::Timelike;
+    let behind = chrono::Utc::now().hour() < 12;
+    let zone = if behind { "Etc/GMT+12" } else { "Etc/GMT-14" };
+    let world = World::create_in_zone(zone).await;
+    let utc_today = chrono::Utc::now().date_naive();
+    assert_ne!(
+        world.today, utc_today,
+        "the zone {zone} shows another day than UTC"
+    );
+    let ingress = Ingress::start(&world.app.state).await;
+    if behind {
+        // database date = yesterday (UTC): a server enrolled NOW gets a trial licence that
+        // starts on the UTC date, which is "tomorrow" for the database: no licence
+        let enrollment = Enrollment::start(&world.app.state).await;
+        let client = enrollment.client().await;
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        let joined = client
+            .join_with_otp(join_request(world.id("c_main"), "222222"))
+            .await
+            .expect("join");
+        let server: Uuid = joined.server_id.parse().unwrap();
+        let start: NaiveDate = world
+            .db
+            .query_one(
+                "SELECT l.start_date FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
+                &[&server],
+            )
+            .await
+            .expect("the trial licence")
+            .get(0);
+        assert_eq!(start, utc_today, "the trial licence starts on the UTC date");
+        let (outcome, _) = run_hello(&world, &ingress, default_hello(server), &[]).await;
+        let HelloOutcome::Welcome(w) = outcome else {
+            panic!("no welcome")
+        };
+        assert_eq!(w.admission, grpc::AdmissionStatus::Admitted as i32);
+        assert_eq!(
+            w.ingest_mode,
+            grpc::IngestMode::Ignore as i32,
+            "a freshly enrolled server is told to ignore: {w:?}"
+        );
+        assert_eq!(
+            w.ignore_reasons,
+            [grpc::IgnoreReason::LicenseExpired as i32]
+        );
+        assert_eq!(w.effective_license, 0);
+    } else {
+        // database date = tomorrow (UTC): a licence that ends on the UTC date is already
+        // over for the database while the UTC day is not
+        world
+            .exec(&format!(
+                "UPDATE licenses SET end_date = '{utc_today}' WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{}')",
+                world.id("s_total")
+            ))
+            .await;
+        let (outcome, _) = run_hello(&world, &ingress, hello_for(&world, "s_total"), &[]).await;
+        let HelloOutcome::Welcome(w) = outcome else {
+            panic!("no welcome")
+        };
+        assert_eq!(
+            w.ingest_mode,
+            grpc::IngestMode::Ignore as i32,
+            "a licence ending today (UTC) is already expired: {w:?}"
+        );
+        assert_eq!(
+            w.ignore_reasons,
+            [grpc::IgnoreReason::LicenseExpired as i32]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let enrolled = enrol(&world, &client, "c_main").await;
+    let server = enrolled.server;
+    let secret_1 = enrolled.mint.identity_secret_hex.clone();
+    let now = || chrono::Utc::now().timestamp();
+
+    // the real agent works with its secret; a bare UUID is refused (a fully enrolled server)
+    let real = FakeAgent::connect_as(
+        &ingress,
+        sign_hello(default_hello(server), &secret_1, NONCE, now()),
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_online(&hub, server).await;
+    drop(real);
+    wait_offline(&hub, server).await;
+    let mut bare = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    assert_eq!(
+        bare.welcome().await.rejection_message,
+        "Identity proof required"
+    );
+
+    // the owner has an outstanding reconnect OTP; the attacker knows only the server id
+    // and guesses (a window of 41 codes around it stands for the 900 000 possible)
+    let outstanding: u32 = world
+        .http_reconnect_otp("c_main", server)
+        .await
+        .parse()
+        .expect("a numeric OTP");
+    let mut attempts = 0;
+    let mut bootstrap = None;
+    for guess in outstanding.saturating_sub(40).max(100_000)..1_000_000u32 {
+        attempts += 1;
+        match client
+            .reconnect_with_otp(reconnect_request(server, &guess.to_string()))
+            .await
+        {
+            Ok(response) => {
+                bootstrap = Some(response.bootstrap_token);
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::NotFound),
+        }
+    }
+    assert!(attempts <= 41, "{attempts} guesses");
+    let reminted = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: bootstrap.expect("the guess opened the enrollment"),
+        })
+        .await
+        .expect("the attacker is issued a certificate and a new identity secret");
+    assert_ne!(reminted.identity_secret_hex, secret_1);
+
+    // the REAL agent can no longer authenticate; the attacker can
+    let mut old = ingress
+        .open_stream(
+            Some(hello_message(sign_hello(
+                default_hello(server),
+                &secret_1,
+                "ffeeddccbbaa99887766554433221100",
+                now(),
+            ))),
+            &[],
+        )
+        .await
+        .expect("open");
+    let welcome = old.welcome().await;
+    assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
+    assert_eq!(welcome.rejection_message, "Identity proof required");
+    let attacker = FakeAgent::connect_as(
+        &ingress,
+        sign_hello(
+            default_hello(server),
+            &reminted.identity_secret_hex,
+            NONCE,
+            now(),
+        ),
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_online(&hub, server).await;
+    assert_eq!(
+        attacker.welcome.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_bootstrap_token_expires_thirty_minutes_after_it_was_issued() {
+    // the lifetime is wall-clock; `age_bootstrap_tokens` is a cfg(test) seam in
+    // `grpc_modes` that moves a token's expiry nearer
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let young = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("join");
+    enrollment
+        .age_bootstrap_tokens(Duration::from_secs(29 * 60))
+        .await;
+    client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: young.bootstrap_token,
+        })
+        .await
+        .expect("a token aged 29 minutes still works");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let old = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("join");
+    enrollment
+        .age_bootstrap_tokens(Duration::from_secs(31 * 60))
+        .await;
+    let status = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: old.bootstrap_token.clone(),
+        })
+        .await
+        .expect_err("a token aged 31 minutes is refused");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert_eq!(status.message(), "[0x000C0004] Invalid bootstrap token");
+}
+
+/// Runs `call` while the only connection of its server is killed in the middle of its
+/// first query: a table lock holds the query, the backend is terminated, the pool's
+/// retry runs a second query that is released by the lock going away.
+async fn survive_a_killed_connection<T: Send + 'static>(
+    world: &World,
+    table: &str,
+    query_prefix: &str,
+    call: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let locker = connect_postgres(&url, "retry-locker")
+        .await
+        .expect("a lock connection");
+    locker
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;"
+        ))
+        .await
+        .expect("take the table lock");
+    let handle = tokio::spawn(call);
+    let waiting = format!(
+        "SELECT pid::bigint FROM pg_stat_activity WHERE datname = current_database() \
+         AND wait_event_type = 'Lock' AND query LIKE '{query_prefix}%' ORDER BY pid"
+    );
+    let first: i64 = within("the first attempt to wait on the lock", STEP, async {
+        loop {
+            let rows = world.db.query(waiting.as_str(), &[]).await.expect("pids");
+            if let Some(row) = rows.first() {
+                return row.get(0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    world
+        .exec(&format!("SELECT pg_terminate_backend({first})"))
+        .await;
+    within("the retry on a new connection", STEP, async {
+        loop {
+            let rows = world.db.query(waiting.as_str(), &[]).await.expect("pids");
+            if rows.iter().any(|r| r.get::<_, i64>(0) != first) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    locker.batch_execute("COMMIT").await.expect("release");
+    within("the call", STEP, handle)
+        .await
+        .expect("the call task")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_database_connection_lost_in_the_middle_of_a_join_or_reconnect_is_retried_once() {
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let pool = crate::PgPool::new(&url, "retry-pool")
+        .await
+        .expect("a pool of its own");
+    let enrollment = Enrollment::start_with_pool(&world.app.state, pool).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+    let result = survive_a_killed_connection(
+        &world,
+        "cluster_join_otps",
+        "SELECT otp, expires_at FROM cluster_join_otps",
+        {
+            let client = client.clone();
+            async move { client.join_with_otp(join_request(main, "222222")).await }
+        },
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "the join was retried on a new connection: {result:?}"
+    );
+    let after = probe(&world, main, world.id("owner")).await;
+    assert_eq!(after.servers - before.servers, 1, "exactly one server");
+
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    let server = world.id("s_total");
+    let result = survive_a_killed_connection(
+        &world,
+        "server_reconnect_otps",
+        "SELECT otp, expires_at FROM server_reconnect_otps",
+        {
+            let client = client.clone();
+            async move {
+                client
+                    .reconnect_with_otp(reconnect_request(server, "111111"))
+                    .await
+            }
+        },
+    )
+    .await;
+    assert!(result.is_ok(), "the reconnect was retried: {result:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rejected_welcome_carries_nothing_but_the_reason() {
+    // the rejected hello is for a server that EXISTS, has a pinned IP and a licence
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    for server in [world.id("s_secret_pinned"), Uuid::new_v4()] {
+        let mut stream = ingress
+            .open_stream(Some(hello_message(default_hello(server))), &[])
+            .await
+            .expect("open");
+        let w = stream.welcome().await;
+        assert_eq!(w.admission, grpc::AdmissionStatus::Rejected as i32);
+        assert_eq!(
+            w.rejection_reason,
+            grpc::RejectionReason::ServerNotFound as i32
+        );
+        assert!(!w.rejection_message.is_empty());
+        assert_eq!(w.ingest_mode, 0);
+        assert!(w.ignore_reasons.is_empty());
+        assert_eq!(w.effective_license, 0, "no licence level");
+        assert!(w.license_expires_at.is_none(), "no licence expiry");
+        assert_eq!(w.ip_mismatch_policy, 0);
+        assert!(w.effective_ip.is_empty(), "no effective IP");
+        assert!(w.pinned_ip.is_empty(), "no pinned IP");
+        assert!(w.metric_config.is_none(), "no metric config");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_nats_relay_is_started_once_per_server_however_often_the_agent_reconnects() {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    nats.respond("barrier.", |_| Some(b"ok".to_vec()));
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client.clone()),
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let id = server.to_string();
+    let first = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    drop(first);
+    wait_offline(&hub, server).await;
+    let second = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    // a round trip through the ingress's own NATS connection: its earlier SUBs were
+    // written before this request, and the stub reads a connection in order
+    for _ in 0..3 {
+        within(
+            "a barrier request",
+            STEP,
+            ingress_client.request("barrier.x", "".into()),
+        )
+        .await
+        .expect("a barrier reply");
+    }
+    let subscriptions: Vec<String> = nats
+        .subscriptions()
+        .into_iter()
+        .filter(|s| s.contains(&id))
+        .collect();
+    assert_eq!(
+        subscriptions.len(),
+        3,
+        "one command, one tunnel and one config subscription, not more after a reconnect: {subscriptions:?}"
+    );
+    let mark = second.mark();
+    within(
+        "a relayed command",
+        STEP,
+        business.request(
+            format!("vezha.cmd.{server}"),
+            r#"{"command_type":10}"#.into(),
+        ),
+    )
+    .await
+    .expect("a reply");
+    for _ in 0..3 {
+        within(
+            "a barrier request",
+            STEP,
+            ingress_client.request("barrier.x", "".into()),
+        )
+        .await
+        .expect("a barrier reply");
+    }
+    let commands = second
+        .received_since(mark)
+        .iter()
+        .filter(|r| matches!(r, Received::Command { .. }))
+        .count();
+    assert_eq!(commands, 1, "one request reaches the agent once");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_departed_agent_leaves_no_telemetry_and_no_connection_behind() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let mut agent = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    agent.send_telemetry(sample_telemetry(server)).await;
+    wait_sample(&hub, server, 7).await;
+    agent.disconnect();
+    wait_offline(&hub, server).await;
+    within(
+        "the last sample to be dropped with the connection",
+        STEP,
+        async {
+            while hub.latest_telemetry(server).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    assert_eq!(hub.connected_count().await, 0);
+}
+
+// ---------------------------------------------------------------------------
 // The method inventory guard
 // ---------------------------------------------------------------------------
 
@@ -6195,9 +6752,13 @@ fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
             text.contains("Proof:"),
             "a pinned entry states its proof level: {text}"
         );
+        let id = text
+            .strip_suffix(')')
+            .and_then(|t| t.rsplit_once("(VEZHA-"))
+            .map(|(_, n)| n);
         assert!(
-            !text.contains("VEZHA-1"),
-            "tracker ids are added by the orchestrator"
+            id.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
+            "a pinned entry ends with its tracker id `(VEZHA-nnn)`: {text}"
         );
     }
 }

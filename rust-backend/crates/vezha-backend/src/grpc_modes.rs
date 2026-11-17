@@ -663,6 +663,16 @@ impl GrpcRuntimeState {
         token
     }
 
+    /// TEST ONLY (VEZHA-49): moves every outstanding bootstrap token `by` closer
+    /// to its expiry, because the token lifetime is read from the wall clock and
+    /// not from the tokio clock. Compiled only for tests; no production caller.
+    #[cfg(test)]
+    pub(crate) async fn age_bootstrap_tokens(&self, by: Duration) {
+        for session in self.bootstrap_tokens.write().await.values_mut() {
+            session.expires_at -= by;
+        }
+    }
+
     async fn consume_bootstrap_token(&self, token: &str) -> Option<Uuid> {
         let mut tokens = self.bootstrap_tokens.write().await;
         let session = tokens.remove(token)?;

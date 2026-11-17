@@ -4,7 +4,7 @@ CA
   subject CN: Vezha Internal Agent CA
   issuer: self-signed
   version: v3
-  basic constraints: CA = true
+  basic constraints: CA = true, no path length constraint
   key usage: keyCertSign, cRLSign
   validity: 3650 days from creation
   stored in: ca_credentials (id 1; cert and private key in the database)
@@ -12,7 +12,7 @@ CA
 agent certificate
   version: v3
   subject CN: <server id>
-  SAN URI: spiffe://vezha/server/<server id>
+  SAN: exactly one name, the URI spiffe://vezha/server/<server id> (no DNS, IP or e-mail name)
   issuer: the CA subject
   basic constraints: absent (not a CA)
   key usage: digitalSignature, keyEncipherment
@@ -22,11 +22,11 @@ agent certificate
   serial: 16 random bytes (response: 32 hex chars), equal to the response serial
   response window == certificate window: yes
 
-verification with webpki against the CA as the only trust anchor
+verification with webpki against the CA as the only trust anchor (webpki does not check keyUsage: those bits above rest on the DER reader of the test; it does check the extended key usage)
   client auth, inside the window: ok
   client auth REQUIRED-present: ok
   as a TLS server certificate: refused
-  before not_before / after not_after: refused
+  before not_before (also before the CA window) / after not_after (inside the CA window: isolates the leaf): refused
   against another CA with the same name: refused
 
 response
