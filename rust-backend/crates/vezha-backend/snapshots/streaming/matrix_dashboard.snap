@@ -1,0 +1,15 @@
+matrix: dashboard
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+GET /api/platform-admin/dashboard
+  anonymous       401 0x0008000A missing bearer token
+  platform admin  101
+  owner           403 0x0008000B platform admin role is required
+  Admin           403 0x0008000B platform admin role is required
+  Manager         403 0x0008000B platform admin role is required
+  Viewer          403 0x0008000B platform admin role is required
+  outsider        403 0x0008000B platform admin role is required
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

@@ -1,0 +1,10 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/vnc
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x000B0002",
+  "error": "missing token"
+}

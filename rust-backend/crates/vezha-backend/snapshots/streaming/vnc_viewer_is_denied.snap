@@ -1,0 +1,16 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/vnc
+> auth: bearer token of a cluster Viewer member
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x000B0009",
+  "error": "Admin or Owner role required for remote-control sessions"
+}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

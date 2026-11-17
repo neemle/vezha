@@ -1,0 +1,10 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream
+> transport: plain HTTP over a loopback socket (the router served by axum::serve)
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x000E0001",
+  "error": "missing token"
+}

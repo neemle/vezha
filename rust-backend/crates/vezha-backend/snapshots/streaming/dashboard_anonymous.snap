@@ -1,0 +1,10 @@
+GET /api/platform-admin/dashboard
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x0008000A",
+  "error": "missing bearer token"
+}

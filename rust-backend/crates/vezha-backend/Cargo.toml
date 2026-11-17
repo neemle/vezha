@@ -46,3 +46,12 @@ tonic-build = "0.12.3"
 # TEST ONLY (VEZHA-43): `ServiceExt::oneshot` drives the real axum Router in
 # process. Already in Cargo.lock (axum depends on it with `util`).
 tower = { version = "0.5", features = ["util"] }
+# TEST ONLY (VEZHA-48): the WebSocket CLIENT of the real-socket tier
+# (`socket_harness`). Already in Cargo.lock at this exact version (axum's `ws`
+# feature serves with it), with the `handshake` feature axum already enables, so
+# no crate is added to the dependency tree.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# TEST ONLY (VEZHA-48): `tokio::time::pause` / `advance`, so the 30 s command
+# timeout of the hub can be reached in a test without waiting. A feature of the
+# tokio already in the tree, not a new crate; it is off in non-test builds.
+tokio = { workspace = true, features = ["test-util"] }

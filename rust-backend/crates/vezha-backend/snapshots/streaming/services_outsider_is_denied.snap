@@ -1,0 +1,11 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/services
+> auth: bearer token of a user outside the cluster
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00030022",
+  "error": "No access to this server"
+}

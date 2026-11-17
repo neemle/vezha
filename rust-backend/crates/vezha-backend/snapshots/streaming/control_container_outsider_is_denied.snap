@@ -1,0 +1,15 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/restart
+> auth: bearer token of a user outside the cluster
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00030022",
+  "error": "No access to this server"
+}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

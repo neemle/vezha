@@ -1,0 +1,14 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/live-telemetry
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+200 OK
+cache-control: no-cache
+content-type: text/event-stream
+
+<empty body>
+
+server-sent events the client read (at most 1):
+  1.
+       : no data

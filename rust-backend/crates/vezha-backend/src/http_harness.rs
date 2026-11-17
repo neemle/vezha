@@ -193,6 +193,31 @@ impl TestRequest {
         self
     }
 
+    /// (VEZHA-48) The request as plain data for the real-socket tier
+    /// (`socket_harness`): `(method, path, headers, body)` with the same
+    /// headers `into_http` would send (the merged `Cookie`, the client IP).
+    pub(crate) fn into_wire(
+        self,
+        app_ip: &str,
+    ) -> (String, String, Vec<(String, String)>, Vec<u8>) {
+        let mut headers = self.headers;
+        if !self.cookies.is_empty() {
+            let joined = self
+                .cookies
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            headers.push(("cookie".to_string(), joined));
+        }
+        match &self.client_ip {
+            ClientIp::AppDefault => headers.push(("x-forwarded-for".to_string(), app_ip.to_string())),
+            ClientIp::Fixed(ip) => headers.push(("x-forwarded-for".to_string(), ip.clone())),
+            ClientIp::Absent => {}
+        }
+        (self.method, self.path, headers, self.body)
+    }
+
     fn into_http(self, app_ip: &str) -> Request<Body> {
         let mut builder = Request::builder()
             .method(self.method.as_str())

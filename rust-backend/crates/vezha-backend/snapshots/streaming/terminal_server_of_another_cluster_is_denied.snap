@@ -1,0 +1,16 @@
+GET /api/clusters/{other_cluster_id}/servers/{other_server_id}/terminal
+> auth: bearer token of a cluster owner
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x00030022",
+  "error": "No access to this server"
+}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

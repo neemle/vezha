@@ -1,0 +1,11 @@
+GET /api/platform-admin/dashboard
+> auth: bearer token of a valid user
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+403 Forbidden
+content-type: application/json
+
+{
+  "code": "0x0008000B",
+  "error": "platform admin role is required"
+}

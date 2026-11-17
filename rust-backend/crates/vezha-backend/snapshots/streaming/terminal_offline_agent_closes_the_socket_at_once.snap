@@ -1,0 +1,15 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/terminal
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+101 Switching Protocols
+
+<empty body>
+
+websocket, as the client saw it:
+  handshake: 101, Upgrade: websocket, Sec-WebSocket-Accept verified by the client
+  the server ended the socket by itself: close frame without a code
+
+database rows, before -> after the call:
+  audit rows TerminalOpen: 0 -> 1

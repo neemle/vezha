@@ -1,0 +1,16 @@
+matrix: historical_stream
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> metrics database: a plain-Postgres stand-in for TimescaleDB with the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream
+  anonymous       401 0x000E0001 missing token
+  platform admin  200
+  owner           200
+  Admin           200
+  Manager         403 0x00FF0005 server access denied
+  Viewer          403 0x00FF0005 server access denied
+  outsider        403 0x00FF0004 server access denied
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

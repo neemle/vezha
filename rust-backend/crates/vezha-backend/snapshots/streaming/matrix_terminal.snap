@@ -1,0 +1,16 @@
+matrix: terminal
+> every cell runs on its own fresh copy of the fixture database
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/terminal
+  anonymous       401 0x000B0001 missing token
+  platform admin  101
+  owner           101
+  Admin           101
+  Manager         403 0x000B0009 Admin or Owner role required for remote-control sessions
+  Viewer          403 0x000B0009 Admin or Owner role required for remote-control sessions
+  outsider        403 0x00030022 No access to this server
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

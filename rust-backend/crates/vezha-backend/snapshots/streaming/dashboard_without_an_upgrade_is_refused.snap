@@ -1,0 +1,8 @@
+GET /api/platform-admin/dashboard
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+400 Bad Request
+content-type: text/plain; charset=utf-8
+
+Connection header did not include 'upgrade'

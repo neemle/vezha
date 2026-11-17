@@ -1,0 +1,15 @@
+matrix: post_control_service
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+
+POST /api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/restart
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  200
+  owner           200
+  Admin           200
+  Manager         200
+  Viewer          200
+  outsider        403 0x00030022 No access to this server
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted

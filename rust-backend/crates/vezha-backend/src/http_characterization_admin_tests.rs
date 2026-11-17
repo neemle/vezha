@@ -31,8 +31,8 @@
 //! Deliberately NOT here: `GET /api/platform-admin/dashboard`. It is a
 //! WebSocket upgrade (`stream_admin_dashboard` takes a `WebSocketUpgrade`
 //! extractor and streams a JSON snapshot every 3 s), not an SSE route and not a
-//! request/response route; it stays in `characterization::DEFERRED_GROUPS` for
-//! the streaming suite (VEZHA-48).
+//! request/response route; the streaming suite (suite 5, `streaming`,
+//! VEZHA-48) owns it and records it over a real loopback socket.
 //!
 //! # What is recorded
 //!
@@ -109,11 +109,11 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
         "GET /api/platform-admin/dashboard (WebSocket)",
-        "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; owned by the streaming suite (VEZHA-48) through characterization::DEFERRED_GROUPS. Its 401/403 are not reachable IN-PROCESS; over a real loopback socket they probably are (by code reading the 401/403 are returned before the upgrade), which VEZHA-48 should record together with the ?token= query parameter (VEZHA-99)",
+        "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; since VEZHA-48 it is owned and recorded by the streaming suite (`snapshots/streaming/`: 401 / 403 over a real socket, the first snapshot, the `?token=` query parameter, the 3 s cadence)",
     ),
     (
-        "tracked, not exercised: fail-open blocked/deleted check on a DB error (VEZHA-96), pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98), dashboard accepting the token as ?token= (VEZHA-99)",
-        "found by reading the code; they need fault injection, concurrency or the WebSocket suite (VEZHA-48), so no snapshot backs them",
+        "tracked, not exercised: fail-open blocked/deleted check on a DB error (VEZHA-96), pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98)",
+        "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
     ),
     (
         "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",
@@ -2631,11 +2631,11 @@ async fn deleting_a_customer_evicts_it_from_the_in_memory_cache_only_when_keyclo
     }
 }
 
-/// `stream_admin_dashboard` is deferred (VEZHA-48): it is a WebSocket upgrade,
-/// and its authentication (401 / 403) runs in the handler body, after the
-/// `WebSocketUpgrade` extractor. The in-process router has no socket, so no
-/// request can get past the extractor; this records what it answers instead.
-/// (Over a real socket the 401 / 403 are probably reachable: VEZHA-48.)
+/// `stream_admin_dashboard` is owned by the streaming suite (VEZHA-48): it is a
+/// WebSocket upgrade, and its authentication (401 / 403) runs in the handler
+/// body, after the `WebSocketUpgrade` extractor. The in-process router has no
+/// socket, so no request can get past the extractor; this records what it
+/// answers instead. (The 401 / 403 over a real socket are recorded in suite 5.)
 #[tokio::test]
 async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token() {
     assert_clean_environment();

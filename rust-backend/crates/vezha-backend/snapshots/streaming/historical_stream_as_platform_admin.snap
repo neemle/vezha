@@ -1,0 +1,24 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=60
+> auth: bearer token of a valid platform admin
+> metrics database: a plain-Postgres stand-in for TimescaleDB with the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+200 OK
+cache-control: no-cache
+content-type: text/event-stream
+
+<empty body>
+
+server-sent events the client read (at most 10):
+  1.
+       data (JSON): {"chunk":0,"done":false,"metrics":[{"avg":36.25,"bucket":"<ts>","max":52.0,"metricKey":"cpu.total","min":9.0}],"totalChunks":4}
+  2.
+       data (JSON): {"chunk":1,"done":false,"metrics":[{"avg":40.0,"bucket":"<ts>","max":40.0,"metricKey":"cpu.total","min":40.0}],"totalChunks":4}
+  3.
+       data (JSON): {"chunk":2,"done":false,"metrics":[],"totalChunks":4}
+  4.
+       data (JSON): {"chunk":3,"done":false,"metrics":[],"totalChunks":4}
+  5.
+       data (JSON): {"chunk":4,"done":true,"metrics":[],"totalChunks":4}
+  6. (the server ended the stream)

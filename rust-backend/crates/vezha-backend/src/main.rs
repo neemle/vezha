@@ -53,6 +53,12 @@ mod http_characterization_tests;
 #[cfg(test)]
 mod http_characterization_alerts_tests;
 #[cfg(test)]
+mod http_characterization_streaming_tests;
+#[cfg(test)]
+mod fake_agent;
+#[cfg(test)]
+mod socket_harness;
+#[cfg(test)]
 mod http_harness;
 #[cfg(test)]
 mod mail_stub;

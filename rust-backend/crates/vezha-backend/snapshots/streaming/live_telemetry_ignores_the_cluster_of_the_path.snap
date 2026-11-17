@@ -1,0 +1,18 @@
+GET /api/clusters/{other_cluster_id}/servers/{server_id}/live-telemetry
+> auth: bearer token of a cluster owner
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+200 OK
+cache-control: no-cache
+content-type: text/event-stream
+
+<empty body>
+
+server-sent events the client read (at most 1):
+  1.
+       data (JSON): {"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"processEntries":[],"processGroups":[],"seq":7,"timestamp":"<ts>"}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

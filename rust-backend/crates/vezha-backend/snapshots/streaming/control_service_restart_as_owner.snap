@@ -1,0 +1,18 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/restart
+> auth: bearer token of a cluster owner
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "output": "agent output for command 1",
+  "success": true
+}
+
+database rows, before -> after the call:
+  audit_log rows: 3 -> 3
+
+messages the agent received over its gRPC stream during the call:
+  command 1 {"service_name":"nginx.service"}

@@ -1,0 +1,9 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/restart
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x00010023",
+  "error": "missing bearer token"
+}

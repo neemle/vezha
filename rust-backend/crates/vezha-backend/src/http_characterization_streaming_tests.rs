@@ -1,0 +1,2506 @@
+//! HTTP characterization suite 5: server operations that talk to the agent or
+//! stream - WebSocket tunnels, Server-Sent Events, services, docker, and the
+//! platform-admin dashboard socket (VEZHA-48).
+//!
+//! Pins what the router answers TODAY for the routes the earlier suites could not
+//! reach: they need an agent connected to the hub, a real WebSocket upgrade or a
+//! streamed body. Nothing here says the behaviour is right: what looks wrong is
+//! left alone and listed in [`PINNED_QUESTIONABLE`]. The case DSL and the
+//! guards are `characterization`; the real-socket tier is `socket_harness`; the
+//! agent is `fake_agent`; the database world is the cluster fixture of suite 2
+//! (`cluster_fixture`) plus a metrics stand-in with three hours of samples.
+//!
+//! # Scope (the in-scope predicate is [`in_scope`]; 12 routes)
+//!
+//! * `GET .../servers/{id}/live-telemetry` (SSE) and
+//!   `.../historical-metrics-stream` (SSE)
+//! * `GET .../servers/{id}/services`, `POST .../services/{name}/{action}`
+//! * `GET .../docker/containers`, `POST .../containers/{id}/{action}`,
+//!   `GET .../containers/{id}/logs`, `POST .../docker/images/prune`
+//! * the three tunnels, WebSockets: `GET .../docker/containers/{id}/exec`,
+//!   `GET .../servers/{id}/terminal`, `GET .../servers/{id}/vnc`
+//! * `GET /api/platform-admin/dashboard` (WebSocket)
+//!
+//! The server routes that suite 2 already owns (get / update / delete / pause /
+//! upgrade / reconnect-otp / license-assignments / license-log / metrics-range /
+//! historical-metrics) and the forensic / integrity proxies (suite 4) stay where
+//! they are: only what `DEFERRED_GROUPS` held moved here. Metrics-range and
+//! historical-metrics, which depend on TimescaleDB, are recorded in suite 2
+//! against the plain-Postgres stand-in; the gap is listed in its
+//! `UNCOVERED_BEHAVIOURS` and again here for the stream (VEZHA-31).
+//!
+//! # The execution modes (see `characterization::Transport`)
+//!
+//! * `InProcess` (suites 1-4): `Router::oneshot`. Used here for every route that
+//!   answers with plain JSON, so the 401 / 403 / 404 of a stream or a tunnel is
+//!   recorded the same way as elsewhere.
+//! * `Socket`, `Sse`, `WebSocket`: the SAME router served by `axum::serve` on a
+//!   loopback port; a WebSocket case records the handshake (a refused one is the
+//!   HTTP answer it is), the frames the client read, whether the server kept the
+//!   socket open (proved by a ping, never by a sleep) and the server's side of a
+//!   client close; an SSE case records the events it read.
+//! * `Env::Agent(script)`: the agent of server web-01 is connected THROUGH THE
+//!   REAL INGRESS gRPC SERVER (hello / welcome, commands answered by the script,
+//!   tunnel bytes and telemetry both ways) and the snapshot lists the commands
+//!   and tunnel bytes the agent received.
+//!
+//! The byte-level behaviour of the tunnels (what is relayed unchanged in which
+//! direction, who closes what) and the stream timings are dedicated tests below
+//! (`tunnel_*`, `sse_*`), not snapshots.
+
+use axum::http::StatusCode;
+use futures_util::future::LocalBoxFuture;
+
+use super::characterization::{
+    Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Transport, Who,
+    assert_case_names_unique_and_snapshot_safe, assert_every_case_has_a_recorded_snapshot,
+    assert_every_route_has_a_database_tier_denial, assert_every_route_has_a_success_and_a_denial,
+    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
+    assert_reasons_documented, build_database_app, call, case, matrix, run_suite,
+};
+use super::cluster_fixture;
+use super::connect_postgres;
+use super::fake_agent::AgentScript;
+use super::pg_test_harness::TestDb;
+
+const SUITE_NAME: &str = "streaming";
+
+/// In-scope routes that no case covers, as `("METHOD path", reason)`.
+const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
+
+/// Branches of covered routes that are deliberately NOT characterised.
+const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
+    (
+        "historical-metrics-stream, historical-metrics and metrics-range against TimescaleDB (VEZHA-31)",
+        "the metrics database is a plain-Postgres stand-in (`seed_metrics`): `metric_samples` and `metric_samples_1m` are ordinary tables, so the handlers' SQL is recorded (chunking, coarsening by `intervalMinutes`, weighted averages, the swallowed chunk error) but not the continuous aggregate's real-time union of materialised and raw rows, its refresh lag, compression or retention. The extension is not faked. `historical-metrics` and `metrics-range` stay owned and recorded by suite 2 with the same limit",
+    ),
+    (
+        "live-telemetry: the 15 s SSE keep-alive",
+        "the stream emits an event every second, so axum's keep-alive (15 s of silence) never fires there; it is proved on the historical stream, where a chunk query blocked by a table lock goes quiet (`sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is_slow`)",
+    ),
+    (
+        "live-telemetry, services and containers read from Redis when the agent is connected to another node",
+        "`read_telemetry_from_redis` does a Redis `GET` of a protobuf sample; the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, so only the hub path (this node's agent) and the no-sample answer are recorded",
+    ),
+    (
+        "hub errors: `Agent not connected` 502 0x000D0012, `Send to agent failed` 500 0x000D0008, `Command waiter dropped`",
+        "each needs the agent to vanish between `is_online` and the send, or its receiving half to close while the hub still lists it: a race a test cannot force deterministically. What is recorded: no agent (502 0x000D0011, every route), the 30 s timeout (504 0x000D0013, by moving the paused clock in `a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504` for the service command; the same `execute_agent_command_local` serves docker, forensic and integrity), an agent that answers success=false, and an agent that disappeared before the call",
+    ),
+    (
+        "forensic-report and integrity routes: the 504 timeout and the agent's own error mapping beyond 'success=false'",
+        "the hub path of those routes is the same `execute_agent_command_local` (recorded here for a JSON answer and for a failure in `forensic_and_integrity_proxies_reach_a_connected_agent_through_the_hub` and `a_failing_agent_through_the_hub_is_the_agents_text_in_a_500`); suite 4 keeps ownership of the routes and its snapshots are unchanged. What a REAL agent answers (watch documents, report chunks) is the agent's contract (VEZHA-49)",
+    ),
+    (
+        "the NATS tunnel relay's silence watchdog (re-subscribe after 25 s without traffic, exponential backoff, give up after 6 attempts)",
+        "`tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing` records the framing and subjects on the NATS stub; the 25 s / 5 s timers and the re-subscribe loop need a NATS server that drops subscriptions, which the stub does not model",
+    ),
+    (
+        "WebSocket idle behaviour: the 10 s server ping is never answered-checked, no idle timeout, no per-user or per-server limit on sessions",
+        "by code reading (`relay_local_loop`, `run_terminal_local_with_audit`): the server sends a ping every 10 s and ignores whether a pong comes back; a silent peer is detected only by a failed write. A test would have to wait out a TCP timeout",
+    ),
+    (
+        "WebSocket frame size and backpressure: axum's default message limit (64 MiB) is not lowered, a tunnel has a 2048-message channel in each direction",
+        "by code reading; a client frame is forwarded as ONE gRPC message to the agent whose own receive limit is the agent's contract, and the buffers are bounded by message COUNT, not bytes. Only the agent-to-backend limit (4 MiB, tonic's default) is proved: `tunnel_an_oversized_agent_message_tears_the_agent_connection_down`",
+    ),
+    (
+        "TerminalAuditCtx command parsing (escape sequences, backspace, Ctrl+C, tab) and its fire-and-forget audit write",
+        "the parser is private to `main.rs` and cannot be reached by a test module outside it; what is recorded is its observable effect through a real session: a typed line becomes a `TerminalCommand` audit row (including a password typed at a prompt)",
+    ),
+    (
+        "the watchdog of the dashboard WebSocket",
+        "`stream_admin_dashboard` wraps its socket in the same `run_ws_with_session_watchdog` as the tunnels; it is proved for the terminal (`tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership`) and not repeated per route",
+    ),
+];
+
+/// Pinned behaviour that looks wrong. Snapshots and tests record it as is;
+/// changing it is a deliberate decision. Each entry names the proof and a
+/// severity guess (no tracker id: the orchestrator adds them).
+const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
+    (
+        "control_service_viewer_can_restart_a_service / control_container_viewer_can_restart_a_container / prune_images_viewer_can_prune_images / matrix_post_control_service / matrix_post_control_container / matrix_post_prune_images",
+        "SEVERITY HIGH. Any cluster MEMBER, a Viewer included, can start / stop / restart services, start / stop / restart containers and prune docker images on a server: the routes check `verify_server_access` (membership) only, while the terminal, VNC and docker exec need Admin or Owner (0x000B0009). The read-only role can take a service down. Proof: snapshots",
+    ),
+    (
+        "container_logs_default_tail_is_1000 / matrix_get_container_logs",
+        "SEVERITY MEDIUM. A Viewer or Manager can read the logs of ANY container by id (a command to the agent, `tail` defaulting to 1000 lines); container logs commonly carry credentials and personal data, and the id is not checked against the containers the agent reports. Proof: snapshots",
+    ),
+    (
+        "control_service_name_reaches_the_agent_decoded_and_unchecked / control_container_id_reaches_the_agent_decoded_and_unchecked / container_logs_tail_is_passed_through_unvalidated / container_exec_container_id_reaches_the_agent_decoded_and_unchecked",
+        "SEVERITY MEDIUM (depends on the agent). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. Whether that is exploitable is the agent's contract (VEZHA-49). Proof: snapshots show the backend side only",
+    ),
+    (
+        "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
+        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited (TerminalOpen / TerminalCommand / TerminalClose). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test",
+    ),
+    (
+        "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it",
+        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test",
+    ),
+    (
+        "tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership / tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership / sse_live_telemetry_keeps_streaming_after_the_user_is_blocked",
+        "SEVERITY HIGH. An open session is authorised once, at the upgrade. A user who is blocked or deleted keeps a working terminal / VNC / exec / dashboard for up to 60 s (the watchdog interval; proved by moving the clock) and is then dropped with no close frame and no reason; a user who is REMOVED from the cluster or demoted is never dropped (the watchdog reads only the blocked / deleted state, by design per its comment); and the SSE live-telemetry stream has no watchdog at all, so a blocked user keeps receiving telemetry indefinitely. Proof: tests (the 60 s bound by the paused clock)",
+    ),
+    (
+        "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
+        "SEVERITY MEDIUM. `GET /api/platform-admin/dashboard` accepts the access token as `?token=` (and a blank one counts as missing), although the other streams and tunnels dropped the query token (TASK-039-D: tokens in URLs land in logs, browser history and Referer headers) and answer 401 to it. The most privileged socket is the one that still takes it. Proof: test",
+    ),
+    (
+        "terminal_accepts_a_foreign_origin",
+        "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot",
+    ),
+    (
+        "tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_cluster / live_telemetry_ignores_the_cluster_of_the_path / historical_stream_ignores_the_cluster_of_the_path / services_ignore_the_cluster_of_the_path",
+        "SEVERITY LOW-MEDIUM. The `{cluster_id}` of the path is ignored by every route here (the server id alone decides); the terminal parses it and writes its audit rows under THAT cluster, so a session on a server of cluster A opened through the path of cluster C is audited in cluster C and absent from A's audit log. Same family as suite 2's path finding. Proof: snapshots and test",
+    ),
+    (
+        "tunnel_terminal_needs_no_licence_and_ignores_a_paused_server",
+        "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test",
+    ),
+    (
+        "tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keystroke / tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close",
+        "SEVERITY LOW. When the agent's stream ends the browser's socket stays open and keeps answering pings (the relay loop watches only its own channel, which the hub's tunnel registry keeps alive) until the user types, when the failed send ends it; and the agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything. A dead terminal looks connected. Proof: tests",
+    ),
+    (
+        "tunnel_an_oversized_agent_message_tears_the_agent_connection_down",
+        "SEVERITY LOW-MEDIUM. One agent message above tonic's 4 MiB default decode limit (a VNC frame, a telemetry sample, terminal output) is a stream error: the hub deregisters the agent, every session and the telemetry stop, and the browser's socket stays open on a dead tunnel. No limit is configured on the ingress server. Proof: test",
+    ),
+    (
+        "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
+        "SEVERITY LOW. `activeVncSessions` is the constant 0 (an open VNC session is not counted), and `activeTerminalSessions` pairs a TerminalClose with EVERY earlier TerminalOpen of the same user and server, so closing one of two concurrent terminals makes both stop counting; sessions that die without a close row (a backend restart) count as active for 24 h. Proof: test",
+    ),
+    (
+        "historical_stream_viewer_is_denied / historical_stream_manager_is_denied vs matrix_live_telemetry",
+        "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. Proof: snapshots",
+    ),
+    (
+        "sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes / historical_stream_owner_four_hourly_chunks_then_done",
+        "SEVERITY LOW-MEDIUM. A chunk whose query fails is logged and sent as an EMPTY chunk (`metrics: []`), then the stream finishes normally: the client cannot tell 'no data' from 'the database failed'. The `done` event carries `chunk` = `totalChunks` (4 of 4, one past the last data chunk). With a business database but no metrics database the route answers 500 0x000E0003 instead of an empty stream. Proof: snapshots and test",
+    ),
+    (
+        "control_service_agent_failure_is_a_200_with_success_false / control_container_agent_failure_is_a_200_with_success_false / container_logs_agent_failure_is_a_200_with_success_false / prune_images_agent_failure_is_a_200_with_success_false",
+        "SEVERITY LOW. When the agent reports that a command failed the route still answers 200 with `success: false` and the error text, while the forensic and integrity proxies of suite 4 turn the same failure into a 500 with the agent's text: two conventions for one situation. Proof: snapshots",
+    ),
+    (
+        "live_telemetry_with_the_other_optional_sections_asked_for / live_telemetry_viewer_first_two_events",
+        "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process data unconditionally; the fake agent's sample has none, so the snapshots show the empty keys: the data itself is by code reading); the services and containers sections obey their flags. Proof: snapshots (keys), code reading (data)",
+    ),
+];
+
+/// Snapshots written by dedicated tests rather than by the case table: none.
+const EXTRA_SNAPSHOTS: &[&str] = &[];
+
+pub(crate) static SUITE: Suite = Suite {
+    name: SUITE_NAME,
+    in_scope,
+    cases,
+    matrices,
+    seed: cluster_fixture::seed,
+    seed_metrics: Some(seed_metrics),
+    metrics_note: "the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)",
+    db_note: "database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)",
+    strict_coverage: true,
+    uncovered_routes: UNCOVERED_ROUTES,
+    uncovered_behaviours: UNCOVERED_BEHAVIOURS,
+    pinned: PINNED_QUESTIONABLE,
+    extra_snapshots: EXTRA_SNAPSHOTS,
+};
+
+/// The in-scope predicate: the dashboard socket and the server sub-resources
+/// that stream or talk to the agent (everything `DEFERRED_GROUPS` held).
+fn in_scope(path: &str) -> bool {
+    if path == "/api/platform-admin/dashboard" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/clusters/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').skip(1).collect();
+    matches!(
+        segments.as_slice(),
+        [
+            "servers",
+            _,
+            "live-telemetry"
+                | "historical-metrics-stream"
+                | "services"
+                | "docker"
+                | "terminal"
+                | "vnc",
+            ..
+        ]
+    )
+}
+
+#[test]
+fn the_in_scope_predicate_selects_the_streaming_and_agent_routes() {
+    for path in [
+        "/api/platform-admin/dashboard",
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry",
+        "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream",
+        "/api/clusters/{cluster_id}/servers/{server_id}/services",
+        "/api/clusters/{cluster_id}/servers/{server_id}/services/{service_name}/{action}",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/exec",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune",
+        "/api/clusters/{cluster_id}/servers/{server_id}/terminal",
+        "/api/clusters/{cluster_id}/servers/{server_id}/vnc",
+    ] {
+        assert!(in_scope(path), "{path}");
+    }
+    for path in [
+        "/api/platform-admin/users",
+        "/api/platform-admin/dashboard/x",
+        "/api/clusters/{cluster_id}/servers/{server_id}",
+        "/api/clusters/{cluster_id}/servers/{server_id}/pause",
+        "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics",
+        "/api/clusters/{cluster_id}/servers/{server_id}/metrics-range",
+        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        "/api/clusters/{cluster_id}/stats",
+        "/api/alert-rules",
+        "",
+    ] {
+        assert!(!in_scope(path), "{path}");
+    }
+}
+
+#[test]
+fn in_scope_routes_are_covered_or_listed() {
+    assert_in_scope_routes_covered_or_listed(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_success_and_denial() {
+    assert_every_route_has_a_success_and_a_denial(&SUITE);
+}
+
+#[test]
+fn every_route_has_a_recorded_database_tier_denial_of_an_authenticated_caller() {
+    assert_every_route_has_a_database_tier_denial(&SUITE);
+}
+
+#[test]
+fn case_names_are_unique_and_snapshot_safe() {
+    assert_case_names_unique_and_snapshot_safe(&SUITE);
+}
+
+#[test]
+fn every_recorded_snapshot_belongs_to_a_case_or_matrix() {
+    assert_no_orphan_snapshots(&SUITE);
+}
+
+#[test]
+fn every_case_and_matrix_has_a_recorded_snapshot() {
+    assert_every_case_has_a_recorded_snapshot(&SUITE);
+}
+
+#[test]
+fn uncovered_and_pinned_entries_are_documented_with_a_reason() {
+    assert_reasons_documented(&SUITE);
+}
+
+#[tokio::test]
+async fn in_memory_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Memory).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_cases_match_their_snapshots() {
+    run_suite(&SUITE, Tier::Database).await;
+}
+
+// ---------------------------------------------------------------------------
+// The database world
+// ---------------------------------------------------------------------------
+
+/// The metrics stand-in: the cluster fixture's samples plus history for web-01
+/// that makes the historical stream emit four hourly chunks. Everything is
+/// aligned to the HOUR `H` of the seed time (so the minute the suite runs at does
+/// not matter): the oldest raw sample at H-3h sets the chunk grid
+/// ([H-3h, H-2h), [H-2h, H-1h), [H-1h, H), [H, now]); the first chunk holds four
+/// 1-minute buckets at :07 (avg 10, 1 sample), :08 (avg 20, 1), :13 (avg 30, 2)
+/// and :40 (avg 50, 4), the second one bucket at :07 (avg 40), the third and
+/// fourth none. The `intervalMinutes` coarsening then shows: 1 minute -> four
+/// buckets, 5 minutes -> {:07, :08} (avg 15), {:13} (30), {:40} (50), 30 minutes
+/// -> {:07, :08, :13} (avg 22.5) and {:40} (50), 60 minutes -> one (avg 36.25), so
+/// a clamp to 30 instead of 60 (or to 2 instead of 1) is visible.
+fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, ()> {
+    Box::pin(async move {
+        cluster_fixture::seed_metrics(db, fixture).await;
+        let client = connect_postgres(db.url(), "streaming-metrics-stand-in")
+            .await
+            .expect("connect to the metrics stand-in");
+        let web = fixture.id("server_id");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+                     ('{web}', 'cpu.total', 5, date_trunc('hour', NOW()) - interval '3 hours');
+                 INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count) VALUES
+                     (date_trunc('hour', NOW()) - interval '3 hours' + interval '7 minutes', '{web}', 'cpu.total', 10, 9, 11, 1),
+                     (date_trunc('hour', NOW()) - interval '3 hours' + interval '8 minutes', '{web}', 'cpu.total', 20, 18, 22, 1),
+                     (date_trunc('hour', NOW()) - interval '3 hours' + interval '13 minutes', '{web}', 'cpu.total', 30, 28, 33, 2),
+                     (date_trunc('hour', NOW()) - interval '3 hours' + interval '40 minutes', '{web}', 'cpu.total', 50, 47, 52, 4),
+                     (date_trunc('hour', NOW()) - interval '2 hours' + interval '7 minutes', '{web}', 'cpu.total', 40, 40, 40, 1);"
+            ))
+            .await
+            .expect("seed the historical samples");
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+const LIVE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry";
+const HISTORY: &str = "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream";
+const SERVICES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/services";
+const SERVICE_RESTART: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/restart";
+const CONTAINERS: &str = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers";
+const CONTAINER_RESTART: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/restart";
+const CONTAINER_LOGS: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs";
+const CONTAINER_EXEC: &str =
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec";
+const PRUNE: &str = "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune";
+const TERMINAL: &str = "/api/clusters/{cluster_id}/servers/{server_id}/terminal";
+const VNC: &str = "/api/clusters/{cluster_id}/servers/{server_id}/vnc";
+const DASHBOARD: &str = "/api/platform-admin/dashboard";
+
+const OBLIGING: Env = Env::Agent(AgentScript::Obliging);
+const FAILING: Env = Env::Agent(AgentScript::Failing);
+
+const ACTORS: &[Actor] = &[
+    Actor::Anonymous,
+    Actor::As(Who::Admin),
+    Actor::As(Who::Owner),
+    Actor::As(Who::ClusterAdmin),
+    Actor::As(Who::Manager),
+    Actor::As(Who::Viewer),
+    Actor::As(Who::Outsider),
+    Actor::As(Who::Blocked),
+    Actor::As(Who::Deleted),
+];
+
+const WS_HEAD: Transport = Transport::WebSocketHead;
+const SSE_HEAD: Transport = Transport::Sse { events: 0 };
+
+// ---------------------------------------------------------------------------
+// The case table
+// ---------------------------------------------------------------------------
+
+fn cases() -> Vec<Case> {
+    let mut all = memory_cases();
+    all.extend(telemetry_cases());
+    all.extend(history_cases());
+    all.extend(service_cases());
+    all.extend(docker_cases());
+    all.extend(tunnel_cases());
+    all.extend(dashboard_cases());
+    all
+}
+
+fn memory_cases() -> Vec<Case> {
+    vec![
+        // no token at all: every one of these is a plain 401 before anything else
+        case("live_telemetry_anonymous", "GET", LIVE).over_socket(),
+        case("historical_stream_anonymous", "GET", HISTORY).over_socket(),
+        case("services_anonymous", "GET", SERVICES),
+        case("control_service_anonymous", "POST", SERVICE_RESTART),
+        case("containers_anonymous", "GET", CONTAINERS),
+        case("control_container_anonymous", "POST", CONTAINER_RESTART),
+        case("container_logs_anonymous", "GET", CONTAINER_LOGS),
+        case("prune_images_anonymous", "POST", PRUNE),
+        case("terminal_anonymous", "GET", TERMINAL).websocket(0),
+        case("vnc_anonymous", "GET", VNC).websocket(0),
+        case("container_exec_anonymous", "GET", CONTAINER_EXEC).websocket(0),
+        case("dashboard_anonymous", "GET", DASHBOARD).websocket(0),
+        // the same, with a token the identity provider does not know
+        case("terminal_with_a_garbage_token", "GET", TERMINAL)
+            .creds(super::characterization::Creds::BadBearer)
+            .websocket(0),
+        case("dashboard_with_a_garbage_token", "GET", DASHBOARD)
+            .creds(super::characterization::Creds::BadBearer)
+            .websocket(0),
+        // a plain (non-admin) user against the admin dashboard
+        case("dashboard_as_a_plain_user_is_denied", "GET", DASHBOARD)
+            .bearer_of(Who::User)
+            .websocket(0),
+        case(
+            "dashboard_as_a_platform_admin_streams_the_snapshot_in_memory",
+            "GET",
+            DASHBOARD,
+        )
+        .bearer_of(Who::Admin)
+        .websocket(1),
+        // no business database: the stream refuses, the tunnels cannot find the server
+        case(
+            "historical_stream_in_memory_has_no_database",
+            "GET",
+            HISTORY,
+        )
+        .bearer_of(Who::User)
+        .over_socket(),
+        case("terminal_in_memory_unknown_server", "GET", TERMINAL)
+            .bearer_of(Who::User)
+            .websocket(0),
+        case("live_telemetry_in_memory_unknown_server", "GET", LIVE)
+            .bearer_of(Who::User)
+            .over_socket(),
+        case("services_in_memory_unknown_server", "GET", SERVICES).bearer_of(Who::User),
+        // a handshake is required first: the in-process router answers 426
+        case("terminal_without_an_upgrade_is_refused", "GET", TERMINAL).bearer_of(Who::User),
+    ]
+}
+
+fn telemetry_cases() -> Vec<Case> {
+    const FLAGS: &str = "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeServices=true&includeContainers=true";
+    vec![
+        case("live_telemetry_viewer_first_two_events", "GET", FLAGS)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(2),
+        case("live_telemetry_default_flags_omit_services_and_containers", "GET", LIVE)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_with_the_other_optional_sections_asked_for", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true&includeWebStats=true&includeStreamWeb=true")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_without_telemetry_is_a_no_data_comment", "GET", LIVE)
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_authenticated_by_the_auth_cookie", "GET", LIVE)
+            .creds(super::characterization::Creds::Cookie)
+            .who(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_as_platform_admin", "GET", LIVE)
+            .bearer_of(Who::Admin)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_outsider_is_denied", "GET", LIVE)
+            .bearer_of(Who::Outsider)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_blocked_user_is_denied", "GET", LIVE)
+            .bearer_of(Who::Blocked)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_unknown_server_is_not_found", "GET", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/live-telemetry")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_invalid_server_id", "GET", "/api/clusters/{cluster_id}/servers/not-a-uuid/live-telemetry")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .sse(1),
+        case("live_telemetry_ignores_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/live-telemetry")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .sse(1),
+    ]
+}
+
+fn history_cases() -> Vec<Case> {
+    const SLOW: &str = "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=60";
+    vec![
+        case("historical_stream_owner_four_hourly_chunks_then_done", "GET", HISTORY)
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_interval_minutes_is_clamped_to_60", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=1000")
+            .bearer_of(Who::ClusterAdmin)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_interval_minutes_zero_is_clamped_to_one", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=0")
+            .bearer_of(Who::ClusterAdmin)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_interval_minutes_below_one_is_clamped_to_one", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=-5")
+            .bearer_of(Who::ClusterAdmin)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_server_with_one_sample_has_one_empty_chunk", "GET", "/api/clusters/{cluster_id}/servers/{db_server_id}/historical-metrics-stream")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_server_without_samples_is_just_the_done_event", "GET", "/api/clusters/{other_cluster_id}/servers/{other_server_id}/historical-metrics-stream")
+            .bearer_of(Who::Admin)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_as_platform_admin", "GET", SLOW)
+            .bearer_of(Who::Admin)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(10),
+        case("historical_stream_viewer_is_denied", "GET", HISTORY)
+            .bearer_of(Who::Viewer)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_manager_is_denied", "GET", HISTORY)
+            .bearer_of(Who::Manager)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_outsider_is_denied", "GET", HISTORY)
+            .bearer_of(Who::Outsider)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_blocked_user_is_denied", "GET", HISTORY)
+            .bearer_of(Who::Blocked)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_unknown_server_is_not_found", "GET", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/historical-metrics-stream")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_invalid_server_id", "GET", "/api/clusters/{cluster_id}/servers/not-a-uuid/historical-metrics-stream")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_non_numeric_interval_is_a_query_error", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=abc")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_without_a_metrics_database_is_a_500", "GET", HISTORY)
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .over_socket(),
+        case("historical_stream_ignores_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/historical-metrics-stream")
+            .bearer_of(Who::Owner)
+            .env(Env::Metrics)
+            .shared_db()
+            .sse(1),
+    ]
+}
+
+fn service_cases() -> Vec<Case> {
+    vec![
+        // GET services: read from the hub's last telemetry sample
+        case("services_without_telemetry_is_an_empty_list", "GET", SERVICES)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("services_viewer_lists_the_agents_services", "GET", SERVICES)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
+        case("services_outsider_is_denied", "GET", SERVICES)
+            .bearer_of(Who::Outsider)
+            .shared_db(),
+        case("services_blocked_user_is_denied", "GET", SERVICES)
+            .bearer_of(Who::Blocked)
+            .shared_db(),
+        case("services_unknown_server_is_not_found", "GET", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/services")
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("services_invalid_server_id", "GET", "/api/clusters/{cluster_id}/servers/not-a-uuid/services")
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("services_ignore_the_cluster_of_the_path", "GET", "/api/clusters/{other_cluster_id}/servers/{server_id}/services")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        // POST services/{name}/{action}: a command to the agent
+        case("control_service_restart_as_owner", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .probes(&[AUDIT_ALL]),
+        case("control_service_start_as_cluster_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/start")
+            .bearer_of(Who::ClusterAdmin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_stop_as_platform_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/stop")
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_viewer_can_restart_a_service", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_outsider_is_denied", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_blocked_user_is_denied", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Blocked)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_invalid_action", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/reload")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_the_agents_own_service_is_refused", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/vezha-agent.service/stop")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_name_reaches_the_agent_decoded_and_unchecked", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx%3B%20rm%20-rf%20%2F/restart")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_service_without_a_connected_agent_is_a_502", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("control_service_agent_failure_is_a_200_with_success_false", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Owner)
+            .env(FAILING)
+            .shared_db(),
+        case("control_service_unknown_server_is_not_found", "POST", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/services/nginx.service/restart")
+            .bearer_of(Who::Owner)
+            .shared_db(),
+    ]
+}
+
+fn docker_cases() -> Vec<Case> {
+    vec![
+        case("containers_without_telemetry_is_an_empty_list", "GET", CONTAINERS)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("containers_viewer_lists_the_agents_containers", "GET", CONTAINERS)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
+        case("containers_outsider_is_denied", "GET", CONTAINERS)
+            .bearer_of(Who::Outsider)
+            .shared_db(),
+        case("containers_blocked_user_is_denied", "GET", CONTAINERS)
+            .bearer_of(Who::Blocked)
+            .shared_db(),
+        case("control_container_restart_as_owner", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .probes(&[AUDIT_ALL]),
+        case("control_container_start_as_cluster_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/start")
+            .bearer_of(Who::ClusterAdmin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_stop_as_platform_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/stop")
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_viewer_can_restart_a_container", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_outsider_is_denied", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_invalid_action", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/kill")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_id_reaches_the_agent_decoded_and_unchecked", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/restart")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("control_container_without_a_connected_agent_is_a_502", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("control_container_agent_failure_is_a_200_with_success_false", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Owner)
+            .env(FAILING)
+            .shared_db(),
+        case("container_logs_default_tail_is_1000", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .probes(&[AUDIT_ALL]),
+        case("container_logs_tail_is_passed_through_unvalidated", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=-1%3B%20all")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db(),
+        case("container_logs_outsider_is_denied", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db(),
+        case("container_logs_without_a_connected_agent_is_a_502", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("container_logs_agent_failure_is_a_200_with_success_false", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Owner)
+            .env(FAILING)
+            .shared_db(),
+        case("prune_images_as_owner", "POST", PRUNE)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .probes(&[AUDIT_ALL]),
+        case("prune_images_viewer_can_prune_images", "POST", PRUNE)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
+        case("prune_images_outsider_is_denied", "POST", PRUNE)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db(),
+        case("prune_images_without_a_connected_agent_is_a_502", "POST", PRUNE)
+            .bearer_of(Who::Owner)
+            .shared_db(),
+        case("prune_images_agent_failure_is_a_200_with_success_false", "POST", PRUNE)
+            .bearer_of(Who::Owner)
+            .env(FAILING)
+            .shared_db(),
+    ]
+}
+
+const AUDIT_OPEN: (&str, &str) = (
+    "audit rows TerminalOpen",
+    "SELECT count(*) FROM audit_log WHERE action = 'TerminalOpen'",
+);
+const AUDIT_ALL: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log");
+
+fn tunnel_cases() -> Vec<Case> {
+    vec![
+        // ---- terminal ----
+        case("terminal_as_owner_opens_and_stops_a_session", "GET", TERMINAL)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 9)
+            .probes(&[AUDIT_OPEN]),
+        case("terminal_as_cluster_admin", "GET", TERMINAL)
+            .bearer_of(Who::ClusterAdmin)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 9),
+        case("terminal_as_platform_admin", "GET", TERMINAL)
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 9),
+        case("terminal_manager_is_denied", "GET", TERMINAL)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_viewer_is_denied", "GET", TERMINAL)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_outsider_is_denied", "GET", TERMINAL)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_blocked_user_is_denied", "GET", TERMINAL)
+            .bearer_of(Who::Blocked)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_deleted_user_is_denied", "GET", TERMINAL)
+            .bearer_of(Who::Deleted)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_server_of_another_cluster_is_denied", "GET", "/api/clusters/{other_cluster_id}/servers/{other_server_id}/terminal")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("terminal_unknown_server_is_not_found", "GET", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/terminal")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket(0),
+        case("terminal_invalid_server_id", "GET", "/api/clusters/{cluster_id}/servers/not-a-uuid/terminal")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket(0),
+        case("terminal_invalid_cluster_id_is_a_400_after_authorisation", "GET", "/api/clusters/not-a-uuid/servers/{server_id}/terminal")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket(0),
+        case("terminal_offline_agent_closes_the_socket_at_once", "GET", TERMINAL)
+            .bearer_of(Who::Owner)
+            .own_db()
+            .websocket_closed_by_server()
+            .probes(&[AUDIT_OPEN]),
+        case("terminal_authenticated_by_the_auth_cookie", "GET", TERMINAL)
+            .creds(super::characterization::Creds::Cookie)
+            .who(Who::Owner)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 9),
+        case("terminal_accepts_a_foreign_origin", "GET", TERMINAL)
+            .bearer_of(Who::Owner)
+            .header("origin", "https://evil.example")
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 9),
+        // ---- vnc ----
+        case("vnc_as_owner_starts_and_stops_a_session", "GET", VNC)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 4)
+            .probes(&[AUDIT_ALL]),
+        case("vnc_as_platform_admin", "GET", VNC)
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 4),
+        case("vnc_viewer_is_denied", "GET", VNC)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("vnc_outsider_is_denied", "GET", VNC)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("vnc_unknown_server_is_not_found", "GET", "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/vnc")
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket(0),
+        case("vnc_offline_agent_closes_the_socket_at_once", "GET", VNC)
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket_closed_by_server(),
+        // ---- docker exec ----
+        case("container_exec_as_owner_starts_and_stops_a_session", "GET", CONTAINER_EXEC)
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 17)
+            .probes(&[AUDIT_ALL]),
+        case("container_exec_as_platform_admin", "GET", CONTAINER_EXEC)
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 17),
+        case("container_exec_viewer_is_denied", "GET", CONTAINER_EXEC)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("container_exec_outsider_is_denied", "GET", CONTAINER_EXEC)
+            .bearer_of(Who::Outsider)
+            .env(OBLIGING)
+            .shared_db()
+            .websocket(0),
+        case("container_exec_container_id_reaches_the_agent_decoded_and_unchecked", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/exec")
+            .bearer_of(Who::Owner)
+            .env(OBLIGING)
+            .own_db()
+            .websocket_until_stop(0, 17),
+        case("container_exec_offline_agent_closes_the_socket_at_once", "GET", CONTAINER_EXEC)
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket_closed_by_server(),
+    ]
+}
+
+fn dashboard_cases() -> Vec<Case> {
+    vec![
+        case(
+            "dashboard_as_platform_admin_streams_the_first_snapshot",
+            "GET",
+            DASHBOARD,
+        )
+        .bearer_of(Who::Admin)
+        .shared_db()
+        .websocket(1),
+        case(
+            "dashboard_with_a_metrics_database_counts_online_servers",
+            "GET",
+            DASHBOARD,
+        )
+        .bearer_of(Who::Admin)
+        .env(Env::Metrics)
+        .shared_db()
+        .websocket(1),
+        case("dashboard_cluster_owner_is_denied", "GET", DASHBOARD)
+            .bearer_of(Who::Owner)
+            .shared_db()
+            .websocket(0),
+        case("dashboard_outsider_is_denied", "GET", DASHBOARD)
+            .bearer_of(Who::Outsider)
+            .shared_db()
+            .websocket(0),
+        case("dashboard_blocked_user_is_denied", "GET", DASHBOARD)
+            .bearer_of(Who::Blocked)
+            .shared_db()
+            .websocket(0),
+        case("dashboard_deleted_user_is_denied", "GET", DASHBOARD)
+            .bearer_of(Who::Deleted)
+            .shared_db()
+            .websocket(0),
+        case(
+            "dashboard_authenticated_by_the_auth_cookie",
+            "GET",
+            DASHBOARD,
+        )
+        .creds(super::characterization::Creds::Cookie)
+        .who(Who::Admin)
+        .shared_db()
+        .websocket(1),
+        case("dashboard_without_an_upgrade_is_refused", "GET", DASHBOARD)
+            .bearer_of(Who::Admin)
+            .shared_db(),
+    ]
+}
+
+fn matrices() -> Vec<Matrix> {
+    let plain_get = |name: &'static str, path: &'static str, env: Env| {
+        matrix(name, ACTORS, Db::Shared).env(env).route("GET", path)
+    };
+    let plain_post = |name: &'static str, path: &'static str| {
+        matrix(name, ACTORS, Db::Shared)
+            .env(OBLIGING)
+            .route("POST", path)
+    };
+    vec![
+        matrix("live_telemetry", ACTORS, Db::Shared)
+            .env(OBLIGING)
+            .transport(SSE_HEAD)
+            .route("GET", LIVE),
+        matrix("historical_stream", ACTORS, Db::Shared)
+            .env(Env::Metrics)
+            .transport(SSE_HEAD)
+            .route("GET", HISTORY),
+        plain_get("get_services", SERVICES, OBLIGING),
+        plain_post("post_control_service", SERVICE_RESTART),
+        plain_get("get_containers", CONTAINERS, OBLIGING),
+        plain_post("post_control_container", CONTAINER_RESTART),
+        plain_get("get_container_logs", CONTAINER_LOGS, OBLIGING),
+        plain_post("post_prune_images", PRUNE),
+        matrix("terminal", ACTORS, Db::Own)
+            .env(OBLIGING)
+            .transport(WS_HEAD)
+            .route("GET", TERMINAL),
+        matrix("vnc", ACTORS, Db::Own)
+            .env(OBLIGING)
+            .transport(WS_HEAD)
+            .route("GET", VNC),
+        matrix("container_exec", ACTORS, Db::Own)
+            .env(OBLIGING)
+            .transport(WS_HEAD)
+            .route("GET", CONTAINER_EXEC),
+        matrix("dashboard", ACTORS, Db::Shared)
+            .transport(WS_HEAD)
+            .route("GET", DASHBOARD),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated tests: what a snapshot cannot express (bytes, directions, closes,
+// timings). All of them need the database tier (the fake agent is admitted
+// against the servers table).
+// ---------------------------------------------------------------------------
+
+use std::time::{Duration, Instant};
+
+use super::characterization::{scalar, token_spec};
+use super::fake_agent::{self, Received};
+use super::http_harness::next_client_ip;
+use super::socket_harness::{
+    STEP, SseStream, WsClient, WsEvent, WsOutcome, http_request, sse_open, within, ws_connect,
+};
+
+/// A database app with the fake agent of web-01 connected (see `Env::Agent`).
+async fn agent_app(script: AgentScript) -> (Built, TestDirs) {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Agent(script), &dirs).await;
+    (built, dirs)
+}
+
+/// `Authorization: Bearer <token of who>` plus a fresh client IP.
+fn auth(built: &Built, who: Who) -> Vec<(String, String)> {
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(who, built.fixture.as_ref()));
+    vec![
+        ("authorization".to_string(), format!("Bearer {token}")),
+        ("x-forwarded-for".to_string(), next_client_ip()),
+    ]
+}
+
+fn resolve(built: &Built, template: &str) -> String {
+    built.fixture.as_ref().expect("a fixture").resolve(template)
+}
+
+/// Opens a tunnel WebSocket as `who` and returns it with the session id the
+/// backend gave the fake agent in its start command (`start_cmd`).
+async fn open_tunnel(
+    built: &Built,
+    who: Who,
+    template: &str,
+    start_cmd: i32,
+) -> (WsClient, String) {
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(addr, &resolve(built, template), &auth(built, who)).await;
+    let WsOutcome::Open(ws, _) = outcome else {
+        panic!("the tunnel handshake was refused");
+    };
+    let session = agent.session_of(start_cmd, mark).await;
+    (*ws, session)
+}
+
+/// Waits until the fake agent has received a tunnel message that `pick` accepts.
+async fn agent_got<T>(
+    built: &Built,
+    what: &str,
+    mark: usize,
+    pick: impl Fn(&Received) -> Option<T>,
+) -> T {
+    built
+        .agent
+        .as_ref()
+        .expect("a fake agent")
+        .wait_for(what, mark, STEP, pick)
+        .await
+}
+
+fn terminal_data(session: &str, data: Vec<u8>, action: i32) -> impl Fn(&Received) -> Option<()> {
+    let session = session.to_string();
+    move |r| match r {
+        Received::TerminalData {
+            session_id,
+            data: d,
+            action: a,
+        } if *session_id == session && *d == data && *a == action => Some(()),
+        _ => None,
+    }
+}
+
+fn vnc_data(session: &str, data: Vec<u8>, action: i32) -> impl Fn(&Received) -> Option<()> {
+    let session = session.to_string();
+    move |r| match r {
+        Received::VncData {
+            session_id,
+            data: d,
+            action: a,
+        } if *session_id == session && *d == data && *a == action => Some(()),
+        _ => None,
+    }
+}
+
+/// Every byte value once, so nothing is reinterpreted as text or trimmed.
+fn all_bytes() -> Vec<u8> {
+    (0..=255u8).collect()
+}
+
+/// `len` bytes of a pattern that is not periodic over 256.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 7 + i / 251) % 256) as u8).collect()
+}
+
+async fn expect_binary(ws: &mut WsClient, what: &str) -> Vec<u8> {
+    match ws.expect_data(what, STEP).await {
+        WsEvent::Binary(bytes) => bytes,
+        other => panic!("expected a binary frame ({what}), got {other:?}"),
+    }
+}
+
+/// Proves the socket is still open and in sync: a ping answered by a pong. Data
+/// frames that arrive meanwhile are returned (a test that expects none asserts
+/// the list is empty).
+async fn ping_barrier(ws: &mut WsClient) -> Vec<WsEvent> {
+    ws.send_ping(b"barrier").await;
+    let mut seen = Vec::new();
+    loop {
+        match ws.next_event(STEP).await {
+            Some(WsEvent::Pong(_)) => return seen,
+            Some(WsEvent::Ping(_)) => {}
+            Some(other @ (WsEvent::Binary(_) | WsEvent::Text(_))) => seen.push(other),
+            Some(other) => panic!("the socket ended while waiting for a pong: {other:?}"),
+            None => panic!("no pong within {STEP:?}"),
+        }
+    }
+}
+
+/// Polls a count query until it reaches `expected` (bounded); the audit rows of
+/// a tunnel are written by the session task after the socket work.
+async fn wait_for_count(built: &Built, sql: &str, expected: &str) {
+    within(&format!("`{sql}` to return {expected}"), STEP, async {
+        loop {
+            if scalar(built, sql).await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+}
+
+const TERMINAL_PATH: &str = TERMINAL;
+
+// ---- terminal ---------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_relays_bytes_unchanged_in_both_directions() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+
+    // client -> agent: binary frames arrive as TerminalData action 1, byte for byte
+    for payload in [
+        all_bytes(),
+        b"ls -la\r".to_vec(),
+        vec![0x00],
+        vec![0x1b, 0x5b, 0x41, 0xff, 0xfe],
+        pattern(100_000),
+    ] {
+        ws.send_binary(&payload).await;
+        agent_got(
+            &built,
+            &format!("{} client bytes at the agent", payload.len()),
+            0,
+            terminal_data(&session, payload, 1),
+        )
+        .await;
+    }
+
+    // agent -> client: the same, as binary frames, in order
+    for payload in [all_bytes(), vec![0xff; 3], pattern(60_000), b"$ ".to_vec()] {
+        agent.send_terminal(&session, &payload, 1).await;
+        assert_eq!(expect_binary(&mut ws, "agent bytes").await, payload);
+    }
+    let burst: Vec<Vec<u8>> = (0..50u8).map(|i| vec![i; 1 + i as usize]).collect();
+    for chunk in &burst {
+        agent.send_terminal(&session, chunk, 1).await;
+    }
+    for chunk in &burst {
+        assert_eq!(&expect_binary(&mut ws, "a burst frame").await, chunk);
+    }
+    assert!(ping_barrier(&mut ws).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_resize_messages_are_actions_and_other_text_is_dropped() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+
+    // a text frame {"action":"resize"} and a binary frame holding the same JSON
+    // both become TerminalData action 2 with the JSON bytes
+    let resize = r#"{"action":"resize","cols":120,"rows":40}"#;
+    let mark = built.agent.as_ref().unwrap().mark();
+    ws.send_text(resize).await;
+    agent_got(
+        &built,
+        "the text resize",
+        mark,
+        terminal_data(&session, resize.as_bytes().to_vec(), 2),
+    )
+    .await;
+    let mark = built.agent.as_ref().unwrap().mark();
+    ws.send_binary(resize.as_bytes()).await;
+    agent_got(
+        &built,
+        "the binary resize",
+        mark,
+        terminal_data(&session, resize.as_bytes().to_vec(), 2),
+    )
+    .await;
+
+    // any other text frame is dropped; JSON with another action is not a resize
+    let mark = built.agent.as_ref().unwrap().mark();
+    ws.send_text("hello from a text frame").await;
+    ws.send_text(r#"{"action":"scroll"}"#).await;
+    ws.send_binary(br#"{"action":"scroll"}"#).await;
+    // the last one is binary, so it is DATA (action 1), the text ones are nothing
+    agent_got(
+        &built,
+        "the binary non-resize JSON as data",
+        mark,
+        terminal_data(&session, br#"{"action":"scroll"}"#.to_vec(), 1),
+    )
+    .await;
+    let after = built.agent.as_ref().unwrap().received_since(mark);
+    let tunnel_messages: Vec<&Received> = after
+        .iter()
+        .filter(|r| matches!(r, Received::TerminalData { .. }))
+        .collect();
+    assert_eq!(
+        tunnel_messages.len(),
+        1,
+        "only the binary frame reaches the agent: {after:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_drops_data_for_another_session_or_from_another_agent() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+
+    // a second agent (the server db-01 of the same cluster) tries to inject into
+    // the session of web-01's agent: dropped (TASK-039-B), nothing reaches the client
+    let ingress_b = built.ingress.as_ref().unwrap();
+    let other = fake_agent::FakeAgent::connect(
+        ingress_b,
+        built.fixture.as_ref().unwrap().id("db_server_id"),
+        AgentScript::Obliging,
+    )
+    .await;
+    other
+        .send_terminal(&session, b"INJECTED BY ANOTHER AGENT", 1)
+        .await;
+    // data for a session nobody opened
+    agent.send_terminal("no-such-session", b"STRAY", 1).await;
+    // the marker proves the injected frames were not merely late
+    agent.send_terminal(&session, b"marker", 1).await;
+    assert_eq!(
+        expect_binary(&mut ws, "the marker").await,
+        b"marker".to_vec()
+    );
+    assert!(ping_barrier(&mut ws).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_sessions_of_one_server_are_isolated() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut first, session_a) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (mut second, session_b) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
+    assert_ne!(session_a, session_b);
+    agent.send_terminal(&session_a, b"for the first", 1).await;
+    agent.send_terminal(&session_b, b"for the second", 1).await;
+    assert_eq!(
+        expect_binary(&mut first, "first").await,
+        b"for the first".to_vec()
+    );
+    assert_eq!(
+        expect_binary(&mut second, "second").await,
+        b"for the second".to_vec()
+    );
+    first.send_binary(b"typed in the first").await;
+    agent_got(
+        &built,
+        "the first's bytes",
+        0,
+        terminal_data(&session_a, b"typed in the first".to_vec(), 1),
+    )
+    .await;
+    assert!(ping_barrier(&mut first).await.is_empty());
+    assert!(ping_barrier(&mut second).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_client_close_stops_the_agent_session_and_writes_the_close_audit() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let mark = built.agent.as_ref().unwrap().mark();
+    ws.send_close(1000, "bye").await;
+    // the agent is told to stop exactly this session
+    let stopped = agent_got(&built, "StopTerminal", mark, |r| match r {
+        Received::Command {
+            command_type: 9,
+            params,
+            ..
+        } => params.get("session_id").cloned(),
+        _ => None,
+    })
+    .await;
+    assert_eq!(stopped, session);
+    // the server answers the close by dropping the connection: no close frame
+    let end = ws.expect_end("the server's side of the close", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "1",
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keystroke() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // the agent's stream ends: the hub deregisters it
+    built.agent.as_mut().unwrap().disconnect();
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    within("the hub to deregister the agent", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // ... and the browser's socket is NOT closed: it answers pings as before
+    assert!(ping_barrier(&mut ws).await.is_empty());
+    // the next keystroke fails to reach the agent, which ends the session
+    ws.send_binary(b"x").await;
+    let end = ws
+        .expect_end("the session to end on the failed send", STEP)
+        .await;
+    assert!(
+        matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // TERMINAL_ACTION_EXITED = 4, no data
+    agent.send_terminal(&session, b"", 4).await;
+    assert_eq!(
+        expect_binary(&mut ws, "the exited notification").await,
+        Vec::<u8>::new()
+    );
+    // the session is still open and still relays
+    agent.send_terminal(&session, b"still here", 1).await;
+    assert_eq!(
+        expect_binary(&mut ws, "later data").await,
+        b"still here".to_vec()
+    );
+    assert!(ping_barrier(&mut ws).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // "sudo" asks for a password and the terminal does not echo it; the audit
+    // buffer cannot know that and records the line as a command
+    ws.send_binary(b"sudo -s\r").await;
+    ws.send_binary(b"hunter2-not-a-real-password\r").await;
+    agent_got(
+        &built,
+        "the second line",
+        0,
+        terminal_data(&session, b"hunter2-not-a-real-password\r".to_vec(), 1),
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        "2",
+    )
+    .await;
+    let recorded = scalar(
+        &built,
+        "SELECT string_agg(metadata::text, ' ') FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await;
+    assert!(
+        recorded.contains("hunter2-not-a-real-password"),
+        "{recorded}"
+    );
+    // the audit log is readable by every cluster member, a Viewer included
+    let response = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(
+        response.text().contains("hunter2-not-a-real-password"),
+        "the Viewer's audit read does not show the typed secret: {}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
+    ws.send_binary(b"before").await;
+    agent_got(
+        &built,
+        "the first bytes",
+        0,
+        terminal_data(&session, b"before".to_vec(), 1),
+    )
+    .await;
+    // the member is removed from the cluster, and (separately) blocked
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "tunnel-revoke")
+        .await
+        .expect("connect");
+    let admin = built.fixture.as_ref().unwrap().id("admin_user_id");
+    client
+        .execute("DELETE FROM cluster_members WHERE user_id = $1", &[&admin])
+        .await
+        .expect("remove the member");
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = $1",
+            &[&admin],
+        )
+        .await
+        .expect("block the user");
+    // the session is not re-checked per frame: both directions still work (the
+    // 60 s watchdog only looks at blocked / deleted, see PINNED_QUESTIONABLE)
+    ws.send_binary(b"after revocation").await;
+    agent_got(
+        &built,
+        "bytes after revocation",
+        0,
+        terminal_data(&session, b"after revocation".to_vec(), 1),
+    )
+    .await;
+    built
+        .agent
+        .as_ref()
+        .unwrap()
+        .send_terminal(&session, b"output after revocation", 1)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "output after revocation").await,
+        b"output after revocation".to_vec()
+    );
+    // but a NEW session is refused (the revocation is real)
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(
+        addr,
+        &resolve(&built, TERMINAL_PATH),
+        &auth(&built, Who::ClusterAdmin),
+    )
+    .await;
+    let WsOutcome::Refused(response) = outcome else {
+        panic!("a blocked user opened a new terminal");
+    };
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+}
+
+/// Moves the clock past the 60 s re-authentication interval of the session
+/// watchdog (`WS_REAUTH_INTERVAL`) without waiting: the clock is paused only for
+/// the jump (the watchdog's database query is real I/O, which an auto-advancing
+/// paused clock would not wait for) and resumed at once.
+async fn let_the_watchdog_run() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // A: a cluster Admin whose membership is removed; C: a platform admin who is blocked
+    let (mut removed_member, removed_session) =
+        open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
+    let (mut blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "watchdog")
+        .await
+        .expect("connect");
+    let fixture = built.fixture.as_ref().unwrap();
+    client
+        .execute(
+            "DELETE FROM cluster_members WHERE user_id = $1",
+            &[&fixture.id("admin_user_id")],
+        )
+        .await
+        .expect("remove the membership");
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = $1",
+            &[&fixture.id("platform_admin_user_id")],
+        )
+        .await
+        .expect("block the platform admin");
+
+    let_the_watchdog_run().await;
+
+    // the blocked user's socket is dropped: no close frame and no reason, the
+    // browser cannot tell a revocation from a network error
+    let end = blocked_user
+        .expect_end("the watchdog to end the blocked user's session", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    // the other session, whose owner lost the membership, goes on: a second tick
+    // later it still answers pings and relays
+    let_the_watchdog_run().await;
+    assert!(ping_barrier(&mut removed_member).await.is_empty());
+    removed_member.send_binary(b"still allowed").await;
+    agent_got(
+        &built,
+        "bytes of the session whose member was removed",
+        0,
+        terminal_data(&removed_session, b"still allowed".to_vec(), 1),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_cluster() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // the server is web-01 of cluster A, the path names cluster C (an unrelated
+    // cluster the owner also owns): the session opens, and the audit rows carry C
+    let (mut ws, _session) = open_tunnel(
+        &built,
+        Who::Owner,
+        "/api/clusters/{empty_cluster_id}/servers/{server_id}/terminal",
+        8,
+    )
+    .await;
+    assert!(ping_barrier(&mut ws).await.is_empty());
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{empty_cluster_id}'",
+        "1",
+    )
+    .await;
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "0"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_needs_no_licence_and_ignores_a_paused_server() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // db-01 is paused, ingest mode Ignore and has no licence assignment at all
+    let fixture = built.fixture.as_ref().unwrap();
+    let db_server = fixture.id("db_server_id");
+    let paused = scalar(
+        &built,
+        "SELECT platform_paused::text FROM servers WHERE id = '{db_server_id}'",
+    )
+    .await;
+    let assignments = scalar(
+        &built,
+        "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{db_server_id}'",
+    )
+    .await;
+    assert_eq!((paused.as_str(), assignments.as_str()), ("true", "0"));
+    let other = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        db_server,
+        AgentScript::Obliging,
+    )
+    .await;
+    let mark = other.mark();
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(
+        addr,
+        &resolve(
+            &built,
+            "/api/clusters/{cluster_id}/servers/{db_server_id}/terminal",
+        ),
+        &auth(&built, Who::Owner),
+    )
+    .await;
+    let WsOutcome::Open(mut ws, _) = outcome else {
+        panic!("the terminal of an unlicensed paused server was refused");
+    };
+    let session = other.session_of(8, mark).await;
+    ws.send_binary(b"id\r").await;
+    within("the bytes at the paused server's agent", STEP, async {
+        loop {
+            if other.received_since(mark).iter().any(|r| {
+                matches!(r, Received::TerminalData { session_id, data, .. } if *session_id == session && data == b"id\r")
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_an_oversized_agent_message_tears_the_agent_connection_down() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    // tonic's default limit for a message the SERVER decodes is 4 MiB: one agent
+    // message above it is a stream error, the agent is deregistered and the
+    // browser's socket is left open on a dead tunnel
+    agent
+        .send_terminal(&session, &vec![b'x'; 5 * 1024 * 1024], 1)
+        .await;
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    within(
+        "the hub to deregister the agent after the oversized message",
+        STEP,
+        async {
+            while hub.is_online(server).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    assert!(ping_barrier(&mut ws).await.is_empty());
+}
+
+// ---- vnc --------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_vnc_relays_opaque_bytes_unchanged_in_both_directions() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+
+    // client -> agent: binary frames are VncData action 2 (input), unchanged; an
+    // RFB handshake, a pointer event and a frame-sized blob
+    let rfb_version = b"RFB 003.008\n".to_vec();
+    let pointer_event = vec![5u8, 1, 0x01, 0x2c, 0x00, 0xc8];
+    for payload in [rfb_version, pointer_event, all_bytes(), pattern(200_000)] {
+        ws.send_binary(&payload).await;
+        agent_got(
+            &built,
+            "VNC input at the agent",
+            0,
+            vnc_data(&session, payload, 2),
+        )
+        .await;
+    }
+    // a text frame is forwarded as input too (VNC has no resize special case),
+    // and so is JSON that would be a resize on the terminal
+    ws.send_text("plain text").await;
+    agent_got(
+        &built,
+        "text as VNC input",
+        0,
+        vnc_data(&session, b"plain text".to_vec(), 2),
+    )
+    .await;
+    let resize = r#"{"action":"resize","cols":1,"rows":1}"#;
+    let mark = agent.mark();
+    ws.send_text(resize).await;
+    agent_got(
+        &built,
+        "resize JSON as VNC input",
+        mark,
+        vnc_data(&session, resize.as_bytes().to_vec(), 2),
+    )
+    .await;
+    let mark = agent.mark();
+    ws.send_binary(resize.as_bytes()).await;
+    agent_got(
+        &built,
+        "binary resize JSON as VNC input",
+        mark,
+        vnc_data(&session, resize.as_bytes().to_vec(), 2),
+    )
+    .await;
+
+    // agent -> client: frames of every size and content, unchanged, as binary
+    for (frame, action) in [
+        (all_bytes(), 1),
+        (pattern(150_000), 1),
+        (vec![0u8; 4], 3),
+        (Vec::new(), 4),
+    ] {
+        agent.send_vnc(&session, &frame, action).await;
+        assert_eq!(expect_binary(&mut ws, "a VNC frame").await, frame);
+    }
+    assert!(ping_barrier(&mut ws).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are_dropped() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    let other = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        built.fixture.as_ref().unwrap().id("db_server_id"),
+        AgentScript::Obliging,
+    )
+    .await;
+    other.send_vnc(&session, b"INJECTED FRAME", 1).await;
+    built
+        .agent
+        .as_ref()
+        .unwrap()
+        .send_vnc(&session, b"real frame", 1)
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "the real frame").await,
+        b"real frame".to_vec()
+    );
+
+    let mark = built.agent.as_ref().unwrap().mark();
+    ws.send_close(1000, "bye").await;
+    let stopped = agent_got(&built, "StopVnc", mark, |r| match r {
+        Received::Command {
+            command_type: 4,
+            params,
+            ..
+        } => params.get("session_id").cloned(),
+        _ => None,
+    })
+    .await;
+    assert_eq!(stopped, session);
+}
+
+// ---- docker exec ------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, CONTAINER_EXEC, 16).await;
+    let params = agent_got(&built, "the exec start command", mark, |r| match r {
+        Received::Command {
+            command_type: 16,
+            params,
+            ..
+        } => Some(params.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        params.get("container_id").map(String::as_str),
+        Some("c0ffee0123")
+    );
+    assert_eq!(params.get("session_id"), Some(&session));
+
+    // the exec session rides the TERMINAL data path: action 1 for bytes, action 2
+    // for a resize, and the bytes are unchanged
+    ws.send_binary(&all_bytes()).await;
+    agent_got(
+        &built,
+        "exec input",
+        0,
+        terminal_data(&session, all_bytes(), 1),
+    )
+    .await;
+    let resize = r#"{"action":"resize","cols":90,"rows":30}"#;
+    ws.send_text(resize).await;
+    agent_got(
+        &built,
+        "exec resize",
+        0,
+        terminal_data(&session, resize.as_bytes().to_vec(), 2),
+    )
+    .await;
+    agent.send_terminal(&session, &all_bytes(), 1).await;
+    assert_eq!(expect_binary(&mut ws, "exec output").await, all_bytes());
+
+    let stop_mark = agent.mark();
+    ws.send_close(1000, "bye").await;
+    let stopped = agent_got(&built, "the exec stop command", stop_mark, |r| match r {
+        Received::Command {
+            command_type: 17,
+            params,
+            ..
+        } => params.get("session_id").cloned(),
+        _ => None,
+    })
+    .await;
+    assert_eq!(stopped, session);
+    // no audit trail: neither the open, nor the typed bytes, nor the close
+    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%' OR action LIKE 'Docker%'").await, "0");
+}
+
+// ---- tunnels to an agent on ANOTHER node (the NATS relay) -------------------
+
+/// Opens a tunnel against an app whose agent is NOT in this node's hub but NATS
+/// is configured (the NATS stub), waits for the start message and returns the
+/// socket, the session id and the start message.
+async fn open_nats_tunnel(
+    built: &Built,
+    template: &str,
+    start_kind: &str,
+) -> (WsClient, String, super::nats_stub::Published) {
+    let nats = built.nats.as_ref().expect("the NATS stub");
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(addr, &resolve(built, template), &auth(built, Who::Owner)).await;
+    let WsOutcome::Open(ws, _) = outcome else {
+        panic!("the tunnel handshake was refused");
+    };
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let prefix = format!("vezha.tunnel.{server}.to-agent.");
+    let start = within("the start message on NATS", STEP, async {
+        loop {
+            if let Some(p) = nats
+                .published_on(&prefix)
+                .into_iter()
+                .find(|p| p.subject.ends_with(&format!(".{start_kind}")))
+            {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let session = start.subject[prefix.len()..]
+        .strip_suffix(&format!(".{start_kind}"))
+        .expect("the session in the subject")
+        .to_string();
+    (*ws, session, start)
+}
+
+async fn nats_publishes(built: &Built, subject: String, payload: Vec<u8>) {
+    let nats = built.nats.as_ref().expect("the NATS stub");
+    within(&format!("{payload:?} on {subject}"), STEP, async {
+        loop {
+            if nats
+                .published_on(&subject)
+                .iter()
+                .any(|p| p.payload == payload)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+
+    // ---- terminal: start-terminal, terminal-data / terminal-resize, stop-terminal
+    let (mut ws, session, start) = open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    assert!(start.payload.is_empty());
+    let to_agent = |suffix: &str| format!("vezha.tunnel.{server}.to-agent.{session}.{suffix}");
+    ws.send_binary(&all_bytes()).await;
+    nats_publishes(&built, to_agent("terminal-data"), all_bytes()).await;
+    let resize = r#"{"action":"resize","cols":100,"rows":30}"#;
+    ws.send_binary(resize.as_bytes()).await;
+    nats_publishes(
+        &built,
+        to_agent("terminal-resize"),
+        resize.as_bytes().to_vec(),
+    )
+    .await;
+    ws.send_text(resize).await;
+    // the text resize is a second terminal-resize message with the same bytes
+    within("the second resize", STEP, async {
+        while nats.published_on(&to_agent("terminal-resize")).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // agent -> client: whatever arrives on vezha.tunnel-out.<session>.> is a binary frame
+    nats.inject(
+        &format!("vezha.tunnel-out.{session}.terminal"),
+        &all_bytes(),
+    );
+    assert_eq!(expect_binary(&mut ws, "NATS output").await, all_bytes());
+    ws.send_close(1000, "bye").await;
+    nats_publishes(&built, to_agent("stop-terminal"), Vec::new()).await;
+
+    // ---- vnc: start-vnc, every client frame on the `vnc` subject, stop-vnc
+    let (mut ws, session, _) = open_nats_tunnel(&built, VNC, "start-vnc").await;
+    let to_agent = |suffix: &str| format!("vezha.tunnel.{server}.to-agent.{session}.{suffix}");
+    ws.send_binary(&all_bytes()).await;
+    nats_publishes(&built, to_agent("vnc"), all_bytes()).await;
+    ws.send_text("plain text").await;
+    nats_publishes(&built, to_agent("vnc"), b"plain text".to_vec()).await;
+    nats.inject(&format!("vezha.tunnel-out.{session}.vnc"), &pattern(50_000));
+    assert_eq!(
+        expect_binary(&mut ws, "NATS VNC frame").await,
+        pattern(50_000)
+    );
+    ws.send_close(1000, "bye").await;
+    nats_publishes(&built, to_agent("stop-vnc"), Vec::new()).await;
+
+    // ---- docker exec: the container id is the START payload, the data rides the terminal subjects
+    let (mut ws, session, start) =
+        open_nats_tunnel(&built, CONTAINER_EXEC, "start-docker-exec").await;
+    assert_eq!(start.payload, b"c0ffee0123".to_vec());
+    let to_agent = |suffix: &str| format!("vezha.tunnel.{server}.to-agent.{session}.{suffix}");
+    ws.send_binary(b"ls\r").await;
+    nats_publishes(&built, to_agent("terminal-data"), b"ls\r".to_vec()).await;
+    ws.send_close(1000, "bye").await;
+    nats_publishes(&built, to_agent("stop-docker-exec"), Vec::new()).await;
+}
+
+// ---- the token in the query string ------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard()
+{
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let owner_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, built.fixture.as_ref()));
+    let admin_token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Admin, built.fixture.as_ref()));
+    let ip = vec![("x-forwarded-for".to_string(), next_client_ip())];
+
+    // the tunnels and the two SSE streams read the Authorization header or the
+    // auth cookie only (TASK-039-D removed `?token=`)
+    for (template, code) in [
+        (TERMINAL, "0x000B0001"),
+        (VNC, "0x000B0002"),
+        (CONTAINER_EXEC, "0x000B0003"),
+    ] {
+        let path = format!("{}?token={owner_token}", resolve(&built, template));
+        let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+            panic!("{template}: a token in the query string opened a tunnel");
+        };
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{template}");
+        assert_eq!(
+            super::characterization::code_of(&response).as_deref(),
+            Some(code)
+        );
+    }
+    for (template, code) in [(LIVE, "0x000E0004"), (HISTORY, "0x000E0001")] {
+        let path = format!("{}?token={owner_token}", resolve(&built, template));
+        let response = http_request(addr, "GET", &path, &ip, &[]).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{template}");
+        assert_eq!(
+            super::characterization::code_of(&response).as_deref(),
+            Some(code)
+        );
+    }
+
+    // the dashboard still accepts it (VEZHA-99): a platform admin's token in the
+    // URL opens the socket, and a non-admin's token is refused as usual
+    let path = format!("{DASHBOARD}?token={admin_token}");
+    let WsOutcome::Open(mut ws, head) = ws_connect(addr, &path, &ip).await else {
+        panic!("the dashboard refused a platform admin's token in the query string");
+    };
+    assert_eq!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert!(matches!(
+        ws.expect_data("the first snapshot", STEP).await,
+        WsEvent::Text(_)
+    ));
+    let path = format!("{DASHBOARD}?token={owner_token}");
+    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+        panic!("the dashboard opened for a non-admin token in the query");
+    };
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    // a blank query token counts as missing
+    let path = format!("{DASHBOARD}?token=%20");
+    let WsOutcome::Refused(response) = ws_connect(addr, &path, &ip).await else {
+        panic!("a blank token opened the dashboard");
+    };
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- the dashboard ----------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Plain, &dirs).await;
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut ws, _) = ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let first = match ws.expect_data("the first snapshot", STEP).await {
+        WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
+        other => panic!("{other:?}"),
+    };
+    // the first message is immediate; the snapshot is rebuilt from the database
+    // every time, so a new user shows in the next one
+    let before = first["totalUsers"].as_i64().unwrap();
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-change")
+        .await
+        .expect("connect");
+    super::oidc_stub::SeedUser::new("late-arrival@vezha.test")
+        .insert(&client)
+        .await;
+    let started = Instant::now();
+    let second = match ws
+        .expect_data("the second snapshot", Duration::from_secs(10))
+        .await
+    {
+        WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
+        other => panic!("{other:?}"),
+    };
+    let waited = started.elapsed();
+    assert_eq!(second["totalUsers"].as_i64().unwrap(), before + 1);
+    // 3 s cadence: not immediate, not far beyond it (bounds are generous: a
+    // loaded machine, and the insert above takes part of the interval)
+    assert!(
+        waited > Duration::from_millis(1500) && waited < Duration::from_secs(8),
+        "the second snapshot came after {waited:?}"
+    );
+    // a client close ends the stream: the loop sees the close frame
+    ws.send_close(1000, "bye").await;
+    let end = ws
+        .expect_end("the dashboard to end", Duration::from_secs(10))
+        .await;
+    assert!(
+        matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+        "{end:?}"
+    );
+}
+
+// ---- server-sent events -----------------------------------------------------
+
+async fn open_sse(built: &Built, who: Who, template: &str) -> SseStream {
+    let addr = built.socket().await.addr();
+    let stream = sse_open(addr, &resolve(built, template), &auth(built, who)).await;
+    assert_eq!(stream.head.status, StatusCode::OK);
+    stream
+}
+
+fn data_json(event: &[String]) -> serde_json::Value {
+    let data = event
+        .iter()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or_else(|| panic!("an event without data: {event:?}"));
+    serde_json::from_str(data).expect("the data is JSON")
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_live_telemetry_follows_the_agent_and_drives_the_on_demand_collectors() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let mark = agent.mark();
+    let started = Instant::now();
+    let mut stream = open_sse(
+        &built,
+        Who::Viewer,
+        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeProcesses=true",
+    )
+    .await;
+    // a viewer of the process list makes the hub push a config update that
+    // switches the Processes collector (feature 1) on, before any event
+    agent_got(
+        &built,
+        "the config update that enables processes",
+        mark,
+        |r| match r {
+            Received::ConfigUpdate { active_collectors } if active_collectors.contains(&1) => {
+                Some(())
+            }
+            _ => None,
+        },
+    )
+    .await;
+    // the first event comes after one second, not at once
+    let first = stream.expect_event("the first event", STEP).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(data_json(&first)["seq"], 7);
+
+    // a new sample from the agent shows up in the next events (1 Hz)
+    let mut newer = fake_agent::sample_telemetry(server);
+    newer.seq = 8;
+    agent.send_telemetry(newer).await;
+    within("an event with seq 8", Duration::from_secs(8), async {
+        loop {
+            let event = stream.expect_event("a telemetry event", STEP).await;
+            if data_json(&event)["seq"] == 8 {
+                return;
+            }
+        }
+    })
+    .await;
+
+    // the client leaves: after the 5 s debounce the hub switches the collector off
+    let leave_mark = agent.mark();
+    drop(stream);
+    agent_got(
+        &built,
+        "the config update that disables processes",
+        leave_mark,
+        |r| match r {
+            Received::ConfigUpdate { active_collectors } if !active_collectors.contains(&1) => {
+                Some(())
+            }
+            _ => None,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_live_telemetry_keeps_streaming_after_the_user_is_blocked() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut stream = open_sse(&built, Who::Viewer, LIVE).await;
+    assert_eq!(
+        data_json(&stream.expect_event("the first event", STEP).await)["seq"],
+        7
+    );
+    // the stream has no session watchdog (the WebSockets have one): blocking the
+    // user does not end it, and the next events still carry the server's metrics
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "sse-block")
+        .await
+        .expect("connect");
+    let viewer = built.fixture.as_ref().unwrap().id("user_id");
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = $1",
+            &[&viewer],
+        )
+        .await
+        .expect("block the viewer");
+    for _ in 0..2 {
+        assert_eq!(
+            data_json(&stream.expect_event("an event after the block", STEP).await)["seq"],
+            7
+        );
+    }
+    // a NEW stream for the same user is refused
+    let addr = built.socket().await.addr();
+    let refused = http_request(
+        addr,
+        "GET",
+        &resolve(&built, LIVE),
+        &auth(&built, Who::Viewer),
+        &[],
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    // two terminals of the same user on the same server, and one VNC session
+    let (_first, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (mut second, _) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let (_vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "2",
+    )
+    .await;
+
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    let frame = |event: WsEvent| match event {
+        WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
+        other => panic!("{other:?}"),
+    };
+    let first_frame = frame(dashboard.expect_data("a snapshot", STEP).await);
+    assert_eq!(first_frame["activeTerminalSessions"], 2);
+    // a VNC session is open, and the dashboard says 0 (the field is a constant)
+    assert_eq!(first_frame["activeVncSessions"], 0);
+
+    // one of the two terminals closes: the SQL pairs a close with EVERY earlier
+    // open of the same user and server, so BOTH stop counting while the first
+    // terminal is still open
+    second.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    within(
+        "a snapshot without the open terminal",
+        Duration::from_secs(15),
+        async {
+            loop {
+                let snapshot = frame(
+                    dashboard
+                        .expect_data("a snapshot", Duration::from_secs(10))
+                        .await,
+                );
+                if snapshot["activeTerminalSessions"] == 0 {
+                    return;
+                }
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_sends_one_event_per_hour_then_done_and_ends() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    assert_eq!(stream.head.header("cache-control"), Some("no-cache"));
+    let events = stream.read_to_end(STEP, 20).await;
+    assert_eq!(events.len(), 5, "{events:?}");
+    for (index, event) in events.iter().enumerate() {
+        let json = data_json(event);
+        assert_eq!(json["chunk"], index);
+        assert_eq!(json["totalChunks"], 4);
+        assert_eq!(json["done"], index == 4);
+    }
+    assert!(stream.ended());
+    // the stream ENDS after the done event: the connection is closed
+    assert!(stream.next_event(STEP).await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    // the continuous aggregate vanishes after the stream was authorised and the
+    // time range was read: every chunk query then fails
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "metrics-break")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("DROP TABLE metric_samples_1m")
+        .await
+        .expect("drop");
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    let events = stream.read_to_end(STEP, 20).await;
+    assert_eq!(events.len(), 5, "{events:?}");
+    for event in &events {
+        assert_eq!(data_json(event)["metrics"], serde_json::json!([]));
+    }
+    assert_eq!(data_json(&events[4])["done"], true);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is_slow() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    // hold an exclusive lock on the aggregate so the first chunk query blocks
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let mut locker = connect_postgres(metrics.url(), "metrics-lock")
+        .await
+        .expect("connect");
+    let transaction = locker.transaction().await.expect("begin");
+    transaction
+        .batch_execute("LOCK TABLE metric_samples_1m IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    // the default keep-alive is 15 s: the first thing on the wire is a comment
+    let first = stream
+        .expect_event("a keep-alive comment", Duration::from_secs(25))
+        .await;
+    assert_eq!(first, vec![":".to_string()], "{first:?}");
+    // releasing the lock lets the chunks flow again
+    transaction.rollback().await.expect("release");
+    let events = stream.read_to_end(STEP, 20).await;
+    assert_eq!(
+        events.iter().filter(|e| e[0].starts_with("data: ")).count(),
+        5,
+        "{events:?}"
+    );
+}
+
+// ---- the hub path of the agent proxies (suite 4's routes, live agent) ---------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forensic_and_integrity_proxies_reach_a_connected_agent_through_the_hub() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    // the forensic report and the integrity watch list need a Total licence: web-01 has one
+    let mark = agent.mark();
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report",
+        Some(r#"{"days":14}"#),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        response.json(),
+        serde_json::json!({"stub": true, "commandType": 20})
+    );
+    let (command_type, params) =
+        agent_got(&built, "the forensic start command", mark, |r| match r {
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } => Some((*command_type, params.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(command_type, 20);
+    assert_eq!(params.get("days").map(String::as_str), Some("14"));
+
+    let mark = agent.mark();
+    let response = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        response.json(),
+        serde_json::json!({"stub": true, "commandType": 34})
+    );
+    let command_type = agent_got(&built, "the watch list command", mark, |r| match r {
+        Received::Command { command_type, .. } => Some(*command_type),
+        _ => None,
+    })
+    .await;
+    assert_eq!(command_type, 34);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_agent_through_the_hub_is_the_agents_text_in_a_500() {
+    let (built, _dirs) = agent_app(AgentScript::Failing).await;
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("agent refused command 34"),
+        "{}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_silent_agent_makes_a_command_time_out_after_30_seconds_with_a_504() {
+    let (built, _dirs) = agent_app(AgentScript::Silent).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    let request = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None);
+    tokio::pin!(request);
+    // Real time until the command has reached the agent (authorisation and the
+    // database are real I/O); from then on the handler only waits on the hub's
+    // 30 s timer, which is moved by pausing the clock and advancing it.
+    tokio::select! {
+        response = &mut request => panic!("the route answered before the agent got the command: {}", response.status),
+        _ = agent.wait_for("the command at the silent agent", mark, STEP, |r| {
+            matches!(r, Received::Command { command_type: 1, .. }).then_some(())
+        }) => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(
+        futures_util::poll!(&mut request).is_pending(),
+        "the command timed out after 29 s"
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    // 31 s in all: the request must complete by itself now. It is polled by hand
+    // (awaiting it under a paused clock would let the runtime jump to ANY timer
+    // and hide a longer timeout)
+    let mut response = None;
+    for _ in 0..50 {
+        if let std::task::Poll::Ready(r) = futures_util::poll!(&mut request) {
+            response = Some(r);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let response = response.expect("the command had not timed out 31 s after it was sent");
+    assert_eq!(
+        response.status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "{}",
+        response.text()
+    );
+    assert_eq!(
+        super::characterization::code_of(&response).as_deref(),
+        Some("0x000D0013")
+    );
+    assert!(
+        response.text().contains("Command timed out"),
+        "{}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_command_to_an_agent_that_cannot_be_reached_is_a_502_not_connected() {
+    // the agent is registered, then its stream ends before the call: is_online
+    // is false again by the time the command is sent, so the route answers with
+    // the no-agent 502 0x000D0011 (the hub's own 0x000D0012 needs the agent to
+    // vanish BETWEEN `is_online` and `send_command`, a race no test can force)
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    built.agent.as_mut().unwrap().disconnect();
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    within("the hub to deregister the agent", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        super::characterization::code_of(&response).as_deref(),
+        Some("0x000D0011")
+    );
+}

@@ -79,6 +79,7 @@ use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::fake_agent::{self, AgentScript, FakeAgent, Ingress, Received};
 use crate::http_harness::{next_client_ip, HttpResponse, TestApp, TestRequest};
 use crate::is_truthy_env_flag;
 use crate::mail_stub::{MailMode, SmtpStub};
@@ -87,6 +88,7 @@ use crate::oidc_stub::{
     AdminCall, AdminMode, AuthFixture, TokenMode, TokenSpec, UserinfoMode, ADMIN_ACCESS_TOKEN,
 };
 use crate::pg_test_harness::TestDb;
+use crate::socket_harness::{self, SocketServer, WsEvent, WsOutcome, STEP};
 use crate::snapshot::{
     recorded_names, render_named, snapshots_dir, verify_snapshot, BodyView, Normalizer, SnapCase,
 };
@@ -377,6 +379,45 @@ pub(crate) enum Env {
     /// (the path an agent on the ingress node takes). The snapshot lists the
     /// commands the backend relayed.
     Nats(AgentReply),
+    /// (VEZHA-48) The agent of the fixture's `server_id` is connected to the hub
+    /// THROUGH THE REAL INGRESS gRPC SERVER (`fake_agent`: hello / welcome, then
+    /// commands answered by the script, tunnel bytes and telemetry both ways),
+    /// and the hub already holds its first telemetry sample (2 services, 1
+    /// container). Database tier only. The snapshot lists what the agent received.
+    Agent(AgentScript),
+}
+
+/// How a case reaches the router (VEZHA-48).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Transport {
+    /// `Router::oneshot` in process (suites 1-4): no socket, no upgrade, no
+    /// streaming.
+    InProcess,
+    /// Plain HTTP/1.1 over a loopback TCP connection to the SAME router served by
+    /// `axum::serve` (`socket_harness`).
+    Socket,
+    /// A WebSocket handshake over the loopback socket. A refused handshake is
+    /// recorded as the HTTP answer it is. After a `101` the case reads `frames`
+    /// data frames, proves with a ping whether the server keeps the socket open,
+    /// closes from the client side and records the server's side of the close;
+    /// with `stop = Some(command type)` it also waits until the fake agent has
+    /// been told to stop the session.
+    ///
+    /// With `server_closes` the case expects the server to end the socket by itself
+    /// right after the upgrade (no agent, nothing to relay) and records how: it
+    /// sends no ping, so the answer does not depend on timing.
+    WebSocket {
+        frames: usize,
+        stop: Option<i32>,
+        server_closes: bool,
+    },
+    /// A Server-Sent Events GET: the case reads up to `events` events (fewer if the
+    /// stream ends first) and drops the connection. A non-stream answer (an error
+    /// envelope) is recorded as the response body.
+    Sse { events: usize },
+    /// Only the handshake: the response head of a refused one, or the `101`; the
+    /// socket is dropped at once. What a matrix cell over a WebSocket route uses.
+    WebSocketHead,
 }
 
 /// How the NATS stub answers an agent command (`Env::Nats`).
@@ -434,6 +475,8 @@ pub(crate) struct Case {
     /// (`None`: calls are not recorded in the snapshot).
     pub(crate) kc: Option<AdminMode>,
     pub(crate) env: Env,
+    /// (VEZHA-48) How the request reaches the router.
+    pub(crate) transport: Transport,
     pub(crate) db: Db,
     pub(crate) probes: Vec<Probe>,
     pub(crate) view: BodyView,
@@ -454,6 +497,7 @@ pub(crate) fn case(name: &'static str, method: &'static str, path: &'static str)
         idp: Idp::Default,
         kc: None,
         env: Env::Plain,
+        transport: Transport::InProcess,
         db: Db::None,
         probes: Vec::new(),
         view: BodyView::Full,
@@ -493,6 +537,45 @@ impl Case {
     }
     pub(crate) fn env(mut self, env: Env) -> Self {
         self.env = env;
+        self
+    }
+    /// (VEZHA-48) Plain HTTP over a real loopback socket.
+    pub(crate) fn over_socket(mut self) -> Self {
+        self.transport = Transport::Socket;
+        self
+    }
+    /// (VEZHA-48) A WebSocket handshake; read `frames` data frames, then close.
+    pub(crate) fn websocket(mut self, frames: usize) -> Self {
+        self.transport = Transport::WebSocket {
+            frames,
+            stop: None,
+            server_closes: false,
+        };
+        self
+    }
+    /// (VEZHA-48) A WebSocket the server is expected to close right after the
+    /// upgrade (an offline agent).
+    pub(crate) fn websocket_closed_by_server(mut self) -> Self {
+        self.transport = Transport::WebSocket {
+            frames: 0,
+            stop: None,
+            server_closes: true,
+        };
+        self
+    }
+    /// (VEZHA-48) As [`Case::websocket`], and wait until the fake agent received
+    /// the stop command `stop` (the backend ends a tunnel session with one).
+    pub(crate) fn websocket_until_stop(mut self, frames: usize, stop: i32) -> Self {
+        self.transport = Transport::WebSocket {
+            frames,
+            stop: Some(stop),
+            server_closes: false,
+        };
+        self
+    }
+    /// (VEZHA-48) A Server-Sent Events stream: read up to `events` events.
+    pub(crate) fn sse(mut self, events: usize) -> Self {
+        self.transport = Transport::Sse { events };
         self
     }
     /// (VEZHA-46) Set the behaviour of the stub's Keycloak admin API and
@@ -548,6 +631,9 @@ pub(crate) struct Matrix {
     pub(crate) actors: &'static [Actor],
     pub(crate) db: Db,
     pub(crate) env: Env,
+    /// (VEZHA-48) How every cell reaches the router (a row shows the status the
+    /// handshake / response head gave).
+    pub(crate) transport: Transport,
     /// (VEZHA-46) Show, in every row, how many calls the backend made to the
     /// stub's Keycloak admin API.
     pub(crate) kc_calls: bool,
@@ -573,6 +659,7 @@ pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Ma
         actors,
         db,
         env: Env::Plain,
+        transport: Transport::InProcess,
         kc_calls: false,
         routes: Vec::new(),
     }
@@ -581,6 +668,11 @@ pub(crate) fn matrix(name: &'static str, actors: &'static [Actor], db: Db) -> Ma
 impl Matrix {
     pub(crate) fn env(mut self, env: Env) -> Self {
         self.env = env;
+        self
+    }
+    /// (VEZHA-48) Every cell goes over `transport` (see [`Transport`]).
+    pub(crate) fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
         self
     }
     /// (VEZHA-46) Add `| kc calls: N` to every row (the number of requests
@@ -808,6 +900,22 @@ pub(crate) struct Built {
     pub(crate) mail: Option<SmtpStub>,
     /// (VEZHA-47) The NATS server of `Env::Nats`.
     pub(crate) nats: Option<NatsStub>,
+    /// (VEZHA-48) The fake agent of `Env::Agent`, connected through the real
+    /// ingress gRPC server below. Declared before it so it is dropped first.
+    pub(crate) agent: Option<FakeAgent>,
+    pub(crate) ingress: Option<Ingress>,
+    /// (VEZHA-48) The router served on a loopback port, started on first use by
+    /// a case or matrix cell that goes over a real socket.
+    socket: tokio::sync::OnceCell<SocketServer>,
+}
+
+impl Built {
+    /// The router on a loopback socket (started on first use).
+    pub(crate) async fn socket(&self) -> &SocketServer {
+        self.socket
+            .get_or_init(|| SocketServer::start(self.app.router.clone()))
+            .await
+    }
 }
 
 /// The in-process servers an environment needs, started before the app so
@@ -860,7 +968,7 @@ fn builder_for(
 ) -> crate::http_harness::TestAppBuilder {
     let builder = TestApp::builder();
     match env {
-        Env::Plain | Env::Metrics => builder,
+        Env::Plain | Env::Metrics | Env::Agent(_) => builder,
         Env::Swagger => builder.expose_swagger(true),
         Env::SpaFiles => builder.web_root(&dirs.files),
         Env::SpaEmpty => builder.web_root(&dirs.empty),
@@ -888,6 +996,10 @@ pub(crate) const MAIL_PASS: &str = "smtp-pass-placeholder";
 pub(crate) const MAIL_FROM: &str = "Vezha <vezha@alerts.test>";
 
 async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+    assert!(
+        !matches!(env, Env::Agent(_)),
+        "Env::Agent needs the database tier: the agent is admitted against the servers table"
+    );
     let stubs = start_stubs(env).await;
     Built {
         app: builder_for(env, dirs, &stubs).build().await,
@@ -895,6 +1007,9 @@ async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
         agent_rx: None,
         mail: stubs.mail,
         nats: stubs.nats,
+        agent: None,
+        ingress: None,
+        socket: Default::default(),
     }
 }
 
@@ -925,12 +1040,21 @@ pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs)
             .await;
         agent_rx = Some(rx);
     }
+    let (mut ingress, mut agent) = (None, None);
+    if let Env::Agent(script) = env {
+        let (i, a) =
+            fake_agent::connect_with_telemetry(&app.state, fixture.id("server_id"), script).await;
+        (ingress, agent) = (Some(i), Some(a));
+    }
     Built {
         app,
         fixture: Some(fixture),
         agent_rx,
         mail: stubs.mail,
         nats: stubs.nats,
+        agent,
+        ingress,
+        socket: Default::default(),
     }
 }
 
@@ -1082,6 +1206,15 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentReply::Empty => "success and an empty output",
             }
         )],
+        Env::Agent(script) => vec![format!(
+            "agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and {}; the hub holds its telemetry sample (2 services, 1 container)",
+            match script {
+                AgentScript::Obliging => "answers every command with success and `agent output for command <type>`",
+                AgentScript::Failing => "answers every command with success=false and `agent refused command <type>`",
+                AgentScript::Json => "answers every command with success and the JSON output `{\"stub\":true,\"commandType\":<type>}`",
+                AgentScript::Silent => "never answers a command",
+            }
+        )],
     }
 }
 
@@ -1210,7 +1343,26 @@ fn snap_notes(suite: &Suite, case: &Case) -> Vec<String> {
     if case.db != Db::None {
         notes.push(suite.db_note.to_string());
     }
+    notes.extend(transport_note(case.transport));
     notes
+}
+
+/// The note that says a request went over a real socket (VEZHA-48).
+fn transport_note(transport: Transport) -> Option<String> {
+    Some(match transport {
+        Transport::InProcess => return None,
+        Transport::Socket => {
+            "transport: plain HTTP over a loopback socket (the router served by axum::serve)".to_string()
+        }
+        Transport::WebSocket { .. } | Transport::WebSocketHead => {
+            "transport: WebSocket handshake over a loopback socket (the router served by axum::serve)"
+                .to_string()
+        }
+        Transport::Sse { .. } => {
+            "transport: Server-Sent Events over a loopback socket (the router served by axum::serve)"
+                .to_string()
+        }
+    })
 }
 
 async fn configure_idp(app: &TestApp, case: &Case, fixture: Option<&Fixture>) {
@@ -1334,6 +1486,279 @@ async fn probe_counts(app: &TestApp, fixture: Option<&Fixture>, probes: &[Probe]
     counts
 }
 
+/// What a request that went over a real socket adds to the response: the text
+/// of what the client saw after the head (SSE events, WebSocket frames).
+struct Delivered {
+    response: HttpResponse,
+    extra: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A WebSocket frame as snapshot text.
+fn describe_ws_event(n: &mut Normalizer, event: &WsEvent) -> String {
+    match event {
+        WsEvent::Text(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(value) => format!("text frame, JSON: {}", n.json(&value)),
+            Err(_) => format!("text frame: {}", n.text(text)),
+        },
+        WsEvent::Binary(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) if !text.is_empty() => {
+                format!("binary frame, {} bytes: {:?}", bytes.len(), n.text(text))
+            }
+            _ => format!("binary frame, {} bytes: {}", bytes.len(), hex(bytes)),
+        },
+        WsEvent::Ping(b) => format!("ping, {} bytes", b.len()),
+        WsEvent::Pong(b) => format!("pong, {} bytes", b.len()),
+        WsEvent::Close(Some((code, reason))) => format!("close frame, code {code}, reason {reason:?}"),
+        WsEvent::Close(None) => "close frame without a code".to_string(),
+        // an EOF and a reset are the same fact (the other side dropped the TCP
+        // connection without a closing handshake); their wording differs per OS
+        WsEvent::Ended | WsEvent::Error(_) => {
+            "the connection was dropped without a close frame (EOF or reset)".to_string()
+        }
+    }
+}
+
+/// Sends `request` to the router the way `transport` says. Over a socket the
+/// router is the one `axum::serve` serves on a loopback port (`Built::socket`).
+async fn deliver(
+    built: &Built,
+    request: TestRequest,
+    transport: Transport,
+    agent_mark: usize,
+    names: &[(String, String)],
+) -> Delivered {
+    if transport == Transport::InProcess {
+        return Delivered {
+            response: built.app.fetch(request).await,
+            extra: String::new(),
+        };
+    }
+    let addr = built.socket().await.addr();
+    let (method, path, headers, body) = request.into_wire(&built.app.client_ip);
+    let mut n = Normalizer::with_names(names);
+    match transport {
+        Transport::InProcess => unreachable!("handled above"),
+        Transport::Socket => Delivered {
+            response: socket_harness::http_request(addr, &method, &path, &headers, &body).await,
+            extra: String::new(),
+        },
+        Transport::Sse { events } => {
+            let mut sse = socket_harness::sse_open(addr, &path, &headers).await;
+            let is_stream = sse
+                .head
+                .header("content-type")
+                .is_some_and(|ct| ct.starts_with("text/event-stream"));
+            if !is_stream {
+                return Delivered {
+                    response: sse.read_body().await,
+                    extra: String::new(),
+                };
+            }
+            let mut extra = format!("\nserver-sent events the client read (at most {events}):\n");
+            let mut read = 0;
+            for index in 1..=events {
+                match sse.next_event(STEP).await {
+                    Some(event) => {
+                        read += 1;
+                        extra.push_str(&format!("  {index}.\n"));
+                        for line in event {
+                            let shown = match line.strip_prefix("data: ") {
+                                Some(json) => match serde_json::from_str::<serde_json::Value>(json) {
+                                    Ok(value) => format!("data (JSON): {}", n.json(&value)),
+                                    Err(_) => format!("data: {}", n.text(json)),
+                                },
+                                None => n.text(&line),
+                            };
+                            extra.push_str(&format!("       {shown}\n"));
+                        }
+                    }
+                    None => {
+                        if sse.ended() {
+                            extra.push_str(&format!("  {index}. (the server ended the stream)\n"));
+                        } else {
+                            extra.push_str(&format!(
+                                "  {index}. (nothing within {} s)\n",
+                                STEP.as_secs()
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            if read == 0 && events == 0 {
+                extra.push_str("  (none requested)\n");
+            }
+            Delivered {
+                response: sse.head,
+                extra,
+            }
+        }
+        Transport::WebSocketHead => match socket_harness::ws_connect(addr, &path, &headers).await {
+            WsOutcome::Refused(response) => Delivered {
+                response,
+                extra: String::new(),
+            },
+            WsOutcome::Open(_ws, head) => Delivered {
+                response: head,
+                extra: String::new(),
+            },
+        },
+        Transport::WebSocket {
+            frames,
+            stop,
+            server_closes,
+        } => {
+            match socket_harness::ws_connect(addr, &path, &headers).await {
+                WsOutcome::Refused(response) => Delivered {
+                    response,
+                    extra: String::new(),
+                },
+                WsOutcome::Open(mut ws, head) => {
+                    let mut extra = String::from(
+                        "\nwebsocket, as the client saw it:\n  handshake: 101, Upgrade: websocket, Sec-WebSocket-Accept verified by the client\n",
+                    );
+                    let mut over = false;
+                    if server_closes {
+                        // no ping: it would race the server's own close
+                        loop {
+                            match ws.next_event(STEP).await {
+                                Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => continue,
+                                Some(other) => {
+                                    extra.push_str(&format!(
+                                        "  the server ended the socket by itself: {}\n",
+                                        describe_ws_event(&mut n, &other)
+                                    ));
+                                }
+                                None => extra.push_str(
+                                    "  the server did not end the socket within the limit\n",
+                                ),
+                            }
+                            break;
+                        }
+                        over = true;
+                    }
+                    for index in 1..=frames {
+                        match ws.next_event(STEP).await {
+                            Some(event @ (WsEvent::Text(_) | WsEvent::Binary(_))) => {
+                                extra.push_str(&format!("  frame {index}: {}\n", describe_ws_event(&mut n, &event)));
+                            }
+                            Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => {}
+                            Some(other) => {
+                                extra.push_str(&format!("  frame {index}: {}\n", describe_ws_event(&mut n, &other)));
+                                over = true;
+                                break;
+                            }
+                            None => {
+                                extra.push_str(&format!("  frame {index}: nothing within {} s\n", STEP.as_secs()));
+                                break;
+                            }
+                        }
+                    }
+                    if !over {
+                        // A ping proves, without a sleep, whether the server still
+                        // serves the socket: it answers with a pong, or the socket
+                        // is already over (the server closed it on its own).
+                        ws.send_ping(b"probe").await;
+                        loop {
+                            match ws.next_event(STEP).await {
+                                Some(WsEvent::Pong(_)) => {
+                                    extra.push_str("  after the upgrade: the server kept the socket open (it answered a ping)\n");
+                                    break;
+                                }
+                                Some(WsEvent::Ping(_) | WsEvent::Text(_) | WsEvent::Binary(_)) => continue,
+                                Some(other) => {
+                                    extra.push_str(&format!(
+                                        "  after the upgrade the server closed the socket itself: {}\n",
+                                        describe_ws_event(&mut n, &other)
+                                    ));
+                                    over = true;
+                                    break;
+                                }
+                                None => {
+                                    extra.push_str("  the server neither answered a ping nor closed the socket within the limit\n");
+                                    over = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !over {
+                        ws.send_close(1000, "case done").await;
+                        let end = ws.expect_end("the server's side of the close", STEP).await;
+                        extra.push_str(&format!(
+                            "  the client sent close 1000 \"case done\"; the server then: {}\n",
+                            describe_ws_event(&mut n, &end)
+                        ));
+                    }
+                    if let (Some(stop), Some(agent)) = (stop, built.agent.as_ref()) {
+                        agent
+                            .wait_for("the stop command at the agent", agent_mark, STEP, |r| {
+                                matches!(r, Received::Command { command_type, .. } if *command_type == stop)
+                                    .then_some(())
+                            })
+                            .await;
+                    }
+                    Delivered {
+                        response: head,
+                        extra,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the fake agent received since `mark` (commands and tunnel data; config
+/// and policy updates arrive on timers and are not part of a call's effect).
+fn render_agent_effects(agent: &FakeAgent, mark: usize, names: &[(String, String)]) -> String {
+    let mut n = Normalizer::with_names(names);
+    let mut out = String::from("\nmessages the agent received over its gRPC stream during the call:\n");
+    let mut any = false;
+    for received in agent.received_since(mark) {
+        let line = match received {
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } => format!(
+                "command {command_type} {}",
+                n.text(&serde_json::to_string(&params).expect("params serialise"))
+            ),
+            Received::TerminalData {
+                session_id,
+                data,
+                action,
+            } => format!(
+                "terminal data session {} action {action}: {}",
+                n.text(&session_id),
+                hex(&data)
+            ),
+            Received::VncData {
+                session_id,
+                data,
+                action,
+            } => format!(
+                "vnc data session {} action {action}: {}",
+                n.text(&session_id),
+                hex(&data)
+            ),
+            Received::ConfigUpdate { .. } | Received::PolicyUpdate | Received::SessionEvicted(_) => {
+                continue
+            }
+        };
+        any = true;
+        out.push_str(&format!("  {line}\n"));
+    }
+    if !any {
+        out.push_str("  (none)\n");
+    }
+    out
+}
+
 /// Sends the case through `app` and returns the rendered snapshot text.
 async fn execute(suite: &Suite, case: &Case, built: &Built) -> String {
     let app = &built.app;
@@ -1341,8 +1766,13 @@ async fn execute(suite: &Suite, case: &Case, built: &Built) -> String {
     configure_idp(app, case, fixture).await;
     let before = probe_counts(app, fixture, &case.probes).await;
     let marks = stub_marks(built);
+    let agent_mark = built.agent.as_ref().map_or(0, FakeAgent::mark);
     let request = build_request(case, app, fixture);
-    let response = app.fetch(request).await;
+    let names = fixture.map(Fixture::name_pairs).unwrap_or_default();
+    let Delivered {
+        response,
+        extra: transport_extra,
+    } = deliver(built, request, case.transport, agent_mark, &names).await;
     let after = probe_counts(app, fixture, &case.probes).await;
     let body = match case.body {
         Body::Json(b) | Body::JsonWithoutContentType(b) => Some(b),
@@ -1360,8 +1790,8 @@ async fn execute(suite: &Suite, case: &Case, built: &Built) -> String {
             .collect(),
         request_body: body,
     };
-    let names = fixture.map(Fixture::name_pairs).unwrap_or_default();
     let mut rendered = render_named(&snap, &response, case.view, &names);
+    rendered.push_str(&transport_extra);
     if !case.probes.is_empty() {
         rendered.push_str("\ndatabase rows, before -> after the call:\n");
         for ((label, _), (b, a)) in case.probes.iter().zip(before.iter().zip(after.iter())) {
@@ -1372,6 +1802,9 @@ async fn execute(suite: &Suite, case: &Case, built: &Built) -> String {
         rendered.push_str(&render_admin_calls(&app.stub.admin_calls(), &names));
     }
     rendered.push_str(&render_stub_effects(built, marks, &names));
+    if let Some(agent) = &built.agent {
+        rendered.push_str(&render_agent_effects(agent, agent_mark, &names));
+    }
     rendered
 }
 
@@ -1419,16 +1852,30 @@ async fn run_cell(
     route: &MatrixRoute,
     actor: Actor,
     built: &Built,
+    transport: Transport,
 ) -> (HttpResponse, Vec<(String, i64, i64)>, (usize, usize)) {
     let fixture = built.fixture.as_ref();
     let cell = cell_case(route, actor);
     let before = probe_counts(&built.app, fixture, &route.probes).await;
     let marks = stub_marks(built);
     configure_idp(&built.app, &cell, fixture).await;
-    let response = built
-        .app
-        .fetch(build_request(&cell, &built.app, fixture))
-        .await;
+    let names = fixture.map(Fixture::name_pairs).unwrap_or_default();
+    // (VEZHA-48) a matrix cell over a socket records the head only: the status
+    // of the response, or the 101 of the handshake
+    let head_only = match transport {
+        Transport::WebSocket { .. } | Transport::WebSocketHead => Transport::WebSocketHead,
+        Transport::Sse { .. } => Transport::Sse { events: 0 },
+        other => other,
+    };
+    let response = deliver(
+        built,
+        build_request(&cell, &built.app, fixture),
+        head_only,
+        0,
+        &names,
+    )
+    .await
+    .response;
     let after = probe_counts(&built.app, fixture, &route.probes).await;
     let after_marks = stub_marks(built);
     let deltas = route
@@ -1448,8 +1895,14 @@ async fn run_cell(
 }
 
 /// One matrix row for `actor` against the app of `built`.
-async fn matrix_row(route: &MatrixRoute, actor: Actor, built: &Built, kc_calls: bool) -> String {
-    let (response, deltas, (mails, commands)) = run_cell(route, actor, built).await;
+async fn matrix_row(
+    route: &MatrixRoute,
+    actor: Actor,
+    built: &Built,
+    kc_calls: bool,
+    transport: Transport,
+) -> String {
+    let (response, deltas, (mails, commands)) = run_cell(route, actor, built, transport).await;
     // Every cell is normalised on its own, with ITS fixture's labels (an own
     // database has fresh ids per cell), so cells read alike.
     let names = built
@@ -1509,6 +1962,9 @@ async fn render_matrix(
     for note in env_notes(suite, matrix.env) {
         out.push_str(&format!("> {note}\n"));
     }
+    if let Some(note) = transport_note(matrix.transport) {
+        out.push_str(&format!("> {note}\n"));
+    }
 
     for route in &matrix.routes {
         let mut block = format!("\n{} {}\n", route.method, route.path);
@@ -1522,7 +1978,7 @@ async fn render_matrix(
             let line = match matrix.db {
                 Db::Shared => {
                     let built = shared.get(suite, matrix.env, dirs).await;
-                    matrix_row(route, *actor, &built, matrix.kc_calls).await
+                    matrix_row(route, *actor, &built, matrix.kc_calls, matrix.transport).await
                 }
                 Db::None | Db::Own => {
                     let built = if matrix.db == Db::None {
@@ -1530,7 +1986,7 @@ async fn render_matrix(
                     } else {
                         build_database_app(suite, matrix.env, dirs).await
                     };
-                    let line = matrix_row(route, *actor, &built, matrix.kc_calls).await;
+                    let line = matrix_row(route, *actor, &built, matrix.kc_calls, matrix.transport).await;
                     retire(built).await;
                     line
                 }
@@ -1897,10 +2353,29 @@ pub(crate) fn path_shape(path: &str) -> String {
 /// The inventory key (`"METHOD inventory-path"`) a request `method path`
 /// exercises, if it is a registered route.
 fn inventory_key_for(inventory: &[(String, String)], method: &str, path: &str) -> Option<String> {
+    // (VEZHA-48) a query string is not part of the route
+    let path = path.split('?').next().unwrap_or(path);
     let shape = path_shape(path);
-    inventory
+    if let Some((m, p)) = inventory
         .iter()
         .find(|(m, p)| m == method && path_shape(p) == shape)
+    {
+        return Some(route_key(m, p));
+    }
+    // (VEZHA-48) A request with a concrete value where the route has a
+    // parameter (`/services/nginx.service/restart` for `/services/{}/{}`):
+    // the route that matches with the fewest parameters. Literal segments must
+    // still be equal, so a route cannot be claimed by a path of another shape.
+    let requested: Vec<&str> = path.split('/').collect();
+    inventory
+        .iter()
+        .filter(|(m, p)| m == method && p.split('/').count() == requested.len())
+        .filter(|(_, p)| {
+            p.split('/')
+                .zip(&requested)
+                .all(|(route, got)| (route.starts_with('{') && route.ends_with('}')) || route == *got)
+        })
+        .min_by_key(|(_, p)| p.split('/').filter(|s| s.starts_with('{')).count())
         .map(|(m, p)| route_key(m, p))
 }
 
@@ -2130,7 +2605,8 @@ pub(crate) fn assert_every_route_has_a_success_and_a_denial(suite: &Suite) {
             continue;
         }
         let statuses = outcomes.get(&key).cloned().unwrap_or_default();
-        if !statuses.iter().any(|s| (200..300).contains(s)) {
+        // (VEZHA-48) 101 is the success of a WebSocket route
+        if !statuses.iter().any(|s| (200..300).contains(s) || *s == 101) {
             problems.push(format!(
                 "{key}: no recorded success (2xx); recorded {statuses:?}"
             ));
@@ -2230,56 +2706,15 @@ pub(crate) type PathPredicate = fn(&str) -> bool;
 /// Route groups that no suite covers yet, named after the suite that will.
 /// A route that matches none of these and no suite's scope fails
 /// `every_route_has_exactly_one_owner`, so a new route cannot slip through.
-pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
-    (
-        "platform admin dashboard: a WebSocket upgrade, not a request/response route (the platform admin suite owns every other /api/platform-admin/* route)",
-        deferred_admin_dashboard,
-    ),
-    ("prometheus scrape endpoints", |p| p.starts_with("/api/prometheus/")),
-    (
-        "server sub-resources that talk to the agent or stream (live telemetry, historical stream, services, docker, terminal, vnc); the web forensic report and the directory integrity routes moved to the alerts suite (VEZHA-47), which records what they answer without a connected agent",
-        deferred_agent_facing,
-    ),
-];
-
-/// The segments after `/api/clusters/{id}/`, or `None`.
-fn cluster_sub_segments(path: &str) -> Option<Vec<&str>> {
-    let rest = path.strip_prefix("/api/clusters/")?;
-    let mut segments = rest.split('/');
-    segments.next()?; // {cluster_id}
-    Some(segments.collect())
-}
-
-/// The one platform admin route the platform admin suite (VEZHA-46) does not
-/// own: `GET /api/platform-admin/dashboard` is a WebSocket upgrade (the
-/// handler takes a `WebSocketUpgrade` extractor, and its authentication runs
-/// only after a successful upgrade handshake); it belongs with the streaming
-/// routes (VEZHA-48).
-fn deferred_admin_dashboard(path: &str) -> bool {
-    path == "/api/platform-admin/dashboard"
-}
-
-/// Server sub-resources that stream or run an agent session and so wait for
-/// the streaming suites (VEZHA-48 / 49). `web-stats` (the forensic report) and
-/// `integrity` are NOT here any more: the alerts suite (VEZHA-47) owns them
-/// (their request/response routes are pure proxies whose HTTP layer can be
-/// recorded with no agent, or with the NATS relay answered by a stub).
-fn deferred_agent_facing(path: &str) -> bool {
-    matches!(
-        cluster_sub_segments(path).as_deref(),
-        Some([
-            "servers",
-            _,
-            "live-telemetry"
-                | "historical-metrics-stream"
-                | "services"
-                | "docker"
-                | "terminal"
-                | "vnc",
-            ..
-        ])
-    )
-}
+///
+/// (VEZHA-48) The dashboard WebSocket and the server sub-resources that talk to
+/// the agent or stream (live telemetry, the historical-metrics stream, services,
+/// docker, terminal, vnc) moved to the streaming suite; what is left is the
+/// prometheus scrape endpoints.
+pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[(
+    "prometheus scrape endpoints",
+    |p| p.starts_with("/api/prometheus/"),
+)];
 
 #[cfg(test)]
 mod tests {
@@ -2292,6 +2727,7 @@ mod tests {
             &crate::http_characterization_clusters_tests::SUITE,
             &crate::http_characterization_admin_tests::SUITE,
             &crate::http_characterization_alerts_tests::SUITE,
+            &crate::http_characterization_streaming_tests::SUITE,
         ]
     }
 
@@ -2401,26 +2837,12 @@ mod tests {
     }
 
     #[test]
-    fn deferred_group_predicates_pick_the_intended_routes() {
-        assert!(deferred_agent_facing(
-            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers"
-        ));
-        // owned by the alerts suite since VEZHA-47
-        assert!(!deferred_agent_facing(
-            "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches"
-        ));
-        assert!(!deferred_agent_facing(
-            "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report"
-        ));
-        assert!(deferred_agent_facing(
-            "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry"
-        ));
-        assert!(!deferred_agent_facing(
-            "/api/clusters/{cluster_id}/servers/{server_id}/pause"
-        ));
-        assert!(deferred_admin_dashboard("/api/platform-admin/dashboard"));
-        assert!(!deferred_admin_dashboard("/api/platform-admin/users"));
-        assert!(!deferred_admin_dashboard("/api/platform-admin/dashboard/x"));
+    fn the_only_deferred_group_left_is_prometheus() {
+        let deferred: Vec<&str> = DEFERRED_GROUPS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(deferred, vec!["prometheus scrape endpoints"]);
+        let (_, matches) = DEFERRED_GROUPS[0];
+        assert!(matches("/api/prometheus/user/{user_id}"));
+        assert!(!matches("/api/clusters/{cluster_id}/servers/{server_id}/terminal"));
     }
 
     fn dummy_auth() -> AuthFixture {

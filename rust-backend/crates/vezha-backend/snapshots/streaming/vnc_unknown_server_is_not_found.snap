@@ -1,0 +1,12 @@
+GET /api/clusters/{cluster_id}/servers/<uuid-1>/vnc
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+404 Not Found
+content-type: application/json
+
+{
+  "code": "0x00030024",
+  "error": "Server not found"
+}

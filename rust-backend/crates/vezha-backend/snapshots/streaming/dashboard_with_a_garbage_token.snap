@@ -1,0 +1,11 @@
+GET /api/platform-admin/dashboard
+> auth: bearer token `not-a-jwt`
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
+
+401 Unauthorized
+content-type: application/json
+
+{
+  "code": "0x0001001E",
+  "error": "invalid access token"
+}

@@ -1,0 +1,10 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/historical-metrics-stream?intervalMinutes=abc
+> auth: bearer token of a cluster owner
+> metrics database: a plain-Postgres stand-in for TimescaleDB with the cluster fixture's samples plus three hours of history for web-01 (an hour-aligned oldest sample and five 1-minute buckets in its first two hours, see seed_metrics)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: plain HTTP over a loopback socket (the router served by axum::serve)
+
+400 Bad Request
+content-type: text/plain; charset=utf-8
+
+Failed to deserialize query string: intervalMinutes: invalid digit found in string

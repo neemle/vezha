@@ -119,6 +119,9 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket stays deferred); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 137 snapshots (125 cases, 12 matrices), 29 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
+| `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
@@ -148,11 +151,13 @@ How the runner behaves (details in the `characterization.rs` header):
   single-threaded, this only overlaps database waits). The suite 2 database tier
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
-  about 40 s alone (about 450 clones, plus the stubs). The whole `--ignored` run
-  (all suites and the other database tests, `--test-threads 8`) is about 105-115 s
-  on the Windows development machine (76 tests: suite 4's dedicated tests, the
-  evaluator tests and the notification worker tests run beside the suites' tiers);
-  the plain `cargo test` suite (185 tests) about 3-4 s.
+  about 40 s alone (about 450 clones, plus the stubs); suite 5 adds about 16 s for
+  its snapshot tier and runs its 29 dedicated tests beside it (the longest wait in
+  any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
+  and the other database tests, `--test-threads 8`) is about 110-120 s on the
+  Windows development machine (108 tests: the suites' tiers, suite 4's and suite
+  5's dedicated tests, the evaluator tests and the notification worker tests);
+  the plain `cargo test` suite (199 tests) about 3 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -218,10 +223,10 @@ How the runner behaves (details in the `characterization.rs` header):
   stand-in and listed in `UNCOVERED_BEHAVIOURS` (needs the extension, VEZHA-31).
   `GET /api/platform-admin/dashboard` is a WebSocket upgrade, not SSE: the
   in-process router has no upgrade state (it answers 426 whatever the token), so
-  its authentication cannot be reached in-process (over a real loopback socket
-  it probably can, by code reading) and it stays in `DEFERRED_GROUPS` for the
-  streaming suite (VEZHA-48); the 400 / 426 it does give are asserted in a plain
-  test. The suite's questionable behaviour (a licence duration that panics the
+  its authentication cannot be reached in-process; the 400 / 426 it does give
+  are asserted in a plain test, and the route is owned by suite 5 (VEZHA-48),
+  which records its 401 / 403, its snapshots and the `?token=` query over a real
+  loopback socket. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
   `PINNED_QUESTIONABLE`.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
@@ -257,9 +262,9 @@ How the runner behaves (details in the `characterization.rs` header):
   refused-connection cases use the stub's drop mode, `inventory_routes()` stays
   the only adapter to the route inventory so VEZHA-37 can repoint it, and
   `VEZHA_CASE` exists. Suites 3 (platform admin, VEZHA-46) and 4 (alerts,
-  incidents, notifications, integrity, forensic; VEZHA-47) are done; the next
-  suites (prometheus, the agent-facing server sub-resources and the dashboard /
-  streaming routes) add a `Suite` and move their routes out of `DEFERRED_GROUPS`.
+  incidents, notifications, integrity, forensic; VEZHA-47) and 5 (streaming,
+  tunnels, services, docker, dashboard socket; VEZHA-48) are done; the only
+  group left in `DEFERRED_GROUPS` is the prometheus scrape endpoints.
 - Same proxy caveat as the auth tests: `NO_PROXY=127.0.0.1` behind a corporate
   proxy.
 
@@ -279,8 +284,9 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `deferred_alerts` group and the notifications group are gone from
   `DEFERRED_GROUPS`, and `deferred_agent_facing` no longer matches `web-stats`
   or `integrity` (the route-owner guard keeps exactly one owner per route).
-  What stays deferred for VEZHA-48/49 is the agent connected to THIS node
-  through the hub (see `UNCOVERED_BEHAVIOURS`).
+  The agent connected to THIS node through the hub is recorded by suite 5 as
+  dedicated tests (it must not re-own these routes), see `UNCOVERED_BEHAVIOURS`
+  and "Suite 5".
 - **The agent proxies.** With no agent and no NATS they answer 502 (`Env::Plain`
   cases). `Env::Nats(reply)` points `NATS_URL` at the NATS stub, which answers
   every `vezha.cmd.*` request like an agent on another node would (success with
@@ -315,6 +321,101 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
 - Run just the suite: `cargo test -p vezha-backend -- --ignored
   http_characterization_alerts` (add `--include-ignored` for both tiers);
   `VEZHA_CASE=send_otp` re-runs the cases whose name contains it.
+
+### Suite 5: server operations, tunnels, streams (VEZHA-48)
+
+`src/http_characterization_streaming_tests.rs`, snapshots under
+`snapshots/streaming/` (125 cases, 12 matrices; 21 cases run without a database,
+the rest and every matrix need it). It follows the suite 3 / 4 conventions and
+adds two things the earlier suites could not do: requests over a real socket, and
+an agent that is really connected to the hub.
+
+- **Route ownership.** 12 routes, everything `DEFERRED_GROUPS` held except the
+  prometheus endpoints: live-telemetry and historical-metrics-stream (SSE),
+  services (list, control), docker (containers list / control / logs, image prune),
+  the terminal, VNC and docker-exec WebSockets, and the platform-admin dashboard
+  WebSocket. The server routes suite 2 already recorded (get / update / delete /
+  pause / upgrade / reconnect-otp / license-assignments / license-log /
+  metrics-range / historical-metrics) and the forensic / integrity proxies
+  (suite 4) are not re-owned. The guards accept `101` as the success of a
+  WebSocket route, and a case path may carry a concrete value where the route has a
+  parameter (`/services/nginx.service/restart`).
+- **Execution modes** (`characterization::Transport`, set per case with
+  `.over_socket()`, `.websocket(frames)`, `.websocket_closed_by_server()`,
+  `.websocket_until_stop(frames, command)`, `.sse(events)`, per matrix with
+  `.transport(..)`). A WebSocket case records the handshake (a refused one is
+  simply the HTTP answer, 401 / 403 / 404 ...), the frames the client read, whether
+  the server kept the socket open (a ping answered by a pong proves it, no sleep),
+  and the server's side of a client close; an SSE case records the events it read
+  and whether the server ended the stream. A matrix cell over a WebSocket or SSE
+  route shows the status of the handshake / response head (`101`, `200`, `403 ...`).
+- **`Env::Agent(script)`.** The agent of web-01 is connected through the real
+  ingress gRPC server and the hub holds its first telemetry sample (2 services, 1
+  container). `AgentScript::Obliging` answers every command with success and
+  `agent output for command <type>`, `Failing` with success=false, `Json` with
+  `{"stub":true,"commandType":n}`, `Silent` never. The snapshot lists the commands
+  and tunnel data the agent received during the call (session ids as `<uuid-N>`).
+- **What the dedicated tests assert** (`tunnel_*`, `sse_*`, ...): bytes relayed
+  UNCHANGED in both directions (every byte value, 100 KB blobs, an RFB handshake and
+  a pointer event, ordered bursts) for the terminal, VNC and docker exec; the
+  action codes (1 data, 2 resize / VNC input); resize JSON as text or binary; text
+  frames that are dropped (terminal) or forwarded as input (VNC); session isolation
+  between two sockets, data for a stranger's session and from ANOTHER AGENT being
+  dropped; close semantics (client close -> stop command with the same session id,
+  close audit row; the server answers a close by dropping the connection; the agent
+  going away leaves the socket open until the next keystroke; an `exited`
+  notification does not close); the 60 s session watchdog and what it does not look
+  at; revocation mid-session; the terminal audit (typed secrets, the cluster of the
+  path); the `?token=` query on every stream; the dashboard cadence and its counts;
+  SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
+  config updates the hub pushes (and the 5 s debounce), the historical stream's
+  chunks / done / end, the swallowed chunk error and the 15 s keep-alive; the hub
+  path of the forensic / integrity proxies with a live agent and the 30 s command
+  timeout (504 0x000D0013); the tunnels to an agent on ANOTHER node over NATS.
+- **Time.** No test sleeps to decide a result. Two use the clock: the 504 and the
+  watchdog jump the tokio clock (`tokio::time::pause` / `advance`, the dev-dependency
+  feature `test-util`; the clock is resumed at once so real database I/O is not
+  starved), and the keep-alive waits the real 15 s. Absence is proved with a marker
+  (send one more message and read only it), never with a timeout.
+- **Metrics.** `seed_metrics` aligns three hours of history to the hour so the
+  minute the suite runs at does not matter (four hourly chunks, buckets at :07, :08,
+  :13 and :40 in the first, so the `intervalMinutes` clamps to 1 and 60 and the
+  default 5 give different outputs, and a clamp to 30 or 2 would too).
+  The TimescaleDB gap (VEZHA-31) is listed in `UNCOVERED_BEHAVIOURS`.
+- Run just the suite: `cargo test -p vezha-backend -- --ignored
+  http_characterization_streaming` (the dedicated tests are in the same module;
+  `--include-ignored` adds the in-memory tier). Run one dedicated test by name, for
+  example `cargo test -p vezha-backend -- --ignored tunnel_vnc`.
+
+### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
+
+`Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
+serves the same `build_router` router with `axum::serve` on `127.0.0.1:0` (the way
+`run_business_api` does; one server per app, started on first use by
+`Built::socket()`), and the module has a small HTTP/1.1 client over
+`tokio::net::TcpStream` (`Connection: close`, content-length and chunked bodies, an
+SSE event reader) and a WebSocket client on `tokio-tungstenite`. That crate is the
+ONE new dev-dependency: it is already in `Cargo.lock` at the same version (axum's
+`ws` feature serves with it) with the `handshake` feature axum enables, so the
+dependency tree gains no crate. `tokio`'s `test-util` feature is enabled for
+tests only (a feature, not a crate). Every await is bounded by `within(what, limit,
+future)`, which panics with what was awaited instead of hanging; ports are ephemeral.
+
+### The fake agent (`src/fake_agent.rs`, VEZHA-48 and VEZHA-49)
+
+A real agent connects over gRPC (`AgentControl.AgentStream`), says `Hello`, gets a
+`Welcome`, and the hub then routes commands and tunnel bytes to it. `Ingress::start`
+runs the REAL ingress server (`grpc_modes::run_ingress_server`, as `MODE=ingress`
+does) on a loopback port over the hub and database of a `TestApp`; `FakeAgent` is a
+tonic client for the stream. The production build generates only the server half of
+the proto, so the client is `tonic::client::Grpc::streaming` with a `ProstCodec`
+(no production change, no generated client). The hub registration, admission against
+the `servers` table, `deliver_command_result` and `deliver_tunnel_data` are the
+production ones; the fake agent logs everything the hub sends it (`received()`,
+`mark()`, `wait_for`) and can send telemetry, terminal and VNC data, and end its
+stream (`disconnect`) so the backend deregisters it. Nothing in `main.rs` or
+`grpc_modes.rs` changed; the only edits outside test files are the two dev-dependency
+lines in `Cargo.toml` and the `#[cfg(test)] mod` lines in `main.rs`.
 
 ### Outbound stubs (VEZHA-47)
 

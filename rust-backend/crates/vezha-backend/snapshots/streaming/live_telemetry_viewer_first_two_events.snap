@@ -1,0 +1,20 @@
+GET /api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeServices=true&includeContainers=true
+> auth: bearer token of a cluster Viewer member
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: Server-Sent Events over a loopback socket (the router served by axum::serve)
+
+200 OK
+cache-control: no-cache
+content-type: text/event-stream
+
+<empty body>
+
+server-sent events the client read (at most 2):
+  1.
+       data (JSON): {"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767000000,"healthStatus":"healthy","image":"nginx:1.27","memoryLimitMib":512.0,"memoryMib":64.0,"name":"web","ports":[{"ip":"0.0.0.0","privatePort":80,"protocol":"tcp","publicPort":8080}],"readKibS":0.0,"serviceName":"web","stackName":"shop","state":"running","status":"Up 2 hours","writeKibS":2.0}],"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"processEntries":[],"processGroups":[],"seq":7,"services":[{"description":"A high performance web server","displayName":"nginx","enabled":true,"isAgent":false,"name":"nginx.service","status":"running"},{"description":"Vezha monitoring agent","displayName":"Vezha agent","enabled":true,"isAgent":true,"name":"vezha-agent.service","status":"running"}],"timestamp":"<ts>"}
+  2.
+       data (JSON): {"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767000000,"healthStatus":"healthy","image":"nginx:1.27","memoryLimitMib":512.0,"memoryMib":64.0,"name":"web","ports":[{"ip":"0.0.0.0","privatePort":80,"protocol":"tcp","publicPort":8080}],"readKibS":0.0,"serviceName":"web","stackName":"shop","state":"running","status":"Up 2 hours","writeKibS":2.0}],"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.used_pct","labels":{},"value":40.0}],"processEntries":[],"processGroups":[],"seq":7,"services":[{"description":"A high performance web server","displayName":"nginx","enabled":true,"isAgent":false,"name":"nginx.service","status":"running"},{"description":"Vezha monitoring agent","displayName":"Vezha agent","enabled":true,"isAgent":true,"name":"vezha-agent.service","status":"running"}],"timestamp":"<ts>"}
+
+messages the agent received over its gRPC stream during the call:
+  (none)

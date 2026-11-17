@@ -1,0 +1,15 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune
+> auth: bearer token of a cluster owner
+> agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success=false and `agent refused command <type>`; the hub holds its telemetry sample (2 services, 1 container)
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+200 OK
+content-type: application/json
+
+{
+  "error": "agent refused command 18",
+  "success": false
+}
+
+messages the agent received over its gRPC stream during the call:
+  command 18 {}
