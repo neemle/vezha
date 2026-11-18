@@ -20,7 +20,8 @@
 //!   exactly as it handles a real agent's.
 //!
 //! Dropping a [`FakeAgent`] ends its stream, which makes the backend deregister
-//! it (`AgentHub::deregister`), the same as a real agent going away.
+//! it (`AgentHub::deregister_if_current`: only while that stream still owns the
+//! registration), the same as a real agent going away.
 
 // `tonic::Status` is large (176 bytes) and is the error type of the gRPC client calls here; clippy 1.100
 // flags `Result<_, Status>`. Test-only code, allowed (VEZHA-52, no behaviour change).

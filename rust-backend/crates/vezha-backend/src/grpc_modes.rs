@@ -8,7 +8,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
@@ -42,9 +42,27 @@ impl ViewerCounts {
     }
 }
 
+/// Identifies one agent stream's registration in the hub (VEZHA-153). Handed out
+/// by [`AgentHub::register`], unique for the life of the hub and increasing: a
+/// later registration always has a higher value than an earlier one.
+pub type StreamGeneration = u64;
+
+/// The live registration of a server: the stream that owns it and its outbound channel.
+struct Registration {
+    generation: StreamGeneration,
+    tx: AgentTx,
+}
+
 /// Shared registry for connected agents, telemetry, and command routing.
 pub struct AgentHub {
-    connections: RwLock<HashMap<Uuid, AgentTx>>,
+    /// One registration per server: the NEWEST stream. An older stream for the same
+    /// server is replaced and no longer routed to, but it can still end later; only
+    /// the stream whose generation is stored here may remove the entry
+    /// ([`AgentHub::deregister_if_current`]).
+    connections: RwLock<HashMap<Uuid, Registration>>,
+    /// Source of [`StreamGeneration`] values; read and advanced only while the
+    /// `connections` write lock is held, so generations follow registration order.
+    next_generation: AtomicU64,
     latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,
     /// command_id → (server_id_the_command_was_sent_to, oneshot::Sender)
     /// (TASK-039-B). The server_id is captured at send time and verified
@@ -73,6 +91,9 @@ pub struct AgentHub {
     /// Per-server on-demand config received from business-api via NATS.
     /// Merged into push_collection_config output on the ingress side.
     remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,
+    /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
+    #[cfg(test)]
+    stream_cleanups: std::sync::atomic::AtomicU64,
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -86,6 +107,7 @@ impl AgentHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             connections: RwLock::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
             latest_telemetry: RwLock::new(HashMap::new()),
             command_waiters: RwLock::new(HashMap::new()),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
@@ -96,6 +118,8 @@ impl AgentHub {
             nats_for_config: RwLock::new(None),
             cluster_collectors: RwLock::new(HashMap::new()),
             remote_on_demand: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            stream_cleanups: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -271,8 +295,8 @@ impl AgentHub {
 
         // Send via direct gRPC connection (ingress mode)
         let conns = self.connections.read().await;
-        if let Some(tx) = conns.get(&server_id) {
-            let _ = tx.send(Ok(config_update)).await;
+        if let Some(registration) = conns.get(&server_id) {
+            let _ = registration.tx.send(Ok(config_update)).await;
         } else {
             // No direct connection — relay via NATS (business-api mode)
             let nats_guard = self.nats_for_config.read().await;
@@ -343,15 +367,80 @@ impl AgentHub {
         }
     }
 
-    pub async fn register(&self, server_id: Uuid, tx: AgentTx) {
-        self.connections.write().await.insert(server_id, tx);
-        info!(%server_id, "agent registered in hub");
+    /// Registers `tx` as the stream the hub routes to for `server_id` and returns the
+    /// generation of this registration. An existing registration of the same server
+    /// is REPLACED (the newest stream wins): its sender is dropped here, and the old
+    /// stream is not told (explicit eviction is VEZHA-175). The caller keeps the
+    /// generation and hands it to [`AgentHub::deregister_if_current`] when its stream
+    /// ends, so that a replaced stream's late cleanup cannot remove a newer one.
+    pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamGeneration {
+        let (generation, replaced) = {
+            let mut conns = self.connections.write().await;
+            // under the write lock: generations are handed out in registration order
+            let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let replaced = conns.insert(server_id, Registration { generation, tx });
+            (generation, replaced.map(|old| old.generation))
+        };
+        match replaced {
+            Some(old) => info!(
+                %server_id, generation, replaced_generation = old,
+                "agent registered in hub, replacing an older stream",
+            ),
+            None => info!(%server_id, generation, "agent registered in hub"),
+        }
+        generation
     }
 
-    pub async fn deregister(&self, server_id: Uuid) {
-        self.connections.write().await.remove(&server_id);
-        self.latest_telemetry.write().await.remove(&server_id);
-        info!(%server_id, "agent deregistered from hub");
+    /// Ends the registration made as `generation` and the telemetry sample that goes
+    /// with it, but only if that registration is still the current one of
+    /// `server_id`. A stream that was replaced by a newer one finds another
+    /// generation here, changes nothing and gets `false`: the end of an old stream
+    /// must never take a healthy new one offline (VEZHA-153). The check and the
+    /// removal happen under the same write lock as [`AgentHub::register`].
+    ///
+    /// Everything else the hub keeps per server (license days, cluster collectors,
+    /// remote on-demand config, viewer counts, the NATS relay, the command waiters
+    /// and tunnel senders) is not removed at stream end, with or without this check.
+    pub async fn deregister_if_current(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+    ) -> bool {
+        let removed = {
+            let mut conns = self.connections.write().await;
+            if conns
+                .get(&server_id)
+                .is_some_and(|current| current.generation == generation)
+            {
+                conns.remove(&server_id);
+                // lock order: `connections`, then `latest_telemetry` (nothing takes
+                // them the other way round); the sample leaves with the registration
+                self.latest_telemetry.write().await.remove(&server_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            info!(%server_id, generation, "agent deregistered from hub");
+        } else {
+            info!(
+                %server_id, generation,
+                "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
+            );
+        }
+        #[cfg(test)]
+        self.stream_cleanups.fetch_add(1, Ordering::SeqCst);
+        removed
+    }
+
+    /// TEST ONLY (VEZHA-153): the number of agent streams whose cleanup has run
+    /// (whether or not it removed a registration). A test that ends a stream waits
+    /// for this to move, because once a stale stream's cleanup is a no-op there is
+    /// nothing else to observe.
+    #[cfg(test)]
+    pub(crate) fn stream_cleanups(&self) -> u64 {
+        self.stream_cleanups.load(Ordering::SeqCst)
     }
 
     pub async fn is_online(&self, server_id: Uuid) -> bool {
@@ -474,13 +563,15 @@ impl AgentHub {
         payload: grpc::server_to_agent::Payload,
     ) -> Result<(), String> {
         let conns = self.connections.read().await;
-        let tx = conns
+        let registration = conns
             .get(&server_id)
             .ok_or_else(|| "Agent not connected".to_string())?;
         let msg = grpc::ServerToAgent {
             payload: Some(payload),
         };
-        tx.send(Ok(msg))
+        registration
+            .tx
+            .send(Ok(msg))
             .await
             .map_err(|_| "Send to agent failed".to_string())
     }
@@ -984,7 +1075,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         };
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
-            self.state.agent_hub.register(sid, tx.clone()).await;
+            let generation = self.state.agent_hub.register(sid, tx.clone()).await;
             let hub = self.state.agent_hub.clone();
             let db_pool = self.state.business_db.clone();
             let geo = self.state.geoip_reader.clone();
@@ -1017,9 +1108,10 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 cancel.cancel();
                 let _ = policy_task.await;
                 // Don't deregister the NATS relay — it survives reconnects.
-                // Don't fully deregister from hub either — just remove the tx.
-                // The agent will re-register on reconnect.
-                hub.deregister(sid).await;
+                // Remove the registration and sample of THIS stream only: when the
+                // agent has already reconnected (a newer stream replaced this one
+                // in the hub) the newer registration stays (VEZHA-153).
+                hub.deregister_if_current(sid, generation).await;
             });
         } else {
             hold_stream_open(tx, inbound);

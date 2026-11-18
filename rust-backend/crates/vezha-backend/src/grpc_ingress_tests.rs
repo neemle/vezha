@@ -117,8 +117,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "owned by suite 5, `tunnel_an_oversized_agent_message_tears_the_agent_connection_down` (VEZHA-148): not repeated; `handshake_first_message_matrix` here only records a 5 MiB hello, and the 50 000-metric sample in `frames_matrix` stays under the limit",
     ),
     (
-        "`AgentControl/AgentStream`: a reconnecting agent shown offline after its old stream ends",
-        "owned by suite 5, `a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends` (VEZHA-153): not duplicated; `the_vezha_153_test_of_suite_5_is_still_there` guards that it exists and `duplicate_connection` records everything else about a second stream",
+        "`AgentControl/AgentStream`: a reconnecting agent must stay online after its old stream ends",
+        "owned by suite 5, `a_reconnecting_agent_stays_online_when_its_old_stream_ends` (VEZHA-153, fixed: the end of a replaced stream no longer removes the newer registration): not duplicated; `the_vezha_153_test_of_suite_5_is_still_there` guards that it exists and `duplicate_connection` records everything else about a second stream",
     ),
     (
         "the metrics database as TimescaleDB (`metric_samples` as a hypertable, compression, the 1-minute aggregate)",
@@ -218,7 +218,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "duplicate_connection_and_reconnect",
-        "SEVERITY MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample, and when it ends it deregisters the newer registration (suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends). Proof: test (VEZHA-175)",
+        "SEVERITY MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample (its END no longer removes the newer registration since VEZHA-153: suite 5, a_reconnecting_agent_stays_online_when_its_old_stream_ends). Proof: test (VEZHA-175)",
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
@@ -3742,8 +3742,9 @@ async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_
     // (2) a server WITHOUT a secret: the server id alone is the identity. The real
     // agent is connected; an attacker who knows only the id connects and the hub
     // then sends every command (a terminal's keystrokes included) to the attacker
-    // (another server than step 1: the two ended streams above each deregister
-    // the server when they end, which could remove a newer registration, VEZHA-153)
+    // (another server than step 1, so that the two streams above, which end
+    // asynchronously, cannot touch it; before VEZHA-153 the end of an old stream
+    // also removed a newer registration)
     let server = world.id("s_360");
     let real = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
     wait_online(&hub, server).await;
@@ -3887,8 +3888,8 @@ async fn handshake_first_message_matrix() {
         let answer = first_answer(&ingress, bytes, &[]).await;
         rows.push(format!("{label}\n  -> {answer}"));
     }
-    // the closed hello stream above ends its registration; wait so it cannot
-    // deregister the next one (suite 5, VEZHA-153)
+    // the closed hello stream above ends its registration; wait until it is gone so
+    // that the next stream starts from a server that is offline
     wait_offline(&world.app.state.agent_hub, server).await;
     // a second hello after the welcome is read like any other message: ignored
     let mut stream = ingress
@@ -4207,8 +4208,8 @@ async fn handshake_geo_matrix() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn duplicate_connection_and_reconnect() {
-    // suite 5 owns the defect where the OLD stream's end deregisters the NEW one
-    // (`a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends`); this
+    // suite 5 owns the old stream's END (it must not deregister the NEW one: VEZHA-153,
+    // `a_reconnecting_agent_stays_online_when_its_old_stream_ends`); this
     // records the rest of what a second stream for one server does
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
@@ -4324,8 +4325,7 @@ fn the_vezha_153_test_of_suite_5_is_still_there() {
     // so the reference must not rot
     let suite_5 = include_str!("http_characterization_streaming_tests.rs");
     assert!(
-        suite_5
-            .contains("async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends()")
+        suite_5.contains("async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends()")
     );
     assert!(
         suite_5.contains(

@@ -198,10 +198,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process data unconditionally; the fake agent's sample has none, so the snapshots show the empty keys: the data itself is by code reading); the services and containers sections obey their flags. Proof: snapshots (keys), code reading (data) (VEZHA-152)",
     ),
     (
-        "a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends",
-        "SEVERITY HIGH. `AgentHub::deregister` removes the server's entry unconditionally: when an agent reconnects (a second stream registers and replaces the first) and the OLD stream then ends, its cleanup deregisters the server and drops the NEWER registration and the cached telemetry. The healthy new stream is shown offline: commands answer 502 0x000D0011, a terminal closes at once, and the new stream is never sent a command, although its telemetry is still ingested (the services list answers). Proof: test (VEZHA-153)",
-    ),
-    (
         "historical_stream_first_sample_mid_minute_loses_that_minutes_bucket / historical_stream_server_with_one_sample_has_one_empty_chunk",
         "SEVERITY LOW-MEDIUM. The chunk grid starts at the first raw sample's exact time but the chunk query keeps buckets with `bucket >= chunk_start`, and a 1-minute bucket starts at the minute: the bucket that CONTAINS a first sample taken 30 s into a minute is left out (the snapshot shows 9.0 at :05 and no 7.0 at :00). A server with a single sample streams one chunk whose range is empty (`bucket >= t AND bucket < t`) and so can never show that sample. Proof: snapshots (VEZHA-154)",
     ),
@@ -2617,24 +2613,15 @@ async fn a_command_to_an_agent_that_cannot_be_reached_is_a_502_not_connected() {
 
 // ---- QA round: hub registration, audit parser, windows and delays ------------
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends() {
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
-    let server = built.fixture.as_ref().unwrap().id("server_id");
-    let hub = built.app.state.agent_hub.clone();
-    // the agent reconnects: a second stream for the same server replaces the
-    // first registration in the hub
-    let second = fake_agent::FakeAgent::connect(
-        built.ingress.as_ref().unwrap(),
-        server,
-        AgentScript::Obliging,
-    )
-    .await;
-    // wait until the hub really routes to the SECOND stream (the registration
-    // happens just after the welcome): a probe command reaches it
-    let probe_mark = second.mark();
-    within("the hub to route to the second stream", STEP, async {
+/// Waits until the hub routes to `agent`: the registration happens just after the
+/// welcome, so a probe command is sent until one lands there.
+async fn wait_hub_routes_to(
+    hub: &crate::grpc_modes::AgentHub,
+    server: Uuid,
+    agent: &fake_agent::FakeAgent,
+) {
+    let probe_mark = agent.mark();
+    within("the hub to route to the stream", STEP, async {
         loop {
             let _ = hub
                 .fire_command(
@@ -2643,56 +2630,73 @@ async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends() {
                     [("session_id".to_string(), "probe".to_string())].into(),
                 )
                 .await;
-            if !second.received_since(probe_mark).is_empty() {
+            if !agent.received_since(probe_mark).is_empty() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(hub.is_online(server).await);
+}
 
-    // the OLD stream ends: its cleanup deregisters the server, which removes the
-    // NEWER registration too
-    built.agent.as_mut().unwrap().disconnect();
+/// Waits until `at_least` agent streams have finished their cleanup in the hub.
+/// A stale stream's cleanup changes nothing the test could see, so the count is
+/// the only way to know it has run (`AgentHub::stream_cleanups`, test only).
+async fn wait_for_stream_cleanups(hub: &crate::grpc_modes::AgentHub, at_least: u64) {
+    within("the agent stream cleanup to run in the hub", STEP, async {
+        while hub.stream_cleanups() < at_least {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_for_telemetry_seq(hub: &crate::grpc_modes::AgentHub, server: Uuid, seq: u64) {
+    within("the telemetry sample in the hub", STEP, async {
+        while !hub
+            .latest_telemetry(server)
+            .await
+            .is_some_and(|s| s.seq == seq)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+async fn wait_for_offline(hub: &crate::grpc_modes::AgentHub, server: Uuid) {
     within("the hub to deregister the server", STEP, async {
         while hub.is_online(server).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
+}
 
-    // the second stream is healthy: its telemetry is still ingested ...
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
+    // VEZHA-153. The agent reconnects while its old gRPC stream is still open: the
+    // hub routes to the NEW stream, and when the OLD one ends later (its cleanup
+    // runs after the replacement) the new registration, its telemetry and the
+    // terminal opened on it must all survive.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &second).await;
     let mut newer = fake_agent::sample_telemetry(server);
     newer.seq = 9;
     second.send_telemetry(newer).await;
-    within("the second stream's telemetry in the hub", STEP, async {
-        loop {
-            if hub
-                .latest_telemetry(server)
-                .await
-                .is_some_and(|s| s.seq == 9)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    // ... so the services list (read from that sample) answers, but the server
-    // counts as offline everywhere else: commands are refused with the no-agent 502 ...
-    let listed = call(&built, Some(Who::Owner), "GET", SERVICES, None).await;
-    assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.json().as_array().map(Vec::len), Some(2));
-    let mark = second.mark();
-    let refused = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
-    assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(
-        super::characterization::code_of(&refused).as_deref(),
-        Some("0x000D0011")
-    );
-    // ... and a terminal is closed at once, with no command sent to the healthy agent
+    wait_for_telemetry_seq(&hub, server, 9).await;
+    // a terminal opened on the NEW stream before the old one ends
     let addr = built.socket().await.addr();
+    let mark = second.mark();
     let WsOutcome::Open(mut ws, _) = ws_connect(
         addr,
         &resolve(&built, TERMINAL_PATH),
@@ -2702,21 +2706,161 @@ async fn a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends() {
     else {
         panic!("the terminal handshake was refused");
     };
-    let end = ws
-        .expect_end("the terminal of an agent shown offline to close", STEP)
+    let session = second.session_of(8, mark).await;
+
+    // the OLD stream ends; wait until its cleanup has really run in the hub
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+
+    // the server is still online, with the telemetry of the new stream, and commands
+    // reach the new stream and are answered (not the no-agent 502); every check is
+    // collected so that a failure shows all of what the old stream's end broke
+    let mut broken: Vec<String> = Vec::new();
+    if !hub.is_online(server).await {
+        broken.push("the hub reports the server offline".to_string());
+    }
+    let telemetry = hub.latest_telemetry(server).await.map(|s| s.seq);
+    if telemetry != Some(9) {
+        broken.push(format!(
+            "the new stream's telemetry sample is {telemetry:?}, not Some(9)"
+        ));
+    }
+    let mark = second.mark();
+    let restarted = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    if restarted.status != StatusCode::OK
+        || restarted.json()["output"] != "agent output for command 1"
+    {
+        broken.push(format!(
+            "restarting a service answered {} {}",
+            restarted.status,
+            restarted.text()
+        ));
+    }
+    if !second.received_since(mark).iter().any(|r| {
+        matches!(
+            r,
+            Received::Command {
+                command_type: 1,
+                ..
+            }
+        )
+    }) {
+        broken.push(format!(
+            "the new stream was not sent the command: {:?}",
+            second.received_since(mark)
+        ));
+    }
+    assert!(
+        broken.is_empty(),
+        "the end of the OLD stream broke the NEW one: {broken:#?}"
+    );
+    assert_eq!(hub.connected_count().await, 1);
+    let listed = call(&built, Some(Who::Owner), "GET", SERVICES, None).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json().as_array().map(Vec::len), Some(2));
+    // the terminal opened before stays open and relays both ways
+    let mark = second.mark();
+    ws.send_binary(b"typed after the old stream ended").await;
+    second
+        .wait_for(
+            "the keystrokes at the new stream",
+            mark,
+            STEP,
+            terminal_data(&session, b"typed after the old stream ended".to_vec(), 1),
+        )
         .await;
-    assert!(
-        matches!(end, WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)),
-        "{end:?}"
-    );
-    assert!(
-        second
-            .received_since(mark)
-            .iter()
-            .all(|r| !matches!(r, Received::Command { .. })),
-        "the healthy second stream was sent a command: {:?}",
-        second.received_since(mark)
-    );
+    second.send_terminal(&session, b"$ ", 1).await;
+    assert_eq!(expect_binary(&mut ws, "the new agent's bytes").await, b"$ ");
+    assert!(ping_barrier(&mut ws).await.is_empty());
+    // and a NEW terminal opens on the new stream
+    let mark = second.mark();
+    let WsOutcome::Open(mut again, _) = ws_connect(
+        addr,
+        &resolve(&built, TERMINAL_PATH),
+        &auth(&built, Who::Owner),
+    )
+    .await
+    else {
+        panic!("the second terminal handshake was refused");
+    };
+    let session_again = second.session_of(8, mark).await;
+    assert_ne!(session_again, session);
+    assert!(ping_barrier(&mut again).await.is_empty());
+
+    // when the NEW stream ends too, the server really goes offline and its sample goes
+    drop(second);
+    wait_for_offline(&hub, server).await;
+    assert!(hub.latest_telemetry(server).await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn three_overlapping_reconnects_end_in_order_and_only_the_newest_stream_ends_the_registration()
+ {
+    // VEZHA-153: three streams for one server, each opened while the previous one
+    // is still open (a flapping network); the first two then end. Only the end of
+    // the NEWEST stream takes the server offline.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let ingress = built.ingress.as_ref().unwrap();
+    let mut second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Failing).await;
+    wait_hub_routes_to(&hub, server, &second).await;
+    let third = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Json).await;
+    wait_hub_routes_to(&hub, server, &third).await;
+    let mut newest = fake_agent::sample_telemetry(server);
+    newest.seq = 33;
+    third.send_telemetry(newest).await;
+    wait_for_telemetry_seq(&hub, server, 33).await;
+
+    // the first stream ends, then the second: both are stale
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    second.disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 2).await;
+    assert!(hub.is_online(server).await);
+    assert_eq!(hub.latest_telemetry(server).await.map(|s| s.seq), Some(33));
+    // commands go to the third stream only (its Json script answers with its own text)
+    let answer = hub
+        .send_command(server, 10, Default::default())
+        .await
+        .expect("a command to the registered third stream");
+    assert!(answer.success);
+    assert!(answer.output.contains(r#""commandType":10"#), "{answer:?}");
+
+    // the third (newest) stream ends: now the server is offline and the sample is gone
+    drop(third);
+    wait_for_offline(&hub, server).await;
+    assert!(hub.latest_telemetry(server).await.is_none());
+    assert_eq!(hub.connected_count().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_end_of_a_single_stream_still_deregisters_the_agent_and_its_telemetry() {
+    // VEZHA-153: the ownership check must not stop the normal case
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    assert!(hub.is_online(server).await);
+    assert!(hub.latest_telemetry(server).await.is_some());
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    assert!(!hub.is_online(server).await);
+    assert!(hub.latest_telemetry(server).await.is_none());
+    assert_eq!(hub.connected_count().await, 0);
+    // and the agent can come back afterwards
+    let again = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &again).await;
+    assert!(hub.is_online(server).await);
 }
 
 #[tokio::test]

@@ -28,6 +28,8 @@ use tokio_postgres::error::SqlState;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod agent_hub_tests;
 mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
