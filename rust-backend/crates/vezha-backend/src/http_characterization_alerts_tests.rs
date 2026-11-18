@@ -155,7 +155,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard (dedicated test)",
-        "SEVERITY LOW, residual after VEZHA-102 (verify-otp takes five guesses per code, EMAIL_VERIFY_MAX_ATTEMPTS): a new code resets the count, and the only limit on new codes is the existing two-minute resend guard of send-otp, so one channel can still be guessed at five times per guard period without end (about 3 600 guesses a day against 900 000 codes) and the address owner is mailed a fresh code each time. There is no overall cap per channel or per user, and the count is per code, not per client. By code reading and the dedicated test (VEZHA-102)",
+        "SEVERITY MEDIUM as a whole, LOW for one channel; residual after VEZHA-102 (verify-otp takes five guesses per code, EMAIL_VERIFY_MAX_ATTEMPTS). A new code resets the count and the only limit on new codes is the two-minute resend guard of send-otp, so ONE channel can be guessed at five times per guard period without end (about 3 600 guesses a day against 900 000 codes, about 0.4 % a day). That alone is small; what makes it worth a follow-up is that nothing caps the number of email channels a member can create (create_notification_channel counts nothing) nor the channels or codes per destination address: 25 channels at one address are about 9.5 % a day, and every channel mails the address owner a code every two minutes (720 a day each) from the platform's SMTP identity. A hit marks the channel verified, and a verified channel receives every incident notification of its owner (alert_eval.rs), i.e. the platform mails a third party's address. The attacker reads none of it; the harm is unwanted mail from the platform and its sender reputation. Needs: a cap on send-otp per destination address (across channels and users), a cap on unverified email channels per user, and a lifetime failed-attempt cap per channel (schema state). By code reading and the dedicated test; the figures are arithmetic from the constants and the 123 s guard measured by the VEZHA-102 QA (VEZHA-102)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -2856,7 +2856,7 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
     let (mut given, mut used_up, mut no_code) = (0, 0, 0);
     for task in tasks {
         match task.await.unwrap().expect("the statement runs") {
-            super::VerifyAttempt::Compare(_) => given += 1,
+            super::VerifyAttempt::Compare(..) => given += 1,
             super::VerifyAttempt::UsedUp => used_up += 1,
             super::VerifyAttempt::NoCode => no_code += 1,
         }
@@ -2876,6 +2876,76 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
         .unwrap()
         .get(0);
     assert_eq!(count, 5);
+}
+
+/// `send-otp` re-arms the row (`attempts = 0`, a new code) while guesses are being taken on it:
+/// under READ COMMITTED a guess that waited on the row lock must re-check `attempts < 5` against
+/// the re-armed row, and the code it is given must be the code of the row it counted on. Sixty
+/// re-arms (each with its own code, using the statement of `send_channel_otp`) race sixteen
+/// connections that take attempts in a loop; no code may ever be handed out for comparison more
+/// than five times, and the last code, with nothing left to reset it, exactly five.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_code_is_never_given_out_more_than_five_times_while_send_otp_keeps_resetting_it() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let channel = Uuid::new_v4();
+    let admin = connect_postgres(db.url(), "rearm-race-setup")
+        .await
+        .expect("connect");
+    async fn rearm(admin: &tokio_postgres::Client, channel: Uuid, code: String) {
+        admin
+            .execute(
+                "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+                 VALUES ('email_verify', $1, $2, NOW() + interval '10 minutes') \
+                 ON CONFLICT (otp_type, subject_id) DO UPDATE \
+                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+                &[&channel, &code],
+            )
+            .await
+            .expect("store the code");
+    }
+    rearm(&admin, channel, "epoch-0".to_string()).await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guessers = Vec::new();
+    for n in 0..16 {
+        let client = connect_postgres(db.url(), &format!("rearm-race-{n}"))
+            .await
+            .expect("connect");
+        let stop = stop.clone();
+        guessers.push(tokio::spawn(async move {
+            let mut given = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let super::VerifyAttempt::Compare(code, _) =
+                    super::take_email_verify_attempt(&client, channel)
+                        .await
+                        .expect("the statement runs")
+                {
+                    given.push(code);
+                }
+            }
+            given
+        }));
+    }
+    for epoch in 1..=60 {
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        rearm(&admin, channel, format!("epoch-{epoch}")).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut per_code = std::collections::HashMap::<String, usize>::new();
+    for guesser in guessers {
+        for code in guesser.await.unwrap() {
+            *per_code.entry(code).or_default() += 1;
+        }
+    }
+    let worst = per_code.iter().max_by_key(|(_, n)| **n).unwrap();
+    assert!(*worst.1 <= 5, "{} was given out {} times", worst.0, worst.1);
+    assert_eq!(per_code.get("epoch-60"), Some(&5));
+    assert!(
+        per_code.values().sum::<usize>() > 5,
+        "the re-arms handed out more codes than one lock-out allows: {per_code:?}"
+    );
 }
 
 /// Another member's channel has its own code and its own count: guesses at (and a lock-out of)

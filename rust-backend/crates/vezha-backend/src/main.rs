@@ -7142,8 +7142,9 @@ const EMAIL_VERIFY_MAX_ATTEMPTS: i32 = 5;
 
 /// What `take_email_verify_attempt` found for a `verify-otp` attempt.
 enum VerifyAttempt {
-    /// An attempt was taken; this is the stored code to compare with the one sent.
-    Compare(String),
+    /// An attempt was taken: the stored code to compare with the one sent, and how many attempts
+    /// this code has taken now (this one included).
+    Compare(String, i32),
     /// The code has not expired but its `EMAIL_VERIFY_MAX_ATTEMPTS` attempts are used up.
     UsedUp,
     /// The channel has no code, or the code has expired.
@@ -7173,13 +7174,13 @@ async fn take_email_verify_attempt(
             "UPDATE otps SET attempts = attempts + 1 \
              WHERE otp_type = 'email_verify' AND subject_id = $1 \
              AND expires_at > $2 AND attempts < $3 \
-             RETURNING otp",
+             RETURNING otp, attempts",
             &[&channel_id, &now, &EMAIL_VERIFY_MAX_ATTEMPTS],
         )
         .await
         .map_err(|e| db_error("failed to record verification attempt", e))?;
     if let Some(row) = row {
-        return Ok(VerifyAttempt::Compare(row.get("otp")));
+        return Ok(VerifyAttempt::Compare(row.get("otp"), row.get("attempts")));
     }
     // Nothing was taken. Told apart only so the owner of the channel can be told to ask for a
     // new code; the count only goes down through a new code, so reading it afterwards is safe.
@@ -7353,7 +7354,20 @@ async fn verify_channel_otp(
     // ask for a new code); that is decided before the comparison, so once the limit is reached
     // the right code and a wrong one get the same answer.
     let valid = match take_email_verify_attempt(client, channel_id).await? {
-        VerifyAttempt::Compare(code) => constant_time_eq(code.as_bytes(), payload.otp.as_bytes()),
+        VerifyAttempt::Compare(code, attempts) => {
+            let right = constant_time_eq(code.as_bytes(), payload.otp.as_bytes());
+            if !right && attempts >= EMAIL_VERIFY_MAX_ATTEMPTS {
+                // Once per code (the attempt that used it up), so a guesser cannot flood the
+                // log; the code itself is never logged.
+                warn!(
+                    %channel_id,
+                    user_id = %auth.user_id,
+                    attempts,
+                    "email verification code used up by wrong guesses; the channel needs a new code"
+                );
+            }
+            right
+        }
         VerifyAttempt::UsedUp => {
             return Err(ApiError::too_many_requests(
                 0x00060018,
