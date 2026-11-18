@@ -4312,7 +4312,7 @@ async fn duplicate_connection_and_reconnect() {
          old stream told that it was replaced (SessionEvicted): {old_evicted}\n\
          old stream still open and still read by the server: {old_still_open}\n\
          telemetry of the OLD stream overwrites the hub's sample of the NEW stream (latest wins, by arrival): true\n\
-         the old stream's END deregisters the NEW registration too: see suite 5, a_reconnecting_agent_is_shown_offline_when_its_old_stream_ends\n"
+         the old stream's END leaves the NEW registration alone (VEZHA-153): see suite 5, a_reconnecting_agent_stays_online_when_its_old_stream_ends\n"
     );
     record("duplicate_connection", &text);
     drop(old);
