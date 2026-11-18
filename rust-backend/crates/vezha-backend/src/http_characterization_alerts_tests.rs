@@ -113,7 +113,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "send-otp / verify-otp across a restart or a second backend replica",
-        "the code is stored in `otps` and in the in-memory store; verification reads the MEMORY (hydrated from `otps` at start-up, which the fixture's stored code relies on). A second replica or a code written after start-up by another replica is not modelled; only a single process is",
+        "the code is stored in `otps` and in the in-memory store. `send-otp` reads the MEMORY for its resend guard (hydrated from `otps` at start-up, which the fixture's stored code relies on), so a second replica does not see a code another replica sent; `verify-otp` has read the table since VEZHA-102 (the attempt count has to be taken in one statement on the row, which `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times` runs from forty connections at once), so the limit holds across replicas, but two replicas are not modelled end to end and neither is a restart: the count survives one only because it lives in the table",
     ),
     (
         "Telegram: the real Bot API (rate limit 429 with retry_after, messages over 4096 characters, a revoked token)",
@@ -154,8 +154,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
-        "a_verification_code_can_be_guessed_without_any_attempt_limit (dedicated test) / verify_otp_wrong_code",
-        "POST notifications/channels/{id}/verify-otp compares a 6-digit code and has no attempt counter, lock-out or per-channel rate limit (the auth rate limiter covers only /api/auth/*): forty wrong guesses and then the right one verified the channel in the test, so the 900 000 possible codes can be walked. A channel is marked verified, and from then on receives every incident notification, without its owner having read the mail. Proven by the dedicated test (VEZHA-102)",
+        "a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard (dedicated test)",
+        "SEVERITY LOW, residual after VEZHA-102 (verify-otp takes five guesses per code, EMAIL_VERIFY_MAX_ATTEMPTS): a new code resets the count, and the only limit on new codes is the existing two-minute resend guard of send-otp, so one channel can still be guessed at five times per guard period without end (about 3 600 guesses a day against 900 000 codes) and the address owner is mailed a fresh code each time. There is no overall cap per channel or per user, and the count is per code, not per client. By code reading and the dedicated test (VEZHA-102)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -2531,35 +2531,384 @@ async fn a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_mi
     );
 }
 
+/// (VEZHA-102) The number of guesses a stored code has taken (a probe on its row).
+async fn attempts_of(built: &Built, row: &str) -> String {
+    scalar(
+        built,
+        &format!("SELECT attempts::text FROM otps WHERE {row}"),
+    )
+    .await
+}
+
+const OWNER_VERIFY: &str = "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
+const OWNER_CODE_ROW: &str =
+    "otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'";
+
+async fn verify_with(built: &Built, who: Who, path: &str, code: &str) -> HttpResponse {
+    let body = format!(r#"{{"otp":"{code}"}}"#);
+    call(built, Some(who), "POST", path, Some(&body)).await
+}
+
+/// (VEZHA-102) Was: `a_verification_code_can_be_guessed_without_any_attempt_limit`, which
+/// pinned that forty wrong guesses followed by the right code verified the channel. A code now
+/// takes five guesses; after that it is used up, and the right code does not verify.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_verification_code_can_be_guessed_without_any_attempt_limit() {
+async fn forty_wrong_guesses_use_the_code_up_and_the_right_one_no_longer_verifies() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     // the viewer's channel has the stored code TEST-CODE
+    let mut first_refusal = None;
     for guess in 100_000..100_040u32 {
-        let body = format!(r#"{{"otp":"{guess}"}}"#);
-        let response = call(&built, Some(Who::Viewer), "POST", VERIFY_OTP, Some(&body)).await;
-        assert_eq!(
-            (response.status, code_of(&response).as_deref()),
-            (StatusCode::BAD_REQUEST, Some("0x00060014")),
-            "guess {guess}"
-        );
+        let response = verify_with(&built, Who::Viewer, VERIFY_OTP, &guess.to_string()).await;
+        assert!(is_refused_code(&response), "guess {guess}");
+        first_refusal.get_or_insert(response.text());
     }
-    let right = call(
-        &built,
-        Some(Who::Viewer),
-        "POST",
-        VERIFY_OTP,
-        Some(VERIFY_BODY),
-    )
-    .await;
     assert_eq!(
-        right.status,
-        StatusCode::OK,
-        "forty wrong guesses did not lock anything: {}",
+        attempts_of(&built, VIEWER_CODE_ROW).await,
+        "5",
+        "only five of the forty guesses were counted; the rest never reached the comparison"
+    );
+    let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(
+        is_refused_code(&right),
+        "the code was used up: {}",
         right.text()
     );
+    assert_eq!(
+        Some(right.text()),
+        first_refusal,
+        "a used-up code is answered byte for byte like a wrong one"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{viewer_channel_id}'"
+        )
+        .await,
+        "false"
+    );
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
+}
+
+/// The boundary: guesses 1 to 4 are refused and counted, the fifth is refused and counted and
+/// uses the code up, the sixth (even with the right code) is refused and not counted.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_fifth_wrong_guess_uses_the_code_up_and_a_sixth_with_the_right_code_is_refused() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for (n, guess) in ["000001", "000002", "000003", "000004", "000005"]
+        .iter()
+        .enumerate()
+    {
+        let response = verify_with(&built, Who::Viewer, VERIFY_OTP, guess).await;
+        assert!(is_refused_code(&response), "{guess}: {}", response.text());
+        assert_eq!(
+            attempts_of(&built, VIEWER_CODE_ROW).await,
+            (n + 1).to_string()
+        );
+    }
+    let sixth = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_refused_code(&sixth), "{}", sixth.text());
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{viewer_channel_id}'"
+        )
+        .await,
+        "false",
+        "the channel stays unverified"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM otps WHERE {VIEWER_CODE_ROW}")
+        )
+        .await,
+        "1",
+        "the used-up code stays stored (the resend guard reads it)"
+    );
+}
+
+/// A new `send-otp` stores a fresh code with a count of zero, so the user can verify after a
+/// lock-out; but the lock-out does not let anyone ask for a new code before the existing
+/// two-minute resend guard allows it, which bounds the guesses to five per code and per
+/// guard period (and each new code is mailed to the owner).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let channel = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("owner_unverified_channel_id");
+    let send = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(send.status, StatusCode::OK, "{}", send.text());
+    let first_code = emailed_code(&built);
+
+    for guess in ["000001", "000002", "000003", "000004", "000005"] {
+        let wrong = verify_with(&built, Who::Owner, OWNER_VERIFY, guess).await;
+        assert!(is_refused_code(&wrong), "{}", wrong.text());
+    }
+    let locked = verify_with(&built, Who::Owner, OWNER_VERIFY, &first_code).await;
+    assert!(
+        is_refused_code(&locked),
+        "the mailed code is used up: {}",
+        locked.text()
+    );
+    assert_eq!(attempts_of(&built, OWNER_CODE_ROW).await, "5");
+
+    // the lock-out does not shorten the resend guard
+    let too_soon = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(
+        (too_soon.status, code_of(&too_soon).as_deref()),
+        (StatusCode::BAD_REQUEST, Some("0x0006000F")),
+        "{}",
+        too_soon.text()
+    );
+    assert_eq!(built.mail.as_ref().unwrap().messages().len(), 1);
+
+    // two minutes later (the guard reads the in-memory expiry, `now < expiry - 8 min`)
+    built
+        .app
+        .state
+        .store
+        .write()
+        .await
+        .otps
+        .get_mut(&("email_verify".to_string(), channel))
+        .expect("the code is in memory")
+        .expires_at = crate::datetime::plus_seconds(crate::datetime::now(), 450);
+    let resend = call(&built, Some(Who::Owner), "POST", SEND_OTP, None).await;
+    assert_eq!(resend.status, StatusCode::OK, "{}", resend.text());
+    assert_eq!(built.mail.as_ref().unwrap().messages().len(), 2);
+    assert_eq!(
+        attempts_of(&built, OWNER_CODE_ROW).await,
+        "0",
+        "a fresh code starts with a fresh count"
+    );
+    let second_code = emailed_code(&built);
+    let wrong = verify_with(&built, Who::Owner, OWNER_VERIFY, "000006").await;
+    assert!(is_refused_code(&wrong), "{}", wrong.text());
+    assert_eq!(attempts_of(&built, OWNER_CODE_ROW).await, "1");
+    let right = verify_with(&built, Who::Owner, OWNER_VERIFY, &second_code).await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "true"
+    );
+}
+
+/// An expired code is refused whatever is sent and costs no attempt (nothing is counted on
+/// it), and a code that expires after two guesses is refused with the count where it was.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_expired_code_is_refused_and_costs_no_attempt() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let expired_row = "otp_type = 'email_verify' AND subject_id = '{owner_no_address_channel_id}'";
+    let expired = verify_with(
+        &built,
+        Who::Owner,
+        "/api/notifications/channels/{owner_no_address_channel_id}/verify-otp",
+        "999999",
+    )
+    .await;
+    assert!(is_refused_code(&expired), "{}", expired.text());
+    assert_eq!(attempts_of(&built, expired_row).await, "0");
+
+    for guess in ["000001", "000002"] {
+        let wrong = verify_with(&built, Who::Viewer, VERIFY_OTP, guess).await;
+        assert!(is_refused_code(&wrong), "{}", wrong.text());
+    }
+    expire_viewer_code(&built).await;
+    let late = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_refused_code(&late), "{}", late.text());
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "2");
+}
+
+/// Twenty guesses in flight at once through the route, then the right code: five are counted,
+/// the rest are refused without being compared, and the right code stays locked out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_parallel_wrong_guesses_count_exactly_five_and_the_right_code_stays_locked() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let guesses: Vec<String> = (0..20).map(|n| format!("{:06}", 100_000 + n)).collect();
+    let answers = futures_util::future::join_all(
+        guesses
+            .iter()
+            .map(|guess| verify_with(&built, Who::Viewer, VERIFY_OTP, guess)),
+    )
+    .await;
+    for (guess, answer) in guesses.iter().zip(&answers) {
+        assert!(is_refused_code(answer), "{guess}: {}", answer.text());
+    }
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
+    let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_refused_code(&right), "{}", right.text());
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{viewer_channel_id}'"
+        )
+        .await,
+        "false"
+    );
+}
+
+/// The route above reaches the database over ONE shared connection, which would serialise
+/// even a read-then-write. This runs the attempt itself from forty separate connections at
+/// once (what another backend replica, or a connection pool, would do): exactly five of them
+/// are given the code to compare, the other thirty-five get nothing, and the count is five.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let channel = Uuid::new_v4();
+    let admin = connect_postgres(db.url(), "attempt-race-setup")
+        .await
+        .expect("connect");
+    admin
+        .execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
+             VALUES ('email_verify', $1, '123456', NOW() + interval '10 minutes')",
+            &[&channel],
+        )
+        .await
+        .expect("insert the code");
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(
+            connect_postgres(db.url(), &format!("attempt-race-{n}"))
+                .await
+                .expect("connect"),
+        );
+    }
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .map(|client| {
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                super::take_email_verify_attempt(&client, channel)
+                    .await
+                    .map_err(|err| format!("{err:?}"))
+            })
+        })
+        .collect();
+    let mut given = 0;
+    for task in tasks {
+        if task.await.unwrap().expect("the statement runs").is_some() {
+            given += 1;
+        }
+    }
+    assert_eq!(given, 5, "the limit is exact, not approximate");
+    let count: i32 = admin
+        .query_one(
+            "SELECT attempts FROM otps WHERE otp_type = 'email_verify' AND subject_id = $1",
+            &[&channel],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 5);
+}
+
+/// Another member's channel has its own code and its own count: guesses at (and a lock-out of)
+/// the viewer's channel change nothing for the owner's, and a stranger's guesses at the viewer's
+/// channel are refused before any attempt is taken.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_channels_lockout_does_not_touch_another_channels_code() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+         ('email_verify', '{owner_unverified_channel_id}', '123456', NOW() + interval '10 minutes')",
+    )
+    .await;
+
+    for guess in ["000001", "000002", "000003"] {
+        let stranger = verify_with(&built, Who::Outsider, VERIFY_OTP, guess).await;
+        assert_eq!(
+            (stranger.status, code_of(&stranger).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00060013"))
+        );
+    }
+    assert_eq!(
+        attempts_of(&built, VIEWER_CODE_ROW).await,
+        "0",
+        "a refused stranger takes no attempt"
+    );
+
+    for guess in ["000001", "000002", "000003", "000004", "000005"] {
+        let wrong = verify_with(&built, Who::Viewer, VERIFY_OTP, guess).await;
+        assert!(is_refused_code(&wrong), "{}", wrong.text());
+    }
+    let locked = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_refused_code(&locked), "{}", locked.text());
+
+    assert_eq!(attempts_of(&built, OWNER_CODE_ROW).await, "0");
+    let owner = verify_with(&built, Who::Owner, OWNER_VERIFY, "123456").await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+    assert_eq!(owner.json()["verified"], true);
+}
+
+/// The `attempts` column reaches a database that already has the `otps` table: the schema
+/// script is what runs at every start (there is no migration framework), and it must add the
+/// column to an existing table with rows in it, and be safe to run again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_schema_script_adds_the_attempts_column_to_an_existing_otps_table() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = connect_postgres(db.url(), "schema-probe")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("ALTER TABLE otps DROP COLUMN attempts")
+        .await
+        .expect("an older table has no such column");
+    client
+        .batch_execute(
+            "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+             ('email_verify', '00000000-0000-4000-8000-000000000042', '123456', NOW() + interval '1 minute')",
+        )
+        .await
+        .expect("a row from before the change");
+    for _ in 0..2 {
+        client
+            .batch_execute(super::BUSINESS_SCHEMA_SQL)
+            .await
+            .expect("the start-up script runs on the existing database, twice");
+    }
+    let row = client
+        .query_one(
+            "SELECT attempts, (SELECT is_nullable FROM information_schema.columns \
+             WHERE table_name = 'otps' AND column_name = 'attempts') FROM otps",
+            &[],
+        )
+        .await
+        .expect("the old row is still there");
+    assert_eq!(
+        row.get::<_, i32>(0),
+        0,
+        "an old code starts with no guesses"
+    );
+    assert_eq!(row.get::<_, String>(1), "NO");
 }
 
 /// The answer of verify-otp to a code that does not verify (wrong, expired, or used up).

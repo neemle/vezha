@@ -422,6 +422,11 @@ struct RefreshSession {
 
 #[derive(Clone)]
 struct OtpRecord {
+    // Nothing reads the code from memory since VEZHA-102: `verify-otp` takes its attempt and reads
+    // the code in one statement on the `otps` row (see `take_email_verify_attempt`); memory keeps
+    // the expiry for the resend guard of `send-otp`. The field is still filled, so the hydrated
+    // and the stored records keep their shape.
+    #[allow(dead_code)]
     otp: String,
     expires_at: Timestamp,
 }
@@ -2343,6 +2348,7 @@ CREATE TABLE IF NOT EXISTS otps (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (otp_type, subject_id)
 );
+ALTER TABLE otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS telegram_link_tokens (
     id UUID PRIMARY KEY,
@@ -7128,6 +7134,40 @@ struct VerifyOtpRequest {
     otp: String,
 }
 
+/// How many guesses one emailed verification code allows (VEZHA-102). Once a code has been
+/// compared this many times, every later attempt is answered like an expired code until a new
+/// `send-otp` stores a fresh code (which also resets the count). A product parameter: raising
+/// it makes the 6-digit code easier to walk, lowering it makes a mistyped code costlier.
+const EMAIL_VERIFY_MAX_ATTEMPTS: i32 = 5;
+
+/// Takes one of the attempts of the channel's stored verification code and returns that code
+/// to compare, or `None` when the channel has no code, the code has expired, or its
+/// `EMAIL_VERIFY_MAX_ATTEMPTS` attempts are used up. Every attempt, right or wrong, takes one.
+///
+/// ONE statement checks and counts: concurrent attempts serialise on the row and each re-checks
+/// `attempts < N` after the one before it committed, so at most N guesses are ever compared per
+/// code however many arrive at once or through however many connections or replicas (a
+/// read-then-write here would let every parallel guess see the old count). A used-up code stays
+/// stored: the resend guard of `send-otp` reads its expiry, so a lock-out does not let anyone
+/// request a new code earlier than the guard allows.
+async fn take_email_verify_attempt(
+    client: &tokio_postgres::Client,
+    channel_id: Uuid,
+) -> Result<Option<String>, ApiError> {
+    let now = datetime::now();
+    let row = client
+        .query_opt(
+            "UPDATE otps SET attempts = attempts + 1 \
+             WHERE otp_type = 'email_verify' AND subject_id = $1 \
+             AND expires_at > $2 AND attempts < $3 \
+             RETURNING otp",
+            &[&channel_id, &now, &EMAIL_VERIFY_MAX_ATTEMPTS],
+        )
+        .await
+        .map_err(|e| db_error("failed to record verification attempt", e))?;
+    Ok(row.map(|row| row.get("otp")))
+}
+
 #[derive(Serialize)]
 struct MessageResponse {
     message: String,
@@ -7214,7 +7254,7 @@ async fn send_channel_otp(
             "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
              VALUES ('email_verify', $1, $2, $3) \
              ON CONFLICT (otp_type, subject_id) DO UPDATE \
-             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+             SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
             &[&channel_id, &otp, &expires_at],
         )
         .await
@@ -7277,16 +7317,11 @@ async fn verify_channel_otp(
         return Err(ApiError::forbidden(0x00060013, "channel access denied"));
     }
 
-    // Validate OTP from store
-    let valid = {
-        let store = state.store.read().await;
-        let key = ("email_verify".to_string(), channel_id);
-        if let Some(record) = store.otps.get(&key) {
-            record.otp == payload.otp && record.expires_at > datetime::now()
-        } else {
-            false
-        }
-    };
+    // An expired, used-up or missing code yields nothing and is answered exactly like a wrong
+    // code, so the answer never says whether a code is still valid.
+    let valid = take_email_verify_attempt(client, channel_id)
+        .await?
+        .is_some_and(|code| constant_time_eq(code.as_bytes(), payload.otp.as_bytes()));
 
     if !valid {
         return Err(ApiError::bad_request(
