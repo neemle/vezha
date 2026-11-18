@@ -156,9 +156,11 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 36 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (152 tests since suite 6: the suites' tiers, suite 4's and suite
+  Windows development machine (162 tests since the date-time tests of VEZHA-52 phase 3,
+  152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
-  threads), the evaluator tests and the notification worker tests; 127-129 s
+  threads), the evaluator tests, the notification worker tests and the 10 database
+  tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
   the plain `cargo test` suite (233 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
@@ -738,6 +740,9 @@ time), snapshots byte-identical. `uuid` is held at 1.23.1 in `rust-backend/Cargo
 reports the invalid-character position 0-based, which changes the recorded text of the
 `streaming/*_invalid_server_id` snapshots (decision: VEZHA-189; the reason is next to `uuid` in
 `rust-backend/Cargo.toml` and in `ci/README.md`).
+
+Re-verified for VEZHA-52 phase 3 (chrono replaced by `time` behind `datetime.rs`; the same container
+setup): plain tier 233 passed, DB tier 162 passed (109 s of test time), snapshots byte-identical.
 
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
