@@ -1,0 +1,11 @@
+# Crates that must not appear in rust-backend/Cargo.lock or agent/Cargo.lock (VEZHA-52 phase 3).
+# One crate name per line, the reason in the comment lines above it (required). scripts/ci/audit-gate.sh
+# fails when a lockfile lists one, whether or not an advisory is open for it: an advisory can be
+# withdrawn or lapse from the database, the decision to leave the crate stays. Remove a line only
+# together with the owner's decision to take the crate back.
+
+# chrono: RUSTSEC-2026-0543 (unmaintained). Replaced by `time` 0.3 behind the `datetime` facade of
+# vezha-backend (rust-backend/crates/vezha-backend/src/datetime.rs) and the `clock` module of the
+# agent (agent/src/clock.rs); the same facades pin the formats chrono produced. A dependency that
+# pulls chrono in again (a driver feature such as with-chrono, wmi, a serde feature) has to go.
+chrono

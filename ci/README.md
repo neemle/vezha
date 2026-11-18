@@ -9,7 +9,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain; **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
 | `lint-rust` | `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `fmt-gate.sh`, `clippy-gate.sh` |
-| `audit-rust` | `cargo audit` of both lockfiles against committed, owner-accepted baselines | `audit-gate.sh` |
+| `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
 
 VEZHA-54 (no backend test ever ran in CI): the old job built `Dockerfile.tests`, but BuildKit skipped
@@ -71,6 +71,7 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `clippy-backend.txt`, `clippy-agent.txt` | `<count> <lint> <file>`: warnings of `cargo clippy --all-targets` on Linux (unique locations; line numbers dropped) | a (lint, file) group is new or has more warnings |
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
 | `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
+| `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
 | `test-floor.txt` | `plain <n>` / `db <n>`: minimum passed tests per tier | a tier ran fewer tests, none, or printed no `test result:` line |
 
 The gates fail closed: a missing baseline file or a duplicated baseline entry is an error with one
@@ -176,7 +177,8 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   reader, the snapshot names, and the JSON of the watch configuration, which stays RFC 3339 with `Z` so that a
   `watch.json` written by an older agent still loads); `agent/src/clock/tests.rs` pins it. The agent no longer
   depends on `wmi` either (it was never used, and it was the other crate that pulled chrono in). `RUSTSEC-2026-0543`
-  must not come back: `cargo tree -i chrono` is empty in both lockfiles.
+  must not come back: `cargo tree -i chrono` is empty in both lockfiles, and `audit-gate.sh` fails when either
+  lockfile lists a crate of `ci/baselines/banned-crates.txt` (chrono), with or without an open advisory.
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with

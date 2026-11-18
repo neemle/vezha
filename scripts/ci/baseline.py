@@ -10,6 +10,10 @@ Used by clippy-gate.sh, fmt-gate.sh and audit-gate.sh; not meant to be run by ha
 * advisory entries (cargo audit): `<ID> <crate>` lines, each optionally preceded by
   `#` comment lines that carry the reason the advisory is accepted. A gate fails on
   an (ID, crate) pair that is not in the baseline; a fixed one is tolerated.
+* banned crates (ci/baselines/banned-crates.txt): one crate name per line with its reason
+  in the comment lines above it. A gate fails when a lockfile lists one of them, whether
+  or not an advisory is open for it (an advisory can be withdrawn; the decision to leave
+  the crate stays).
 """
 import collections
 import datetime
@@ -244,6 +248,63 @@ def compare_audit(baseline, current, label, refresh_hint):
     return 0
 
 
+# --------------------------------------------------------------------------- banned crates
+
+
+def read_banned(path):
+    """-> {crate: [comment lines]}: one crate name per line, the reason in the comment lines above it."""
+    entries = collections.OrderedDict()
+    pending = []
+    with open_baseline(path) as handle:
+        for number, raw in enumerate(handle, 1):
+            line = raw.rstrip("\n")
+            if not line.strip():
+                pending = []
+            elif line.startswith("#"):
+                pending.append(line)
+            else:
+                if len(line.split()) != 1:
+                    die(f"{path}:{number}: expected one crate name, got: {line}")
+                if line.strip() in entries:
+                    die(f"{path}:{number}: duplicate entry '{line.strip()}'")
+                if not pending:
+                    die(f"{path}:{number}: '{line.strip()}' has no reason (comment lines above it are required)")
+                entries[line.strip()] = pending
+                pending = []
+    return entries
+
+
+def read_lock_packages(path):
+    """-> the set of package names in a Cargo.lock ([[package]] tables); stops when the file is not one."""
+    names = set()
+    try:
+        handle = open(path, encoding="utf-8")
+    except OSError as error:
+        die(f"lockfile {path} cannot be read ({error.strerror})")
+    with handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            if line.startswith('name = "') and line.endswith('"'):
+                names.add(line[len('name = "') : -1])
+    if not names:
+        die(f"lockfile {path} lists no package: not a Cargo.lock?")
+    return names
+
+
+def compare_banned(banned, packages, label):
+    hits = [crate for crate in banned if crate in packages]
+    if hits:
+        print(f"FAIL: {label}: {len(hits)} banned crate{'' if len(hits) == 1 else 's'} in the lockfile:")
+        for crate in hits:
+            print(f"  +  {crate}")
+            for comment in banned[crate]:
+                print(f"     {comment}")
+        print("Remove the dependency (cargo tree -i <crate> shows who needs it). The list is ci/baselines/banned-crates.txt.")
+        return 1
+    print(f"{label}: OK, none of the {len(banned)} banned crates is in the lockfile.")
+    return 0
+
+
 def write_audit_baseline(path, current, header):
     old = read_audit_baseline(path) if os.path.exists(path) else {}
     today = datetime.date.today().isoformat()
@@ -291,6 +352,8 @@ def main(argv):
             print(f"{identity}\t{crate}\t{kind}\t{title.replace(chr(9), ' ').replace(chr(10), ' ')}")
     elif command == "compare-audit":  # <baseline> <current-tsv> <label> <refresh-hint>
         sys.exit(compare_audit(read_audit_baseline(argv[2]), read_audit_current(argv[3]), argv[4], argv[5]))
+    elif command == "check-banned":  # <banned-crates.txt> <Cargo.lock> <label>
+        sys.exit(compare_banned(read_banned(argv[2]), read_lock_packages(argv[3]), argv[4]))
     elif command == "refresh-audit":  # <baseline> <current-tsv> <default-header>
         current = read_audit_current(argv[3])
         write_audit_baseline(argv[2], current, argv[4])

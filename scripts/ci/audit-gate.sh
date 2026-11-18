@@ -10,6 +10,9 @@
 # tolerated and reported. The baseline files keep the reason for each accepted advisory as
 # comments; --refresh keeps the comment of every retained pair and adds a TODO for new ones.
 #
+# Before cargo audit, the lockfiles are checked against ci/baselines/banned-crates.txt (chrono):
+# a banned crate fails the gate whether or not an advisory is open for it.
+#
 # cargo audit needs the RustSec advisory database (fetched from GitHub on every run): without
 # network the gate FAILS rather than passing blind. cargo-audit is installed pinned if missing.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -32,6 +35,17 @@ case "$target" in
   *) echo "usage: $0 [--refresh] backend|agent|all" >&2; exit 2 ;;
 esac
 
+# Banned crates (ci/baselines/banned-crates.txt): a lockfile that lists one fails the gate, with
+# or without an open advisory (VEZHA-52 phase 3: chrono must not come back). It reads the
+# lockfile only, so it also works without network; cargo audit still runs after it.
+status=0
+for t in "${targets[@]}"; do
+  if [ "$t" = backend ]; then dir="$root/rust-backend"; else dir="$root/agent"; fi
+  if ! python3 -I "$tool" check-banned "$root/ci/baselines/banned-crates.txt" "$dir/Cargo.lock" "audit-gate: ${t} banned crates"; then
+    status=1
+  fi
+done
+
 if ! cargo audit --version >/dev/null 2>&1; then
   echo "audit-gate: installing cargo-audit ${CARGO_AUDIT_VERSION}"
   cargo install cargo-audit --locked --version "=${CARGO_AUDIT_VERSION}"
@@ -41,7 +55,6 @@ cargo audit --version
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-status=0
 for t in "${targets[@]}"; do
   if [ "$t" = backend ]; then dir="$root/rust-backend"; else dir="$root/agent"; fi
   baseline="$root/ci/baselines/audit-${t}.txt"
