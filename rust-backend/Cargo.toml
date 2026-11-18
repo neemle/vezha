@@ -8,7 +8,7 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0.100"
-async-nats = "0.47"
+async-nats = "0.53"
 axum = { version = "0.8.6", features = ["ws"] }
 base64 = "0.22.1"
 chrono = { version = "0.4.42", features = ["clock", "serde"] }
