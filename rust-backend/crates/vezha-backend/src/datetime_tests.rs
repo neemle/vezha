@@ -378,30 +378,33 @@ const PARSE_NAIVE_UTC: &[(&str, Option<&str>)] = &[
     ("2020-01-05T10:20:30+02:00", None),
 ];
 
-/// Leap seconds (`:60`): chrono keeps them as a distinct instant and prints
-/// `:60`. They are in their own table because a replacement that cannot
-/// represent a leap second has to say what it does instead.
-/// (`table`, input, expected on chrono).
+/// Leap seconds (`:60`). The chrono implementation kept them as a distinct
+/// instant and printed them back as `:60` (`2020-01-05T23:59:60+00:00`); `time`
+/// cannot represent one, so a leap second is read as the first instant of the
+/// next minute. This is the one recorded difference of the crate replacement
+/// (VEZHA-52 phase 3): the instant is the same, only its text differs, and only
+/// where a leap second is both accepted and echoed back.
+/// (`table`, input, expected).
 const LEAP_SECONDS: &[(&str, (&str, Option<&str>))] = &[
     (
         "PARSE_RFC3339",
-        ("2020-01-05T23:59:60Z", Some("2020-01-05T23:59:60+00:00")),
+        ("2020-01-05T23:59:60Z", Some("2020-01-06T00:00:00+00:00")),
     ),
     (
         "PARSE_RFC3339",
-        ("2020-01-05T10:20:60Z", Some("2020-01-05T10:20:60+00:00")),
+        ("2020-01-05T10:20:60Z", Some("2020-01-05T10:21:00+00:00")),
     ),
     (
         "PARSE_RFC3339_LAX",
-        ("2020-01-05T23:59:60Z", Some("2020-01-05T23:59:60+00:00")),
+        ("2020-01-05T23:59:60Z", Some("2020-01-06T00:00:00+00:00")),
     ),
     (
         "PARSE_RFC3339_LAX",
-        ("2020-01-05T10:20:60Z", Some("2020-01-05T10:20:60+00:00")),
+        ("2020-01-05T10:20:60Z", Some("2020-01-05T10:21:00+00:00")),
     ),
     (
         "PARSE_NAIVE_UTC",
-        ("2020-01-05T10:20:60", Some("2020-01-05T10:20:60+00:00")),
+        ("2020-01-05T10:20:60", Some("2020-01-05T10:21:00+00:00")),
     ),
 ];
 
@@ -550,18 +553,19 @@ fn naive_utc_matches_the_golden_table() {
 }
 
 /// `from_unix(secs, nanos)` with a nanosecond field of 1e9 or more is a leap
-/// second, valid only in the last second of a minute; chrono prints `:60`.
+/// second, valid only in the last second of a minute. chrono printed them as
+/// `:60` (`1970-01-01T00:00:60.500+00:00`); they are now the next instant.
 const LEAP_FROM_UNIX: &[(i64, u32, Option<&str>)] = &[
-    (59, 1_500_000_000, Some("1970-01-01T00:00:60.500+00:00")),
+    (59, 1_500_000_000, Some("1970-01-01T00:01:00.500+00:00")),
     (
         59,
         1_999_999_999,
-        Some("1970-01-01T00:00:60.999999999+00:00"),
+        Some("1970-01-01T00:01:00.999999999+00:00"),
     ),
-    (119, 1_000_000_000, Some("1970-01-01T00:01:60+00:00")),
-    (86_399, 1_500_000_000, Some("1970-01-01T23:59:60.500+00:00")),
-    (-1, 1_500_000_000, Some("1969-12-31T23:59:60.500+00:00")),
-    (-1, 1_000_000_000, Some("1969-12-31T23:59:60+00:00")),
+    (119, 1_000_000_000, Some("1970-01-01T00:02:00+00:00")),
+    (86_399, 1_500_000_000, Some("1970-01-02T00:00:00.500+00:00")),
+    (-1, 1_500_000_000, Some("1970-01-01T00:00:00.500+00:00")),
+    (-1, 1_000_000_000, Some("1970-01-01T00:00:00+00:00")),
 ];
 
 #[test]

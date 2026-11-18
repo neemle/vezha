@@ -160,7 +160,7 @@ How the runner behaves (details in the `characterization.rs` header):
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests and the notification worker tests; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (205 tests) about 4 s.
+  the plain `cargo test` suite (232 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -718,7 +718,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 205, DB tier 152;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 232, DB tier 162;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

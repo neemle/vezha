@@ -49,7 +49,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 205`, `db 152`; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 232`, `db 162`; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
@@ -164,6 +164,15 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   ("Connecting to HTTPS without TLS enabled"), which would cut a fleet agent off after the upgrade
   (`read_custom_ca`, `enrollment_tls` and `stream_tls`, covered by unit tests and a channel-level
   regression test in `agent/src/grpc/`).
+- **Dates and instants (VEZHA-52 phase 3: chrono replaced).** chrono (RUSTSEC-2026-0543, unmaintained) is gone from
+  both lockfiles. The backend talks to `time` 0.3 only through `crates/vezha-backend/src/datetime.rs` (`Timestamp`,
+  `Day`, `to_rfc3339`, the parsers, `add_months`, ...): the API output of every date-time field is the text chrono
+  produced (`+00:00`, never `Z`; a fraction of 0, 3, 6 or 9 digits; a signed year outside 0..=9999) and the snapshots
+  could never pin that (the normaliser turns every timestamp into `<ts>` and every date into `<date>`), so
+  `datetime_tests.rs` does. Do not call `time` (or any date crate) outside that module. `time` has the `large-dates`
+  feature on so that the facade can keep chrono's year range (-262143..=262142); the facade, not `time`, enforces it.
+  The one recorded difference: a leap second (`:60`) is read as the first instant of the next minute (chrono kept it
+  distinct and printed `:60` back). `RUSTSEC-2026-0543` must not come back: `cargo tree -i chrono` is empty.
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with

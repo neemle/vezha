@@ -159,7 +159,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a bug --------------------------------------------------
     (
         "a_negative_or_absurd_licence_duration_panics_the_handler (dedicated test, no snapshot)",
-        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `NaiveDate + Months`, which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test; the torn-down connection is inferred from the missing layer, not observed on a live server) (VEZHA-79)",
+        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `datetime::add_months` (a panicking month addition, as chrono's `NaiveDate + Months` was before VEZHA-52 phase 3), which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test; the torn-down connection is inferred from the missing layer, not observed on a live server) (VEZHA-79)",
     ),
     (
         "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
@@ -2456,7 +2456,7 @@ async fn a_deleted_customers_clusters_stay_usable_for_their_members() {
     );
 }
 
-/// `NaiveDate + Months` of the licence end date, read through the API.
+/// `datetime::add_months` of the licence end date, read through the API.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_licence_ends_the_calendar_months_after_it_starts() {
@@ -2478,7 +2478,7 @@ async fn a_licence_ends_the_calendar_months_after_it_starts() {
 }
 
 /// A negative `durationMonths` is cast with `as u32` before it reaches
-/// `chrono::Months`, and `NaiveDate + Months` panics when out of range. The
+/// `datetime::add_months`, which panics when out of range (as chrono's `NaiveDate + Months` did). The
 /// production router has no panic-catching layer, so a panic in the handler
 /// aborts that request's task (no response), where the in-process router lets
 /// the panic reach the test. The panic text on stderr is expected.
@@ -2489,7 +2489,7 @@ async fn a_negative_or_absurd_licence_duration_panics_the_handler() {
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let licenses_before = scalar(&built, "SELECT count(*)::text FROM licenses").await;
     // -1 and i32::MIN wrap to a huge u32; 4,000,000 months (333,333 years) and
-    // i32::MAX run past the last date chrono can represent.
+    // i32::MAX run past the last date the facade can represent (the year 262142).
     for months in [-1_i64, i64::from(i32::MIN), 4_000_000, i64::from(i32::MAX)] {
         let body = format!(
             r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"2020-01-01"}}"#

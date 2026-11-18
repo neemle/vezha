@@ -11,7 +11,6 @@ anyhow = "1.0.100"
 async-nats = "0.53"
 axum = { version = "0.8.6", features = ["ws"] }
 base64 = "0.22.1"
-chrono = { version = "0.4.42", features = ["clock", "serde"] }
 futures-util = "0.3.32"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 maxminddb = "0.27"
@@ -31,7 +30,7 @@ sha2 = "0.10.9"
 hmac = "0.12"
 hex = "0.4"
 tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "signal", "fs"] }
-tokio-postgres = { version = "0.7.15", features = ["with-chrono-0_4", "with-uuid-1"] }
+tokio-postgres = { version = "0.7.15", features = ["with-time-0_3", "with-uuid-1"] }
 tokio-stream = "0.1.17"
 tokio-util = "0.7.15"
 # tonic / prost are HELD at 0.12 / 0.13 in the backend (the agent is on tonic 0.14 / prost 0.14; the wire format
@@ -53,4 +52,7 @@ uuid = { version = "1.18.1", features = ["v4", "serde"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 prometheus-client = "0.23"
 rcgen = "0.13"
-time = "0.3"
+# `large-dates` widens `time`'s year range (9999) to 999999, so the facade in crates/vezha-backend/src/datetime.rs can keep
+# the range chrono had (years -262143..=262142) for licence end dates; the facade enforces chrono's own limits.
+time = { version = "0.3", features = ["large-dates"] }
+bytes = "1"

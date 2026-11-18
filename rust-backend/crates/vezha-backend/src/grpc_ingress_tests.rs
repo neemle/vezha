@@ -98,7 +98,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "the exact edge of the identity proof's +-120 s window (a boundary of one second)",
-        "the check compares the agent's timestamp with the server's wall clock in whole seconds (`Utc::now().timestamp()`), not the tokio clock, so a row at exactly 120 s is decided by which second the call lands in. The test pins the window from both sides at +-115 / 125 s; a window of 119 or 121 s survives it. Making the edge deterministic would need a clock seam in production code",
+        "the check compares the agent's timestamp with the server's wall clock in whole seconds (`datetime::unix_now()`), not the tokio clock, so a row at exactly 120 s is decided by which second the call lands in. The test pins the window from both sides at +-115 / 125 s; a window of 119 or 121 s survives it. Making the edge deterministic would need a clock seam in production code",
     ),
     (
         "the method inventory guard's branch for a NEW proto rpc",
@@ -238,7 +238,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "the_database_time_zone_decides_which_licences_count_today / code reading (grpc_modes.rs resolve_license, compute_license_days, issue_trial_license)",
-        "SEVERITY LOW. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`Utc::now()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
+        "SEVERITY LOW. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`datetime::today()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
     ),
     (
         "code reading (grpc_modes.rs mint_cert)",
@@ -6039,7 +6039,7 @@ async fn transport_security() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_database_time_zone_decides_which_licences_count_today() {
     // The ingress compares licence dates with the database's CURRENT_DATE (its session
-    // time zone) but writes the trial licence from the UTC date (`Utc::now()`): a
+    // time zone) but writes the trial licence from the UTC date (`datetime::today()`): a
     // database whose zone is not UTC disagrees with itself for hours every day. The
     // zone is picked so that its calendar day differs from UTC's right now.
     // Near 00:00 and 12:00 UTC the zone chosen from the hour can stop differing from UTC
@@ -6101,7 +6101,8 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
         // over for the database while the UTC day is not
         world
             .exec(&format!(
-                "UPDATE licenses SET end_date = '{utc_today}' WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{}')",
+                "UPDATE licenses SET end_date = '{}' WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{}')",
+                datetime::day_to_string(utc_today),
                 world.id("s_total")
             ))
             .await;

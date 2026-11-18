@@ -2,12 +2,8 @@
 # per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
 # an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh backend
 #
-# Baseline of 2026-11-18 (VEZHA-52 phase 2): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-17
-# (1527 advisories). 1 entry remains: chrono (unmaintained). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) cleared 23
-# of the 26 entries of the 2026-11-17 baseline; the jsonwebtoken 10 -> 12 upgrade of phase 2 cleared the last two vulnerabilities
-# (rsa RUSTSEC-2023-0071 and crypto-bigint RUSTSEC-2026-0387): jsonwebtoken 12 with the same `rust_crypto` backend uses rsa 0.10.0 and
-# crypto-bigint 0.7, which the advisories do not report. Remediation of the rest: VEZHA-185 phase 3.
-
-# [unmaintained] chrono is unmaintained
-# Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is used all over the code; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
-RUSTSEC-2026-0543 chrono
+# Baseline of 2026-11-18 (VEZHA-52 phase 3): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-18
+# (1533 advisories). EMPTY: no vulnerability, unmaintained, unsound or yanked crate is reported. Phase 1 (Rust 1.100.0 and a
+# semver-compatible cargo update) cleared 23 of the 26 entries of the 2026-11-17 baseline; the jsonwebtoken 10 -> 12 upgrade of
+# phase 2 cleared the two vulnerabilities (rsa RUSTSEC-2023-0071 and crypto-bigint RUSTSEC-2026-0387); phase 3 replaced chrono
+# (RUSTSEC-2026-0543, unmaintained) by `time` 0.3 behind the `datetime` facade of vezha-backend, and chrono is no longer in the lockfile.
