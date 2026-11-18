@@ -77,7 +77,7 @@ flowchart LR
 
 | Layer | Technology |
 |---|---|
-| Backend | Rust 1.93 (axum 0.8, tonic 0.12, tokio-postgres 0.7, async-nats 0.46) |
+| Backend | Rust 1.100 (axum 0.8, tonic 0.12, tokio-postgres 0.7, async-nats 0.46) |
 | Frontend | Angular 21 (standalone components, signals, ng-zorro-antd 21, Chart.js, xterm.js) |
 | Time-series DB | TimescaleDB (PostgreSQL 18) |
 | Business DB | PostgreSQL 18 |

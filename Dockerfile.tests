@@ -14,7 +14,7 @@
 # rust-backend/TESTING.md). CI no longer builds this file; it is kept for release.yml and
 # the docker-compose `test` profile.
 
-FROM rust:1.93-alpine AS test
+FROM rust:1.100-alpine AS test
 
 WORKDIR /app
 

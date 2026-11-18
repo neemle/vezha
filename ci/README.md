@@ -26,11 +26,12 @@ database is a throw-away container. Every script is bash (`#!/usr/bin/env bash`,
 pipefail`, and a guard that says so when it is started with `sh`); the workflow calls them as
 `bash scripts/ci/<name>.sh`.
 
-**Rust version drift.** `ci/RUST_VERSION` (1.93.1) pins only what these scripts run: tests,
-fmt, clippy and audit. `Dockerfile.tests` uses `rust:1.93-alpine` (the patch version floats),
-and the macOS and Windows agent jobs of `ci.yml` and `release.yml` use
-`dtolnay/rust-toolchain@stable`. A new stable can therefore change what those builds compile
-(and, with a toolchain bump here, the clippy and rustfmt baselines, see below).
+**Rust version drift.** `ci/RUST_VERSION` (1.100.0) pins what these scripts run: tests,
+fmt, clippy and audit. Since VEZHA-52 the other pins follow it: the Dockerfiles use `rust:1.100`
+(`Dockerfile.production` and `docker/Dockerfile.agent-linux` through `ARG RUST_VERSION=1.100`;
+the patch version floats), and the macOS and Windows agent jobs of `ci.yml` and `release.yml`
+use `dtolnay/rust-toolchain@1.100.0` (no longer `@stable`, so a new stable cannot change what
+those builds compile). A toolchain bump changes the clippy and rustfmt baselines, see below.
 
 ### The database tier
 
@@ -123,9 +124,11 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
 - **Agent lint coverage** is Linux without the `enigo` feature and without
   `cfg(windows/macos)` code.
 - **Rust version.** `ci/RUST_VERSION` also pins the lint set: a bump changes the clippy and fmt
-  results, refresh both baselines in the same commit. `Dockerfile.production`,
-  `docker/Dockerfile.agent-linux` and `Dockerfile.tests` use `rust:1.93`; keep major.minor in
-  step by hand.
+  results, refresh both baselines in the same commit. Every Dockerfile that builds Rust
+  (`Dockerfile.production`, `Dockerfile.services`, `Dockerfile.tests`, `docker/Dockerfile.agent-*`),
+  the `dtolnay/rust-toolchain@<version>` steps of `ci.yml` / `release.yml` and the
+  `README.md` stack table use the same major.minor (`rust:1.100`, `@1.100.0`); keep them in step
+  by hand (`grep -rn "1\.100" ci/RUST_VERSION Dockerfile* docker .github README.md`).
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with
@@ -147,7 +150,7 @@ PG_CONTAINER=vezha-ci-pg PG_NETWORK=vezha-ci bash scripts/ci/start-postgres.sh
 #    clean container, which makes it a git work tree (the drift check needs one) and runs the job
 git -c core.autocrlf=false archive HEAD | docker run -i --rm --network vezha-ci \
   -e VEZHA_TEST_DATABASE_URL=postgres://postgres@vezha-ci-pg:5432/postgres \
-  rust:1.93 bash -c '
+  rust:1.100.0 bash -c '
     mkdir /work && tar -x -C /work && cd /work &&
     git init -q && git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm checkout &&
     bash scripts/ci/setup-rust.sh &&
@@ -168,7 +171,7 @@ way (replace the last two lines of the container command, `clippy-gate.sh agent`
 ## What is NOT proven without a real GitHub run
 
 Everything below was not (and cannot be) exercised without pushing; it was verified only as far
-as noted. The scripts themselves were run in a Linux container (`rust:1.93`, Debian) against a
+as noted. The scripts themselves were run in a Linux container (`rust:1.100.0`, Debian) against a
 Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 
 - **Triggers and concurrency**: the unchanged `push` (every branch) and `pull_request` triggers,
@@ -194,7 +197,7 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   tier 5-10 s warm) in the container on a 24-core machine; a hosted runner has fewer cores.
   Job limits: `test-backend` 50 minutes, `lint-rust` 40, `audit-rust` 30, each long step has its
   own `timeout-minutes`.
-- **Ubuntu specifics**: the container used for verification is Debian 13 (`rust:1.93`), the runner
+- **Ubuntu specifics**: the container used for verification is Debian 13 (`rust:1.100.0`), the runner
   is Ubuntu: `sudo apt-get install protobuf-compiler` (the protoc version may differ; the
   agent's `tonic-build` only needs a protoc that reads the 4 proto files, verified here with
   libprotoc 3.21.12), the preinstalled `rustup`, and the `python3` (standard library only; Debian 13's 3.13 was used here)

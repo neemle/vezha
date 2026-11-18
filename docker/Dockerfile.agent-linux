@@ -28,7 +28,7 @@
 # 9-10 min. Cargo.lock churn (one in N releases) pays the full cook
 # cost; that result is then layer-cached for the next.
 
-ARG RUST_VERSION=1.93
+ARG RUST_VERSION=1.100
 
 # ── 1. chef: install cargo-chef on the rust-alpine base ───────────
 FROM rust:${RUST_VERSION}-alpine AS chef

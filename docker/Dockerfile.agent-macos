@@ -14,7 +14,7 @@
 #     --output type=local,dest=./dist .
 
 # --- Stage 1: build osxcross toolchain ---
-FROM rust:1.93-bookworm AS osxcross
+FROM rust:1.100-bookworm AS osxcross
 
 # Inject custom CA cert for corporate proxy (if present in .docker-certs/)
 COPY .docker-certs/ /tmp/certs/
@@ -36,7 +36,7 @@ COPY docker/macos-sdk/MacOSX*.sdk.tar.xz /opt/osxcross/tarballs/
 RUN cd /opt/osxcross && UNATTENDED=1 TARGET_DIR=/opt/osxcross-out ./build.sh
 
 # --- Stage 2: build the agent ---
-FROM rust:1.93-bookworm AS build
+FROM rust:1.100-bookworm AS build
 
 ARG RUST_TARGET=aarch64-apple-darwin
 

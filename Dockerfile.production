@@ -7,7 +7,7 @@
 # Same pattern as docker/Dockerfile.agent-linux; see that file for the
 # longer rationale.
 
-ARG RUST_VERSION=1.93
+ARG RUST_VERSION=1.100
 
 # ── Frontend (Angular, single stage) ──────────────────────────────
 FROM node:24-alpine AS frontend-build

@@ -8,7 +8,7 @@
 #     --build-arg RUST_TARGET=x86_64-pc-windows-gnu \
 #     --output type=local,dest=./dist .
 
-FROM rust:1.93-bookworm AS build
+FROM rust:1.100-bookworm AS build
 
 ARG RUST_TARGET=x86_64-pc-windows-gnu
 

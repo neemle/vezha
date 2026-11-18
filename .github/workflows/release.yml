@@ -358,7 +358,7 @@ jobs:
           key: agent-macos-${{ matrix.suffix }}-${{ needs.detect-changes.outputs.agent-native-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -419,7 +419,7 @@ jobs:
           key: agent-windows-x86_64-${{ needs.detect-changes.outputs.agent-native-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-msvc
       - if: steps.cache.outputs.cache-hit != 'true'

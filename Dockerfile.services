@@ -20,7 +20,7 @@ COPY frontend/ ./
 RUN npm run build
 
 
-FROM rust:1.93-alpine AS backend-build
+FROM rust:1.100-alpine AS backend-build
 
 WORKDIR /src
 
