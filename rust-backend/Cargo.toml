@@ -31,6 +31,13 @@ tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "signal",
 tokio-postgres = { version = "0.7.15", features = ["with-chrono-0_4", "with-uuid-1"] }
 tokio-stream = "0.1.17"
 tokio-util = "0.7.15"
+# tonic / prost are HELD at 0.12 / 0.13 in the backend (the agent is on tonic 0.14 / prost 0.14; the wire format
+# is the same protobuf over HTTP/2, proved by the real-binary smoke test of VEZHA-52 phase 2). tonic 0.14 compiles
+# here with three small edits (tonic-prost-build, tonic_prost::ProstCodec in the test code) and passes the plain
+# tier, but it changes the Debug text of `tonic::Status`, which the ingress returns to the caller inside
+# "failed to read first message: ..." (three rows of grpc/handshake_first_message_matrix.snap), so the DB tier
+# fails until the owner decides: accept the new text or map the status ourselves (see ci/README.md,
+# "Held-back dependency update"). No advisory is open on tonic 0.12, so nothing forces the bump.
 tonic = { version = "0.12.3", features = ["transport"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }

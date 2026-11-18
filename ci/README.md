@@ -137,6 +137,21 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   new text and lift the hold-back, or map the error ourselves) is VEZHA-189; until then check after
   every `cargo update` that `uuid` is still 1.23.1 (`grep -A1 'name = "uuid"' rust-backend/Cargo.lock`).
   The reason is also written next to `uuid` in `rust-backend/Cargo.toml`.
+- **Held-back dependency update: backend tonic 0.12 / prost 0.13** (VEZHA-52 phase 2). The agent
+  moved to tonic 0.14 / prost 0.14 (it clears the rustls 0.22, webpki 0.102, h2 0.3 and pemfile
+  advisories); the backend stays on 0.12 / 0.13 because 0.14 changes the `Debug` text of
+  `tonic::Status`, which the ingress returns to the caller inside "failed to read first message: ..."
+  (three rows of `grpc/handshake_first_message_matrix.snap`, a recorded, client-visible text). Everything else
+  builds and passes with 0.14 (plain 205 and DB 151 of 152). No advisory is open on tonic 0.12 in the backend.
+  Decision for the owner: accept the new text and re-record, or map the status ourselves. The wire
+  contract does not depend on it: a real agent on tonic 0.14 and one on 0.11 both enrolled and streamed
+  against the backend binary (plaintext h2c, as deployed behind Traefik, and TLS through nginx), and
+  both against a scratch backend build on tonic 0.14 (not committed).
+- **Agent TLS trust set across the tonic 0.11 -> 0.14 upgrade.** tonic 0.11 added the webpki roots
+  implicitly and kept ONE `ca_certificate` slot (a second call replaced the first); 0.14 needs
+  `.with_webpki_roots()` and accumulates CAs. `agent/src/grpc/{client,stream}.rs` keep the old trust set
+  explicitly: webpki roots, plus the custom CA when configured, otherwise plus the CA chain minted at
+  enrollment. Do not "simplify" this to two `ca_certificate` calls.
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with
