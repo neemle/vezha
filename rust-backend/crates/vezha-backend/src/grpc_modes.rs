@@ -58,7 +58,8 @@ pub struct AgentHub {
     /// One registration per server: the NEWEST stream. An older stream for the same
     /// server is replaced and no longer routed to, but it can still end later; only
     /// the stream whose generation is stored here may remove the entry
-    /// ([`AgentHub::deregister_if_current`]).
+    /// ([`AgentHub::deregister_if_current`]). The lock is held only for map operations, never
+    /// across a send to an agent (see `AgentHub::sender_of`).
     connections: RwLock<HashMap<Uuid, Registration>>,
     /// Source of [`StreamGeneration`] values; read and advanced only while the
     /// `connections` write lock is held, so generations follow registration order.
@@ -294,9 +295,9 @@ impl AgentHub {
         };
 
         // Send via direct gRPC connection (ingress mode)
-        let conns = self.connections.read().await;
-        if let Some(registration) = conns.get(&server_id) {
-            let _ = registration.tx.send(Ok(config_update)).await;
+        // (the sender is cloned out of the lock first: see `sender_of`)
+        if let Some(tx) = self.sender_of(server_id).await {
+            let _ = tx.send(Ok(config_update)).await;
         } else {
             // No direct connection — relay via NATS (business-api mode)
             let nats_guard = self.nats_for_config.read().await;
@@ -562,18 +563,31 @@ impl AgentHub {
         server_id: Uuid,
         payload: grpc::server_to_agent::Payload,
     ) -> Result<(), String> {
-        let conns = self.connections.read().await;
-        let registration = conns
-            .get(&server_id)
+        let tx = self
+            .sender_of(server_id)
+            .await
             .ok_or_else(|| "Agent not connected".to_string())?;
         let msg = grpc::ServerToAgent {
             payload: Some(payload),
         };
-        registration
-            .tx
-            .send(Ok(msg))
+        // the `connections` lock is not held here: a full channel makes this wait
+        tx.send(Ok(msg))
             .await
             .map_err(|_| "Send to agent failed".to_string())
+    }
+
+    /// The outbound sender of the stream `server_id` is registered with, cloned out so that
+    /// the `connections` lock is released before anything is sent. A send waits when the
+    /// agent's channel is full (an agent that stopped reading its stream); holding the read
+    /// lock across that wait made the first writer (any `register`, from any agent) wait
+    /// behind it and every later reader (`is_online`, every other send) behind that writer,
+    /// so one stuck agent froze the hub for all servers.
+    async fn sender_of(&self, server_id: Uuid) -> Option<AgentTx> {
+        self.connections
+            .read()
+            .await
+            .get(&server_id)
+            .map(|registration| registration.tx.clone())
     }
 
     async fn await_result(

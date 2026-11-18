@@ -585,3 +585,97 @@ async fn concurrent_streams_body() {
     assert_eq!(hub.connected_count().await, 0);
     assert_eq!(seq_of(&hub, server).await, None);
 }
+
+/// The other servers of the hub while one agent's channel is full and a send to it waits for room
+/// (an agent that stopped reading its stream, 2048 messages queued): they must still register,
+/// answer `is_online` and end their streams. `send_payload` and `push_collection_config` used to
+/// hold the `connections` read lock across the send, so the first writer (any `register`) waited
+/// behind it and every later reader waited behind that writer: one stuck agent froze the hub.
+async fn assert_the_hub_serves_other_servers_while_a_send_waits(
+    hub: &Arc<AgentHub>,
+    slow: Uuid,
+    mut slow_rx: Rx,
+    waiting_send: tokio::task::JoinHandle<()>,
+) {
+    // let the waiting send reach the full channel (and, on the old code, take the lock)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting_send.is_finished(),
+        "the send found room in a full channel"
+    );
+
+    let five = Duration::from_secs(5);
+    let other = Uuid::new_v4();
+    let (generation, _other_rx) = tokio::time::timeout(five, open_stream(hub, other))
+        .await
+        .expect("register of ANOTHER server is stuck behind a send that waits for room");
+    assert!(
+        tokio::time::timeout(five, hub.is_online(other))
+            .await
+            .expect("is_online of another server is stuck behind the waiting send")
+    );
+    assert!(
+        tokio::time::timeout(five, routed(hub, other))
+            .await
+            .expect("a command to another server is stuck behind the waiting send")
+    );
+    assert!(
+        tokio::time::timeout(five, hub.deregister_if_current(other, generation))
+            .await
+            .expect("the end of another server's stream is stuck behind the waiting send")
+    );
+
+    // the stuck agent reads again: the waiting send goes through, nothing was lost
+    assert!(slow_rx.recv().await.is_some());
+    tokio::time::timeout(five, waiting_send)
+        .await
+        .expect("the waiting send did not finish once the channel had room")
+        .expect("the waiting send task panicked");
+    assert!(
+        slow_rx.try_recv().is_ok(),
+        "the waiting send delivered its message"
+    );
+    assert!(hub.is_online(slow).await);
+}
+
+#[tokio::test]
+async fn a_command_waiting_for_room_in_one_agents_channel_does_not_stall_other_servers() {
+    let hub = AgentHub::new();
+    let slow = Uuid::new_v4();
+    let (tx, slow_rx) = mpsc::channel(1);
+    hub.register(slow, tx).await;
+    assert!(
+        routed(&hub, slow).await,
+        "the first command takes the only slot"
+    );
+    let waiting_send = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            assert!(
+                routed(&hub, slow).await,
+                "the waiting command is delivered in the end"
+            );
+        })
+    };
+    assert_the_hub_serves_other_servers_while_a_send_waits(&hub, slow, slow_rx, waiting_send).await;
+}
+
+#[tokio::test]
+async fn a_config_update_waiting_for_room_in_one_agents_channel_does_not_stall_other_servers() {
+    let hub = AgentHub::new();
+    let slow = Uuid::new_v4();
+    let (tx, slow_rx) = mpsc::channel(1);
+    hub.register(slow, tx).await;
+    assert!(
+        routed(&hub, slow).await,
+        "the first message takes the only slot"
+    );
+    // the first viewer of a feature makes the hub push a ConfigUpdate to the agent
+    let waiting_send = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.increment_viewers(slow, "services").await;
+        })
+    };
+    assert_the_hub_serves_other_servers_while_a_send_waits(&hub, slow, slow_rx, waiting_send).await;
+}
