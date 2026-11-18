@@ -78,7 +78,9 @@ use super::characterization::{
 };
 use super::cluster_fixture;
 use super::connect_postgres;
+use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::mail_stub::MailMode;
+use super::oidc_stub::TokenSpec;
 use super::pg_test_harness::TestDb;
 
 const SUITE_NAME: &str = "alerts";
@@ -2558,6 +2560,146 @@ async fn a_verification_code_can_be_guessed_without_any_attempt_limit() {
         "forty wrong guesses did not lock anything: {}",
         right.text()
     );
+}
+
+/// The answer of verify-otp to a code that does not verify (wrong, expired, or used up).
+fn is_refused_code(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref()) == (StatusCode::BAD_REQUEST, Some("0x00060014"))
+}
+
+/// The viewer's channel and its stored code `TEST-CODE` (not expired) are in the fixture.
+const VIEWER_CODE_ROW: &str = "otp_type = 'email_verify' AND subject_id = '{viewer_channel_id}'";
+
+/// Lets the viewer channel's stored code run out of time, in the table and in the in-memory
+/// store (the unfixed handler reads the store, which is hydrated once at start-up).
+async fn expire_viewer_code(built: &Built) {
+    run_sql(
+        built,
+        &format!(
+            "UPDATE otps SET expires_at = NOW() - interval '1 second' WHERE {VIEWER_CODE_ROW}"
+        ),
+    )
+    .await;
+    let channel = built.fixture.as_ref().unwrap().id("viewer_channel_id");
+    let mut store = built.app.state.store.write().await;
+    let record = store
+        .otps
+        .get_mut(&("email_verify".to_string(), channel))
+        .expect("the fixture's code is in memory");
+    record.expires_at = crate::datetime::plus_seconds(crate::datetime::now(), -1);
+}
+
+/// (VEZHA-102) The limit must not get in the way of a user who mistypes: a few wrong codes
+/// followed by the right one still verify, and verifying consumes the code.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_right_code_still_verifies_after_four_wrong_guesses_and_is_then_consumed() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for guess in ["000001", "000002", "000003", "000004"] {
+        let body = format!(r#"{{"otp":"{guess}"}}"#);
+        let wrong = call(&built, Some(Who::Viewer), "POST", VERIFY_OTP, Some(&body)).await;
+        assert!(is_refused_code(&wrong), "{guess}: {}", wrong.text());
+    }
+    let right = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        VERIFY_OTP,
+        Some(VERIFY_BODY),
+    )
+    .await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    assert_eq!(right.json()["verified"], true);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{viewer_channel_id}'"
+        )
+        .await,
+        "true"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT count(*)::text FROM otps WHERE {VIEWER_CODE_ROW}")
+        )
+        .await,
+        "0",
+        "a verified channel keeps no code and no count"
+    );
+    let again = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        VERIFY_OTP,
+        Some(VERIFY_BODY),
+    )
+    .await;
+    assert!(is_refused_code(&again), "{}", again.text());
+}
+
+/// A code that runs out of time between guesses stops verifying, whatever was guessed before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_code_that_expires_between_guesses_no_longer_verifies() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let wrong = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        VERIFY_OTP,
+        Some(r#"{"otp":"000000"}"#),
+    )
+    .await;
+    assert!(is_refused_code(&wrong), "{}", wrong.text());
+    expire_viewer_code(&built).await;
+    let late = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        VERIFY_OTP,
+        Some(VERIFY_BODY),
+    )
+    .await;
+    assert!(is_refused_code(&late), "{}", late.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verified::text FROM notification_channels WHERE id = '{viewer_channel_id}'"
+        )
+        .await,
+        "false"
+    );
+}
+
+/// Without a business database verify-otp has no code to compare with and no way to count
+/// attempts: every attempt gets the same refusal, however often it is repeated, so the
+/// in-memory fallback offers no path that a guesser could walk. (A plain-tier test.)
+#[tokio::test]
+async fn without_a_database_no_verify_attempt_is_ever_accepted() {
+    assert_clean_environment();
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("user@vezha.test"));
+    let path = "/api/notifications/channels/00000000-0000-4000-8000-000000000001/verify-otp";
+    for guess in 0..12u32 {
+        let body = format!(r#"{{"otp":"{:06}"}}"#, 100_000 + guess);
+        let response = app
+            .fetch(
+                TestRequest::new("POST", path)
+                    .bearer(&token)
+                    .client_ip(&next_client_ip())
+                    .json_body(&body),
+            )
+            .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00060011")),
+            "attempt {guess}: {}",
+            response.text()
+        );
+    }
 }
 
 #[tokio::test]
