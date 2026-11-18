@@ -146,7 +146,7 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   Decision for the owner: accept the new text and re-record, or map the status ourselves. The wire
   contract does not depend on it: a real agent on tonic 0.14 and one on 0.11 both enrolled and streamed
   against the backend binary (plaintext h2c, as deployed behind Traefik, and TLS through nginx), and
-  both against a scratch backend build on tonic 0.14 (not committed).
+  both against a backend built on tonic 0.14, kept on the local branch vezha52-p2-candidate-backend-tonic014 (commit 4f88e91, not for merge).
 - **Held-back dependency update: reqwest 0.12 -> 0.13** (backend and agent, VEZHA-52 phase 2). No advisory is
   open on reqwest 0.12. By its feature definitions 0.13 replaces `rustls-tls` with `rustls`, which selects the
   aws-lc-rs provider (a C build; the Alpine / musl images and the Windows / macOS jobs would need a C toolchain

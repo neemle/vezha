@@ -20,7 +20,7 @@ RUSTSEC-2023-0089 atomic-polyfill
 RUSTSEC-2026-0543 chrono
 
 # [unsound] Unchecked pointer offset in crate `memmap2`
-# Reason: lockfile-only, not compiled for any shipped target: memmap2 0.8.0 comes from xkbcommon 0.7 <- enigo 0.2's non-default `wayland` feature (the agent uses enigo's default `xdo` backend), so no build contains it. Even if it were built, the unsound functions (Mmap::advise_range, unchecked_advise_range, flush_range, flush_async_range) are not called by xkbcommon 0.7 (it only uses MmapOptions to map a keymap) or by the agent. A fixed memmap2 (>= 0.9.11) arrives with enigo 0.6 / xkbcommon 0.9; that bump was compiled on Linux but not adopted, see the VEZHA-52 phase 2 report (enigo 0.6 rewrites the input-injection backends on Windows, macOS and Linux and nothing here can run them).
+# Reason: lockfile-only, not compiled for any shipped target: memmap2 0.8.0 comes from xkbcommon 0.7 <- enigo 0.2's non-default `wayland` feature (the agent uses enigo's default `xdo` backend), so no build contains it. Even if it were built, the unsound functions (Mmap::advise_range, unchecked_advise_range, flush_range, flush_async_range) are not called by xkbcommon 0.7 (it only uses MmapOptions to map a keymap) or by the agent. A fixed memmap2 (>= 0.9.11) arrives with enigo 0.6 / xkbcommon 0.9; that bump compiles on Linux and Windows but was not adopted: enigo 0.6 rewrites the input-injection backends on Windows, macOS and Linux and nothing here can run them; it is kept on the local branch vezha52-p2-candidate-enigo06 (commit 260dc91) for the owner.
 RUSTSEC-2026-0186 memmap2
 
 # [unmaintained] `pin-utils` is unmaintained
