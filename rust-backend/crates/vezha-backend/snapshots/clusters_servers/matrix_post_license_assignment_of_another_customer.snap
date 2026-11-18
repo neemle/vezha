@@ -6,8 +6,8 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
 > body: {"licenseId":"{foreign_license_id}"}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
   platform admin  201 | db: license assignments of server web 1->2
-  owner           201 | db: license assignments of server web 1->2
-  Admin           201 | db: license assignments of server web 1->2
+  owner           404 0x00080039 license not found | db: unchanged
+  Admin           404 0x00080039 license not found | db: unchanged
   Manager         403 0x00FF0005 server access denied | db: unchanged
   Viewer          403 0x00FF0005 server access denied | db: unchanged
   outsider        403 0x00FF0004 server access denied | db: unchanged

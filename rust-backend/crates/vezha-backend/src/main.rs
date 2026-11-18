@@ -11201,6 +11201,8 @@ async fn assign_license_to_server(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     require_server_cluster_admin_db(client, server_id, &auth).await?;
+    // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
+    require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
     // Deactivate existing pending assignments
     let tomorrow = datetime::tomorrow();
@@ -12532,6 +12534,41 @@ async fn require_server_cluster_admin_db(
         return Err(ApiError::forbidden(0x00FF0005, "server access denied"));
     }
     Ok(cluster_id)
+}
+
+/// A licence may only be attached to a server whose cluster is owned by the
+/// licence's customer (`licenses.customer_id == clusters.owner_id`); being a
+/// cluster Admin is not enough (VEZHA-73). A licence of another customer is
+/// answered with 404 "license not found" (0x00080039), the answer an unknown
+/// licence should get, so that the denial does not tell the caller that the id
+/// belongs to someone else. Platform admins are exempt, as before the check
+/// existed. A licence id that does not exist is not decided here: it still
+/// reaches the INSERT and fails there (VEZHA-67 owns that behaviour).
+async fn require_license_of_cluster_owner_db(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+    license_id: Uuid,
+    auth: &AuthContext,
+) -> Result<(), ApiError> {
+    if auth.is_admin {
+        return Ok(());
+    }
+    let owned = client
+        .query_opt(
+            "SELECT l.customer_id = c.owner_id AS owned \
+             FROM licenses l \
+             JOIN servers s ON s.id = $2 \
+             JOIN clusters c ON c.id = s.cluster_id \
+             WHERE l.id = $1",
+            &[&license_id, &server_id],
+        )
+        .await
+        .map_err(|e| db_error("failed to check license ownership", e))?
+        .map(|row| row.get::<_, bool>("owned"));
+    if owned == Some(false) {
+        return Err(ApiError::not_found(0x00080039, "license not found"));
+    }
+    Ok(())
 }
 
 /// Returns numeric rank for cluster roles (lower = more privileged).

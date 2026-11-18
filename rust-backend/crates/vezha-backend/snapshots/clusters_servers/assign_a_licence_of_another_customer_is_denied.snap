@@ -3,21 +3,14 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 > body: {"licenseId":"{foreign_license_id}"}
 
-201 Created
+404 Not Found
 content-type: application/json
 
 {
-  "activatesAt": "<date>",
-  "deactivatedAt": null,
-  "durationMonths": 12,
-  "endDate": "<date>",
-  "id": "<uuid-1>",
-  "isPending": true,
-  "level": "Level720",
-  "licenseId": "<license-foreign>",
-  "serverId": "<server-web>"
+  "code": "0x00080039",
+  "error": "license not found"
 }
 
 database rows, before -> after the call:
-  license assignments of server web: 1 -> 2
+  license assignments of server web: 1 -> 1
   ACTIVE assignments of server web: 1 -> 1

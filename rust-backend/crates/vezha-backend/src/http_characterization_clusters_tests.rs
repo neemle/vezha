@@ -72,7 +72,7 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
     assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
-    assert_reasons_documented, build_database_app, call, case, matrix, run_suite, scalar,
+    assert_reasons_documented, build_database_app, call, case, code_of, matrix, run_suite, scalar,
 };
 use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
@@ -141,7 +141,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500), 67 (licence
     // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
     // ignored in the path), 70 (invitations), 71 (dropped response fields),
-    // 73 (foreign licence), 74 (upgrade sidecar/500/debug text), 75 (stats and
+    // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
     // metrics without a metrics DB), 76 (licence date gap).
     (
         "upgrade_agent_binary_not_installed / upgrade_agent_unsupported_os",
@@ -161,8 +161,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67)",
     ),
     (
-        "assign_a_licence_of_another_customer_is_accepted",
-        "a cluster Admin can attach a licence owned by a DIFFERENT customer to a server: 201, no ownership check (VEZHA-73)",
+        "assign_a_licence_of_another_customer_as_platform_admin_is_accepted / matrix_post_license_assignment_of_another_customer",
+        "a licence of another customer is refused for a cluster owner or Admin (404 0x00080039, VEZHA-73) but a platform admin may still attach ANY customer's licence to ANY server (201): the exemption is today's behaviour, kept on purpose and pinned; whether it is intended is a product question (a platform admin's own route, issue-license, always issues to the cluster owner). Also: an unknown licence id is not answered like a foreign one (the foreign one is 404, the unknown one is the 500 of the assign_unknown_license case, VEZHA-67), so the two can still be told apart",
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
@@ -1337,7 +1337,7 @@ fn license_cases() -> Vec<Case> {
             .json(ASSIGN_SPARE)
             .own_db()
             .probes(assignments),
-        case("assign_a_licence_of_another_customer_is_accepted", "POST", ASSIGNMENTS)
+        case("assign_a_licence_of_another_customer_is_denied", "POST", ASSIGNMENTS)
             .bearer_of(ClusterAdmin)
             .json(r#"{"licenseId":"{foreign_license_id}"}"#)
             .own_db()
@@ -1953,6 +1953,86 @@ async fn a_licence_of_the_cluster_owner_replaces_the_active_assignment() {
         .await,
         "1",
         "the previous assignment was closed, not deleted"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_denied_licence_leaves_the_current_assignment_of_the_server_untouched() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let total = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("license_id")
+        .to_string();
+    let all_rows = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY license_id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
+    let before = scalar(&built, all_rows).await;
+    assert_eq!(before, format!("{total}/active"));
+
+    // The cluster owner and a cluster Admin, with a licence of the other
+    // customer: refused, and the server keeps its licence (the denial comes
+    // before the statement that closes the current assignment).
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let response = call(
+            &built,
+            Some(who),
+            "POST",
+            ASSIGNMENTS,
+            Some(r#"{"licenseId":"{foreign_license_id}"}"#),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_FOUND, Some("0x00080039")),
+            "{}",
+            response.text()
+        );
+        assert_eq!(response.json()["error"], "license not found");
+        assert_eq!(
+            scalar(&built, all_rows).await,
+            before,
+            "{who:?}: no row added, none closed"
+        );
+    }
+    // The server is still licensed by the same licence.
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_of_a_cluster_member_is_not_the_cluster_owners_licence() {
+    // The model has one owning customer per cluster (`clusters.owner_id`);
+    // members only hold roles. A licence that belongs to the Admin member
+    // themself is therefore a licence of ANOTHER customer for this cluster.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let members_licence = scalar(
+        &built,
+        "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+         VALUES (gen_random_uuid(), '{admin_user_id}', 'Level360', '2020-01-01', 12, '2099-12-31', '{platform_admin_user_id}') \
+         RETURNING id::text",
+    )
+    .await;
+    let body = format!(r#"{{"licenseId":"{members_licence}"}}"#);
+    for who in [Who::ClusterAdmin, Who::Owner] {
+        let response = call(&built, Some(who), "POST", ASSIGNMENTS, Some(&body)).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::NOT_FOUND, Some("0x00080039")),
+            "{who:?}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}'"
+        )
+        .await,
+        "1",
+        "nothing was assigned"
     );
 }
 
