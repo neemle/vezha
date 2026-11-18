@@ -1,0 +1,301 @@
+//! The two server role gates (`verify_server_admin_access` for the remote-control routes,
+//! `verify_server_manager_access` for service / container control and image prune: VEZHA-137)
+//! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
+//!
+//! The HTTP characterization suites only reach these gates through the database tier, so the
+//! in-memory path (no business database: `get_caller_cluster_role_mem`) and the platform-admin /
+//! grant-holder combinations are pinned here, by calling the gates directly. Both gates share
+//! `server_role_allows`; a change of the ladder, of the membership-first order or of the
+//! platform-admin / grant rules shows up in both tables below.
+
+use super::*;
+use crate::http_harness::TestApp;
+use crate::pg_test_harness::TestDb;
+
+/// What a caller gets from the two gates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expect {
+    /// Admin gate and manager gate both pass (Owner, Admin, platform admin, owner-equivalent grant).
+    Both,
+    /// Only the manager gate passes (Manager): 0x000B0009 from the admin gate.
+    ManagerOnly,
+    /// A member whose role is too low for both (Viewer, an unknown role): 0x000B0009 and 0x000B000A.
+    Neither,
+    /// No access to the cluster at all: 0x00030022 from both.
+    Outsider,
+}
+
+struct Case {
+    label: &'static str,
+    auth: AuthContext,
+    expect: Expect,
+}
+
+fn code_of(result: Result<Uuid, ApiError>) -> Result<Uuid, (StatusCode, u64)> {
+    result.map_err(|e| (e.status, e.code))
+}
+
+async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Case]) {
+    let forbidden = |code: u64| Err((StatusCode::FORBIDDEN, code));
+    for case in cases {
+        let admin = code_of(verify_server_admin_access(state, server, &case.auth).await);
+        let manager = code_of(verify_server_manager_access(state, server, &case.auth).await);
+        let (want_admin, want_manager) = match case.expect {
+            Expect::Both => (Ok(cluster), Ok(cluster)),
+            Expect::ManagerOnly => (forbidden(0x000B0009), Ok(cluster)),
+            Expect::Neither => (forbidden(0x000B0009), forbidden(0x000B000A)),
+            Expect::Outsider => (forbidden(0x00030022), forbidden(0x00030022)),
+        };
+        assert_eq!(admin, want_admin, "admin gate for {}", case.label);
+        assert_eq!(manager, want_manager, "manager gate for {}", case.label);
+    }
+    // An unknown server is a 404 for everyone, from both gates, before any role is looked at.
+    for case in cases {
+        let unknown = Uuid::new_v4();
+        let admin = code_of(verify_server_admin_access(state, unknown, &case.auth).await);
+        let manager = code_of(verify_server_manager_access(state, unknown, &case.auth).await);
+        assert_eq!(admin, manager, "unknown server, {}", case.label);
+        assert_eq!(
+            admin.unwrap_err().0,
+            StatusCode::NOT_FOUND,
+            "unknown server, {}",
+            case.label
+        );
+    }
+}
+
+fn caller(user_id: Uuid, is_admin: bool) -> AuthContext {
+    AuthContext { user_id, is_admin }
+}
+
+const MEMBER_ROLES: [(&str, &str, Expect); 7] = [
+    ("member Owner", "Owner", Expect::Both),
+    ("member Admin", "Admin", Expect::Both),
+    ("member Manager", "Manager", Expect::ManagerOnly),
+    ("member Viewer", "Viewer", Expect::Neither),
+    ("member with an unknown role", "Superuser", Expect::Neither),
+    ("member with a lower-case role", "manager", Expect::Neither),
+    ("member with an empty role", "", Expect::Neither),
+];
+
+#[tokio::test]
+async fn role_gates_follow_the_ladder_without_a_business_database() {
+    let app = TestApp::in_memory().await;
+    let state = app.state.clone();
+    assert!(state.business_db.is_none());
+    let (owner, cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mut cases = vec![
+        Case {
+            label: "cluster owner",
+            auth: caller(owner, false),
+            expect: Expect::Both,
+        },
+        Case {
+            label: "platform admin, not a member",
+            auth: caller(Uuid::new_v4(), true),
+            expect: Expect::Both,
+        },
+        Case {
+            label: "outsider",
+            auth: caller(Uuid::new_v4(), false),
+            expect: Expect::Outsider,
+        },
+    ];
+    {
+        let mut store = state.store.write().await;
+        store.clusters.insert(
+            cluster,
+            Cluster {
+                id: cluster,
+                owner_id: owner,
+                name: "c".into(),
+                offline_threshold_seconds: 300,
+                metric_window_config_json: None,
+                selected_charts_json: None,
+                enabled_collectors_json: None,
+                created_at: datetime::now(),
+            },
+        );
+        store.servers.insert(
+            server,
+            Server {
+                id: server,
+                cluster_id: cluster,
+                name: "s".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+        let mut members = HashMap::new();
+        for (label, role, expect) in MEMBER_ROLES {
+            let id = Uuid::new_v4();
+            members.insert(id, role.to_string());
+            cases.push(Case {
+                label,
+                auth: caller(id, false),
+                expect,
+            });
+        }
+        // A platform admin passes whatever role the member row says.
+        let id = Uuid::new_v4();
+        members.insert(id, "Viewer".to_string());
+        cases.push(Case {
+            label: "platform admin who is a Viewer member",
+            auth: caller(id, true),
+            expect: Expect::Both,
+        });
+        store.cluster_members.insert(cluster, members);
+    }
+    assert_gates(&state, server, cluster, &cases).await;
+}
+
+/// `with_grants_table`: `cluster_access_grants` is a table of older deployments that the business
+/// schema never creates (the handlers fall back on "undefined table"); a grant holder acts as the
+/// owner only where the table exists, and a member row wins over a grant (a Viewer who also holds
+/// a grant stays a Viewer).
+async fn database_world(with_grants_table: bool) {
+    let db = TestDb::create().await.expect("a test database");
+    let client = connect_postgres(db.url(), "server-role-gates")
+        .await
+        .expect("connect to the test database");
+    let user = |id: Uuid| {
+        format!(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ('{id}', '{id}@gate.test', 'x', 'u', false)"
+        )
+    };
+    let (owner, cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    client.batch_execute(&user(owner)).await.unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+             VALUES ('{cluster}', '{owner}', 'c', 300)"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 's')"
+        ))
+        .await
+        .unwrap();
+    let mut cases = vec![
+        Case {
+            label: "cluster owner",
+            auth: caller(owner, false),
+            expect: Expect::Both,
+        },
+        Case {
+            label: "platform admin, not a member",
+            auth: caller(Uuid::new_v4(), true),
+            expect: Expect::Both,
+        },
+        Case {
+            label: "outsider",
+            auth: caller(Uuid::new_v4(), false),
+            expect: Expect::Outsider,
+        },
+    ];
+    for (label, role, expect) in MEMBER_ROLES {
+        let id = Uuid::new_v4();
+        client.batch_execute(&user(id)).await.unwrap();
+        client
+            .batch_execute(&format!(
+                "INSERT INTO cluster_members (cluster_id, user_id, role) \
+                 VALUES ('{cluster}', '{id}', '{role}')"
+            ))
+            .await
+            .unwrap();
+        cases.push(Case {
+            label,
+            auth: caller(id, false),
+            expect,
+        });
+    }
+    let platform_viewer = Uuid::new_v4();
+    client.batch_execute(&user(platform_viewer)).await.unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) \
+             VALUES ('{cluster}', '{platform_viewer}', 'Viewer')"
+        ))
+        .await
+        .unwrap();
+    cases.push(Case {
+        label: "platform admin who is a Viewer member",
+        auth: caller(platform_viewer, true),
+        expect: Expect::Both,
+    });
+    let (grant_only, grant_and_viewer) = (Uuid::new_v4(), Uuid::new_v4());
+    client.batch_execute(&user(grant_only)).await.unwrap();
+    client.batch_execute(&user(grant_and_viewer)).await.unwrap();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) \
+             VALUES ('{cluster}', '{grant_and_viewer}', 'Viewer')"
+        ))
+        .await
+        .unwrap();
+    if with_grants_table {
+        client
+            .batch_execute(
+                "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL)",
+            )
+            .await
+            .unwrap();
+        client
+            .batch_execute(&format!(
+                "INSERT INTO cluster_access_grants (cluster_id, user_id) \
+                 VALUES ('{cluster}', '{grant_only}'), ('{cluster}', '{grant_and_viewer}')"
+            ))
+            .await
+            .unwrap();
+        cases.push(Case {
+            label: "grant holder without a member row",
+            auth: caller(grant_only, false),
+            expect: Expect::Both,
+        });
+        cases.push(Case {
+            label: "grant holder who is also a Viewer member",
+            auth: caller(grant_and_viewer, false),
+            expect: Expect::Neither,
+        });
+    } else {
+        cases.push(Case {
+            label: "would-be grant holder, grants table absent",
+            auth: caller(grant_only, false),
+            expect: Expect::Outsider,
+        });
+        cases.push(Case {
+            label: "Viewer member, grants table absent",
+            auth: caller(grant_and_viewer, false),
+            expect: Expect::Neither,
+        });
+    }
+    let app = TestApp::with_database(db).await;
+    assert!(app.state.business_db.is_some());
+    assert_gates(&app.state, server, cluster, &cases).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn role_gates_follow_the_ladder_on_the_database_with_the_grants_table() {
+    database_world(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn role_gates_follow_the_ladder_on_the_database_without_the_grants_table() {
+    database_world(false).await;
+}

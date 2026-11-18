@@ -76,6 +76,8 @@ mod redis_stub;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]
+mod server_role_gate_tests;
+#[cfg(test)]
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
