@@ -9,7 +9,7 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune
   owner           200
   Admin           200
   Manager         200
-  Viewer          200
+  Viewer          403 0x000B000A Manager, Admin or Owner role required to control services and docker on a server
   outsider        403 0x00030022 No access to this server
   blocked         403 0x00010017 account has been blocked
   deleted         403 0x00010016 account has been deleted

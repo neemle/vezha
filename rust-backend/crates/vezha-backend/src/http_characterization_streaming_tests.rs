@@ -57,7 +57,7 @@ use super::characterization::{
     assert_case_names_unique_and_snapshot_safe, assert_every_case_has_a_recorded_snapshot,
     assert_every_route_has_a_database_tier_denial, assert_every_route_has_a_success_and_a_denial,
     assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
-    assert_reasons_documented, build_database_app, call, case, matrix, run_suite,
+    assert_reasons_documented, build_database_app, call, case, code_of, matrix, run_suite,
 };
 use super::cluster_fixture;
 use super::connect_postgres;
@@ -130,8 +130,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// severity guess; every entry ends with its tracker id.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
-        "control_service_viewer_can_restart_a_service / control_container_viewer_can_restart_a_container / prune_images_viewer_can_prune_images / matrix_post_control_service / matrix_post_control_container / matrix_post_prune_images",
-        "SEVERITY HIGH. Any cluster MEMBER, a Viewer included, can start / stop / restart services, start / stop / restart containers and prune docker images on a server: the routes check `verify_server_access` (membership) only, while the terminal, VNC and docker exec need Admin or Owner (0x000B0009). The read-only role can take a service down. Proof: snapshots (VEZHA-137)",
+        "prune_images_manager_can_prune_images / control_service_manager_can_restart_a_service / control_container_manager_can_restart_a_container / matrix_post_control_service / matrix_post_control_container / matrix_post_prune_images",
+        "SEVERITY LOW (a product question, not a defect of the fix). Starting, stopping and restarting services and containers and pruning docker images need the Manager role or higher (`verify_server_manager_access`, 0x000B000A; a Viewer and an outsider are refused before anything reaches the agent: VEZHA-137, which was a HIGH bug: any member, a Viewer included, could do it). Manager is allowed on purpose and pinned; the terminal, VNC and docker exec need Admin or Owner (0x000B0009), so whether a Manager should be able to prune images (deleting data on the host), or to stop a service, when it cannot open a shell is undecided. Proof: snapshots (VEZHA-137)",
     ),
     (
         "container_logs_default_tail_is_1000 / matrix_get_container_logs",
@@ -708,7 +708,7 @@ fn service_cases() -> Vec<Case> {
             .bearer_of(Who::Manager)
             .env(OBLIGING)
             .shared_db(),
-        case("control_service_viewer_can_restart_a_service", "POST", SERVICE_RESTART)
+        case("control_service_viewer_is_denied", "POST", SERVICE_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db(),
@@ -777,7 +777,7 @@ fn docker_cases() -> Vec<Case> {
             .bearer_of(Who::Manager)
             .env(OBLIGING)
             .shared_db(),
-        case("control_container_viewer_can_restart_a_container", "POST", CONTAINER_RESTART)
+        case("control_container_viewer_is_denied", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db(),
@@ -829,7 +829,7 @@ fn docker_cases() -> Vec<Case> {
             .bearer_of(Who::Manager)
             .env(OBLIGING)
             .shared_db(),
-        case("prune_images_viewer_can_prune_images", "POST", PRUNE)
+        case("prune_images_viewer_is_denied", "POST", PRUNE)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db(),
@@ -2952,6 +2952,175 @@ async fn sse_live_telemetry_first_event_is_due_after_one_second_of_stream_time()
     tokio::time::resume();
     let first = first.expect("no event 1.2 s of stream time after the stream opened");
     assert_eq!(data_json(&first)["seq"], 7);
+}
+
+/// The three mutating routes of VEZHA-137 with the command each one sends.
+const CONTROL_ROUTES: [(&str, i32, &str); 3] = [
+    (SERVICE_RESTART, 1, r#"{"service_name":"nginx.service"}"#),
+    (CONTAINER_RESTART, 14, r#"{"container_id":"c0ffee0123"}"#),
+    (PRUNE, 18, "{}"),
+];
+
+/// Every caller that must be refused, with the answer: the role gate of
+/// VEZHA-137 (a Viewer), the membership check (an outsider) and the account
+/// checks (blocked, deleted), which stay as they were.
+const CONTROL_DENIED: [(Who, &str); 4] = [
+    (Who::Viewer, "0x000B000A"),
+    (Who::Outsider, "0x00030022"),
+    (Who::Blocked, "0x00010017"),
+    (Who::Deleted, "0x00010016"),
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn control_routes_need_the_manager_role_and_a_denied_caller_sends_the_agent_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    for (path, command_type, params) in CONTROL_ROUTES {
+        // Denied: the answer is 403 and the agent, which answers every command
+        // it gets, was sent NOTHING. (Before VEZHA-137 the Viewer's call was a
+        // 200 that had made the agent run the command.)
+        for (who, code) in CONTROL_DENIED {
+            let mark = agent.mark();
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+            assert!(
+                agent.received_since(mark).is_empty(),
+                "{who:?} {path}: a refused call reached the agent: {:?}",
+                agent.received_since(mark)
+            );
+        }
+        let viewer = call(&built, Some(Who::Viewer), "POST", path, None).await;
+        assert_eq!(
+            viewer.json()["error"],
+            "Manager, Admin or Owner role required to control services and docker on a server"
+        );
+        // Manager, Admin, Owner and a platform admin keep the route: 200 and
+        // exactly the one command, with its parameters.
+        for who in [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin] {
+            let mark = agent.mark();
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(response.status, StatusCode::OK, "{who:?} {path}");
+            assert_eq!(
+                response.json(),
+                serde_json::json!({
+                    "output": format!("agent output for command {command_type}"),
+                    "success": true
+                }),
+                "{who:?} {path}"
+            );
+            let sent = agent.received_since(mark);
+            let [
+                Received::Command {
+                    command_type: got,
+                    params: got_params,
+                    ..
+                },
+            ] = sent.as_slice()
+            else {
+                panic!("{who:?} {path}: expected exactly one command, got {sent:?}");
+            };
+            assert_eq!(*got, command_type, "{who:?} {path}");
+            assert_eq!(
+                serde_json::to_value(got_params).unwrap(),
+                serde_json::from_str::<serde_json::Value>(params).unwrap(),
+                "{who:?} {path}"
+            );
+        }
+    }
+    // The role is decided before the rest of the request is looked at: a
+    // Viewer is refused for an invalid action and for the agent's own service
+    // too (no 400 / 0x0003001F that would answer instead), and still sends
+    // nothing; an unknown server stays a 404 for everyone who passes sign-in.
+    let mark = agent.mark();
+    for path in [
+        "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx.service/reload",
+        "/api/clusters/{cluster_id}/servers/{server_id}/services/vezha-agent.service/stop",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/kill",
+    ] {
+        let response = call(&built, Some(Who::Viewer), "POST", path, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x000B000A")),
+            "{path}: {}",
+            response.text()
+        );
+    }
+    assert!(agent.received_since(mark).is_empty());
+    let response = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/services/nginx.service/restart",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn control_routes_refuse_a_viewer_before_anything_is_published_to_an_agent_on_another_node() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let relayed = || {
+        built
+            .nats
+            .as_ref()
+            .unwrap()
+            .published_on("vezha.cmd.")
+            .len()
+    };
+    for (path, command_type, params) in CONTROL_ROUTES {
+        for (who, code) in CONTROL_DENIED {
+            let before = relayed();
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+            assert_eq!(
+                relayed(),
+                before,
+                "{who:?} {path}: a refused call was relayed"
+            );
+        }
+        let before = relayed();
+        let response = call(&built, Some(Who::Manager), "POST", path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: {}",
+            response.text()
+        );
+        let relayed_now = built.nats.as_ref().unwrap().published_on("vezha.cmd.");
+        assert_eq!(relayed_now.len(), before + 1, "{path}");
+        assert_eq!(
+            relayed_now.last().unwrap().json(),
+            serde_json::json!({
+                "command_type": command_type,
+                "params": serde_json::from_str::<serde_json::Value>(params).unwrap()
+            }),
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]

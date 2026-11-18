@@ -13600,7 +13600,8 @@ async fn control_service(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Starting or stopping a service changes the host: Manager or higher (VEZHA-137).
+    verify_server_manager_access(&state, server_id, &auth).await?;
     if is_agent_service(&state, server_id, &service_name).await {
         return Err(ApiError::forbidden(
             0x0003001F,
@@ -13657,7 +13658,8 @@ async fn control_container(
     )>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Starting or stopping a container changes the host: Manager or higher (VEZHA-137).
+    verify_server_manager_access(&state, server_id, &auth).await?;
     let cmd_type = match action.as_str() {
         "start" => 12,
         "stop" => 13,
@@ -13698,7 +13700,9 @@ async fn prune_docker_images(
     AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Pruning images deletes data on the host: Manager or higher (VEZHA-137; whether
+    // Manager should be allowed here at all is a product question).
+    verify_server_manager_access(&state, server_id, &auth).await?;
     execute_agent_command(&state, server_id, 18, HashMap::new()).await
 }
 
@@ -15527,11 +15531,60 @@ async fn verify_server_admin_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) =
+        server_role_allows(state, server_id, auth, cluster_role_rank("Admin")).await?;
+    if allowed {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(
+            0x000B0009,
+            "Admin or Owner role required for remote-control sessions",
+        ))
+    }
+}
+
+/// Role gate for the routes that change a host without opening an
+/// interactive session: start / stop / restart a service or a docker
+/// container and prune docker images (VEZHA-137). Requires the caller's
+/// effective cluster role to be Owner, Admin or Manager (rank <= 3), so the
+/// read-only Viewer role cannot take a service down. Same ladder, same
+/// platform-admin and grant-holder rules and same 403 shape as
+/// `verify_server_admin_access`; membership is checked first, so an outsider
+/// still gets the "No access to this server" answer of every server route.
+///
+/// Call it before anything is sent to the agent.
+async fn verify_server_manager_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) =
+        server_role_allows(state, server_id, auth, cluster_role_rank("Manager")).await?;
+    if allowed {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(
+            0x000B000A,
+            "Manager, Admin or Owner role required to control services and docker on a server",
+        ))
+    }
+}
+
+/// Membership check plus the caller's effective rank against `max_rank`
+/// (lower = more privileged, see `cluster_role_rank`). Returns the server's
+/// cluster id and whether the rank is high enough; a caller without any
+/// access to the server's cluster is an error here, like everywhere else.
+/// Platform admins always pass.
+async fn server_role_allows(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    max_rank: u8,
+) -> Result<(Uuid, bool), ApiError> {
     let cluster_id = verify_server_access(state, server_id, auth).await?;
     if auth.is_admin {
-        return Ok(cluster_id);
+        return Ok((cluster_id, true));
     }
-    let admin_rank = cluster_role_rank("Admin");
     let rank = if let Some(ref pool) = state.business_db {
         let guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*guard;
@@ -15542,14 +15595,7 @@ async fn verify_server_admin_access(
         let store = state.store.read().await;
         get_caller_cluster_role_mem(&store, cluster_id, auth).unwrap_or(u8::MAX)
     };
-    if rank <= admin_rank {
-        Ok(cluster_id)
-    } else {
-        Err(ApiError::forbidden(
-            0x000B0009,
-            "Admin or Owner role required for remote-control sessions",
-        ))
-    }
+    Ok((cluster_id, rank <= max_rank))
 }
 
 async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid, ApiError> {

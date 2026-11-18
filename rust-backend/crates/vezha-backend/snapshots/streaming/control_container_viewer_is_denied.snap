@@ -3,13 +3,13 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123
 > agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 
-200 OK
+403 Forbidden
 content-type: application/json
 
 {
-  "output": "agent output for command 14",
-  "success": true
+  "code": "0x000B000A",
+  "error": "Manager, Admin or Owner role required to control services and docker on a server"
 }
 
 messages the agent received over its gRPC stream during the call:
-  command 14 {"container_id":"c0ffee0123"}
+  (none)
