@@ -147,6 +147,13 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   contract does not depend on it: a real agent on tonic 0.14 and one on 0.11 both enrolled and streamed
   against the backend binary (plaintext h2c, as deployed behind Traefik, and TLS through nginx), and
   both against a scratch backend build on tonic 0.14 (not committed).
+- **Held-back dependency update: reqwest 0.12 -> 0.13** (backend and agent, VEZHA-52 phase 2). No advisory is
+  open on reqwest 0.12. By its feature definitions 0.13 replaces `rustls-tls` with `rustls`, which selects the
+  aws-lc-rs provider (a C build; the Alpine / musl images and the Windows / macOS jobs would need a C toolchain
+  or cmake) and `rustls-platform-verifier`, i.e. the operating system's trust store instead of the bundled
+  webpki roots (a runtime image without a CA bundle would stop trusting the IdP, Telegram, the agent's upgrade
+  server). That needs a deployment decision, so it was not tried. async-nats was bumped 0.47 -> 0.53 (no
+  advisory, no source change); axum, hyper, lettre and tokio-postgres are already on their latest versions.
 - **Agent TLS trust set across the tonic 0.11 -> 0.14 upgrade.** tonic 0.11 added the webpki roots
   implicitly and kept ONE `ca_certificate` slot (a second call replaced the first); 0.14 needs
   `.with_webpki_roots()` and accumulates CAs. `agent/src/grpc/{client,stream}.rs` keep the old trust set

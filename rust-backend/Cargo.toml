@@ -21,6 +21,9 @@ prost = "0.13.5"
 prost-types = "0.13.5"
 rand = "0.9.2"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+# reqwest is HELD at 0.12 (0.13 is out): its `rustls` feature moves the TLS provider to aws-lc-rs (a C build in the
+# musl / Alpine images) and certificate verification to rustls-platform-verifier (the OS trust store instead of the
+# bundled webpki roots). That is a deployment decision (runtime image CA bundle), not a version bump; see ci/README.md.
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
