@@ -129,6 +129,11 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   the `dtolnay/rust-toolchain@<version>` steps of `ci.yml` / `release.yml` and the
   `README.md` stack table use the same major.minor (`rust:1.100`, `@1.100.0`); keep them in step
   by hand (`grep -rn "1\.100" ci/RUST_VERSION Dockerfile* docker .github README.md`).
+- **Held-back dependency update.** `rust-backend/Cargo.lock` keeps `uuid` at 1.23.1 although
+  1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
+  the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`
+  snapshots (a client-visible response text). A plain `cargo update` brings it back and fails the DB
+  tier until the owner has reviewed and re-recorded those three snapshots (VEZHA-52).
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with

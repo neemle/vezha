@@ -732,6 +732,12 @@ container on a Docker network, 24-core development machine; a hosted runner will
 plain tier 205 tests (152 ignored), DB tier 152 tests, DB tier test time about 90 s
 (86-96 s over five runs; compile not included).
 
+Re-verified for VEZHA-52 (Rust 1.100.0 and the semver-compatible `cargo update`, clean
+`rust:1.100.0` container, same setup): plain tier 205 passed, DB tier 152 passed (90 s of test
+time), snapshots byte-identical. `uuid` is held at 1.23.1 in `rust-backend/Cargo.lock`: 1.29
+reports the invalid-character position 0-based, which changes the recorded text of the
+`streaming/*_invalid_server_id` snapshots (see the commit message of that lockfile change).
+
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit
 are compared with committed baselines (`ci/README.md` explains how to refresh them).
