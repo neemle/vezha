@@ -2551,19 +2551,37 @@ async fn verify_with(built: &Built, who: Who, path: &str, code: &str) -> HttpRes
 
 /// (VEZHA-102) Was: `a_verification_code_can_be_guessed_without_any_attempt_limit`, which
 /// pinned that forty wrong guesses followed by the right code verified the channel. A code now
-/// takes five guesses; after that it is used up, and the right code does not verify.
+/// takes five guesses; after that it is used up, and the right code does not verify. The first
+/// five wrong guesses are answered like any wrong code; the sixth and every later one is
+/// answered "too many attempts" (429), and that answer is byte for byte the same for the right
+/// code as for a wrong one, so it does not say whether the code was right.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn forty_wrong_guesses_use_the_code_up_and_the_right_one_no_longer_verifies() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     // the viewer's channel has the stored code TEST-CODE
-    let mut first_refusal = None;
-    for guess in 100_000..100_040u32 {
+    let mut wrong_answer = None;
+    let mut lockout_answer = None;
+    for (n, guess) in (100_000..100_040u32).enumerate() {
         let response = verify_with(&built, Who::Viewer, VERIFY_OTP, &guess.to_string()).await;
-        assert!(is_refused_code(&response), "guess {guess}");
-        first_refusal.get_or_insert(response.text());
+        if n < 5 {
+            assert!(is_refused_code(&response), "guess {guess}");
+            wrong_answer.get_or_insert(response.text());
+        } else {
+            assert!(
+                is_locked_out(&response),
+                "guess {guess}: {}",
+                response.text()
+            );
+            let first = lockout_answer.get_or_insert(response.text());
+            assert_eq!(&response.text(), first, "guess {guess}");
+        }
     }
+    assert_ne!(
+        lockout_answer, wrong_answer,
+        "the lock-out is told apart from a wrong code"
+    );
     assert_eq!(
         attempts_of(&built, VIEWER_CODE_ROW).await,
         "5",
@@ -2571,14 +2589,14 @@ async fn forty_wrong_guesses_use_the_code_up_and_the_right_one_no_longer_verifie
     );
     let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
     assert!(
-        is_refused_code(&right),
+        is_locked_out(&right),
         "the code was used up: {}",
         right.text()
     );
     assert_eq!(
         Some(right.text()),
-        first_refusal,
-        "a used-up code is answered byte for byte like a wrong one"
+        lockout_answer,
+        "after the limit the right code is answered byte for byte like a wrong one"
     );
     assert_eq!(
         scalar(
@@ -2592,7 +2610,8 @@ async fn forty_wrong_guesses_use_the_code_up_and_the_right_one_no_longer_verifie
 }
 
 /// The boundary: guesses 1 to 4 are refused and counted, the fifth is refused and counted and
-/// uses the code up, the sixth (even with the right code) is refused and not counted.
+/// uses the code up, the sixth (even with the right code) is refused ("too many attempts") and
+/// not counted.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_fifth_wrong_guess_uses_the_code_up_and_a_sixth_with_the_right_code_is_refused() {
@@ -2610,7 +2629,7 @@ async fn the_fifth_wrong_guess_uses_the_code_up_and_a_sixth_with_the_right_code_
         );
     }
     let sixth = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
-    assert!(is_refused_code(&sixth), "{}", sixth.text());
+    assert!(is_locked_out(&sixth), "{}", sixth.text());
     assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
     assert_eq!(
         scalar(
@@ -2656,7 +2675,7 @@ async fn a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_
     }
     let locked = verify_with(&built, Who::Owner, OWNER_VERIFY, &first_code).await;
     assert!(
-        is_refused_code(&locked),
+        is_locked_out(&locked),
         "the mailed code is used up: {}",
         locked.text()
     );
@@ -2708,7 +2727,9 @@ async fn a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_
 }
 
 /// An expired code is refused whatever is sent and costs no attempt (nothing is counted on
-/// it), and a code that expires after two guesses is refused with the count where it was.
+/// it), and a code that expires after two guesses is refused with the count where it was. A
+/// used-up code that then runs out of time is answered like any expired code again (not "too
+/// many attempts"), so the lock-out answer is only ever given for a code that is still valid.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_expired_code_is_refused_and_costs_no_attempt() {
@@ -2733,10 +2754,24 @@ async fn an_expired_code_is_refused_and_costs_no_attempt() {
     let late = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
     assert!(is_refused_code(&late), "{}", late.text());
     assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "2");
+
+    // used up first, expired afterwards
+    run_sql(
+        &built,
+        &format!("UPDATE otps SET expires_at = NOW() + interval '10 minutes', attempts = 5 WHERE {VIEWER_CODE_ROW}"),
+    )
+    .await;
+    let locked = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_locked_out(&locked), "{}", locked.text());
+    expire_viewer_code(&built).await;
+    let expired_after = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_refused_code(&expired_after), "{}", expired_after.text());
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
 }
 
-/// Twenty guesses in flight at once through the route, then the right code: five are counted,
-/// the rest are refused without being compared, and the right code stays locked out.
+/// Twenty guesses in flight at once through the route, then the right code: five are counted
+/// and answered like a wrong code, the other fifteen are refused without being compared ("too
+/// many attempts"), and the right code stays locked out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn twenty_parallel_wrong_guesses_count_exactly_five_and_the_right_code_stays_locked() {
@@ -2750,11 +2785,20 @@ async fn twenty_parallel_wrong_guesses_count_exactly_five_and_the_right_code_sta
     )
     .await;
     for (guess, answer) in guesses.iter().zip(&answers) {
-        assert!(is_refused_code(answer), "{guess}: {}", answer.text());
+        assert!(
+            is_refused_code(answer) || is_locked_out(answer),
+            "{guess}: {}",
+            answer.text()
+        );
     }
+    assert_eq!(
+        answers.iter().filter(|a| is_refused_code(a)).count(),
+        5,
+        "exactly five guesses were compared"
+    );
     assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
     let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
-    assert!(is_refused_code(&right), "{}", right.text());
+    assert!(is_locked_out(&right), "{}", right.text());
     assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "5");
     assert_eq!(
         scalar(
@@ -2769,7 +2813,8 @@ async fn twenty_parallel_wrong_guesses_count_exactly_five_and_the_right_code_sta
 /// The route above reaches the database over ONE shared connection, which would serialise
 /// even a read-then-write. This runs the attempt itself from forty separate connections at
 /// once (what another backend replica, or a connection pool, would do): exactly five of them
-/// are given the code to compare, the other thirty-five get nothing, and the count is five.
+/// are given the code to compare, the other thirty-five are told it is used up, and the count
+/// is five.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times() {
@@ -2808,13 +2853,20 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
             })
         })
         .collect();
-    let mut given = 0;
+    let (mut given, mut used_up, mut no_code) = (0, 0, 0);
     for task in tasks {
-        if task.await.unwrap().expect("the statement runs").is_some() {
-            given += 1;
+        match task.await.unwrap().expect("the statement runs") {
+            super::VerifyAttempt::Compare(_) => given += 1,
+            super::VerifyAttempt::UsedUp => used_up += 1,
+            super::VerifyAttempt::NoCode => no_code += 1,
         }
     }
     assert_eq!(given, 5, "the limit is exact, not approximate");
+    assert_eq!(
+        (used_up, no_code),
+        (35, 0),
+        "the rest are told the code is used up, not that there is none"
+    );
     let count: i32 = admin
         .query_one(
             "SELECT attempts FROM otps WHERE otp_type = 'email_verify' AND subject_id = $1",
@@ -2859,7 +2911,7 @@ async fn one_channels_lockout_does_not_touch_another_channels_code() {
         assert!(is_refused_code(&wrong), "{}", wrong.text());
     }
     let locked = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
-    assert!(is_refused_code(&locked), "{}", locked.text());
+    assert!(is_locked_out(&locked), "{}", locked.text());
 
     assert_eq!(attempts_of(&built, OWNER_CODE_ROW).await, "0");
     let owner = verify_with(&built, Who::Owner, OWNER_VERIFY, "123456").await;
@@ -2911,9 +2963,15 @@ async fn the_schema_script_adds_the_attempts_column_to_an_existing_otps_table() 
     assert_eq!(row.get::<_, String>(1), "NO");
 }
 
-/// The answer of verify-otp to a code that does not verify (wrong, expired, or used up).
+/// The answer of verify-otp to a code that does not verify (wrong, expired, or missing).
 fn is_refused_code(response: &HttpResponse) -> bool {
     (response.status, code_of(response).as_deref()) == (StatusCode::BAD_REQUEST, Some("0x00060014"))
+}
+
+/// The answer of verify-otp once a valid code's attempts are used up (VEZHA-102).
+fn is_locked_out(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref())
+        == (StatusCode::TOO_MANY_REQUESTS, Some("0x00060018"))
 }
 
 /// The viewer's channel and its stored code `TEST-CODE` (not expired) are in the fixture.

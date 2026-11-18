@@ -7135,25 +7135,38 @@ struct VerifyOtpRequest {
 }
 
 /// How many guesses one emailed verification code allows (VEZHA-102). Once a code has been
-/// compared this many times, every later attempt is answered like an expired code until a new
+/// compared this many times, every later attempt is refused (429, `0x00060018`) until a new
 /// `send-otp` stores a fresh code (which also resets the count). A product parameter: raising
 /// it makes the 6-digit code easier to walk, lowering it makes a mistyped code costlier.
 const EMAIL_VERIFY_MAX_ATTEMPTS: i32 = 5;
 
-/// Takes one of the attempts of the channel's stored verification code and returns that code
-/// to compare, or `None` when the channel has no code, the code has expired, or its
-/// `EMAIL_VERIFY_MAX_ATTEMPTS` attempts are used up. Every attempt, right or wrong, takes one.
+/// What `take_email_verify_attempt` found for a `verify-otp` attempt.
+enum VerifyAttempt {
+    /// An attempt was taken; this is the stored code to compare with the one sent.
+    Compare(String),
+    /// The code has not expired but its `EMAIL_VERIFY_MAX_ATTEMPTS` attempts are used up.
+    UsedUp,
+    /// The channel has no code, or the code has expired.
+    NoCode,
+}
+
+/// Takes one of the attempts of the channel's stored verification code. Every attempt, right or
+/// wrong, takes one.
 ///
 /// ONE statement checks and counts: concurrent attempts serialise on the row and each re-checks
 /// `attempts < N` after the one before it committed, so at most N guesses are ever compared per
 /// code however many arrive at once or through however many connections or replicas (a
 /// read-then-write here would let every parallel guess see the old count). A used-up code stays
-/// stored: the resend guard of `send-otp` reads its expiry, so a lock-out does not let anyone
-/// request a new code earlier than the guard allows.
+/// stored: the resend guard of `send-otp` reads its expiry (from the in-memory copy, which is
+/// written together with the row), so a lock-out does not let anyone request a new code earlier
+/// than the guard allows.
+///
+/// Whether the code is used up is decided here, before any comparison, so a lock-out is answered
+/// the same way for the right code and for a wrong one.
 async fn take_email_verify_attempt(
     client: &tokio_postgres::Client,
     channel_id: Uuid,
-) -> Result<Option<String>, ApiError> {
+) -> Result<VerifyAttempt, ApiError> {
     let now = datetime::now();
     let row = client
         .query_opt(
@@ -7165,7 +7178,25 @@ async fn take_email_verify_attempt(
         )
         .await
         .map_err(|e| db_error("failed to record verification attempt", e))?;
-    Ok(row.map(|row| row.get("otp")))
+    if let Some(row) = row {
+        return Ok(VerifyAttempt::Compare(row.get("otp")));
+    }
+    // Nothing was taken. Told apart only so the owner of the channel can be told to ask for a
+    // new code; the count only goes down through a new code, so reading it afterwards is safe.
+    let used_up = client
+        .query_opt(
+            "SELECT 1 FROM otps \
+             WHERE otp_type = 'email_verify' AND subject_id = $1 \
+             AND expires_at > $2 AND attempts >= $3",
+            &[&channel_id, &now, &EMAIL_VERIFY_MAX_ATTEMPTS],
+        )
+        .await
+        .map_err(|e| db_error("failed to read verification attempts", e))?;
+    Ok(if used_up.is_some() {
+        VerifyAttempt::UsedUp
+    } else {
+        VerifyAttempt::NoCode
+    })
 }
 
 #[derive(Serialize)]
@@ -7317,11 +7348,20 @@ async fn verify_channel_otp(
         return Err(ApiError::forbidden(0x00060013, "channel access denied"));
     }
 
-    // An expired, used-up or missing code yields nothing and is answered exactly like a wrong
-    // code, so the answer never says whether a code is still valid.
-    let valid = take_email_verify_attempt(client, channel_id)
-        .await?
-        .is_some_and(|code| constant_time_eq(code.as_bytes(), payload.otp.as_bytes()));
+    // A wrong, expired or missing code is answered the same way, so the answer never says
+    // whether a code exists. A used-up code is told apart (the caller owns the channel and has to
+    // ask for a new code); that is decided before the comparison, so once the limit is reached
+    // the right code and a wrong one get the same answer.
+    let valid = match take_email_verify_attempt(client, channel_id).await? {
+        VerifyAttempt::Compare(code) => constant_time_eq(code.as_bytes(), payload.otp.as_bytes()),
+        VerifyAttempt::UsedUp => {
+            return Err(ApiError::too_many_requests(
+                0x00060018,
+                "too many attempts, request a new verification code",
+            ));
+        }
+        VerifyAttempt::NoCode => false,
+    };
 
     if !valid {
         return Err(ApiError::bad_request(
