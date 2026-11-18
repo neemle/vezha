@@ -704,6 +704,10 @@ fn service_cases() -> Vec<Case> {
             .bearer_of(Who::Admin)
             .env(OBLIGING)
             .shared_db(),
+        case("control_service_manager_can_restart_a_service", "POST", SERVICE_RESTART)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db(),
         case("control_service_viewer_can_restart_a_service", "POST", SERVICE_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -769,6 +773,10 @@ fn docker_cases() -> Vec<Case> {
             .bearer_of(Who::Admin)
             .env(OBLIGING)
             .shared_db(),
+        case("control_container_manager_can_restart_a_container", "POST", CONTAINER_RESTART)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db(),
         case("control_container_viewer_can_restart_a_container", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -817,6 +825,10 @@ fn docker_cases() -> Vec<Case> {
             .env(OBLIGING)
             .shared_db()
             .probes(&[AUDIT_ALL]),
+        case("prune_images_manager_can_prune_images", "POST", PRUNE)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db(),
         case("prune_images_viewer_can_prune_images", "POST", PRUNE)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
