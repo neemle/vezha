@@ -182,8 +182,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "any cluster MEMBER, a Viewer included, can mint the OTP that enrols a new server or re-enrols an existing one (has_cluster_access only); every other server write needs Admin",
     ),
     (
-        "matrix_get_audit / audit_as_viewer",
-        "the cluster audit log is readable by every member including Viewer; the membership and server writes in this suite write NO audit row (audit rows 2 -> 2 in every write case): only incident acknowledgement and a few others do",
+        "matrix_get_audit / audit_as_viewer_is_denied / audit_as_manager_is_denied",
+        "the cluster audit log needs the Owner or Admin role since VEZHA-138 (it was readable by every member, a Viewer included, and its rows can hold a password typed at a sudo prompt: see the streaming suite); the membership and server writes in this suite write NO audit row (audit rows 2 -> 2 in every write case): only incident acknowledgement and a few others do",
     ),
     (
         "matrix_get_clusters / list_clusters_as_platform_admin_sees_only_its_own",
@@ -240,7 +240,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "the member list shows blocked and deleted accounts as ordinary members, and createdAt is the USER's creation time (there is no membership timestamp); adding a member does not look at the target's blocked / deleted state",
     ),
     (
-        "audit_as_viewer",
+        "audit_as_cluster_admin",
         "the audit item field `actorId` carries the actor's EMAIL (falling back to the id, then to an em dash) while `resourceId` carries an id",
     ),
     (
@@ -1427,10 +1427,10 @@ fn read_model_cases() -> Vec<Case> {
         .bearer_of(Owner)
         .shared_db(),
         // ---- audit -------------------------------------------------------
-        case("audit_as_viewer", "GET", AUDIT)
+        case("audit_as_viewer_is_denied", "GET", AUDIT)
             .bearer_of(Viewer)
             .shared_db(),
-        case("audit_as_manager", "GET", AUDIT)
+        case("audit_as_manager_is_denied", "GET", AUDIT)
             .bearer_of(Manager)
             .shared_db(),
         case("audit_as_cluster_admin", "GET", AUDIT)
@@ -2131,4 +2131,297 @@ async fn a_platform_admin_may_attach_a_licence_of_another_customer() {
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
     assert_eq!(response.json()["licenseId"], foreign.as_str());
     assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, foreign);
+}
+
+// ---- the cluster audit log needs the Admin role (VEZHA-138) -----------------
+
+const AUDIT_ROLE_DENIAL: &str = "Admin or Owner role required to read the audit log";
+
+/// `(status, code, error)` of an answer, `code` and `error` empty when it has none.
+fn denial_of(response: &super::http_harness::HttpResponse) -> (StatusCode, String, String) {
+    let body = response.json();
+    (
+        response.status,
+        body["code"].as_str().unwrap_or_default().to_string(),
+        body["error"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_log_is_read_by_the_owner_and_admins_only() {
+    // VEZHA-138: the rows carry what the terminal typed-line audit recorded, a
+    // password typed at a sudo prompt included, so the read-only roles must not
+    // read them. The role is checked after the membership: an outsider keeps the
+    // "cluster access denied" answer of every cluster route.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        let response = call(&built, Some(who), "GET", AUDIT, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["total"], 2, "{who:?}: both fixture rows");
+        assert_eq!(
+            response.json()["items"].as_array().map(Vec::len),
+            Some(2),
+            "{who:?}"
+        );
+    }
+    for who in [Who::Manager, Who::Viewer] {
+        // the unfiltered read, a page, a date filter and a malformed one: the role
+        // is decided before any of the parameters is looked at
+        for path in [
+            AUDIT,
+            "/api/clusters/{cluster_id}/audit?page=1&pageSize=1",
+            "/api/clusters/{cluster_id}/audit?from=2000-01-01T00:00:00Z&to=2099-01-01T00:00:00Z",
+            "/api/clusters/{cluster_id}/audit?from=yesterday",
+        ] {
+            let response = call(&built, Some(who), "GET", path, None).await;
+            assert_eq!(
+                denial_of(&response),
+                (
+                    StatusCode::FORBIDDEN,
+                    "0x00070005".to_string(),
+                    AUDIT_ROLE_DENIAL.to_string()
+                ),
+                "{who:?} {path}"
+            );
+            assert!(
+                !response.text().contains("AcknowledgeIncident")
+                    && !response.text().contains("items"),
+                "{who:?} {path}: the denial leaks no row: {}",
+                response.text()
+            );
+        }
+    }
+    let outsider = call(&built, Some(Who::Outsider), "GET", AUDIT, None).await;
+    assert_eq!(
+        denial_of(&outsider),
+        (
+            StatusCode::FORBIDDEN,
+            "0x00070002".to_string(),
+            "cluster access denied".to_string()
+        )
+    );
+    for (who, code) in [(Who::Blocked, "0x00010017"), (Who::Deleted, "0x00010016")] {
+        let response = call(&built, Some(who), "GET", AUDIT, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some(code)),
+            "{who:?}"
+        );
+    }
+    let anonymous = call(&built, None, "GET", AUDIT, None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    // a cluster that does not exist is still a 404 for a Viewer (it has no role there)
+    let unknown = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/00000000-0000-4000-8000-00000000dead/audit",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (unknown.status, code_of(&unknown).as_deref()),
+        (StatusCode::NOT_FOUND, Some("0x00070001"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_denied_audit_read_runs_no_audit_query() {
+    // The role is checked before the audit table is touched. Proof: audit_log is
+    // renamed away and replaced by a view with one row per cluster whose every
+    // read raises an error (a volatile row filter). An allowed caller then gets the 500 of the failed
+    // query, which shows the trap fires; a denied caller still gets the 403, so
+    // for it no statement reached audit_log (not the count, not the page).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "audit-trap",
+    )
+    .await
+    .expect("connect the probe");
+    client
+        .batch_execute(
+            "ALTER TABLE audit_log RENAME TO audit_log_real; \
+             CREATE FUNCTION audit_log_trap() RETURNS boolean LANGUAGE plpgsql VOLATILE AS \
+               $$ BEGIN RAISE EXCEPTION 'audit_log must not be read'; END $$; \
+             CREATE VIEW audit_log AS SELECT \
+               gen_random_uuid() AS id, c.id AS cluster_id, 'User'::text AS actor_type, \
+               c.owner_id AS actor_id, 'Trap'::text AS action, 'Cluster'::text AS resource_type, \
+               NULL::uuid AS resource_id, NULL::jsonb AS metadata, NULL::text AS ip, \
+               NOW() AS created_at \
+             FROM clusters c WHERE audit_log_trap()",
+        )
+        .await
+        .expect("replace audit_log with the trap");
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        let response = call(&built, Some(who), "GET", AUDIT, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{who:?}: the trap must fire for a caller who may read: {}",
+            response.text()
+        );
+    }
+    for who in [Who::Manager, Who::Viewer] {
+        let response = call(&built, Some(who), "GET", AUDIT, None).await;
+        assert_eq!(
+            denial_of(&response),
+            (
+                StatusCode::FORBIDDEN,
+                "0x00070005".to_string(),
+                AUDIT_ROLE_DENIAL.to_string()
+            ),
+            "{who:?}: refused before the audit table is read"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_grant_holder_reads_the_audit_log_unless_a_member_row_says_otherwise() {
+    // `cluster_access_grants` is a table of older deployments that the business
+    // schema never creates. Where it exists a grant holder acts as the owner
+    // (get_caller_cluster_role_db), so it reads the audit log; a member row
+    // outranks the grant, so a Viewer who also holds a grant stays a Viewer.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "audit-grants",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (cluster, outsider, viewer) = (
+        fixture.id("cluster_id"),
+        fixture.id("outsider_user_id"),
+        fixture.id("user_id"),
+    );
+    // without the table the outsider has no access at all
+    let before = call(&built, Some(Who::Outsider), "GET", AUDIT, None).await;
+    assert_eq!(code_of(&before).as_deref(), Some("0x00070002"));
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) \
+             VALUES ('{cluster}', '{outsider}'), ('{cluster}', '{viewer}')"
+        ))
+        .await
+        .expect("create the grants table");
+    let granted = call(&built, Some(Who::Outsider), "GET", AUDIT, None).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.text());
+    assert_eq!(granted.json()["total"], 2);
+    let viewer_with_grant = call(&built, Some(Who::Viewer), "GET", AUDIT, None).await;
+    assert_eq!(
+        denial_of(&viewer_with_grant),
+        (
+            StatusCode::FORBIDDEN,
+            "0x00070005".to_string(),
+            AUDIT_ROLE_DENIAL.to_string()
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_audit_log_needs_the_admin_role_without_a_business_database() {
+    // The in-memory path (a dev fallback that always lists no row) applies the
+    // same ladder with its own code, 0x00070006; a stored role that is not on
+    // the ladder is refused too.
+    let app = super::http_harness::TestApp::in_memory().await;
+    let token = |email: &str, admin: bool| {
+        let spec = TokenSpec::user(email);
+        app.stub.mint(&if admin { spec.admin() } else { spec })
+    };
+    let read = |path: String, token: String| {
+        let request = TestRequest::new("GET", &path)
+            .client_ip(&next_client_ip())
+            .bearer(&token);
+        app.fetch(request)
+    };
+    let owner = token("owner@memory.test", false);
+    let created = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .client_ip(&next_client_ip())
+                .bearer(&owner)
+                .json_body(NEW_CLUSTER),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let cluster = created.json()["id"].as_str().unwrap().to_string();
+    let path = format!("/api/clusters/{cluster}/audit");
+
+    let roles = [
+        ("admin@memory.test", "Admin", true),
+        ("manager@memory.test", "Manager", false),
+        ("viewer@memory.test", "Viewer", false),
+        ("odd@memory.test", "Superuser", false),
+    ];
+    let mut tokens = Vec::new();
+    for (email, role, _) in roles {
+        let t = token(email, false);
+        // the first request creates the user in the store
+        let me = app
+            .fetch(
+                TestRequest::new("GET", "/api/auth/me")
+                    .client_ip(&next_client_ip())
+                    .bearer(&t),
+            )
+            .await;
+        assert_eq!(me.status, StatusCode::OK);
+        let id = {
+            let store = app.state.store.read().await;
+            *store.users_by_email.get(email).expect("user created")
+        };
+        let mut store = app.state.store.write().await;
+        store
+            .cluster_members
+            .entry(cluster.parse().unwrap())
+            .or_default()
+            .insert(id, role.to_string());
+        tokens.push(t);
+    }
+    let outsider = token("outsider@memory.test", false);
+    let platform_admin = token("root@memory.test", true);
+
+    let ok = read(path.clone(), owner).await;
+    assert_eq!(ok.status, StatusCode::OK, "owner: {}", ok.text());
+    assert_eq!(ok.json()["total"], 0);
+    for ((email, role, allowed), t) in roles.iter().zip(tokens) {
+        let response = read(path.clone(), t).await;
+        if *allowed {
+            assert_eq!(response.status, StatusCode::OK, "{email} ({role})");
+        } else {
+            assert_eq!(
+                denial_of(&response),
+                (
+                    StatusCode::FORBIDDEN,
+                    "0x00070006".to_string(),
+                    AUDIT_ROLE_DENIAL.to_string()
+                ),
+                "{email} ({role})"
+            );
+        }
+    }
+    let response = read(path.clone(), platform_admin).await;
+    assert_eq!(response.status, StatusCode::OK, "platform admin");
+    let response = read(path, outsider).await;
+    assert_eq!(
+        denial_of(&response),
+        (
+            StatusCode::FORBIDDEN,
+            "0x00070004".to_string(),
+            "cluster access denied".to_string()
+        ),
+        "outsider"
+    );
 }

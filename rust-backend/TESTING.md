@@ -116,7 +116,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/snapshot.rs` | `Normalizer` (UUIDs, timestamps, dates, JWTs, opaque tokens, the stub origin -> placeholders; secret-named keys such as `otp`; ids a fixture NAMED -> `<label>`; keys sorted; header allowlist; cookie values dropped), `render` / `render_named`, line diff, `check_snapshot` / `verify_snapshot` / `assert_snapshot` |
 | `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
-| `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong |
+| `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 138 snapshots (126 cases, 12 matrices), 38 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
@@ -157,13 +157,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 38 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (183 tests since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (186 tests since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (249 tests) about 4 s.
+  the plain `cargo test` suite (250 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -372,7 +372,7 @@ an agent that is really connected to the hub.
   close audit row; the server answers a close by dropping the connection; the agent
   going away leaves the socket open until the next keystroke; an `exited`
   notification does not close); the 60 s session watchdog and what it does not look
-  at; revocation mid-session; the terminal audit (typed secrets, the cluster of the
+  at; revocation mid-session; the terminal audit (typed secrets and who may read them, the cluster of the
   path); the `?token=` query on every stream; the dashboard cadence and its counts;
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
@@ -724,7 +724,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 249, DB tier 183;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 250, DB tier 186;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

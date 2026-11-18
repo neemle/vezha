@@ -146,8 +146,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited (TerminalOpen / TerminalCommand / TerminalClose). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test (VEZHA-142)",
     ),
     (
-        "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it",
-        "SEVERITY HIGH. The terminal audit buffers every typed line and stores it as a `TerminalCommand` row, including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`); the cluster audit log is readable by every member, a Viewer included (suite 2, `matrix_get_audit`), so a Viewer can read an Admin's typed passwords. Proof: test (VEZHA-138)",
+        "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it",
+        "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
     ),
     (
         "tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership / tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership / sse_live_telemetry_keeps_streaming_after_the_user_is_blocked",
@@ -1470,7 +1470,7 @@ async fn tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a_viewer_can_read_it()
+async fn tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it()
  {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
@@ -1500,21 +1500,42 @@ async fn tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_a
         recorded.contains("hunter2-not-a-real-password"),
         "{recorded}"
     );
-    // the audit log is readable by every cluster member, a Viewer included
-    let response = call(
-        &built,
-        Some(Who::Viewer),
-        "GET",
-        "/api/clusters/{cluster_id}/audit",
-        None,
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert!(
-        response.text().contains("hunter2-not-a-real-password"),
-        "the Viewer's audit read does not show the typed secret: {}",
-        response.text()
-    );
+    // the audit log is read by the Owner and the Admins only (VEZHA-138): a Viewer
+    // and a Manager get a 403 that shows no row, the three roles that may read it
+    // still see the secret (the recording itself is not changed here)
+    for who in [Who::Viewer, Who::Manager] {
+        let response = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?}");
+        assert_eq!(code_of(&response).as_deref(), Some("0x00070005"), "{who:?}");
+        assert!(
+            !response.text().contains("hunter2-not-a-real-password"),
+            "{who:?}: the denied audit read shows the typed secret: {}",
+            response.text()
+        );
+    }
+    for who in [Who::Owner, Who::ClusterAdmin, Who::Admin] {
+        let response = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{who:?}");
+        assert!(
+            response.text().contains("hunter2-not-a-real-password"),
+            "{who:?}: the audit read shows the typed secret: {}",
+            response.text()
+        );
+    }
 }
 
 #[tokio::test]

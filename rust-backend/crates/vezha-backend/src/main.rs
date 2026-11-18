@@ -7428,6 +7428,13 @@ async fn verify_channel_otp(
     }))
 }
 
+/// The cluster audit log: Owner and Admin only (VEZHA-138). Its rows carry what
+/// the typed-line audit of the terminal recorded, a password typed at a `sudo`
+/// prompt included (the backend cannot tell an unechoed line from a command),
+/// so the read-only roles must not read it. Membership is checked first, so an
+/// outsider keeps the "cluster access denied" 403 of every cluster route; the
+/// role is then checked BEFORE the audit table is touched. Platform admins and
+/// grant holders rank as Owner (`get_caller_cluster_role_db`).
 async fn get_audit_by_cluster(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -7456,6 +7463,15 @@ async fn get_audit_by_cluster(
         let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
         if !has_access {
             return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
+        }
+        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth)
+            .await?
+            .unwrap_or(u8::MAX);
+        if caller_rank > cluster_role_rank("Admin") {
+            return Err(ApiError::forbidden(
+                0x00070005,
+                "Admin or Owner role required to read the audit log",
+            ));
         }
 
         let page = query.page.unwrap_or(1).max(1);
@@ -7546,6 +7562,13 @@ async fn get_audit_by_cluster(
 
     if !has_cluster_access(&store, cluster, &auth) {
         return Err(ApiError::forbidden(0x00070004, "cluster access denied"));
+    }
+    let caller_rank = get_caller_cluster_role_mem(&store, cluster_id, &auth).unwrap_or(u8::MAX);
+    if caller_rank > cluster_role_rank("Admin") {
+        return Err(ApiError::forbidden(
+            0x00070006,
+            "Admin or Owner role required to read the audit log",
+        ));
     }
 
     let _ = (&query.from, &query.to);
