@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use crate::datetime::test_support::{minus_millis, ymd};
+use crate::datetime::{self, Day};
 use uuid::Uuid;
 
 use super::*;
@@ -1474,8 +1475,8 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one() {
     let w = world().await;
-    let today = Utc::now().date_naive();
-    let days_to = |end: chrono::NaiveDate| (end - today).num_days() as f64;
+    let today = datetime::today();
+    let days_to = |end: Day| datetime::days_between(end, today) as f64;
     async fn probe(w: &World, server: &str) -> TelemetryAccepted {
         let mut telemetry = w.telemetry(server, 1, &[("cpu.total", &[], 1.0)]);
         inject_license_metric(&w.biz, &mut telemetry).await;
@@ -1486,10 +1487,7 @@ async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one(
     let injected = telemetry.metrics.last().unwrap();
     assert_eq!(injected.metric_key, "license.days_until_expiry");
     assert!(injected.labels.is_empty());
-    assert_eq!(
-        injected.value,
-        days_to(chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap())
-    );
+    assert_eq!(injected.value, days_to(ymd(2099, 12, 31)));
     assert_eq!(telemetry.metrics.len(), 2, "the original metric is kept");
 
     // a server with no assignment: -1
@@ -1504,7 +1502,7 @@ async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one(
     );
 
     // a second, nearer licence wins (MIN end date)
-    let near = today + chrono::Duration::days(10);
+    let near = datetime::plus_days(today, 10);
     let licence = Uuid::new_v4();
     w.biz
         .execute(
@@ -1537,7 +1535,7 @@ async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one(
         .unwrap();
     assert_eq!(
         probe(&w, "server_id").await.metrics.last().unwrap().value,
-        days_to(chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap())
+        days_to(ymd(2099, 12, 31))
     );
     w.biz
         .execute(
@@ -1642,7 +1640,7 @@ async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
     // an entry 29.5 s old is still served, one 30.5 s old is refetched
     w.rule("net.rx", "Above", Some(80), None, 300, None).await;
     if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = Utc::now() - chrono::Duration::milliseconds(29_500);
+        *fetched_at = minus_millis(datetime::now(), 29_500);
     }
     assert_eq!(
         load_rules_cached(&w.biz, cluster, &mut cache).await.len(),
@@ -1650,7 +1648,7 @@ async fn rules_are_cached_for_thirty_seconds_for_one_cluster_at_a_time() {
         "29.5 s: still the cached two"
     );
     if let Some((_, fetched_at, _)) = cache.as_mut() {
-        *fetched_at = Utc::now() - chrono::Duration::milliseconds(30_500);
+        *fetched_at = minus_millis(datetime::now(), 30_500);
     }
     assert_eq!(
         load_rules_cached(&w.biz, cluster, &mut cache).await.len(),

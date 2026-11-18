@@ -4,7 +4,7 @@
 //! against windowed metric averages, and fires incidents when thresholds
 //! are breached.
 
-use chrono::{DateTime, Utc};
+use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -132,7 +132,7 @@ pub async fn run(
     };
 
     let mut sub = sub;
-    let mut rule_cache: Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)> = None;
+    let mut rule_cache: Option<(Uuid, Timestamp, Vec<AlertRule>)> = None;
     // Cluster lookup cache. Capped + cleared periodically so it can't
     // grow unbounded under server churn. The bound is generous (10k
     // entries fits roughly 10k *distinct* servers seen since the last
@@ -268,11 +268,11 @@ async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted)
 
     let days = match row {
         Ok(Some(r)) => {
-            let end_date: Option<chrono::NaiveDate> = r.get("min_end");
+            let end_date: Option<datetime::Day> = r.get("min_end");
             match end_date {
                 Some(end) => {
-                    let today = Utc::now().date_naive();
-                    (end - today).num_days() as f64
+                    let today = datetime::today();
+                    datetime::days_between(end, today) as f64
                 }
                 None => -1.0, // no active license
             }
@@ -373,17 +373,19 @@ async fn write_metrics(
 async fn load_rules_cached(
     db: &PgClient,
     cluster_id: Uuid,
-    cache: &mut Option<(Uuid, DateTime<Utc>, Vec<AlertRule>)>,
+    cache: &mut Option<(Uuid, Timestamp, Vec<AlertRule>)>,
 ) -> Vec<AlertRule> {
     if let Some((cached_id, fetched_at, rules)) = cache.as_ref() {
-        if *cached_id == cluster_id && Utc::now() - *fetched_at < chrono::Duration::seconds(30) {
+        if *cached_id == cluster_id
+            && datetime::millis_between(datetime::now(), *fetched_at) < 30_000
+        {
             return rules.clone();
         }
     }
 
     match load_rules(db, cluster_id).await {
         Ok(rules) => {
-            *cache = Some((cluster_id, Utc::now(), rules.clone()));
+            *cache = Some((cluster_id, datetime::now(), rules.clone()));
             rules
         }
         Err(e) => {
@@ -798,7 +800,7 @@ async fn copy_metric_snapshots(
     for row in &rows {
         let labels: String = row.try_get("labels_json").unwrap_or_default();
         let value: f64 = row.get("metric_value");
-        let recorded: DateTime<Utc> = row.get("recorded_at");
+        let recorded: Timestamp = row.get("recorded_at");
         let _ = biz_db
             .execute(
                 "INSERT INTO incident_metric_snapshots \

@@ -680,7 +680,7 @@ impl OidcStub {
     /// signature is an HMAC over a secret the attacker picked: the classic
     /// algorithm-confusion probe. Carries admin claims and the published kid.
     pub(crate) fn mint_hs256_confusion(&self, email: &str) -> String {
-        let now = Utc::now().timestamp();
+        let now = datetime::unix_now();
         let claims = serde_json::json!({
             "iss": self.issuer(), "sub": Uuid::new_v4().to_string(), "email": email,
             "iat": now, "exp": now + 3600,
@@ -701,7 +701,7 @@ impl OidcStub {
 /// unless the spec overrides it). A free function so the stub's own `/token`
 /// handler can mint without an `OidcStub` handle.
 fn mint_token(default_issuer: &str, spec: &TokenSpec) -> String {
-    let now = Utc::now().timestamp();
+    let now = datetime::unix_now();
     let issuer = spec
         .issuer
         .clone()
@@ -876,9 +876,9 @@ impl SeedUser {
     }
 
     pub(crate) async fn insert(&self, client: &tokio_postgres::Client) {
-        let now = Utc::now();
-        let blocked_at: Option<DateTime<Utc>> = self.blocked.then_some(now);
-        let deleted_at: Option<DateTime<Utc>> = self.deleted.then_some(now);
+        let now = datetime::now();
+        let blocked_at: Option<Timestamp> = self.blocked.then_some(now);
+        let deleted_at: Option<Timestamp> = self.deleted.then_some(now);
         client
             .execute(
                 "INSERT INTO app_users \

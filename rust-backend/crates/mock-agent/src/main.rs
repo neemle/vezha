@@ -254,7 +254,7 @@ fn synth_sample(pattern: &str, tick: u64) -> TelemetrySample {
     TelemetrySample {
         seq: tick,
         timestamp: Some(prost_types::Timestamp {
-            seconds: chrono::Utc::now().timestamp(),
+            seconds: unix_now(),
             nanos: 0,
         }),
         metrics: vec![
@@ -286,7 +286,7 @@ fn sign_identity(server_id: &str, session_id: &str, secret_hex: &str) -> (String
     let Some(secret) = hex::decode(secret_hex).ok() else {
         return (String::new(), String::new(), 0);
     };
-    let timestamp = chrono::Utc::now().timestamp();
+    let timestamp = unix_now();
     let nonce_hex = random_hex(16);
     let payload = format!("identity_v1|{server_id}|{session_id}|{nonce_hex}|{timestamp}");
     use hmac::{Hmac, Mac};
@@ -297,6 +297,14 @@ fn sign_identity(server_id: &str, session_id: &str, secret_hex: &str) -> (String
     mac.update(payload.as_bytes());
     let hmac_hex = hex::encode(mac.finalize().into_bytes());
     (hmac_hex, nonce_hex, timestamp)
+}
+
+/// Seconds since the Unix epoch (what `Utc::now().timestamp()` returned).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn random_hex(n_bytes: usize) -> String {

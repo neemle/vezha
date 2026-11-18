@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveTime, Utc};
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_postgres::Client;
@@ -21,6 +20,7 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::datetime::{self, Day, Timestamp};
 use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
@@ -612,7 +612,7 @@ pub struct GrpcRuntimeState {
 #[derive(Clone)]
 struct BootstrapSession {
     server_id: Uuid,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 impl GrpcRuntimeState {
@@ -664,7 +664,7 @@ impl GrpcRuntimeState {
         let token = format!("{}:{}", server_id, Uuid::new_v4().as_simple());
         let session = BootstrapSession {
             server_id,
-            expires_at: Utc::now() + Duration::minutes(30),
+            expires_at: datetime::plus_minutes(datetime::now(), 30),
         };
 
         self.bootstrap_tokens
@@ -678,16 +678,16 @@ impl GrpcRuntimeState {
     /// to its expiry, because the token lifetime is read from the wall clock and
     /// not from the tokio clock. Compiled only for tests; no production caller.
     #[cfg(test)]
-    pub(crate) async fn age_bootstrap_tokens(&self, by: Duration) {
+    pub(crate) async fn age_bootstrap_tokens(&self, by: StdDuration) {
         for session in self.bootstrap_tokens.write().await.values_mut() {
-            session.expires_at -= by;
+            session.expires_at = datetime::test_support::minus_duration(session.expires_at, by);
         }
     }
 
     async fn consume_bootstrap_token(&self, token: &str) -> Option<Uuid> {
         let mut tokens = self.bootstrap_tokens.write().await;
         let session = tokens.remove(token)?;
-        if session.expires_at <= Utc::now() {
+        if session.expires_at <= datetime::now() {
             return None;
         }
 
@@ -1690,16 +1690,14 @@ async fn resolve_license(
         .map_err(db_status)?;
     let Some(r) = row else { return Ok((0, None)) };
     let level: String = r.get("level");
-    let end: chrono::NaiveDate = r.get("end_date");
+    let end: Day = r.get("end_date");
     let eff = match level.as_str() {
         "360" => 1,
         "720" => 2,
         "Total" => 3,
         _ => 0,
     };
-    let ts = end
-        .and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap())
-        .and_utc();
+    let ts = datetime::end_of_day(end);
     Ok((eff, Some(to_prost_timestamp(ts))))
 }
 
@@ -1884,11 +1882,11 @@ async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
         .await
     {
         Ok(Some(row)) => {
-            let end_date: Option<chrono::NaiveDate> = row.get("min_end");
+            let end_date: Option<Day> = row.get("min_end");
             match end_date {
                 Some(end) => {
-                    let today = Utc::now().date_naive();
-                    (end - today).num_days() as f64
+                    let today = datetime::today();
+                    datetime::days_between(end, today) as f64
                 }
                 None => -1.0,
             }
@@ -1926,8 +1924,8 @@ async fn validate_join_otp(client: &Client, cluster_id: Uuid, otp: &str) -> Resu
     };
 
     let saved_otp: String = record.get("otp");
-    let expires_at: DateTime<Utc> = record.get("expires_at");
-    Ok(saved_otp == otp && expires_at > Utc::now())
+    let expires_at: Timestamp = record.get("expires_at");
+    Ok(saved_otp == otp && expires_at > datetime::now())
 }
 
 async fn validate_reconnect_otp(
@@ -1947,8 +1945,8 @@ async fn validate_reconnect_otp(
     };
 
     let saved_otp: String = record.get("otp");
-    let expires_at: DateTime<Utc> = record.get("expires_at");
-    Ok(saved_otp == otp && expires_at > Utc::now())
+    let expires_at: Timestamp = record.get("expires_at");
+    Ok(saved_otp == otp && expires_at > datetime::now())
 }
 
 async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String, Uuid), Status> {
@@ -1970,8 +1968,8 @@ async fn issue_trial_license(
     server_id: Uuid,
     owner_id: Uuid,
 ) -> Result<(), Status> {
-    let today = Utc::now().date_naive();
-    let end_date = today + Duration::days(30);
+    let today = datetime::today();
+    let end_date = datetime::plus_days(today, 30);
     let license_id = Uuid::new_v4();
 
     client
@@ -2118,7 +2116,7 @@ async fn verify_hello_identity(
     // Replay window: ±120 s. Agent and backend should be NTP-synced;
     // 2 minutes is generous for clock skew without giving attackers
     // a useful window for capture-and-replay.
-    let now_unix = chrono::Utc::now().timestamp();
+    let now_unix = datetime::unix_now();
     if (now_unix - hello.identity_timestamp).abs() > 120 {
         return Ok(false);
     }
@@ -2146,10 +2144,10 @@ fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
         .map_err(|_| Status::invalid_argument(format!("[0x000C000C] invalid {field_name}")))
 }
 
-fn to_prost_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
+fn to_prost_timestamp(timestamp: Timestamp) -> prost_types::Timestamp {
     prost_types::Timestamp {
-        seconds: timestamp.timestamp(),
-        nanos: timestamp.timestamp_subsec_nanos() as i32,
+        seconds: datetime::unix_secs(timestamp),
+        nanos: datetime::subsec_nanos(timestamp) as i32,
     }
 }
 

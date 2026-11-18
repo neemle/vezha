@@ -44,7 +44,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use crate::datetime::test_support::{hms, hour_utc, unix_of_utc_digits};
+use crate::datetime::{self, Day};
 use uuid::Uuid;
 
 use super::connect_postgres;
@@ -508,7 +509,7 @@ struct World {
     db: tokio_postgres::Client,
     ids: Vec<(String, Uuid)>,
     /// The database's `CURRENT_DATE` (the ingress compares licence dates with it).
-    today: NaiveDate,
+    today: Day,
 }
 
 impl World {
@@ -662,7 +663,7 @@ impl World {
             .expect("the session time zone")
             .get(0);
         assert_eq!(zone_in_force, zone, "the database zone setting took effect");
-        let today: NaiveDate = db
+        let today: Day = db
             .query_one("SELECT CURRENT_DATE", &[])
             .await
             .expect("the database's date")
@@ -718,8 +719,8 @@ impl World {
     }
 
     /// `d` days from the database's today, as `+3d` / `-1d` / `today`.
-    fn day_offset(&self, date: NaiveDate) -> String {
-        match (date - self.today).num_days() {
+    fn day_offset(&self, date: Day) -> String {
+        match datetime::days_between(date, self.today) {
             0 => "today".to_string(),
             n if n > 0 => format!("+{n}d"),
             n => format!("{n}d"),
@@ -1111,10 +1112,7 @@ fn der_time(item: &Der<'_>) -> i64 {
         0x18 => "%Y%m%d%H%M%SZ",
         other => panic!("unexpected time tag {other:#x}"),
     };
-    chrono::NaiveDateTime::parse_from_str(text, format)
-        .expect("a certificate time")
-        .and_utc()
-        .timestamp()
+    unix_of_utc_digits(text, format).expect("a certificate time")
 }
 
 fn parse_cert(der: &[u8]) -> CertFacts {
@@ -2124,7 +2122,7 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
     let after = probe(&world, cluster, owner).await;
     let server = enrolled.server;
     let mint = &enrolled.mint;
-    let now = chrono::Utc::now().timestamp();
+    let now = datetime::unix_now();
 
     // --- the CA row and the chain sent to the agent -------------------------
     assert_eq!(world.count("SELECT count(*) FROM ca_credentials").await, 1);
@@ -2890,7 +2888,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
     assert!(!hub.is_online(server).await);
 
     // with the secret from MintCert it is admitted, on the licence the join made
-    let now = chrono::Utc::now().timestamp();
+    let now = datetime::unix_now();
     let signed = sign_hello(
         default_hello(server),
         &secret,
@@ -2937,7 +2935,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
         default_hello(server),
         &secret,
         "aabbccddeeff00112233445566778899",
-        chrono::Utc::now().timestamp(),
+        datetime::unix_now(),
     );
     let mut stream = ingress
         .open_stream(Some(hello_message(old)), &[])
@@ -2952,7 +2950,7 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
         default_hello(server),
         &reminted.identity_secret_hex,
         "aabbccddeeff00112233445566778899",
-        chrono::Utc::now().timestamp(),
+        datetime::unix_now(),
     );
     let agent = FakeAgent::connect_as(&ingress, new, AgentScript::Obliging).await;
     wait_online(&hub, server).await;
@@ -3012,11 +3010,11 @@ fn render_welcome(world: &World, welcome: &grpc::Welcome) -> String {
     let expires = match &welcome.license_expires_at {
         None => "none".to_string(),
         Some(ts) => {
-            let at = chrono::DateTime::from_timestamp(ts.seconds, 0).expect("a timestamp");
+            let at = datetime::from_unix(ts.seconds, 0).expect("a timestamp");
             format!(
                 "{} {}Z",
-                world.day_offset(at.date_naive()),
-                at.format("%H:%M:%S")
+                world.day_offset(datetime::test_support::day_of(at)),
+                hms(at)
             )
         }
     };
@@ -3546,7 +3544,7 @@ const NONCE: &str = "00112233445566778899aabbccddeeff";
 async fn handshake_identity_matrix() {
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = datetime::unix_now();
     let mut rows: Vec<String> = Vec::new();
     let s = "s_secret";
     let row = |label: &'static str, server: &'static str, hello: grpc::Hello| {
@@ -3621,13 +3619,7 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 115 s in the past",
             s,
-            signed_hello(
-                &world,
-                s,
-                SECRET_HEX,
-                NONCE,
-                chrono::Utc::now().timestamp() - 115,
-            ),
+            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() - 115),
         )
         .await,
     );
@@ -3635,13 +3627,7 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 125 s in the past",
             s,
-            signed_hello(
-                &world,
-                s,
-                SECRET_HEX,
-                NONCE,
-                chrono::Utc::now().timestamp() - 125,
-            ),
+            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() - 125),
         )
         .await,
     );
@@ -3649,13 +3635,7 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 115 s in the future",
             s,
-            signed_hello(
-                &world,
-                s,
-                SECRET_HEX,
-                NONCE,
-                chrono::Utc::now().timestamp() + 115,
-            ),
+            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() + 115),
         )
         .await,
     );
@@ -3663,13 +3643,7 @@ async fn handshake_identity_matrix() {
         row(
             "timestamp 125 s in the future",
             s,
-            signed_hello(
-                &world,
-                s,
-                SECRET_HEX,
-                NONCE,
-                chrono::Utc::now().timestamp() + 125,
-            ),
+            signed_hello(&world, s, SECRET_HEX, NONCE, datetime::unix_now() + 125),
         )
         .await,
     );
@@ -3749,7 +3723,7 @@ async fn a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
     // (1) replay: the same signed hello, two live connections
-    let now = chrono::Utc::now().timestamp();
+    let now = datetime::unix_now();
     let captured = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
     let first = FakeAgent::connect_as(&ingress, captured.clone(), AgentScript::Obliging).await;
     let second = FakeAgent::connect_as(&ingress, captured, AgentScript::Obliging).await;
@@ -4373,8 +4347,8 @@ fn render_server_message(world: &World, message: &grpc::ServerToAgent) -> String
             let expires = match &p.license_expires_at {
                 None => "none".to_string(),
                 Some(ts) => {
-                    let at = chrono::DateTime::from_timestamp(ts.seconds, 0).expect("a timestamp");
-                    world.day_offset(at.date_naive())
+                    let at = datetime::from_unix(ts.seconds, 0).expect("a timestamp");
+                    world.day_offset(datetime::test_support::day_of(at))
                 }
             };
             format!(
@@ -6068,15 +6042,14 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
     // time zone) but writes the trial licence from the UTC date (`Utc::now()`): a
     // database whose zone is not UTC disagrees with itself for hours every day. The
     // zone is picked so that its calendar day differs from UTC's right now.
-    use chrono::Timelike;
     // Near 00:00 and 12:00 UTC the zone chosen from the hour can stop differing from UTC
     // while the world is being created (a second or two): pick again, at most twice.
     let mut attempt = 0;
     let (behind, zone, world, utc_today) = loop {
-        let behind = chrono::Utc::now().hour() < 12;
+        let behind = hour_utc(datetime::now()) < 12;
         let zone = if behind { "Etc/GMT+12" } else { "Etc/GMT-14" };
         let world = World::create_in_zone(zone).await;
-        let utc_today = chrono::Utc::now().date_naive();
+        let utc_today = datetime::today();
         if world.today != utc_today || attempt >= 2 {
             break (behind, zone, world, utc_today);
         }
@@ -6098,7 +6071,7 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
             .await
             .expect("join");
         let server: Uuid = joined.server_id.parse().unwrap();
-        let start: NaiveDate = world
+        let start: Day = world
             .db
             .query_one(
                 "SELECT l.start_date FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
@@ -6159,7 +6132,7 @@ async fn a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_rea
     let enrolled = enrol(&world, &client, "c_main").await;
     let server = enrolled.server;
     let secret_1 = enrolled.mint.identity_secret_hex.clone();
-    let now = || chrono::Utc::now().timestamp();
+    let now = || datetime::unix_now();
 
     // the real agent works with its secret; a bare UUID is refused (a fully enrolled server)
     let real = FakeAgent::connect_as(

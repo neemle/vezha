@@ -294,9 +294,7 @@ impl Enrollment {
     /// 30-minute expiry (the lifetime is wall-clock; see the test seam in
     /// `grpc_modes`).
     pub(crate) async fn age_bootstrap_tokens(&self, by: Duration) {
-        self.runtime
-            .age_bootstrap_tokens(chrono::Duration::from_std(by).expect("a small duration"))
-            .await;
+        self.runtime.age_bootstrap_tokens(by).await;
     }
 
     pub(crate) async fn channel(&self) -> Channel {

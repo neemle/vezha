@@ -15,7 +15,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
@@ -40,6 +40,9 @@ mod ca;
 mod characterization;
 #[cfg(test)]
 mod cluster_fixture;
+mod datetime;
+#[cfg(test)]
+mod datetime_tests;
 #[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
@@ -298,13 +301,13 @@ struct User {
     password: String,
     name: String,
     is_admin: bool,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     license_level: String,
-    license_expires_at: Option<DateTime<Utc>>,
+    license_expires_at: Option<Timestamp>,
     platform_paused: bool,
     ip_mismatch_policy: String,
-    blocked_at: Option<DateTime<Utc>>,
-    deleted_at: Option<DateTime<Utc>>,
+    blocked_at: Option<Timestamp>,
+    deleted_at: Option<Timestamp>,
 }
 
 #[derive(Clone)]
@@ -316,7 +319,7 @@ struct Cluster {
     metric_window_config_json: Option<String>,
     selected_charts_json: Option<String>,
     enabled_collectors_json: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
@@ -332,11 +335,11 @@ struct Server {
     ingest_mode: String,
     alias: Option<String>,
     ip_stick_mode: bool,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     agent_version: Option<String>,
     arch: Option<String>,
     last_ip: Option<String>,
-    last_seen_at: Option<DateTime<Utc>>,
+    last_seen_at: Option<Timestamp>,
     has_gui: Option<bool>,
 }
 
@@ -356,7 +359,7 @@ struct AlertRule {
     channels_json: Option<String>,
     target_user_id: Option<Uuid>,
     group_id: Option<Uuid>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
@@ -369,12 +372,12 @@ struct Incident {
     incident_type: String,
     severity: String,
     is_global: bool,
-    started_at: Option<DateTime<Utc>>,
-    ended_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
     metadata_json: Option<String>,
-    acknowledged_at: Option<DateTime<Utc>>,
+    acknowledged_at: Option<Timestamp>,
     acknowledged_by: Option<Uuid>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
@@ -385,7 +388,7 @@ struct NotificationChannel {
     config_json: String,
     display_name: Option<String>,
     verified: bool,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
@@ -394,7 +397,7 @@ struct GeoBlock {
     customer_id: Uuid,
     level: String,
     code: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
@@ -403,20 +406,20 @@ struct GlobalGeoBlock {
     level: String,
     code: String,
     block_type: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Clone)]
 #[allow(dead_code)] // fields populated from DB and kept for audit/logging
 struct RefreshSession {
     user_id: Uuid,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 #[derive(Clone)]
 struct OtpRecord {
     otp: String,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 #[derive(Debug)]
@@ -4097,8 +4100,8 @@ async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Resul
                 .ok()
                 .flatten();
             if let Some(row) = row {
-                let blocked: Option<DateTime<Utc>> = row.get("blocked_at");
-                let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
+                let blocked: Option<Timestamp> = row.get("blocked_at");
+                let deleted: Option<Timestamp> = row.get("deleted_at");
                 if deleted.is_some() {
                     return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
                 }
@@ -4167,7 +4170,7 @@ async fn exchange_oidc_token(
 
 fn oidc_token_to_auth_response(token_response: OidcTokenResponse) -> AuthResponse {
     let expires_in = token_response.expires_in.max(0);
-    let expires_at = Utc::now() + Duration::seconds(expires_in);
+    let expires_at = datetime::plus_seconds(datetime::now(), expires_in);
     AuthResponse {
         access_token: token_response.access_token,
         refresh_token: token_response.refresh_token,
@@ -4278,7 +4281,7 @@ async fn ensure_oidc_user_db(
             password: format!("oidc:{}", profile.sub),
             name: oidc_display_name(profile),
             is_admin: verify_admin_role(oidc, token).await,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
             license_level: "Total".to_string(),
             license_expires_at: None,
             platform_paused: false,
@@ -4365,7 +4368,7 @@ async fn ensure_oidc_user_in_memory(
         password: format!("oidc:{}", profile.sub),
         name: oidc_display_name(profile),
         is_admin: kc_admin,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
         license_level: "Total".to_string(),
         license_expires_at: None,
         platform_paused: false,
@@ -4549,7 +4552,7 @@ async fn create_cluster(
             metric_window_config_json: None,
             selected_charts_json: None,
             enabled_collectors_json: None,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
         };
 
         ensure_legacy_user_row(client, auth.user_id).await?;
@@ -4584,7 +4587,7 @@ async fn create_cluster(
         metric_window_config_json: None,
         selected_charts_json: None,
         enabled_collectors_json: None,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
     };
 
     let response = cluster_to_response(&cluster);
@@ -5466,7 +5469,7 @@ async fn generate_join_otp(
         }
 
         let otp = generate_numeric_otp();
-        let expires_at = Utc::now() + Duration::minutes(10);
+        let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs
         client
             .execute(
@@ -5513,7 +5516,7 @@ async fn generate_join_otp(
     }
 
     let otp = generate_numeric_otp();
-    let expires_at = Utc::now() + Duration::minutes(10);
+    let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("cluster_join".to_string(), cluster_id),
         OtpRecord {
@@ -5567,7 +5570,7 @@ async fn generate_reconnect_otp(
         }
 
         let otp = generate_numeric_otp();
-        let expires_at = Utc::now() + Duration::minutes(10);
+        let expires_at = datetime::plus_minutes(datetime::now(), 10);
         // Write to legacy table for backwards compat with grpc_modes.rs
         client
             .execute(
@@ -5620,7 +5623,7 @@ async fn generate_reconnect_otp(
     }
 
     let otp = generate_numeric_otp();
-    let expires_at = Utc::now() + Duration::minutes(10);
+    let expires_at = datetime::plus_minutes(datetime::now(), 10);
     store.otps.insert(
         ("server_reconnect".to_string(), server_id),
         OtpRecord {
@@ -5687,7 +5690,7 @@ async fn create_alert_rule(
             channels_json: payload.channels_json,
             target_user_id,
             group_id,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
         };
         let warn_threshold_text = rule.warn_threshold.to_string();
         let crit_threshold_text = rule.crit_threshold.to_string();
@@ -5760,7 +5763,7 @@ async fn create_alert_rule(
         channels_json: payload.channels_json,
         target_user_id,
         group_id,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
     };
 
     let response = alert_rule_to_response(&rule);
@@ -6477,15 +6480,15 @@ async fn get_incident_metric_snapshots(
         cd.max(60)
     };
 
-    let half_cooldown = Duration::seconds(cooldown_seconds / 2);
+    let half_cooldown_seconds = cooldown_seconds / 2;
     let range_from = incident
         .started_at
-        .map(|t| t - half_cooldown)
-        .unwrap_or_else(|| incident.created_at - half_cooldown);
+        .map(|t| datetime::minus_seconds(t, half_cooldown_seconds))
+        .unwrap_or_else(|| datetime::minus_seconds(incident.created_at, half_cooldown_seconds));
     let range_to = incident
         .ended_at
-        .map(|t| t + half_cooldown)
-        .unwrap_or_else(Utc::now);
+        .map(|t| datetime::plus_seconds(t, half_cooldown_seconds))
+        .unwrap_or_else(datetime::now);
 
     // Try querying metrics_db for the expanded time range
     let server_id_str = incident.server_id.map(|id| id.to_string());
@@ -6825,7 +6828,7 @@ async fn create_notification_channel(
             config_json,
             display_name: payload.display_name.clone(),
             verified: false,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
         };
         let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
         let has_verified = column_exists(client, "notification_channels", "verified").await?;
@@ -6986,7 +6989,7 @@ async fn create_notification_channel(
         config_json,
         display_name: payload.display_name,
         verified: false,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
     };
 
     let response = notification_channel_to_response(&channel);
@@ -7092,7 +7095,7 @@ async fn create_telegram_link(
     headers: HeaderMap,
 ) -> Result<Json<TelegramLinkResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let expires_at = Utc::now() + Duration::minutes(15);
+    let expires_at = datetime::plus_minutes(datetime::now(), 15);
     let token = Uuid::new_v4().simple().to_string();
     let id = Uuid::new_v4();
 
@@ -7182,8 +7185,8 @@ async fn send_channel_otp(
         let store = state.store.read().await;
         let key = ("email_verify".to_string(), channel_id);
         if let Some(existing) = store.otps.get(&key) {
-            let cooldown = existing.expires_at - Duration::minutes(8);
-            if Utc::now() < cooldown {
+            let cooldown = datetime::minus_minutes(existing.expires_at, 8);
+            if datetime::now() < cooldown {
                 return Err(ApiError::bad_request(
                     0x0006000F,
                     "verification code already sent, please wait",
@@ -7199,7 +7202,7 @@ async fn send_channel_otp(
         .ok_or_else(|| ApiError::bad_request(0x00060010, "no email in channel config"))?;
 
     let otp = generate_numeric_otp();
-    let expires_at = Utc::now() + Duration::minutes(10);
+    let expires_at = datetime::plus_minutes(datetime::now(), 10);
 
     // Persist OTP
     client
@@ -7275,7 +7278,7 @@ async fn verify_channel_otp(
         let store = state.store.read().await;
         let key = ("email_verify".to_string(), channel_id);
         if let Some(record) = store.otps.get(&key) {
-            record.otp == payload.otp && record.expires_at > Utc::now()
+            record.otp == payload.otp && record.expires_at > datetime::now()
         } else {
             false
         }
@@ -7319,7 +7322,7 @@ async fn verify_channel_otp(
     let ch_type: String = row.get("type");
     let config_json: String = row.get("config_json");
     let display_name: Option<String> = row.try_get("display_name").ok().flatten();
-    let created_at: DateTime<Utc> = row.get("created_at");
+    let created_at: Timestamp = row.get("created_at");
 
     Ok(Json(NotificationChannelResponse {
         id: channel_id.to_string(),
@@ -7428,7 +7431,7 @@ async fn get_audit_by_cluster(
                     "resourceId": row.get::<_, Option<String>>("resource_id"),
                     "metadata": metadata,
                     "ip": row.get::<_, Option<String>>("ip"),
-                    "createdAt": to_rfc3339(row.get::<_, DateTime<Utc>>("created_at")),
+                    "createdAt": to_rfc3339(row.get::<_, Timestamp>("created_at")),
                 })
             })
             .collect();
@@ -7665,8 +7668,8 @@ async fn load_latest_incidents(
     for row in &rows {
         let cid: Uuid = row.get("cluster_id");
         let title: String = row.get("title");
-        let started_at: Option<DateTime<Utc>> = row.try_get("started_at").ok().flatten();
-        let ended_at: Option<DateTime<Utc>> = row.try_get("ended_at").ok().flatten();
+        let started_at: Option<Timestamp> = row.try_get("started_at").ok().flatten();
+        let ended_at: Option<Timestamp> = row.try_get("ended_at").ok().flatten();
         map.insert(
             cid,
             (
@@ -8101,23 +8104,23 @@ async fn admin_list_server_license_assignments(
         .await
         .map_err(|e| db_error("failed to list license assignments", e))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     let results = rows
         .iter()
         .map(|row| {
-            let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
-            let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+            let activates_at = row.get::<_, Day>("activates_at");
+            let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
             let is_pending = deactivated_at.is_none() && activates_at > today;
             ServerLicenseAssignmentResponse {
                 id: row.get::<_, Uuid>("id").to_string(),
                 server_id: row.get::<_, Uuid>("server_id").to_string(),
                 license_id: row.get::<_, Uuid>("license_id").to_string(),
-                activates_at: activates_at.to_string(),
-                deactivated_at: deactivated_at.map(|d| d.to_string()),
+                activates_at: datetime::day_to_string(activates_at),
+                deactivated_at: deactivated_at.map(datetime::day_to_string),
                 is_pending,
                 level: row.get("level"),
                 duration_months: row.get("duration_months"),
-                end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+                end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
             }
         })
         .collect();
@@ -8152,7 +8155,7 @@ async fn cancel_license(
         .map_err(|e| db_error("failed to look up license", e))?
         .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
 
-    let already: Option<DateTime<Utc>> = existing.try_get("cancelled_at").ok().flatten();
+    let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
     if already.is_some() {
         return Err(ApiError::conflict(0x00080009, "license already cancelled"));
     }
@@ -8187,7 +8190,7 @@ async fn cancel_license(
         .await
         .map_err(|e| db_error("failed to deactivate assignments", e))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     Ok(Json(license_response_from_row(&row, today)))
 }
 
@@ -8241,14 +8244,8 @@ async fn list_admin_customers_db(
         .filter(|s| !s.is_empty())
         .map(escape_like);
     let search = search.as_deref();
-    let from: Option<DateTime<Utc>> = query
-        .from
-        .as_deref()
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
-    let to: Option<DateTime<Utc>> = query
-        .to
-        .as_deref()
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
+    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let col = query
         .sort_field
@@ -8336,8 +8333,8 @@ async fn list_admin_customers_db(
     let items = rows
         .iter()
         .map(|row| {
-            let blocked_at: Option<DateTime<Utc>> = row.get("blocked_at");
-            let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
+            let blocked_at: Option<Timestamp> = row.get("blocked_at");
+            let deleted_at: Option<Timestamp> = row.get("deleted_at");
             CustomerRowResponse {
                 id: row.get::<_, Uuid>("id").to_string(),
                 email: row.get("email"),
@@ -8374,14 +8371,8 @@ async fn list_admin_customers_mem(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase());
-    let from: Option<DateTime<Utc>> = query
-        .from
-        .as_deref()
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
-    let to: Option<DateTime<Utc>> = query
-        .to
-        .as_deref()
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let from: Option<Timestamp> = query.from.as_deref().and_then(datetime::parse_rfc3339_lax);
+    let to: Option<Timestamp> = query.to.as_deref().and_then(datetime::parse_rfc3339_lax);
 
     let include_deleted = query.include_deleted;
     let store = state.store.read().await;
@@ -8496,7 +8487,7 @@ async fn list_customer_licenses(
             .await
             .map_err(|err| db_error("failed to list customer licenses", err))?;
 
-        let today = Utc::now().date_naive();
+        let today = datetime::today();
         let mut licenses = Vec::with_capacity(rows.len());
         for row in &rows {
             licenses.push(license_response_from_row(row, today));
@@ -8804,7 +8795,7 @@ async fn create_geo_block_by_user(
             customer_id: user_id,
             level: payload.level,
             code: payload.code,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
         };
 
         client
@@ -8843,7 +8834,7 @@ async fn create_geo_block_by_user(
         customer_id: user_id,
         level: payload.level,
         code: payload.code,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
     };
 
     let response = geo_block_to_response(&block);
@@ -8938,7 +8929,7 @@ async fn create_global_geo_block(
         level: payload.level,
         code: payload.code,
         block_type: payload.block_type,
-        created_at: Utc::now(),
+        created_at: datetime::now(),
     };
 
     if let Some(ref pool) = state.business_db {
@@ -9401,8 +9392,8 @@ async fn admin_server_disk_usage(
     for row in &rows {
         let server_id: String = row.get("server_id");
         let row_count: i64 = row.get("row_count");
-        let oldest: Option<DateTime<Utc>> = row.get("oldest");
-        let newest: Option<DateTime<Utc>> = row.get("newest");
+        let oldest: Option<Timestamp> = row.get("oldest");
+        let newest: Option<Timestamp> = row.get("newest");
 
         // Actual bytes: proportion of total table size by row count
         let actual_bytes = if total_rows > 0 {
@@ -9414,7 +9405,7 @@ async fn admin_server_disk_usage(
         // Estimated bytes: rows_per_second * retention_seconds * bytes_per_row
         let data_span_secs = match (oldest, newest) {
             (Some(o), Some(n)) => {
-                let s = (n - o).num_seconds() as f64;
+                let s = datetime::seconds_between(n, o) as f64;
                 if s < 1.0 { 1.0 } else { s }
             }
             _ => 1.0,
@@ -9432,8 +9423,8 @@ async fn admin_server_disk_usage(
             row_count,
             actual_bytes,
             estimated_bytes,
-            oldest_record: oldest.map(|d| d.to_rfc3339()),
-            newest_record: newest.map(|d| d.to_rfc3339()),
+            oldest_record: oldest.map(to_rfc3339),
+            newest_record: newest.map(to_rfc3339),
             retention_days,
         });
     }
@@ -9588,7 +9579,7 @@ async fn get_prometheus_user_metrics(
             }
 
             // 2) Query raw metrics from TimescaleDB (no grouping)
-            let cutoff = Utc::now() - chrono::Duration::minutes(minutes);
+            let cutoff = datetime::minus_minutes(datetime::now(), minutes);
             let metric_rows = met_client
                 .query(
                     "SELECT server_id, metric_key, labels_json, \
@@ -9716,7 +9707,7 @@ async fn get_prometheus_server_metrics(
         let display = alias.unwrap_or(server_name);
         let sid = server_uuid.to_string();
 
-        let cutoff = Utc::now() - chrono::Duration::minutes(minutes);
+        let cutoff = datetime::minus_minutes(datetime::now(), minutes);
         let metric_rows = met_client
             .query(
                 "SELECT metric_key, labels_json, \
@@ -10902,12 +10893,12 @@ async fn create_license(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let start_date = if let Some(ref sd) = payload.start_date {
-        NaiveDate::parse_from_str(sd, "%Y-%m-%d")
-            .map_err(|_| ApiError::bad_request(0x0008002C, "invalid start_date"))?
+        datetime::parse_day(sd)
+            .ok_or_else(|| ApiError::bad_request(0x0008002C, "invalid start_date"))?
     } else {
-        (Utc::now() + Duration::days(1)).date_naive()
+        datetime::tomorrow()
     };
-    let end_date = start_date + chrono::Months::new(payload.duration_months as u32);
+    let end_date = datetime::add_months(start_date, payload.duration_months as u32);
 
     let id = Uuid::new_v4();
     client
@@ -10941,7 +10932,7 @@ async fn create_license(
         .await
         .map_err(|e| db_error("failed to load license", e))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     Ok((
         StatusCode::CREATED,
         Json(license_response_from_row(&row, today)),
@@ -10977,7 +10968,7 @@ async fn pause_license(
         .map_err(|e| db_error("failed to pause license", e))?
         .ok_or_else(|| ApiError::not_found(0x0008002E, "license not found or already paused"))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     Ok(Json(license_response_from_row(&row, today)))
 }
 
@@ -11009,7 +11000,7 @@ async fn unpause_license(
         .map_err(|e| db_error("failed to unpause license", e))?
         .ok_or_else(|| ApiError::not_found(0x00080030, "license not found or not paused"))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     Ok(Json(license_response_from_row(&row, today)))
 }
 
@@ -11067,13 +11058,14 @@ async fn issue_license_to_server(
         .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
     let customer_id: Uuid = server_meta.get("owner_id");
 
-    let start_date = NaiveDate::parse_from_str(&payload.start_date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request(0x00080035, "invalid start_date"))?;
-    let end_date = NaiveDate::parse_from_str(&payload.end_date, "%Y-%m-%d")
-        .map_err(|_| ApiError::bad_request(0x00080036, "invalid end_date"))?;
-    let duration_months = ((end_date.year() - start_date.year()) * 12
-        + (end_date.month() as i32 - start_date.month() as i32))
-        .max(0);
+    let start_date = datetime::parse_day(&payload.start_date)
+        .ok_or_else(|| ApiError::bad_request(0x00080035, "invalid start_date"))?;
+    let end_date = datetime::parse_day(&payload.end_date)
+        .ok_or_else(|| ApiError::bad_request(0x00080036, "invalid end_date"))?;
+    let (end_year, end_month) = datetime::year_month(end_date);
+    let (start_year, start_month) = datetime::year_month(start_date);
+    let duration_months =
+        ((end_year - start_year) * 12 + (end_month as i32 - start_month as i32)).max(0);
 
     let license_id = Uuid::new_v4();
     client
@@ -11127,7 +11119,7 @@ async fn issue_license_to_server(
         .await
         .map_err(|e| db_error("failed to load license", e))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     Ok((
         StatusCode::CREATED,
         Json(license_response_from_row(&row, today)),
@@ -11166,23 +11158,23 @@ async fn list_server_license_assignments(
         .await
         .map_err(|e| db_error("failed to list license assignments", e))?;
 
-    let today = Utc::now().date_naive();
+    let today = datetime::today();
     let results = rows
         .iter()
         .map(|row| {
-            let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
-            let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+            let activates_at = row.get::<_, Day>("activates_at");
+            let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
             let is_pending = deactivated_at.is_none() && activates_at > today;
             ServerLicenseAssignmentResponse {
                 id: row.get::<_, Uuid>("id").to_string(),
                 server_id: row.get::<_, Uuid>("server_id").to_string(),
                 license_id: row.get::<_, Uuid>("license_id").to_string(),
-                activates_at: activates_at.to_string(),
-                deactivated_at: deactivated_at.map(|d| d.to_string()),
+                activates_at: datetime::day_to_string(activates_at),
+                deactivated_at: deactivated_at.map(datetime::day_to_string),
                 is_pending,
                 level: row.get("level"),
                 duration_months: row.get("duration_months"),
-                end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+                end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
             }
         })
         .collect();
@@ -11211,7 +11203,7 @@ async fn assign_license_to_server(
     require_server_cluster_admin_db(client, server_id, &auth).await?;
 
     // Deactivate existing pending assignments
-    let tomorrow = (Utc::now() + chrono::Duration::days(1)).date_naive();
+    let tomorrow = datetime::tomorrow();
     client
         .execute(
             "UPDATE server_license_assignments \
@@ -11247,9 +11239,9 @@ async fn assign_license_to_server(
         .await
         .map_err(|e| db_error("failed to load new assignment", e))?;
 
-    let today = Utc::now().date_naive();
-    let activates_at = row.get::<_, chrono::NaiveDate>("activates_at");
-    let deactivated_at = row.get::<_, Option<chrono::NaiveDate>>("deactivated_at");
+    let today = datetime::today();
+    let activates_at = row.get::<_, Day>("activates_at");
+    let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
     let is_pending = deactivated_at.is_none() && activates_at > today;
     Ok((
         StatusCode::CREATED,
@@ -11257,12 +11249,12 @@ async fn assign_license_to_server(
             id: row.get::<_, Uuid>("id").to_string(),
             server_id: row.get::<_, Uuid>("server_id").to_string(),
             license_id: row.get::<_, Uuid>("license_id").to_string(),
-            activates_at: activates_at.to_string(),
-            deactivated_at: deactivated_at.map(|d| d.to_string()),
+            activates_at: datetime::day_to_string(activates_at),
+            deactivated_at: deactivated_at.map(datetime::day_to_string),
             is_pending,
             level: row.get("level"),
             duration_months: row.get("duration_months"),
-            end_date: row.get::<_, chrono::NaiveDate>("end_date").to_string(),
+            end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
         }),
     ))
 }
@@ -11289,12 +11281,8 @@ async fn get_server_license_log(
         return Ok(Json(vec![]));
     }
 
-    let from_date = params
-        .get("from")
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-    let to_date = params
-        .get("to")
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let from_date = params.get("from").and_then(|s| datetime::parse_day(s));
+    let to_date = params.get("to").and_then(|s| datetime::parse_day(s));
 
     let rows = match (from_date, to_date) {
         (Some(f), Some(t)) => {
@@ -11350,7 +11338,7 @@ async fn get_server_license_log(
             license_id: row
                 .get::<_, Option<Uuid>>("license_id")
                 .map(|u| u.to_string()),
-            date: row.get::<_, chrono::NaiveDate>("date").to_string(),
+            date: datetime::day_to_string(row.get::<_, Day>("date")),
             level: row.get("level"),
         })
         .collect();
@@ -11405,12 +11393,12 @@ async fn get_metrics_range(
         .await
         .map_err(|e| db_error("failed to query metrics range", e))?;
 
-    let earliest: Option<chrono::DateTime<Utc>> = row.get("earliest");
-    let latest: Option<chrono::DateTime<Utc>> = row.get("latest");
+    let earliest: Option<Timestamp> = row.get("earliest");
+    let latest: Option<Timestamp> = row.get("latest");
 
     Ok(Json(MetricsRangeResponse {
-        earliest: earliest.map(|d| d.to_rfc3339()),
-        latest: latest.map(|d| d.to_rfc3339()),
+        earliest: earliest.map(to_rfc3339),
+        latest: latest.map(to_rfc3339),
     }))
 }
 
@@ -11450,13 +11438,10 @@ async fn get_historical_metrics(
     let met_client = met_pool.get().await?;
 
     // Parse optional from/to; if absent, query all data for this server
-    let parse_dt = |s: &str| -> Result<chrono::DateTime<Utc>, ApiError> {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .map(|d| d.with_timezone(&Utc))
-            .or_else(|_| {
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").map(|d| d.and_utc())
-            })
-            .map_err(|_| ApiError::bad_request(0x000A0003, "invalid datetime"))
+    let parse_dt = |s: &str| -> Result<Timestamp, ApiError> {
+        datetime::parse_rfc3339(s)
+            .or_else(|| datetime::parse_naive_utc(s))
+            .ok_or_else(|| ApiError::bad_request(0x000A0003, "invalid datetime"))
     };
 
     let from_dt = match &params.from {
@@ -11576,15 +11561,15 @@ async fn stream_historical_metrics(
         .await
         .map_err(|e| db_error("failed to query time range", e))?;
 
-    let min_ts: Option<DateTime<Utc>> = range_row.get("min_ts");
-    let max_ts: Option<DateTime<Utc>> = range_row.get("max_ts");
+    let min_ts: Option<Timestamp> = range_row.get("min_ts");
+    let max_ts: Option<Timestamp> = range_row.get("max_ts");
 
     // Split into 1-hour chunks from oldest to newest (empty if no data)
-    let mut chunks: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    let mut chunks: Vec<(Timestamp, Timestamp)> = Vec::new();
     if let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) {
         let mut cursor = min_ts;
         while cursor < max_ts {
-            let chunk_end = (cursor + Duration::hours(1)).min(max_ts);
+            let chunk_end = datetime::plus_hours(cursor, 1).min(max_ts);
             chunks.push((cursor, chunk_end));
             cursor = chunk_end;
         }
@@ -12070,12 +12055,12 @@ fn geo_block_from_row(row: &tokio_postgres::Row) -> GeoBlock {
     }
 }
 
-fn license_response_from_row(row: &tokio_postgres::Row, today: NaiveDate) -> LicenseResponse {
-    let start_date: NaiveDate = row.get("start_date");
-    let end_date: NaiveDate = row.get("end_date");
-    let paused_at: Option<DateTime<Utc>> = row.get("paused_at");
-    let cancelled_at: Option<DateTime<Utc>> = row.get("cancelled_at");
-    let deleted_at: Option<DateTime<Utc>> = row.get("deleted_at");
+fn license_response_from_row(row: &tokio_postgres::Row, today: Day) -> LicenseResponse {
+    let start_date: Day = row.get("start_date");
+    let end_date: Day = row.get("end_date");
+    let paused_at: Option<Timestamp> = row.get("paused_at");
+    let cancelled_at: Option<Timestamp> = row.get("cancelled_at");
+    let deleted_at: Option<Timestamp> = row.get("deleted_at");
     let is_active = paused_at.is_none()
         && cancelled_at.is_none()
         && deleted_at.is_none()
@@ -12086,9 +12071,9 @@ fn license_response_from_row(row: &tokio_postgres::Row, today: NaiveDate) -> Lic
         id: row.get::<_, Uuid>("id").to_string(),
         customer_id: row.get::<_, Uuid>("customer_id").to_string(),
         level: row.get("level"),
-        start_date: start_date.to_string(),
+        start_date: datetime::day_to_string(start_date),
         duration_months: row.get("duration_months"),
-        end_date: end_date.to_string(),
+        end_date: datetime::day_to_string(end_date),
         paused_at: paused_at.map(to_rfc3339),
         pause_reason: row.get("pause_reason"),
         created_by_user_id: row.get::<_, Uuid>("created_by_user_id").to_string(),
@@ -12497,8 +12482,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn parse_rfc3339_to_max_age(s: &str) -> Option<i64> {
-    let dt = DateTime::parse_from_rfc3339(s).ok()?;
-    let secs = dt.timestamp() - Utc::now().timestamp();
+    let dt = datetime::parse_rfc3339(s)?;
+    let secs = datetime::unix_secs(dt) - datetime::unix_now();
     if secs <= 0 { None } else { Some(secs) }
 }
 
@@ -12670,11 +12655,10 @@ fn parse_uuid(value: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(value).map_err(|_| ApiError::bad_request(0x00FF0006, "invalid uuid"))
 }
 
-fn parse_optional_datetime(input: Option<&str>) -> Result<Option<DateTime<Utc>>, ApiError> {
+fn parse_optional_datetime(input: Option<&str>) -> Result<Option<Timestamp>, ApiError> {
     if let Some(value) = input {
-        let parsed = DateTime::parse_from_rfc3339(value)
-            .map_err(|_| ApiError::bad_request(0x00FF0007, "invalid RFC3339 datetime"))?
-            .with_timezone(&Utc);
+        let parsed = datetime::parse_rfc3339(value)
+            .ok_or_else(|| ApiError::bad_request(0x00FF0007, "invalid RFC3339 datetime"))?;
 
         return Ok(Some(parsed));
     }
@@ -12954,8 +12938,8 @@ fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryRespon
     }
 }
 
-fn to_rfc3339(timestamp: DateTime<Utc>) -> String {
-    timestamp.to_rfc3339()
+fn to_rfc3339(timestamp: Timestamp) -> String {
+    datetime::to_rfc3339(timestamp)
 }
 
 // ───── Live telemetry, services, containers, terminal, VNC, docker-exec ─────
@@ -13308,9 +13292,9 @@ fn build_telemetry_dto(
     let ts = sample
         .timestamp
         .as_ref()
-        .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339();
+        .and_then(|t| datetime::from_unix(t.seconds, t.nanos as u32))
+        .map(to_rfc3339)
+        .unwrap_or_else(|| to_rfc3339(datetime::now()));
     TelemetryEventDto {
         seq: sample.seq,
         timestamp: ts,
@@ -13398,8 +13382,8 @@ fn convert_web_offender(o: &proto::v1::WebOffenderIp) -> WebOffenderDto {
         last_seen: o
             .last_seen
             .as_ref()
-            .and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos as u32))
-            .map(|t| t.to_rfc3339()),
+            .and_then(|t| datetime::from_unix(t.seconds, t.nanos as u32))
+            .map(to_rfc3339),
     }
 }
 
@@ -16082,7 +16066,7 @@ mod tests {
             metric_window_config_json: None,
             selected_charts_json: Some("[\"cpu\",\"net\"]".to_string()),
             enabled_collectors_json: None,
-            created_at: Utc::now(),
+            created_at: datetime::now(),
         };
 
         let response = cluster_to_response(&cluster);

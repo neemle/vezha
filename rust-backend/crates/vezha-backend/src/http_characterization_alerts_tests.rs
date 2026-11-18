@@ -2981,8 +2981,6 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_for_ten() {
-    use chrono::{Duration, Utc};
-
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
     let channel = built
@@ -2997,7 +2995,7 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
                 ("email_verify".to_string(), channel),
                 super::OtpRecord {
                     otp: "111111".to_string(),
-                    expires_at: Utc::now() + Duration::seconds(seconds),
+                    expires_at: crate::datetime::plus_seconds(crate::datetime::now(), seconds),
                 },
             );
         }
@@ -3037,11 +3035,11 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
         .await
         .otps
         .get(&("email_verify".to_string(), channel))
-        .map(|record| record.expires_at - Utc::now())
+        .map(|record| crate::datetime::millis_between(record.expires_at, crate::datetime::now()))
         .expect("the code is in memory");
     assert!(
-        remaining > Duration::seconds(590) && remaining <= Duration::seconds(600),
-        "{remaining}"
+        remaining > 590_000 && remaining <= 600_000,
+        "{remaining} ms"
     );
 }
 

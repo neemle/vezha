@@ -1699,11 +1699,11 @@ async fn a_join_otp_is_a_fresh_six_digit_code_stored_in_both_tables_for_ten_minu
             (stored.as_str(), unified.as_str()),
             (otp.as_str(), otp.as_str())
         );
-        let minutes_left =
-            chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().unwrap())
-                .expect("expiresAt is RFC 3339")
-                .signed_duration_since(chrono::Utc::now())
-                .num_seconds();
+        let minutes_left = crate::datetime::seconds_between(
+            crate::datetime::parse_rfc3339(body["expiresAt"].as_str().unwrap())
+                .expect("expiresAt is RFC 3339"),
+            crate::datetime::now(),
+        );
         assert!((9 * 60..=10 * 60).contains(&minutes_left), "{minutes_left}");
     }
 }
