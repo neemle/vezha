@@ -1430,6 +1430,15 @@ fn read_model_cases() -> Vec<Case> {
         case("audit_as_viewer", "GET", AUDIT)
             .bearer_of(Viewer)
             .shared_db(),
+        case("audit_as_manager", "GET", AUDIT)
+            .bearer_of(Manager)
+            .shared_db(),
+        case("audit_as_cluster_admin", "GET", AUDIT)
+            .bearer_of(ClusterAdmin)
+            .shared_db(),
+        case("audit_as_platform_admin", "GET", AUDIT)
+            .bearer_of(Admin)
+            .shared_db(),
         case(
             "audit_second_page_of_one",
             "GET",
