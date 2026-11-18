@@ -14600,11 +14600,17 @@ async fn ws_terminal(
         .ok_or_else(|| ApiError::unauthorized(0x000B0001, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
-    verify_server_admin_access(&state, server_id, &auth).await?;
+    let server_cluster = verify_server_admin_access(&state, server_id, &auth).await?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
-    let cluster_uuid = parse_uuid(&cluster_id)?;
+    // The `{cluster_id}` of the path is still parsed (a malformed one is a 400, as
+    // before) but, like on every server route, it does not decide anything. The audit
+    // rows go to the cluster that OWNS the server (VEZHA-145): the typed lines of a
+    // server of cluster A must never land in the audit log of another cluster B, whose
+    // Owner and Admins would read them (the audit read is Admin-only since VEZHA-138).
+    let _path_cluster = parse_uuid(&cluster_id)?;
+    let cluster_uuid = server_cluster;
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();

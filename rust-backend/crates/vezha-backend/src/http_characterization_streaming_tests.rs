@@ -162,8 +162,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. No WebSocket handshake checks the Origin header: a handshake with `Origin: https://evil.example` and a valid bearer token opens a terminal. The auth cookie is SameSite=Strict, which keeps a browser from attaching it cross-site, so this is defence in depth that is missing, not an open hole. Proof: snapshot (VEZHA-144)",
     ),
     (
-        "tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_cluster / live_telemetry_ignores_the_cluster_of_the_path / historical_stream_ignores_the_cluster_of_the_path / services_ignore_the_cluster_of_the_path",
-        "SEVERITY LOW-MEDIUM. The `{cluster_id}` of the path is ignored by every route here (the server id alone decides); the terminal parses it and writes its audit rows under THAT cluster, so a session on a server of cluster A opened through the path of cluster C is audited in cluster C and absent from A's audit log. Same family as suite 2's path finding. Proof: snapshots and test (VEZHA-145)",
+        "tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path / live_telemetry_ignores_the_cluster_of_the_path / historical_stream_ignores_the_cluster_of_the_path / services_ignore_the_cluster_of_the_path",
+        "SEVERITY LOW (the terminal's audit part fixed with VEZHA-138, VEZHA-145). The `{cluster_id}` of the path is still ignored by every route here (the server id alone decides, a deliberate-change question of VEZHA-69); the terminal parses it (a malformed one is a 400) but, since VEZHA-145, writes its audit rows under the cluster that OWNS the server, so a session on a server of cluster A opened through the path of cluster B or C is audited in A and nothing lands in B or C. Same family as suite 2's path finding. Proof: snapshots and test (VEZHA-145)",
     ),
     (
         "tunnel_terminal_needs_no_licence_and_ignores_a_paused_server",
@@ -1662,10 +1662,15 @@ async fn tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_t
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_cluster() {
+async fn tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path() {
+    // The `{cluster_id}` of the path still decides nothing (the server id alone
+    // does: VEZHA-69), but the audit rows no longer follow it (VEZHA-145): they go
+    // to the cluster that owns the server. Before, a session on web-01 of cluster A
+    // opened through the path of cluster B was audited in B, where B's Owner and
+    // Admins could read what was typed, a password included (VEZHA-138).
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
-    // the server is web-01 of cluster A, the path names cluster C (an unrelated
-    // cluster the owner also owns): the session opens, and the audit rows carry C
+    // the Owner of A reaches web-01 through the path of C, an unrelated cluster it
+    // also owns: the session opens and the audit row carries A
     let (mut ws, _session) = open_tunnel(
         &built,
         Who::Owner,
@@ -1676,14 +1681,53 @@ async fn tunnel_terminal_ignores_the_cluster_of_the_path_and_audits_under_that_c
     assert!(ping_barrier(&mut ws).await.is_empty());
     wait_for_count(
         &built,
-        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{empty_cluster_id}'",
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'",
         "1",
     )
     .await;
+    // an Admin of A, with no role in B at all, comes in through the path of B and
+    // types a secret
+    let (mut ws_b, session_b) = open_tunnel(
+        &built,
+        Who::ClusterAdmin,
+        "/api/clusters/{other_cluster_id}/servers/{server_id}/terminal",
+        8,
+    )
+    .await;
+    ws_b.send_binary(b"hunter2-not-a-real-password\r").await;
+    agent_got(
+        &built,
+        "the typed line",
+        0,
+        terminal_data(&session_b, b"hunter2-not-a-real-password\r".to_vec(), 1),
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand' AND cluster_id = '{cluster_id}'",
+        "1",
+    )
+    .await;
+    ws.send_close(1000, "bye").await;
+    ws_b.send_close(1000, "bye").await;
+    // all of it in A: two opens, two closes (and the one typed line above)
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'",
+        "2",
+    )
+    .await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose' AND cluster_id = '{cluster_id}'",
+        "2",
+    )
+    .await;
+    // and nothing in B or C: not an open, not the typed line, not a close
     assert_eq!(
         scalar(
             &built,
-            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen' AND cluster_id = '{cluster_id}'"
+            "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' AND cluster_id IN ('{other_cluster_id}', '{empty_cluster_id}')"
         )
         .await,
         "0"
