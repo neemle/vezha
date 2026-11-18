@@ -158,7 +158,12 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   implicitly and kept ONE `ca_certificate` slot (a second call replaced the first); 0.14 needs
   `.with_webpki_roots()` and accumulates CAs. `agent/src/grpc/{client,stream}.rs` keep the old trust set
   explicitly: webpki roots, plus the custom CA when configured, otherwise plus the CA chain minted at
-  enrollment. Do not "simplify" this to two `ca_certificate` calls.
+  enrollment. Do not "simplify" this to two `ca_certificate` calls. A configured `custom_ca_path` that
+  cannot be read is logged (warning) and treated as not configured: tonic 0.11 then used the default
+  webpki roots for an `https://` endpoint, while tonic 0.14 refuses `https://` without any TLS config
+  ("Connecting to HTTPS without TLS enabled"), which would cut a fleet agent off after the upgrade
+  (`read_custom_ca`, `enrollment_tls` and `stream_tls`, covered by unit tests and a channel-level
+  regression test in `agent/src/grpc/`).
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with

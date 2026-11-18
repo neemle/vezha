@@ -58,6 +58,35 @@ async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// TLS config of the agent stream channel, or `None` for a plaintext `http://` endpoint without
+/// credentials. `creds` is the minted (certificate, key, CA chain) when the agent is enrolled.
+///
+/// Trust set (unchanged from tonic 0.11): the bundled webpki roots, plus the custom CA when one
+/// could be read, otherwise plus the CA chain minted at enrollment. tonic 0.11 added the webpki
+/// roots implicitly (`tls-webpki-roots` feature); tonic 0.14 needs them asked for. tonic 0.11 had
+/// ONE `ca_certificate` slot (the second call replaced the first); tonic 0.14 accumulates them,
+/// hence exactly one of the two CAs is added. An unreadable custom CA counts as "not
+/// configured" (see `read_custom_ca`).
+fn stream_tls(
+    url: &str,
+    creds: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    custom_ca: Option<Vec<u8>>,
+) -> Option<tonic::transport::ClientTlsConfig> {
+    let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+    match creds {
+        Some((cert, key, ca)) => {
+            let anchor = custom_ca.unwrap_or(ca);
+            Some(
+                tls.identity(tonic::transport::Identity::from_pem(&cert, &key))
+                    .ca_certificate(tonic::transport::Certificate::from_pem(anchor)),
+            )
+        }
+        // No mTLS creds yet but the endpoint requires TLS (e.g. behind Traefik)
+        None if url.starts_with("https://") => Some(tls),
+        None => None,
+    }
+}
+
 async fn build_channel(
     config: &AgentConfig,
     url: &str,
@@ -79,32 +108,9 @@ async fn build_channel(
         .keep_alive_timeout(std::time::Duration::from_secs(10))
         .keep_alive_while_idle(true);
 
-    // Load mTLS credentials if available
-    if let Ok((cert, key, ca)) = crate::tls::load_credentials() {
-        // The bundled webpki roots were implicit in tonic 0.11 (`tls-webpki-roots`
-        // feature) and must be asked for in tonic 0.14.
-        let tls = tonic::transport::ClientTlsConfig::new()
-            .with_webpki_roots()
-            .identity(tonic::transport::Identity::from_pem(&cert, &key));
-
-        // A custom CA, when configured, replaces the CA chain of the minted
-        // certificate as the extra trust anchor. tonic 0.11 kept a single
-        // `ca_certificate` slot, so the second call replaced the first; tonic 0.14
-        // accumulates them, hence the CA chain is only added in the other branch.
-        if !config.tls.custom_ca_path.is_empty() {
-            if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
-                let tls = tls.ca_certificate(
-                    tonic::transport::Certificate::from_pem(&custom_ca),
-                );
-                endpoint = endpoint.tls_config(tls)?;
-            }
-        } else {
-            let tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(&ca));
-            endpoint = endpoint.tls_config(tls)?;
-        }
-    } else if url.starts_with("https://") {
-        // No mTLS creds yet but endpoint requires TLS (e.g. behind Traefik)
-        let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+    let creds = crate::tls::load_credentials().ok();
+    let custom_ca = super::client::read_custom_ca(&config.tls.custom_ca_path);
+    if let Some(tls) = stream_tls(url, creds, custom_ca) {
         endpoint = endpoint.tls_config(tls)?;
     }
 
@@ -896,5 +902,26 @@ fn detect_gui_available() -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::stream_tls;
+
+    fn creds() -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        Some((b"cert".to_vec(), b"key".to_vec(), b"ca".to_vec()))
+    }
+
+    /// The channel must get a TLS config exactly when tonic 0.14 needs one for an `https://`
+    /// endpoint, whatever happened to the custom CA file (unreadable = `None`).
+    #[test]
+    fn stream_tls_decision_matrix() {
+        for custom in [None, Some(b"custom".to_vec())] {
+            assert!(stream_tls("https://vezha.example", creds(), custom.clone()).is_some());
+            assert!(stream_tls("http://10.0.0.1:50051", creds(), custom).is_some());
+        }
+        assert!(stream_tls("https://vezha.example", None, None).is_some());
+        assert!(stream_tls("http://10.0.0.1:50051", None, None).is_none());
     }
 }

@@ -124,28 +124,60 @@ fn get_os_version() -> String {
     sysinfo::System::long_os_version().unwrap_or_else(|| "unknown".to_string())
 }
 
+/// The operator's extra trust anchor (`tls.custom_ca_path`), or `None` when none is configured
+/// or the file cannot be read. An unreadable file is logged and treated as "not configured":
+/// tonic 0.11 then fell back to the bundled public roots for an `https://` endpoint, while
+/// tonic 0.14 refuses an `https://` endpoint that has no TLS config at all, so ignoring the
+/// failure here would cut the agent off after the upgrade (and an agent that cannot connect
+/// cannot be repaired remotely).
+pub(crate) fn read_custom_ca(path: &str) -> Option<Vec<u8>> {
+    if path.is_empty() {
+        return None;
+    }
+    match std::fs::read(path) {
+        Ok(pem) => {
+            tracing::debug!("Using custom CA from {}", path);
+            Some(pem)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Custom CA {} cannot be read ({}); using the bundled public roots only",
+                path,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// TLS config of the enrollment channel: the bundled webpki roots (tonic 0.11 added them
+/// implicitly through its `tls-webpki-roots` feature, tonic 0.14 needs them asked for) plus
+/// the custom CA when there is one. Plain `http://` without a custom CA stays plaintext.
+fn enrollment_tls(
+    endpoint: &str,
+    custom_ca: Option<Vec<u8>>,
+) -> Option<tonic::transport::ClientTlsConfig> {
+    let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+    match custom_ca {
+        Some(pem) => Some(tls.ca_certificate(tonic::transport::Certificate::from_pem(pem))),
+        None if endpoint.starts_with("https://") => {
+            tracing::debug!("Using default TLS with the bundled webpki root CAs");
+            Some(tls)
+        }
+        None => None,
+    }
+}
+
 async fn build_enrollment_channel(
     config: &AgentConfig,
 ) -> Result<Channel, Box<dyn std::error::Error>> {
     tracing::debug!("Building channel to {}", config.endpoint);
     let mut endpoint = Channel::from_shared(config.endpoint.clone())?;
 
-    // tonic 0.11 trusted the bundled webpki roots whenever its `tls-webpki-roots`
-    // feature was on; tonic 0.14 needs them asked for, so the trust set stays the same.
-    let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
-    if !config.tls.custom_ca_path.is_empty() {
-        tracing::debug!("Using custom CA from {}", config.tls.custom_ca_path);
-        if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
-            let tls = tls.ca_certificate(
-                tonic::transport::Certificate::from_pem(&custom_ca),
-            );
-            endpoint = endpoint.tls_config(tls)?;
-        }
-    } else if config.endpoint.starts_with("https://") {
-        tracing::debug!("Using default TLS with system/webpki root CAs");
-        endpoint = endpoint.tls_config(tls)?;
-    } else {
-        tracing::debug!("Using plaintext (no TLS)");
+    let custom_ca = read_custom_ca(&config.tls.custom_ca_path);
+    match enrollment_tls(&config.endpoint, custom_ca) {
+        Some(tls) => endpoint = endpoint.tls_config(tls)?,
+        None => tracing::debug!("Using plaintext (no TLS)"),
     }
 
     tracing::debug!("Connecting...");
@@ -156,4 +188,70 @@ async fn build_enrollment_channel(
     tracing::debug!("Connected successfully");
 
     Ok(channel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+        let mut out = e.to_string();
+        let mut cur = e.source();
+        while let Some(s) = cur {
+            out.push_str(" <- ");
+            out.push_str(&s.to_string());
+            cur = s.source();
+        }
+        out
+    }
+
+    #[test]
+    fn custom_ca_unset_missing_and_present() {
+        assert!(read_custom_ca("").is_none());
+        assert!(read_custom_ca("/nonexistent/vezha-test/ca.pem").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, b"pem bytes").unwrap();
+        assert_eq!(
+            read_custom_ca(path.to_str().unwrap()).as_deref(),
+            Some(&b"pem bytes"[..])
+        );
+    }
+
+    #[test]
+    fn enrollment_tls_decision_matrix() {
+        let ca = || Some(b"pem".to_vec());
+        // https always gets TLS: with the custom CA, or the bundled roots when it is missing.
+        assert!(enrollment_tls("https://vezha.example:443", ca()).is_some());
+        assert!(enrollment_tls("https://vezha.example:443", None).is_some());
+        // a custom CA is applied to http:// too (tonic ignores TLS for a plain http URI);
+        // http:// without one stays plaintext.
+        assert!(enrollment_tls("http://10.0.0.1:50051", ca()).is_some());
+        assert!(enrollment_tls("http://10.0.0.1:50051", None).is_none());
+    }
+
+    /// Regression for the tonic 0.14 upgrade: with `custom_ca_path` set but unreadable, an
+    /// `https://` endpoint used to get the default TLS (bundled roots) and must still do so. The
+    /// bug was "Connecting to HTTPS without TLS enabled", raised before any handshake.
+    #[tokio::test]
+    async fn https_with_unreadable_custom_ca_still_attempts_tls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // accept and hang up: the TLS handshake can only fail, "no TLS" is never the reason
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                drop(sock);
+            }
+        });
+        let mut config = AgentConfig::new_for_join(&format!("https://127.0.0.1:{port}"));
+        config.tls.custom_ca_path = "/nonexistent/vezha-test/ca.pem".to_string();
+        let err = build_enrollment_channel(&config)
+            .await
+            .expect_err("handshake must fail");
+        let msg = chain(err.as_ref());
+        assert!(
+            !msg.contains("without TLS"),
+            "https endpoint was attempted without TLS: {msg}"
+        );
+    }
 }
