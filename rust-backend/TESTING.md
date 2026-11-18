@@ -380,7 +380,8 @@ an agent that is really connected to the hub.
   path of the forensic / integrity proxies with a live agent and the 30 s command
   timeout (504 0x000D0013); the tunnels to an agent on ANOTHER node over NATS.
 - **Added in the QA round:** two streams for one server (the old one ending
-  deregisters the new one), the terminal audit parser (backspace, Ctrl+C, escape
+  deregistered the new one until VEZHA-153; since then it leaves it alone, see
+  `a_reconnecting_agent_stays_online_when_its_old_stream_ends`), the terminal audit parser (backspace, Ctrl+C, escape
   sequences, a pasted block that cannot be split) and the whole open / close audit
   row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
   the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
@@ -559,9 +560,11 @@ stream (`disconnect`) so the backend deregisters it. Known harness limit:
 `run_ingress_server` takes an address, not a listener, so `Ingress::start` picks a
 free loopback port by binding and releasing one and then rebinds it (retried up to 8
 times when the server ends at once); another process could take the port in between.
-No flake was seen at 2, 8 or 16 test threads. Nothing in `main.rs` or
-`grpc_modes.rs` changed; the only edits outside test files are the two dev-dependency
-lines in `Cargo.toml` and the `#[cfg(test)] mod` lines in `main.rs`.
+No flake was seen at 2, 8 or 16 test threads. When this harness was added
+(VEZHA-49) nothing in `main.rs` or `grpc_modes.rs` changed; the only edits outside test files
+were the two dev-dependency lines in `Cargo.toml` and the `#[cfg(test)] mod` lines in `main.rs`.
+Since VEZHA-153, `grpc_modes.rs` also holds the generation ownership of hub registrations and one
+`cfg(test)` counter (`AgentHub::stream_cleanups`).
 
 ### Outbound stubs (VEZHA-47)
 
