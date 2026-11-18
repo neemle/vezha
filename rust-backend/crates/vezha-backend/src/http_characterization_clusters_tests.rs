@@ -157,12 +157,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "BUG: PUT .../servers/{id} with {\"alias\":\"\"} (the UI's way to clear an alias) answers 500 0x00FF0002: the `alias = NULL` statement has 3 placeholders but the call binds 4 parameters, so Postgres refuses it. Clearing an alias has never worked through this route",
     ),
     (
-        "assign_unknown_license_fails_after_deactivating_the_current_one",
-        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67)",
+        "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
+        "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: for a platform admin (who is not subject to the licence-ownership check of VEZHA-73) a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67). Cluster owners and Admins no longer reach this: an unknown id is denied like a foreign one (404 0x00080039)",
     ),
     (
         "assign_a_licence_of_another_customer_as_platform_admin_is_accepted / matrix_post_license_assignment_of_another_customer",
-        "a licence of another customer is refused for a cluster owner or Admin (404 0x00080039, VEZHA-73) but a platform admin may still attach ANY customer's licence to ANY server (201): the exemption is today's behaviour, kept on purpose and pinned; whether it is intended is a product question (a platform admin's own route, issue-license, always issues to the cluster owner). Also: an unknown licence id is not answered like a foreign one (the foreign one is 404, the unknown one is the 500 of the assign_unknown_license case, VEZHA-67), so the two can still be told apart",
+        "a licence of another customer is refused for a cluster owner or Admin (404 0x00080039, VEZHA-73) but a platform admin may still attach ANY customer's licence to ANY server (201): the exemption is today's behaviour, kept on purpose and pinned; whether it is intended is a product question (a platform admin's own route, issue-license, always issues to the cluster owner)",
     ),
     (
         "delete_server_as_owner_cascades_to_its_dependents / delete_cluster_as_owner_cascades_to_its_dependents",
@@ -1353,12 +1353,25 @@ fn license_cases() -> Vec<Case> {
         .json(r#"{"licenseId":"{foreign_license_id}"}"#)
         .own_db()
         .probes(assignments),
+        // An unknown licence id is answered like a foreign one (VEZHA-73), and the
+        // server keeps its licence.
         case(
-            "assign_unknown_license_fails_after_deactivating_the_current_one",
+            "assign_unknown_license_is_denied_like_a_foreign_one",
             "POST",
             ASSIGNMENTS,
         )
         .bearer_of(Owner)
+        .json(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#)
+        .own_db()
+        .probes(assignments),
+        // The platform admin is not asked whose licence it is, so for them an unknown
+        // id still reaches the INSERT after the active assignment was closed (VEZHA-67).
+        case(
+            "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
+            "POST",
+            ASSIGNMENTS,
+        )
+        .bearer_of(Admin)
         .json(r#"{"licenseId":"00000000-0000-4000-8000-00000000dead"}"#)
         .own_db()
         .probes(assignments),
@@ -1998,6 +2011,52 @@ async fn a_denied_licence_leaves_the_current_assignment_of_the_server_untouched(
     }
     // The server is still licensed by the same licence.
     assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unknown_licence_is_answered_exactly_like_a_foreign_one_and_changes_nothing() {
+    // The ownership rule fails closed: an id that is not provably the owner's is
+    // refused before the current assignment is closed, and the answer does not
+    // say whether the id exists (VEZHA-73). A platform admin is exempt and keeps
+    // the 500 of VEZHA-67 (pinned by its own snapshot case).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all_rows = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active'), ',' ORDER BY license_id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
+    let before = scalar(&built, all_rows).await;
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let foreign = call(
+            &built,
+            Some(who),
+            "POST",
+            ASSIGNMENTS,
+            Some(r#"{"licenseId":"{foreign_license_id}"}"#),
+        )
+        .await;
+        for unknown in [
+            "00000000-0000-4000-8000-00000000dead",
+            "00000000-0000-4000-8000-00000000DEAD",
+        ] {
+            let body = format!(r#"{{"licenseId":"{unknown}"}}"#);
+            let response = call(&built, Some(who), "POST", ASSIGNMENTS, Some(&body)).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::NOT_FOUND, Some("0x00080039")),
+                "{who:?}: {}",
+                response.text()
+            );
+            assert_eq!(
+                response.text(),
+                foreign.text(),
+                "{who:?}: unknown and foreign ids are told apart"
+            );
+        }
+        assert_eq!(
+            scalar(&built, all_rows).await,
+            before,
+            "{who:?}: no row added, none closed"
+        );
+    }
 }
 
 #[tokio::test]

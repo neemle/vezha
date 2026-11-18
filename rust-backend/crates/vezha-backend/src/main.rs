@@ -12538,12 +12538,13 @@ async fn require_server_cluster_admin_db(
 
 /// A licence may only be attached to a server whose cluster is owned by the
 /// licence's customer (`licenses.customer_id == clusters.owner_id`); being a
-/// cluster Admin is not enough (VEZHA-73). A licence of another customer is
-/// answered with 404 "license not found" (0x00080039), the answer an unknown
-/// licence should get, so that the denial does not tell the caller that the id
-/// belongs to someone else. Platform admins are exempt, as before the check
-/// existed. A licence id that does not exist is not decided here: it still
-/// reaches the INSERT and fails there (VEZHA-67 owns that behaviour).
+/// cluster Admin is not enough (VEZHA-73). The rule fails closed: a licence that
+/// is not provably the owner's is answered with 404 "license not found"
+/// (0x00080039), whether it belongs to someone else or does not exist, so the
+/// denial does not tell the caller which of the two it is, and an unknown id
+/// never reaches the statement that closes the current assignment. Platform
+/// admins are exempt, as before the check existed (for them an unknown id still
+/// fails at the INSERT after the current assignment was closed: VEZHA-67).
 async fn require_license_of_cluster_owner_db(
     client: &tokio_postgres::Client,
     server_id: Uuid,
@@ -12565,7 +12566,7 @@ async fn require_license_of_cluster_owner_db(
         .await
         .map_err(|e| db_error("failed to check license ownership", e))?
         .map(|row| row.get::<_, bool>("owned"));
-    if owned == Some(false) {
+    if owned != Some(true) {
         return Err(ApiError::not_found(0x00080039, "license not found"));
     }
     Ok(())
