@@ -130,7 +130,9 @@ async fn build_enrollment_channel(
     tracing::debug!("Building channel to {}", config.endpoint);
     let mut endpoint = Channel::from_shared(config.endpoint.clone())?;
 
-    let tls = tonic::transport::ClientTlsConfig::new();
+    // tonic 0.11 trusted the bundled webpki roots whenever its `tls-webpki-roots`
+    // feature was on; tonic 0.14 needs them asked for, so the trust set stays the same.
+    let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
     if !config.tls.custom_ca_path.is_empty() {
         tracing::debug!("Using custom CA from {}", config.tls.custom_ca_path);
         if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {

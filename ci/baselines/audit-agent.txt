@@ -2,70 +2,33 @@
 # per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
 # an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent
 #
-# Baseline of 2026-11-18 (VEZHA-52 phase 1 / VEZHA-186: Rust 1.100.0 and a semver-compatible cargo update): agent/Cargo.lock,
-# cargo-audit 0.23.0, RustSec advisory database of 2026-11-17 (1527 advisories). 15 entries remain: 9 vulnerability entries
-# (h2, rustls 0.22, rustls-webpki 0.102, rsa), 4 unmaintained (atomic-polyfill, pin-utils, rustls-pemfile, serial), 1 unsound
-# (memmap2) and 1 new unmaintained (chrono, RUSTSEC-2026-0543, only in the RustSec database snapshot of 2026-11-17, not in the 2026-11-15 one). Most of them are held
-# back by tonic 0.11 (rustls 0.22, rustls-webpki 0.102, hyper 0.14 / h2 0.3, rustls-pemfile) and portable-pty 0.8 (serial,
-# nix / pin-utils), which need a major upgrade (VEZHA-185 phase 2). The update alone cleared the other 16 entries of the
-# 2026-11-17 baseline. Remediation: VEZHA-52 / VEZHA-185.
+# Baseline of 2026-11-18 (VEZHA-52 phase 2): agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-17
+# (1527 advisories). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) left 15 entries; the tonic 0.11 -> 0.14 upgrade
+# of phase 2 (tonic pulled rustls 0.22, rustls-webpki 0.102, h2 0.3 and rustls-pemfile; the agent also had three unused direct
+# dependencies on rustls 0.22, tokio-rustls 0.25 and rustls-pemfile, now removed) cleared 9 of them (h2, rustls x2, rustls-webpki x5,
+# rustls-pemfile). Every remaining entry is either chrono (phase 3), an unmaintained / unsound crate, or the RDP stack that is only
+# compiled for Windows (see the reason of each entry). Remediation of the rest: VEZHA-185 phase 3.
 
 # [unmaintained] atomic-polyfill is unmaintained
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+# Reason: Windows-only and not reachable as a vulnerability: pulled by ironrdp-connector 0.12 -> sspi 0.23 -> winscard 0.4 -> iso7816 0.1 -> heapless 0.7 (smart-card emulation code that the agent's username/password RDP login never calls). Unmaintained is informational (it is a polyfill for atomics on targets without them). It leaves when winscard / iso7816 move to heapless 0.8+, which needs a new IronRDP / sspi release (not available at the 2026-11-18 baseline).
 RUSTSEC-2023-0089 atomic-polyfill
 
 # [unmaintained] chrono is unmaintained
 # Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is used all over the code; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
 RUSTSEC-2026-0543 chrono
 
-# [vulnerability] h2 unbounded empty DATA frames
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
-RUSTSEC-2026-0258 h2
-
 # [unsound] Unchecked pointer offset in crate `memmap2`
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+# Reason: memmap2 0.8.0 is pulled only by xkbcommon 0.7 <- enigo 0.2 (the optional `enigo` feature, built into the release agents for VNC input injection; the Wayland keymap path). The unsound API is a pointer offset that is not bounds-checked by memmap2; the agent never calls memmap2 itself and xkbcommon maps the keymap file descriptor of the local compositor. Not reachable from the network. It leaves with an enigo / xkbcommon release that uses memmap2 >= 0.9.
 RUSTSEC-2026-0186 memmap2
 
 # [unmaintained] `pin-utils` is unmaintained
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
+# Reason: tiny macro crate (pin_mut!) with no known vulnerability; pulled by nix 0.25 <- portable-pty 0.8 (terminal feature) and, on Windows only, by async-dnssd <- sspi 0.23 <- ironrdp-connector. It leaves with portable-pty 0.9 (nix) and a newer sspi.
 RUSTSEC-2026-0441 pin-utils
 
 # [vulnerability] Marvin Attack: potential key recovery through timing sidechannels
-# Reason: rsa 0.10.0-rc.18 came in with the IronRDP / sspi dependencies (commit ba20452), CVSS medium (AV:N/AC:H). The agent uses RDP only over loopback to its own host; whether a private-key operation is reachable is still to be assessed (VEZHA-52 criterion 2, VEZHA-26). Not covered by the old ci.yml ignore list.
+# Reason: rsa 0.10.0-rc.18 is Windows-only (cfg(windows) RDP bridge, vnc/rdp.rs): picky 7.0.0-rc.26 and sspi 0.23.0 <- ironrdp-connector 0.12. The advisory concerns RSA private-key operations (decryption / signing) observable by a timing oracle. The bridge connects to the host's own Remote Desktop service on 127.0.0.1 with Credentials::UsernamePassword (NTLM / CredSSP); sspi uses its rsa code only in the smart-card and PKU2U (certificate Kerberos) paths and picky for SSH / JOSE / X.509 key handling, none of which the bridge calls, and the peer is the loopback interface, so there is no remote timing oracle. Fix: rsa >= 0.10.0 (final); it arrives with a picky release that depends on it (see the stack-3 commit message for what was tried).
 RUSTSEC-2023-0071 rsa
 
-# [vulnerability] `Debug` impls for client session values expose TLS secrets
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
-RUSTSEC-2026-0346 rustls
-
-# [vulnerability] Unauthenticated ServerHello can downgrade later connections to classical key exchange
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
-RUSTSEC-2026-0349 rustls
-
-# [unmaintained] rustls-pemfile is unmaintained
-# Reason (carried over from ci.yml): unmaintained (informational warning only).
-RUSTSEC-2025-0134 rustls-pemfile
-
-# [vulnerability] CRLs not considered authoritative by Distribution Point due to faulty matching logic
-# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
-RUSTSEC-2026-0049 rustls-webpki
-
-# [vulnerability] Name constraints for URI names were incorrectly accepted
-# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
-RUSTSEC-2026-0098 rustls-webpki
-
-# [vulnerability] Name constraints were accepted for certificates asserting a wildcard name
-# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
-RUSTSEC-2026-0099 rustls-webpki
-
-# [vulnerability] Reachable panic in certificate revocation list parsing
-# Reason (carried over from ci.yml): rustls-webpki 0.102.x is pinned by tonic 0.11 -> rustls 0.22. CRL parsing and name-constraint evaluation: the agent uses fixed-cert mTLS minted by rcgen, fetches no CRLs and uses no URI SAN constraints, so this is not reachable here. Getting rid of it needs tonic 0.12+ (API break; VEZHA-52).
-RUSTSEC-2026-0104 rustls-webpki
-
-# [vulnerability] Certificate verification may accept distrusted intermediates
-# Reason: owner-accepted at the 2026-11-16 baseline (VEZHA-40 security gate, pre-existing in the tree); disposition is tracked in VEZHA-52.
-RUSTSEC-2026-0382 rustls-webpki
-
 # [unmaintained] `serial` crate is unmaintained
-# Reason (carried over from ci.yml): `serial` (via portable-pty) is unmaintained (informational warning only); the terminal feature only runs on the agent host and the PTY creation path is tiny and audited.
+# Reason: `serial` 0.4.0 is pulled by portable-pty 0.8 (the terminal feature, Unix and Windows PTY creation; the agent opens PTYs only, never a serial port). Unmaintained is informational. It leaves with portable-pty 0.9 if that release drops it.
 RUSTSEC-2017-0008 serial

@@ -6,9 +6,10 @@ description = "Vezha server monitoring agent"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-tonic = { version = "0.11", features = ["tls", "tls-webpki-roots"] }
-prost = "0.12"
-prost-types = "0.12"
+tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -19,9 +20,6 @@ sysinfo = "0.30"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
-rustls = "0.22"
-rustls-pemfile = "2"
-tokio-rustls = "0.25"
 async-trait = "0.1"
 thiserror = "1"
 dirs = "5"
@@ -88,7 +86,7 @@ ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
 mimalloc = { version = "0.1.50", default-features = false }
 
 [build-dependencies]
-tonic-build = "0.11"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"

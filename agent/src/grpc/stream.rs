@@ -81,11 +81,16 @@ async fn build_channel(
 
     // Load mTLS credentials if available
     if let Ok((cert, key, ca)) = crate::tls::load_credentials() {
+        // The bundled webpki roots were implicit in tonic 0.11 (`tls-webpki-roots`
+        // feature) and must be asked for in tonic 0.14.
         let tls = tonic::transport::ClientTlsConfig::new()
-            .identity(tonic::transport::Identity::from_pem(&cert, &key))
-            .ca_certificate(tonic::transport::Certificate::from_pem(&ca));
+            .with_webpki_roots()
+            .identity(tonic::transport::Identity::from_pem(&cert, &key));
 
-        // Append custom CA if configured
+        // A custom CA, when configured, replaces the CA chain of the minted
+        // certificate as the extra trust anchor. tonic 0.11 kept a single
+        // `ca_certificate` slot, so the second call replaced the first; tonic 0.14
+        // accumulates them, hence the CA chain is only added in the other branch.
         if !config.tls.custom_ca_path.is_empty() {
             if let Ok(custom_ca) = std::fs::read(&config.tls.custom_ca_path) {
                 let tls = tls.ca_certificate(
@@ -94,11 +99,12 @@ async fn build_channel(
                 endpoint = endpoint.tls_config(tls)?;
             }
         } else {
+            let tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(&ca));
             endpoint = endpoint.tls_config(tls)?;
         }
     } else if url.starts_with("https://") {
         // No mTLS creds yet but endpoint requires TLS (e.g. behind Traefik)
-        let tls = tonic::transport::ClientTlsConfig::new();
+        let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
         endpoint = endpoint.tls_config(tls)?;
     }
 
