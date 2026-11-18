@@ -736,7 +736,8 @@ Re-verified for VEZHA-52 (Rust 1.100.0 and the semver-compatible `cargo update`,
 `rust:1.100.0` container, same setup): plain tier 205 passed, DB tier 152 passed (90 s of test
 time), snapshots byte-identical. `uuid` is held at 1.23.1 in `rust-backend/Cargo.lock`: 1.29
 reports the invalid-character position 0-based, which changes the recorded text of the
-`streaming/*_invalid_server_id` snapshots (see the commit message of that lockfile change).
+`streaming/*_invalid_server_id` snapshots (decision: VEZHA-189; the reason is next to `uuid` in
+`rust-backend/Cargo.toml` and in `ci/README.md`).
 
 Backend formatting is strict: run `cd rust-backend && cargo fmt --all` before committing (the
 tree was formatted once in the `style(backend): rustfmt baseline` commit). clippy and audit

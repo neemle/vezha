@@ -133,7 +133,10 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
   the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`
   snapshots (a client-visible response text). A plain `cargo update` brings it back and fails the DB
-  tier until the owner has reviewed and re-recorded those three snapshots (VEZHA-52).
+  tier until the owner has reviewed and re-recorded those three snapshots. The decision (accept the
+  new text and lift the hold-back, or map the error ourselves) is VEZHA-189; until then check after
+  every `cargo update` that `uuid` is still 1.23.1 (`grep -A1 'name = "uuid"' rust-backend/Cargo.lock`).
+  The reason is also written next to `uuid` in `rust-backend/Cargo.toml`.
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with
