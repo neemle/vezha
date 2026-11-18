@@ -549,16 +549,27 @@ fn naive_utc_matches_the_golden_table() {
     }
 }
 
-/// `from_unix(59, 1_500_000_000)` is 23:59:59-style leap second material: second
-/// 59 plus a nanosecond field of 1.5e9 is `:60.500` on chrono.
-const LEAP_FROM_UNIX: (i64, u32, Option<&str>) =
-    (59, 1_500_000_000, Some("1970-01-01T00:00:60.500+00:00"));
+/// `from_unix(secs, nanos)` with a nanosecond field of 1e9 or more is a leap
+/// second, valid only in the last second of a minute; chrono prints `:60`.
+const LEAP_FROM_UNIX: &[(i64, u32, Option<&str>)] = &[
+    (59, 1_500_000_000, Some("1970-01-01T00:00:60.500+00:00")),
+    (
+        59,
+        1_999_999_999,
+        Some("1970-01-01T00:00:60.999999999+00:00"),
+    ),
+    (119, 1_000_000_000, Some("1970-01-01T00:01:60+00:00")),
+    (86_399, 1_500_000_000, Some("1970-01-01T23:59:60.500+00:00")),
+    (-1, 1_500_000_000, Some("1969-12-31T23:59:60.500+00:00")),
+    (-1, 1_000_000_000, Some("1969-12-31T23:59:60+00:00")),
+];
 
 #[test]
 fn leap_seconds_have_a_recorded_behaviour() {
-    let (secs, nanos, expected) = LEAP_FROM_UNIX;
-    let got = datetime::from_unix(secs, nanos).map(datetime::to_rfc3339);
-    assert_eq!(got.as_deref(), expected, "from_unix({secs}, {nanos})");
+    for (secs, nanos, expected) in LEAP_FROM_UNIX {
+        let got = datetime::from_unix(*secs, *nanos).map(datetime::to_rfc3339);
+        assert_eq!(got.as_deref(), *expected, "from_unix({secs}, {nanos})");
+    }
     for (table, (input, expected)) in LEAP_SECONDS {
         let got = match *table {
             "PARSE_RFC3339" => datetime::parse_rfc3339(input),
@@ -709,6 +720,101 @@ fn minus_minutes_panics_on_overflow() {
     let _ = datetime::minus_minutes(datetime::now(), i64::MAX);
 }
 
+/// The last representable instant is the last nanosecond of the year 262142 and
+/// the first is the first second of the year -262143 (chrono's range).
+const MAX_SECS: i64 = 8_210_266_876_799;
+const MIN_SECS: i64 = -8_334_601_228_800;
+
+#[test]
+fn the_range_of_instants_ends_where_chrono_ends() {
+    let last = datetime::from_unix(MAX_SECS, 999_999_999).expect("the last instant");
+    assert_eq!(
+        datetime::to_rfc3339(last),
+        "+262142-12-31T23:59:59.999999999+00:00"
+    );
+    assert_eq!(datetime::from_unix(MAX_SECS + 1, 0), None);
+    let first = datetime::from_unix(MIN_SECS, 0).expect("the first instant");
+    assert_eq!(datetime::to_rfc3339(first), "-262143-01-01T00:00:00+00:00");
+    assert_eq!(datetime::from_unix(MIN_SECS - 1, 999_999_999), None);
+    // a nanosecond field that is not a nanosecond field
+    assert_eq!(datetime::from_unix(0, u32::MAX), None);
+    assert_eq!(datetime::from_unix(0, 1_999_999_999), None);
+    assert_eq!(datetime::from_unix(0, 1_000_000_000), None);
+    // arithmetic stops at the same ends: the last instant plus nothing is fine
+    assert_eq!(datetime::plus_seconds(last, 0), last);
+    assert_eq!(datetime::plus_seconds(first, 0), first);
+    let after_the_end = std::panic::catch_unwind(|| datetime::plus_seconds(last, 1));
+    assert!(after_the_end.is_err(), "the last instant plus a second");
+    let before_the_start = std::panic::catch_unwind(|| datetime::minus_seconds(first, 1));
+    assert!(
+        before_the_start.is_err(),
+        "the first instant minus a second"
+    );
+}
+
+#[test]
+fn the_range_of_dates_ends_where_chrono_ends() {
+    let last = ymd(262_142, 12, 31);
+    let first = ymd(-262_143, 1, 1);
+    assert_eq!(datetime::day_to_string(last), "+262142-12-31");
+    assert_eq!(datetime::day_to_string(first), "-262143-01-01");
+    assert_eq!(datetime::plus_days(last, 0), last);
+    assert_eq!(datetime::plus_days(last, -1), ymd(262_142, 12, 30));
+    assert_eq!(datetime::plus_days(first, 1), ymd(-262_143, 1, 2));
+    assert!(std::panic::catch_unwind(|| datetime::plus_days(last, 1)).is_err());
+    assert!(std::panic::catch_unwind(|| datetime::plus_days(first, -1)).is_err());
+    // 106,751,991,167 days is the largest span a duration can hold; one more is
+    // refused before the date is looked at
+    assert!(
+        std::panic::catch_unwind(|| datetime::plus_days(ymd(2020, 1, 1), 106_751_991_167)).is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| datetime::plus_days(ymd(2020, 1, 1), 106_751_991_168)).is_err()
+    );
+    assert!(std::panic::catch_unwind(|| datetime::plus_days(ymd(2020, 1, 1), i64::MAX)).is_err());
+}
+
+#[test]
+fn durations_have_chronos_bounds() {
+    let now = datetime::now();
+    // seconds: i64::MAX / 1000 is the limit
+    assert!(
+        std::panic::catch_unwind(|| datetime::plus_seconds(now, 9_223_372_036_854_776)).is_err()
+    );
+    // minutes, hours: the product with 60 or 3600 must stay inside it
+    assert!(std::panic::catch_unwind(|| datetime::plus_minutes(now, 153_722_867_280_913)).is_err());
+    assert!(
+        std::panic::catch_unwind(|| datetime::minus_minutes(now, 153_722_867_280_913)).is_err()
+    );
+    assert!(std::panic::catch_unwind(|| datetime::plus_hours(now, 2_562_047_788_016)).is_err());
+    assert!(std::panic::catch_unwind(|| datetime::plus_hours(now, i64::MAX)).is_err());
+    // and anything inside the bound that stays inside the year range works
+    assert_eq!(
+        datetime::to_rfc3339(datetime::plus_hours(utc(2020, 1, 1, 0, 0, 0), 24 * 366)),
+        "2021-01-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        datetime::to_rfc3339(datetime::plus_minutes(utc(2020, 1, 1, 0, 0, 0), -1)),
+        "2019-12-31T23:59:00+00:00"
+    );
+}
+
+#[test]
+fn differences_below_a_unit_truncate_toward_zero_in_both_directions() {
+    let a = from_micros(1_000);
+    let b = from_micros(2_500);
+    assert_eq!(datetime::millis_between(b, a), 1);
+    assert_eq!(datetime::millis_between(a, b), -1);
+    assert_eq!(datetime::seconds_between(a, b), 0);
+    let epoch = from_micros(0);
+    let c = from_micros(-1_999_900);
+    assert_eq!(datetime::seconds_between(c, epoch), -1);
+    assert_eq!(datetime::millis_between(c, epoch), -1999);
+    assert_eq!(datetime::seconds_between(epoch, c), 1);
+    assert_eq!(datetime::unix_secs(c), -2);
+    assert_eq!(datetime::subsec_nanos(c), 100_000);
+}
+
 #[test]
 fn utc_hour_helper_reads_the_hour() {
     assert_eq!(hour_utc(utc(2020, 1, 1, 13, 5, 0)), 13);
@@ -823,6 +929,49 @@ async fn timestamptz_values_round_trip_through_postgres_and_print_as_rfc3339() {
                 "{literal}"
             );
         }
+    }
+}
+
+/// Nanoseconds are cut to microseconds when an instant is sent; the cut is made
+/// on the distance to the Postgres epoch (2000-01-01), so it is toward the
+/// epoch: before 2000 a value rounds UP to the microsecond, after it DOWN.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn nanoseconds_are_cut_to_microseconds_toward_the_postgres_epoch() {
+    let db = TestDb::create().await.expect("test database");
+    let client = connect_postgres(db.url(), "datetime-nanos")
+        .await
+        .expect("connect");
+    let cases = [
+        (
+            "2020-02-29T12:34:56.7891239Z",
+            "2020-02-29T12:34:56.789123+00:00",
+        ),
+        (
+            "2020-02-29T12:34:56.789123456Z",
+            "2020-02-29T12:34:56.789123+00:00",
+        ),
+        ("2000-01-01T00:00:00.0000009Z", "2000-01-01T00:00:00+00:00"),
+        ("1999-12-31T23:59:59.9999991Z", "2000-01-01T00:00:00+00:00"),
+        (
+            "1999-12-31T23:59:59.9999989Z",
+            "1999-12-31T23:59:59.999999+00:00",
+        ),
+        ("1969-12-31T23:59:59.9999995Z", "1970-01-01T00:00:00+00:00"),
+        (
+            "1969-12-31T23:59:59.0000015Z",
+            "1969-12-31T23:59:59.000002+00:00",
+        ),
+        ("2000-01-01T00:00:00.5Z", "2000-01-01T00:00:00.500+00:00"),
+    ];
+    for (sent, stored) in cases {
+        let instant = datetime::parse_rfc3339(sent).expect(sent);
+        let row = client
+            .query_one("SELECT $1::timestamptz", &[&instant])
+            .await
+            .unwrap();
+        let echoed: Timestamp = row.get(0);
+        assert_eq!(datetime::to_rfc3339(echoed), stored, "{sent}");
     }
 }
 
