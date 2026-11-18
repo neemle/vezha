@@ -1,3 +1,4 @@
+mod clock;
 mod config;
 mod grpc;
 mod integrity;

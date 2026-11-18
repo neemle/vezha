@@ -138,8 +138,8 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 pub fn needs_renewal(not_after: &prost_types::Timestamp) -> bool {
-    let expiry = chrono::DateTime::from_timestamp(not_after.seconds, not_after.nanos as u32)
-        .unwrap_or_default();
-    let renewal_threshold = chrono::Utc::now() + chrono::Duration::days(7);
+    use crate::clock;
+    let expiry = clock::from_unix(not_after.seconds, not_after.nanos as u32).unwrap_or_default();
+    let renewal_threshold = clock::plus_days(clock::now(), 7);
     expiry <= renewal_threshold
 }

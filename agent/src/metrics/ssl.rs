@@ -394,9 +394,7 @@ fn extract_first_san(
 }
 
 fn format_epoch(epoch: i64) -> String {
-    chrono::DateTime::from_timestamp(epoch, 0)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| epoch.to_string())
+    crate::clock::epoch_date(epoch).unwrap_or_else(|| epoch.to_string())
 }
 
 // ── Fallback directory scan ─────────────────────────────────────────

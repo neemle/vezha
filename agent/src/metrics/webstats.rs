@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use regex::Regex;
 use uuid::Uuid;
 
+use crate::clock::{self, Timestamp};
 use crate::grpc::proto::{WebStatsEntry, WebTopUrl};
 
 /// Cached web stats entries, read by build_sample().
@@ -1014,7 +1014,7 @@ async fn discover_containerised_web_logs_async() -> Vec<ContainerLogHit> {
 
 /// Extended parser: returns the full row needed for forensic reports.
 struct ForensicEntry {
-    ts: DateTime<Utc>,
+    ts: Timestamp,
     ip: String,
     method: String,
     path: String,
@@ -1040,9 +1040,7 @@ fn parse_forensic_line(re: &Regex, line: &str) -> Option<ForensicEntry> {
         path.truncate(q);
     }
     // Apache/nginx combined: "20/Apr/2026:10:12:34 +0000"
-    let ts = DateTime::parse_from_str(ts_raw, "%d/%b/%Y:%H:%M:%S %z")
-        .ok()?
-        .with_timezone(&Utc);
+    let ts = clock::parse_clf(ts_raw)?;
     Some(ForensicEntry { ts, ip, method, path, status })
 }
 
@@ -1171,8 +1169,8 @@ struct IpErrorAgg {
     count_4xx: u64,
     count_5xx: u64,
     statuses: HashMap<u16, u64>,
-    first_seen: Option<DateTime<Utc>>,
-    last_seen: Option<DateTime<Utc>>,
+    first_seen: Option<Timestamp>,
+    last_seen: Option<Timestamp>,
 }
 
 /// Enumerate every rotated log file across every detected server type.
@@ -1482,7 +1480,7 @@ pub fn forensic_delete(report_id: &str) -> serde_json::Value {
 /// Nothing per-line is retained beyond what the BTreeMap needs, so memory
 /// stays bounded by `offender_count × distinct_endpoints`.
 fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
-    let cutoff = Utc::now() - chrono::Duration::days(days as i64);
+    let cutoff = clock::minus_days(clock::now(), days as i64);
     let re = build_forensic_regex();
     let files = enumerate_all_rotated_logs();
     let files_total = files.len() as u32;
@@ -1539,7 +1537,7 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
     if per_ip_errors.is_empty() {
         let json = serde_json::json!({
             "days": days,
-            "cutoff": cutoff.to_rfc3339(),
+            "cutoff": clock::to_rfc3339(cutoff),
             "scannedLines": pass1_lines,
             "errorLines": pass1_errors,
             "ips": [],
@@ -1609,8 +1607,8 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
                 "total": agg.total,
                 "count4xx": agg.count_4xx,
                 "count5xx": agg.count_5xx,
-                "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
-                "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                "firstSeen": agg.first_seen.map(clock::to_rfc3339),
+                "lastSeen": agg.last_seen.map(clock::to_rfc3339),
                 "topStatuses": statuses.into_iter().take(5)
                     .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
                     .collect::<Vec<_>>(),
@@ -1637,8 +1635,8 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
                             "statuses": statuses.into_iter()
                                 .map(|(s, c)| serde_json::json!({"status": s, "count": c}))
                                 .collect::<Vec<_>>(),
-                            "firstSeen": agg.first_seen.map(|t| t.to_rfc3339()),
-                            "lastSeen": agg.last_seen.map(|t| t.to_rfc3339()),
+                            "firstSeen": agg.first_seen.map(clock::to_rfc3339),
+                            "lastSeen": agg.last_seen.map(clock::to_rfc3339),
                         })
                     })
                     .collect::<Vec<_>>())
@@ -1660,7 +1658,7 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
 
     let json = serde_json::json!({
         "days": days,
-        "cutoff": cutoff.to_rfc3339(),
+        "cutoff": clock::to_rfc3339(cutoff),
         "scannedLines": pass1_lines + pass2_lines,
         "errorLines": pass1_errors,
         "matchedLines": matched_lines,
@@ -1698,8 +1696,8 @@ fn write_report(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
 struct EndpointAgg {
     count: u64,
     statuses: HashMap<u16, u64>,
-    first_seen: Option<DateTime<Utc>>,
-    last_seen: Option<DateTime<Utc>>,
+    first_seen: Option<Timestamp>,
+    last_seen: Option<Timestamp>,
 }
 
 #[cfg(test)]

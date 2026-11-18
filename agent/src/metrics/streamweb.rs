@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use regex::Regex;
 
+use crate::clock::{self, Timestamp};
 use crate::grpc::proto::{StreamWebEntry, WebOffenderIp, WebServerDiscovery};
 
 /// Cached per-cycle output read by `collect_telemetry_sample`.
@@ -485,7 +485,7 @@ struct OffenderAgg {
     count_4xx: u64,
     count_5xx: u64,
     total: u64,
-    last_seen: Option<DateTime<Utc>>,
+    last_seen: Option<Timestamp>,
 }
 
 fn aggregate_window(
@@ -537,20 +537,18 @@ fn aggregate_window(
     (stats, offenders)
 }
 
-fn parse_clf_line(re: &Regex, line: &str) -> Option<(String, u16, DateTime<Utc>)> {
+fn parse_clf_line(re: &Regex, line: &str) -> Option<(String, u16, Timestamp)> {
     let caps = re.captures(line)?;
     let ip = caps.get(1)?.as_str().to_string();
     let ts_raw = caps.get(2)?.as_str();
     let status: u16 = caps.get(5)?.as_str().parse().ok()?;
-    let ts = DateTime::parse_from_str(ts_raw, "%d/%b/%Y:%H:%M:%S %z")
-        .ok()?
-        .with_timezone(&Utc);
+    let ts = clock::parse_clf(ts_raw)?;
     Some((ip, status, ts))
 }
 
 /// Traefik v2+ JSON access log: every line is one JSON object per
 /// request. We extract the fields we need and ignore the rest.
-fn parse_traefik_json(line: &str) -> Option<(String, u16, DateTime<Utc>)> {
+fn parse_traefik_json(line: &str) -> Option<(String, u16, Timestamp)> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let ip = v["ClientHost"].as_str()
         .or_else(|| v["client_host"].as_str())?
@@ -560,9 +558,7 @@ fn parse_traefik_json(line: &str) -> Option<(String, u16, DateTime<Utc>)> {
     let ts_raw = v["StartUTC"].as_str()
         .or_else(|| v["time"].as_str())
         .or_else(|| v["StartLocal"].as_str())?;
-    let ts = DateTime::parse_from_rfc3339(ts_raw).ok()
-        .map(|t| t.with_timezone(&Utc))
-        .unwrap_or_else(Utc::now);
+    let ts = clock::parse_rfc3339(ts_raw).unwrap_or_else(clock::now);
     Some((ip, status, ts))
 }
 
@@ -596,7 +592,7 @@ fn build_entry(
                 total: agg.total as i64,
                 error_rate_pct: rate,
                 last_seen: agg.last_seen.map(|t| prost_types::Timestamp {
-                    seconds: t.timestamp(),
+                    seconds: clock::unix_secs(t),
                     nanos: 0,
                 }),
             }

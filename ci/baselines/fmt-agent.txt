@@ -5,7 +5,7 @@
 26 rustfmt src/events/storage.rs
 22 rustfmt src/grpc/client.rs
 303 rustfmt src/grpc/stream.rs
-154 rustfmt src/integrity.rs
+149 rustfmt src/integrity.rs
 49 rustfmt src/main.rs
 4 rustfmt src/metrics/cpu.rs
 14 rustfmt src/metrics/disk.rs
@@ -13,7 +13,7 @@
 6 rustfmt src/metrics/memory.rs
 148 rustfmt src/metrics/mod.rs
 37 rustfmt src/metrics/ssl.rs
-77 rustfmt src/metrics/streamweb.rs
+74 rustfmt src/metrics/streamweb.rs
 257 rustfmt src/metrics/webstats.rs
 59 rustfmt src/process/docker.rs
 63 rustfmt src/process/mod.rs

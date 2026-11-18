@@ -825,7 +825,7 @@ fn sign_hello_identity(server_id: &str, session_id: &str) -> (String, String, i6
     let Some(secret) = crate::tls::load_identity_secret() else {
         return (String::new(), String::new(), 0);
     };
-    let timestamp = chrono::Utc::now().timestamp();
+    let timestamp = crate::clock::unix_now();
     // 16 random bytes per Hello — prevents trivial replay even
     // within the ±120 s window if someone captures a single Hello
     // and reissues it from a different session_id.

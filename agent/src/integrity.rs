@@ -56,7 +56,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -65,6 +64,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::clock::{self, Timestamp};
 use crate::config::AgentConfig;
 
 // ──────────────────────────────────────────────────────────────────────
@@ -334,7 +334,7 @@ pub fn cmd_watch_set(
         return serde_json::json!({ "ok": false, "error": format!("invalid pattern: {e}") });
     }
 
-    let now = Utc::now();
+    let now = clock::now();
     let (id, created_at, last_reset_at, baseline_reset) = if watch_id.is_empty() {
         (Uuid::new_v4().to_string(), now, None, false)
     } else {
@@ -428,7 +428,7 @@ pub fn cmd_watch_reset_baseline(watch_id: &str) -> serde_json::Value {
     if let Err(e) = store.wipe_snapshots_and_baseline() {
         return serde_json::json!({ "ok": false, "error": format!("wipe: {e}") });
     }
-    watch.last_reset_at = Some(Utc::now());
+    watch.last_reset_at = Some(clock::now());
     if let Err(e) = watch.save() {
         return serde_json::json!({ "ok": false, "error": format!("save: {e}") });
     }
@@ -720,9 +720,9 @@ struct WatchConfig {
     #[serde(default)]
     excludes: Vec<String>,
     #[serde(rename = "createdAt")]
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     #[serde(default, rename = "lastResetAt")]
-    last_reset_at: Option<DateTime<Utc>>,
+    last_reset_at: Option<Timestamp>,
 }
 
 fn default_includes() -> Vec<String> { vec!["**".to_string()] }
@@ -855,8 +855,8 @@ fn watch_summary_json(w: &WatchConfig) -> serde_json::Value {
         "id": w.id,
         "name": w.name,
         "path": w.path.display().to_string(),
-        "createdAt": w.created_at.to_rfc3339(),
-        "lastResetAt": w.last_reset_at.map(|t| t.to_rfc3339()),
+        "createdAt": clock::to_rfc3339(w.created_at),
+        "lastResetAt": w.last_reset_at.map(clock::to_rfc3339),
         "baselineAt": store.baseline_mtime_rfc3339(),
         "fileCount": file_count,
         "sizeBytes": size_bytes,
@@ -924,8 +924,7 @@ impl Store {
         let p = self.baseline_path();
         let meta = fs::metadata(&p).ok()?;
         let mtime = meta.modified().ok()?;
-        let dt = DateTime::<Utc>::from(mtime);
-        Some(dt.to_rfc3339())
+        Some(clock::to_rfc3339(clock::from_system_time(mtime)))
     }
 
     fn baseline_summary(&self) -> Option<(u64, u64)> {
@@ -971,7 +970,7 @@ impl Store {
     fn retain(&self, days: i64) -> std::io::Result<()> {
         let dir = self.snapshots_dir();
         if !dir.exists() { return Ok(()) }
-        let cutoff = Utc::now() - chrono::Duration::days(days);
+        let cutoff = clock::minus_days(clock::now(), days);
         for entry in fs::read_dir(&dir)?.flatten() {
             let name = entry.file_name().into_string().unwrap_or_default();
             let Some(ts) = name.strip_suffix(".tsv.gz") else { continue };
@@ -1016,9 +1015,9 @@ fn migrate_legacy_layout() -> std::io::Result<()> {
     #[serde(rename_all = "camelCase")]
     struct LegacyWatch {
         path: PathBuf,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         #[serde(default)]
-        last_reset_at: Option<DateTime<Utc>>,
+        last_reset_at: Option<Timestamp>,
     }
     let bytes = fs::read(&legacy_cfg)?;
     let legacy: LegacyWatch = match serde_json::from_slice(&bytes) {
@@ -1254,14 +1253,11 @@ fn write_json(path: &Path, json: &serde_json::Value) -> Result<u64, String> {
 }
 
 fn format_snapshot_timestamp(t: SystemTime) -> String {
-    let dt: DateTime<Utc> = t.into();
-    dt.format("%Y%m%dT%H%M%SZ").to_string()
+    clock::format_snapshot(clock::from_system_time(t))
 }
 
-fn parse_snapshot_timestamp(ts: &str) -> Option<DateTime<Utc>> {
-    chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%dT%H%M%SZ")
-        .ok()
-        .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
+fn parse_snapshot_timestamp(ts: &str) -> Option<Timestamp> {
+    clock::parse_snapshot(ts)
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1282,6 +1278,55 @@ mod tests {
 
     fn default_filter() -> PatternFilter {
         WatchConfig::build_filter(&default_includes(), &[]).unwrap()
+    }
+
+    /// (VEZHA-52 phase 3) A `watch.json` written by an agent built on chrono is read
+    /// by this agent and written back byte for byte: the instants are RFC 3339 with
+    /// `Z` and a fraction of 0, 3, 6 or 9 digits, and a watch that was never reset
+    /// has `lastResetAt: null`.
+    #[test]
+    fn a_watch_config_of_the_chrono_era_loads_and_saves_unchanged() {
+        let written = r#"{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "name": "etc",
+  "path": "/etc",
+  "includes": [
+    "**"
+  ],
+  "excludes": [],
+  "createdAt": "2026-04-22T04:00:00.123456789Z",
+  "lastResetAt": "2026-05-01T12:00:00Z"
+}"#;
+        let pretty = |w: &WatchConfig| String::from_utf8(serde_json::to_vec_pretty(w).unwrap());
+        let watch: WatchConfig = serde_json::from_str(written).unwrap();
+        assert_eq!(
+            clock::to_rfc3339(watch.created_at),
+            "2026-04-22T04:00:00.123456789+00:00"
+        );
+        assert_eq!(
+            watch.last_reset_at.map(clock::to_rfc3339).as_deref(),
+            Some("2026-05-01T12:00:00+00:00")
+        );
+        assert_eq!(pretty(&watch).unwrap(), written);
+
+        let never_reset = written.replace(
+            r#""lastResetAt": "2026-05-01T12:00:00Z""#,
+            r#""lastResetAt": null"#,
+        );
+        let watch: WatchConfig = serde_json::from_str(&never_reset).unwrap();
+        assert!(watch.last_reset_at.is_none());
+        assert_eq!(pretty(&watch).unwrap(), never_reset);
+
+        // a file with no lastResetAt at all, and instants with an offset or
+        // millisecond digits (older writers, hand edits), also load
+        let sparse = r#"{"id":"550e8400-e29b-41d4-a716-446655440000","path":"/etc","createdAt":"2026-04-22T06:00:00.5+02:00"}"#;
+        let watch: WatchConfig = serde_json::from_str(sparse).unwrap();
+        assert_eq!(
+            clock::to_rfc3339(watch.created_at),
+            "2026-04-22T04:00:00.500+00:00"
+        );
+        assert!(watch.last_reset_at.is_none());
+        assert_eq!(watch.includes, default_includes());
     }
 
     #[test]
@@ -1434,9 +1479,7 @@ mod tests {
         let t = SystemTime::now();
         let s = format_snapshot_timestamp(t);
         let parsed = parse_snapshot_timestamp(&s).expect("roundtrip");
-        assert!(parsed.timestamp().abs_diff(
-            DateTime::<Utc>::from(t).timestamp()
-        ) < 2);
+        assert!(clock::unix_secs(parsed).abs_diff(clock::unix_secs(clock::from_system_time(t))) < 2);
     }
 
     fn read_snapshot_lines(path: &Path) -> Vec<String> {
