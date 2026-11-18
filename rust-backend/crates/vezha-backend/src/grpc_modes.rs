@@ -93,7 +93,7 @@ pub struct AgentHub {
     remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
-    stream_cleanups: std::sync::atomic::AtomicU64,
+    stream_cleanups: AtomicU64,
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -119,7 +119,7 @@ impl AgentHub {
             cluster_collectors: RwLock::new(HashMap::new()),
             remote_on_demand: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            stream_cleanups: std::sync::atomic::AtomicU64::new(0),
+            stream_cleanups: AtomicU64::new(0),
         })
     }
 

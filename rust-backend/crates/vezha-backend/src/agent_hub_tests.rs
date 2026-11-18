@@ -9,10 +9,14 @@
 //! the terminal and the command path, is in `http_characterization_streaming_tests.rs`
 //! (`a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours).
 //!
-//! The two stress tests use no timers and no sleeps: their assertions hold for EVERY interleaving
-//! of a correct hub, so they are deterministic in outcome and only the interleaving varies.
+//! The stress tests use no sleeps: their assertions hold for EVERY interleaving of a correct hub, so
+//! they are deterministic in outcome and only the interleaving varies. Each runs under one overall
+//! timeout ([`STRESS_TIMEOUT`], through [`bounded`]): a hub that deadlocks (two locks taken in
+//! opposite orders, a lock held across an await) then fails the test with a message instead of
+//! hanging until the 1200 s bound of the CI tier.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +27,20 @@ use crate::grpc_modes::{AgentHub, StreamGeneration};
 use crate::proto::v1 as grpc;
 
 type Rx = mpsc::Receiver<Result<grpc::ServerToAgent, tonic::Status>>;
+
+/// The stress tests finish in well under a second; this is only the bound that turns a deadlock
+/// into a failure (generous, so that a loaded CI machine never trips it).
+const STRESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Runs a stress test body, failing with a clear message when it does not finish in time.
+async fn bounded<F: Future<Output = ()>>(test: &str, body: F) {
+    if tokio::time::timeout(STRESS_TIMEOUT, body).await.is_err() {
+        panic!(
+            "{test}: not finished after {STRESS_TIMEOUT:?}: the hub is deadlocked or starved \
+             (two locks taken in opposite orders, or a lock held across an await)"
+        );
+    }
+}
 
 /// A new stream of `server`: its registration in the hub and the receiving end of its channel.
 async fn open_stream(hub: &AgentHub, server: Uuid) -> (StreamGeneration, Rx) {
@@ -255,6 +273,114 @@ async fn while_the_newest_stream_lives_commands_go_to_it_whatever_the_old_ones_d
     assert_eq!(commands_in(&mut rx0), 0);
 }
 
+/// One step of a stream's life: it registers (`true`) or its cleanup runs (`false`).
+type Step = (usize, bool);
+
+/// Every interleaving of the lives of `streams` streams of one server, each registering once and
+/// ending once, after it registered (the order of their cleanups is free): for 4 streams 2520.
+fn all_lives(streams: usize) -> Vec<Vec<Step>> {
+    fn walk(
+        streams: usize,
+        registered: u32,
+        ended: u32,
+        now: &mut Vec<Step>,
+        out: &mut Vec<Vec<Step>>,
+    ) {
+        if now.len() == 2 * streams {
+            out.push(now.clone());
+            return;
+        }
+        for stream in 0..streams {
+            let bit = 1 << stream;
+            if registered & bit == 0 {
+                now.push((stream, true));
+                walk(streams, registered | bit, ended, now, out);
+                now.pop();
+            } else if ended & bit == 0 {
+                now.push((stream, false));
+                walk(streams, registered, ended | bit, now, out);
+                now.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(streams, 0, 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Checks the hub against a model that is written without the hub's data structure: the registration
+/// belongs to the stream that registered last, until that stream's own cleanup runs; the sample
+/// (stored by each stream right after it registers) goes with the registration; a command reaches
+/// the owner of the registration and nobody else. Every interleaving of four streams.
+#[tokio::test]
+async fn every_interleaving_of_four_streams_agrees_with_the_reference_model() {
+    const STREAMS: usize = 4;
+    let lives = all_lives(STREAMS);
+    assert_eq!(lives.len(), 2520, "8! / 2^4 interleavings");
+    for life in lives {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let mut generations: [Option<StreamGeneration>; STREAMS] = [None; STREAMS];
+        let mut receivers: Vec<Option<Rx>> = (0..STREAMS).map(|_| None).collect();
+        let mut owner: Option<usize> = None; // the model: who owns the registration
+        let mut stored: Option<u64> = None; // the model: the stored sample
+        let mut expected = [0usize; STREAMS]; // the model: commands each stream must have got
+        let mut last_generation = 0;
+        for (index, &(stream, registers)) in life.iter().enumerate() {
+            let what = format!("{life:?}, step {index}: stream {stream}");
+            if registers {
+                let (generation, rx) = open_stream(&hub, server).await;
+                assert!(
+                    generation > last_generation,
+                    "{what}: generation does not increase"
+                );
+                last_generation = generation;
+                generations[stream] = Some(generation);
+                receivers[stream] = Some(rx);
+                hub.store_telemetry(server, sample(server, stream as u64))
+                    .await;
+                owner = Some(stream);
+                stored = Some(stream as u64);
+            } else {
+                let removed = hub
+                    .deregister_if_current(server, generations[stream].expect("registered"))
+                    .await;
+                assert_eq!(removed, owner == Some(stream), "{what}: cleanup result");
+                if owner == Some(stream) {
+                    owner = None;
+                    stored = None;
+                }
+            }
+            assert_eq!(
+                hub.is_online(server).await,
+                owner.is_some(),
+                "{what}: online"
+            );
+            assert_eq!(
+                hub.connected_count().await,
+                usize::from(owner.is_some()),
+                "{what}: count"
+            );
+            assert_eq!(seq_of(&hub, server).await, stored, "{what}: sample");
+            assert_eq!(
+                routed(&hub, server).await,
+                owner.is_some(),
+                "{what}: routed"
+            );
+            if let Some(owner) = owner {
+                expected[owner] += 1;
+            }
+        }
+        for (stream, rx) in receivers.iter_mut().enumerate() {
+            let got = rx.as_mut().map_or(0, commands_in);
+            assert_eq!(
+                got, expected[stream],
+                "{life:?}: commands that reached stream {stream}"
+            );
+        }
+    }
+}
+
 /// Stress 1: a registration that is the newest is never removed by the cleanup of any older
 /// stream, whatever the interleaving. One task keeps registering NEW streams for the server (each
 /// replaces the one before) and asserts, right after each registration and again after yielding,
@@ -264,6 +390,14 @@ async fn while_the_newest_stream_lives_commands_go_to_it_whatever_the_old_ones_d
 /// checks and removes under two separate locks, takes the registrar's stream offline and fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_cleanups_never_remove_a_newer_registration_under_concurrent_registration() {
+    bounded(
+        "stale_cleanups_never_remove_a_newer_registration_under_concurrent_registration",
+        stale_cleanups_body(),
+    )
+    .await;
+}
+
+async fn stale_cleanups_body() {
     const STALE: usize = 64;
     const ROUNDS: usize = 400;
     let hub = AgentHub::new();
@@ -350,6 +484,14 @@ async fn stale_cleanups_never_remove_a_newer_registration_under_concurrent_regis
 /// one it checked), or that removes by server id, takes the new registration offline and fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cleanup_racing_with_the_next_registration_never_removes_the_next_registration() {
+    bounded(
+        "a_cleanup_racing_with_the_next_registration_never_removes_the_next_registration",
+        racing_cleanup_body(),
+    )
+    .await;
+}
+
+async fn racing_cleanup_body() {
     const ROUNDS: usize = 2000;
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
@@ -390,6 +532,14 @@ async fn a_cleanup_racing_with_the_next_registration_never_removes_the_next_regi
 /// run was ended by its owner, which still owned it), with no sample left either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_register_and_deregister_if_current_leave_nothing_behind() {
+    bounded(
+        "concurrent_register_and_deregister_if_current_leave_nothing_behind",
+        concurrent_streams_body(),
+    )
+    .await;
+}
+
+async fn concurrent_streams_body() {
     const TASKS: usize = 8;
     const ROUNDS: usize = 300;
     let hub = AgentHub::new();
