@@ -18,7 +18,6 @@
 1 clippy::manual_range_contains src/metrics/webstats.rs
 1 clippy::manual_is_multiple_of src/tls/mod.rs
 1 clippy::type_complexity src/tls/mod.rs
-1 clippy::manual_is_multiple_of src/upgrade.rs
 1 clippy::useless_conversion src/vnc/capture.rs
 1 dead_code src/vnc/capture.rs
 1 dead_code src/vnc/mod.rs

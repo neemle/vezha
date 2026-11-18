@@ -1,3 +1,8 @@
+// `tonic::Status` (176 bytes) is the error type of every gRPC handler and of the helpers behind them;
+// clippy 1.100 flags `Result<_, Status>` here. Boxing it would change the signatures that the
+// generated service traits fix, so it is allowed for this module (VEZHA-52, no behaviour change).
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};

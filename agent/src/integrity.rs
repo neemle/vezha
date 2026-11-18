@@ -844,7 +844,7 @@ fn list_watches() -> std::io::Result<Vec<WatchConfig>> {
             out.push(w);
         }
     }
-    out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    out.sort_by_key(|a| a.created_at);
     Ok(out)
 }
 

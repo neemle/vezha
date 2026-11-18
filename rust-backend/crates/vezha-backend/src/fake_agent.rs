@@ -22,6 +22,10 @@
 //! Dropping a [`FakeAgent`] ends its stream, which makes the backend deregister
 //! it (`AgentHub::deregister`), the same as a real agent going away.
 
+// `tonic::Status` is large (176 bytes) and is the error type of the gRPC client calls here; clippy 1.100
+// flags `Result<_, Status>`. Test-only code, allowed (VEZHA-52, no behaviour change).
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

@@ -89,7 +89,7 @@ impl WebStatsAggregator {
 
         // Top 10 by count
         let mut by_count: Vec<_> = self.url_stats.iter().collect();
-        by_count.sort_by(|a, b| b.1.count.cmp(&a.1.count));
+        by_count.sort_by_key(|a| std::cmp::Reverse(a.1.count));
         let top_by_count: Vec<WebTopUrl> = by_count
             .iter()
             .take(10)
@@ -1551,7 +1551,7 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
 
     // Freeze offender order for downstream merging & presentation.
     let mut ip_summary: Vec<(String, IpErrorAgg)> = per_ip_errors.into_iter().collect();
-    ip_summary.sort_by(|a, b| b.1.total.cmp(&a.1.total));
+    ip_summary.sort_by_key(|a| std::cmp::Reverse(a.1.total));
     let offender_set: HashSet<String> = ip_summary.iter().map(|(ip, _)| ip.clone()).collect();
 
     // ── Pass 2: per-IP endpoint aggregates ──────────────────────────────
@@ -1603,7 +1603,7 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
         .map(|(ip, agg)| {
             let mut statuses: Vec<(u16, u64)> =
                 agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
-            statuses.sort_by(|a, b| b.1.cmp(&a.1));
+            statuses.sort_by_key(|a| std::cmp::Reverse(a.1));
             serde_json::json!({
                 "ip": ip,
                 "total": agg.total,
@@ -1627,7 +1627,7 @@ fn run_forensic_scan(job: &Arc<ForensicJob>, days: u32) -> Result<u64, String> {
                     .map(|((method, path), agg)| {
                         let mut statuses: Vec<(u16, u64)> =
                             agg.statuses.iter().map(|(s, c)| (*s, *c)).collect();
-                        statuses.sort_by(|a, b| b.1.cmp(&a.1));
+                        statuses.sort_by_key(|a| std::cmp::Reverse(a.1));
                         let top_status = statuses.first().map(|s| s.0).unwrap_or(0);
                         serde_json::json!({
                             "method": method,
