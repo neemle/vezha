@@ -691,7 +691,7 @@ impl OidcStub {
         jsonwebtoken::encode(
             &header,
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"attacker"),
+            &jsonwebtoken::EncodingKey::from_secret(b"attacker").expect("hs256 key"),
         )
         .expect("mint hs256 token")
     }
