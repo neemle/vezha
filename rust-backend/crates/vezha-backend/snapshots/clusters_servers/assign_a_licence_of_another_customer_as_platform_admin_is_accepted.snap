@@ -1,0 +1,23 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/license-assignments
+> auth: bearer token of a valid platform admin
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> body: {"licenseId":"{foreign_license_id}"}
+
+201 Created
+content-type: application/json
+
+{
+  "activatesAt": "<date>",
+  "deactivatedAt": null,
+  "durationMonths": 12,
+  "endDate": "<date>",
+  "id": "<uuid-1>",
+  "isPending": true,
+  "level": "Level720",
+  "licenseId": "<license-foreign>",
+  "serverId": "<server-web>"
+}
+
+database rows, before -> after the call:
+  license assignments of server web: 1 -> 2
+  ACTIVE assignments of server web: 1 -> 1

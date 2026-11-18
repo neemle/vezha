@@ -1342,6 +1342,17 @@ fn license_cases() -> Vec<Case> {
             .json(r#"{"licenseId":"{foreign_license_id}"}"#)
             .own_db()
             .probes(assignments),
+        // A platform admin is not subject to the licence-ownership rule (VEZHA-73):
+        // it passes the role check as an Owner-equivalent and may attach any licence.
+        case(
+            "assign_a_licence_of_another_customer_as_platform_admin_is_accepted",
+            "POST",
+            ASSIGNMENTS,
+        )
+        .bearer_of(Admin)
+        .json(r#"{"licenseId":"{foreign_license_id}"}"#)
+        .own_db()
+        .probes(assignments),
         case(
             "assign_unknown_license_fails_after_deactivating_the_current_one",
             "POST",
@@ -1662,6 +1673,26 @@ fn write_matrices() -> Vec<Matrix> {
                 "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
             )],
         ),
+        // The same route with a licence of ANOTHER customer (VEZHA-73): which role
+        // is refused for the role, which for the licence, and who is exempt.
+        with_probes(
+            write_matrix(
+                "post_license_assignment_of_another_customer",
+                "POST",
+                ASSIGNMENTS,
+                Some(r#"{"licenseId":"{foreign_license_id}"}"#),
+            ),
+            &[
+                (
+                    "license assignments of server web",
+                    "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}'",
+                ),
+                (
+                    "ACTIVE assignments of server web",
+                    "SELECT count(*) FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL",
+                ),
+            ],
+        ),
     ]
 }
 
@@ -1879,4 +1910,77 @@ async fn an_invitation_is_never_accepted_when_the_invited_person_signs_in() {
         "1",
         "the user exists now"
     );
+}
+
+// ---- licence assignment and licence ownership (VEZHA-73) ---------------------
+
+/// The licence behind the ACTIVE assignment(s) of server web, comma-separated.
+const ACTIVE_LICENSES_OF_WEB: &str = "SELECT coalesce(string_agg(license_id::text, ',' ORDER BY license_id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}' AND deactivated_at IS NULL";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_of_the_cluster_owner_replaces_the_active_assignment() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (total, spare) = (
+        fixture.id("license_id").to_string(),
+        fixture.id("spare_license_id").to_string(),
+    );
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, total);
+
+    // The happy path of the rule, as a cluster Admin (not only the owner).
+    let response = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "POST",
+        ASSIGNMENTS,
+        Some(ASSIGN_SPARE),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    assert_eq!(response.json()["licenseId"], spare.as_str());
+    assert_eq!(
+        scalar(&built, ACTIVE_LICENSES_OF_WEB).await,
+        spare,
+        "the new assignment is the only active one"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments WHERE server_id = '{server_id}' AND license_id = '{license_id}' AND deactivated_at IS NOT NULL"
+        )
+        .await,
+        "1",
+        "the previous assignment was closed, not deleted"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_may_attach_a_licence_of_another_customer() {
+    // Pins today's behaviour: the licence-ownership rule of VEZHA-73 binds the
+    // cluster roles only. A platform admin passes the role check as an
+    // Owner-equivalent and is not asked whose licence it is (open question for
+    // the product: is that intended, or should a platform admin go through
+    // `issue-license`, which always issues to the cluster owner?).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let foreign = built
+        .fixture
+        .as_ref()
+        .expect("a database app")
+        .id("foreign_license_id")
+        .to_string();
+    let response = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        ASSIGNMENTS,
+        Some(r#"{"licenseId":"{foreign_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    assert_eq!(response.json()["licenseId"], foreign.as_str());
+    assert_eq!(scalar(&built, ACTIVE_LICENSES_OF_WEB).await, foreign);
 }
