@@ -6,7 +6,8 @@ description = "Vezha server monitoring agent"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
+# Client only: no default features, so tonic's `router` (the axum 0.8 server router) is not built into the agent.
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "tls-ring", "tls-webpki-roots"] }
 tonic-prost = "0.14"
 prost = "0.14"
 prost-types = "0.14"

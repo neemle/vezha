@@ -234,8 +234,10 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   own `timeout-minutes`.
 - **Ubuntu specifics**: the container used for verification is Debian 13 (`rust:1.100.0`), the runner
   is Ubuntu: `sudo apt-get install protobuf-compiler` (the protoc version may differ; the
-  agent's `tonic-build` only needs a protoc that reads the 4 proto files, verified here with
-  libprotoc 3.21.12), the preinstalled `rustup`, and the `python3` (standard library only; Debian 13's 3.13 was used here)
+  agent's build script (`tonic-prost-build`) only needs a protoc that reads the 4 proto files, verified
+  here with libprotoc 3.21.12; `events.proto` imports `google/protobuf/timestamp.proto`, which Debian
+  ships in `libprotobuf-dev`, only a *recommended* package of `protobuf-compiler`, so do not install
+  with `--no-install-recommends`), the preinstalled `rustup`, and the `python3` (standard library only; Debian 13's 3.13 was used here)
   and coreutils `timeout` that the scripts call.
 - **The real `docker build -f Dockerfile.tests`** in CI: its `apk add` and crates.io steps and the
   BuildKit cache mount were run locally (Alpine, no corporate proxy), not on a GitHub runner,
