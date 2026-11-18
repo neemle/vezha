@@ -12567,6 +12567,15 @@ async fn require_license_of_cluster_owner_db(
         .map_err(|e| db_error("failed to check license ownership", e))?
         .map(|row| row.get::<_, bool>("owned"));
     if owned != Some(true) {
+        // A log line, not an audit_log row: no other refusal of this API is recorded
+        // there. It is what an operator can search for (audit rows: follow-up).
+        warn!(
+            user_id = %auth.user_id,
+            %server_id,
+            %license_id,
+            exists_and_foreign = owned == Some(false),
+            "license attach refused: the license is not the cluster owner's"
+        );
         return Err(ApiError::not_found(0x00080039, "license not found"));
     }
     Ok(())
