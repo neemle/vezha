@@ -586,6 +586,29 @@ fn leap_seconds_have_a_recorded_behaviour() {
     }
 }
 
+/// QA of VEZHA-52 phase 3: a leap second in the very last second of the range has no next
+/// instant inside the range. chrono kept it (`+262142-12-31T23:59:60+00:00`); the facade
+/// rejects it everywhere (the text readers and `from_unix` alike) instead of returning a
+/// value in the year 262143, which no reader or writer of the facade may produce.
+#[test]
+fn a_leap_second_at_the_end_of_the_range_is_rejected_by_every_reader() {
+    const LAST_SECOND: i64 = 8_210_266_876_799;
+    assert_eq!(datetime::from_unix(LAST_SECOND, 1_000_000_000), None);
+    assert_eq!(datetime::from_unix(LAST_SECOND, 1_999_999_999), None);
+    assert_eq!(
+        datetime::parse_rfc3339("+262142-12-31T23:59:60Z"),
+        None,
+        "the strict reader needs four digits for the year"
+    );
+    assert_eq!(datetime::parse_rfc3339_lax("+262142-12-31T23:59:60Z"), None);
+    assert_eq!(datetime::parse_naive_utc("+262142-12-31T23:59:60"), None);
+    // the second before it is still an ordinary leap second
+    assert_eq!(
+        datetime::from_unix(LAST_SECOND - 60, 1_000_000_000).map(datetime::to_rfc3339),
+        Some("+262142-12-31T23:59:00+00:00".to_string())
+    );
+}
+
 #[test]
 fn an_offset_is_converted_to_utc_and_printed_as_plus_zero() {
     let t = datetime::parse_rfc3339("2030-06-15T10:20:30.5+05:30").unwrap();

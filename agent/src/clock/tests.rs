@@ -652,6 +652,21 @@ fn leap_seconds_have_a_recorded_behaviour() {
     }
 }
 
+/// QA of VEZHA-52 phase 3: a leap second in the very last second of the range has no next
+/// instant inside the range; chrono kept it, the clock rejects it in every reader instead of
+/// returning a value in the year 262143.
+#[test]
+fn a_leap_second_at_the_end_of_the_range_is_rejected_by_every_reader() {
+    const LAST_SECOND: i64 = 8_210_266_876_799;
+    assert!(from_unix(LAST_SECOND, 1_000_000_000).is_none());
+    assert!(from_unix(LAST_SECOND, 1_999_999_999).is_none());
+    assert!(from_json("\"+262142-12-31T23:59:60Z\"").is_none());
+    assert_eq!(
+        from_unix(LAST_SECOND - 60, 1_000_000_000).map(to_rfc3339),
+        Some("+262142-12-31T23:59:00+00:00".to_string())
+    );
+}
+
 #[test]
 fn the_default_instant_is_the_epoch() {
     assert_eq!(

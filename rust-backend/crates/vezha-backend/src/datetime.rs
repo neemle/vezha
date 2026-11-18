@@ -240,7 +240,10 @@ pub(crate) fn from_unix(secs: i64, nanos: u32) -> Option<Timestamp> {
     // the range is checked on the second the leap second belongs to, as chrono did
     let at = Timestamp::checked(t)?;
     if leap {
-        Some(Timestamp(at.0.checked_add(Duration::SECOND)?))
+        // the next instant must stay inside the range too: a leap second at the very
+        // last second of the range would otherwise become the first of year 262143
+        // (the text readers reject it the same way)
+        Timestamp::checked(at.0.checked_add(Duration::SECOND)?)
     } else {
         Some(at)
     }
