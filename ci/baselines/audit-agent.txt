@@ -2,24 +2,22 @@
 # per entry, the reason in the comment lines above it. CI fails on any pair that is NOT listed here;
 # an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent
 #
-# Baseline of 2026-11-18 (VEZHA-52 phase 2): agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-17
-# (1527 advisories). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) left 15 entries. Phase 2 cleared 10 of them:
+# Baseline of 2026-11-18 (VEZHA-52 phase 3): agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-18
+# (1533 advisories). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) left 15 entries. Phase 2 cleared 10 of them:
 # tonic 0.11 -> 0.14 (it pulled rustls 0.22, rustls-webpki 0.102, h2 0.3 and rustls-pemfile; three unused direct dependencies on
 # rustls 0.22, tokio-rustls 0.25 and rustls-pemfile were also removed) cleared h2, rustls x2, rustls-webpki x5 and rustls-pemfile;
-# portable-pty 0.8 -> 0.9 cleared serial. 5 entries remain: chrono (phase 3), the RDP stack's rsa (Windows only, held by an exact
+# portable-pty 0.8 -> 0.9 cleared serial. Phase 3 replaced chrono (RUSTSEC-2026-0543, unmaintained) by `time` 0.3 behind the `clock`
+# module and removed the `wmi` dependency (Windows only; nothing in the agent uses it, and it was the other crate that pulled chrono
+# in), so chrono is no longer in the lockfile. 4 entries remain: the RDP stack's rsa (Windows only, held by an exact
 # pin of IronRDP), memmap2 (compiled into the Linux agent through enigo, but its unsound functions are never called, see below),
 # and two crates that sit in the lockfile but are not compiled for any target the agent ships (pin-utils, atomic-polyfill:
 # `cargo tree --target <t> -i <crate>` finds none of them for linux gnu/musl, windows msvc/gnu or macOS). NOTE: run the check
 # with `--features enigo`, which is how every shipped build is made (release.yml, Dockerfile.agent-linux); without it memmap2
-# also looks absent. Remediation of the rest: VEZHA-185 phase 3.
+# also looks absent. All four wait on upstream releases (IronRDP / sspi, enigo 0.6): see their reasons below.
 
 # [unmaintained] atomic-polyfill is unmaintained
 # Reason: lockfile-only, not compiled for any shipped target (cargo tree finds it for no target): it is the optional polyfill of heapless 0.7, which comes in through ironrdp-connector 0.12 -> sspi 0.23 (`scard` feature) -> winscard 0.4 -> iso7816 0.1 -> heapless 0.7, and heapless only uses it on targets without native compare-and-swap atomics. Unmaintained is informational. It leaves when winscard / iso7816 move to heapless 0.8+, which needs an IronRDP / sspi release that does (none at the 2026-11-18 baseline).
 RUSTSEC-2023-0089 atomic-polyfill
-
-# [unmaintained] chrono is unmaintained
-# Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is a direct dependency used all over the agent; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
-RUSTSEC-2026-0543 chrono
 
 # [unsound] Unchecked pointer offset in crate `memmap2`
 # Reason: NOT lockfile-only: memmap2 0.8.0 IS compiled into the Linux agent (gnu and musl, x86_64 and aarch64) when it is built with `--features enigo`, as every release is: enigo 0.2.1 depends on xkbcommon 0.7 unconditionally on cfg(all(unix, not(macos))) and xkbcommon 0.7 depends on memmap2 (`cargo tree --features enigo --target x86_64-unknown-linux-musl -i memmap2`); it is not in the Windows or macOS builds. It is nevertheless unreachable: the unsound functions (Mmap::advise_range, unchecked_advise_range, flush_range, flush_async_range) are not called by xkbcommon 0.7 (its only use is `MmapOptions::map_copy_read_only` in `Keymap::new_from_fd`, a Wayland keymap path) or by the agent. A fixed memmap2 (>= 0.9.11) arrives with enigo 0.6 / xkbcommon 0.9; that bump compiles on Linux and Windows but was not adopted: enigo 0.6 rewrites the input-injection backends on Windows, macOS and Linux and nothing here can run them; it is kept on the local branch vezha52-p2-candidate-enigo06 (commit 260dc91) for the owner.

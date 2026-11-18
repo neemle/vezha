@@ -19,7 +19,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sysinfo = "0.30"
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["large-dates"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 async-trait = "0.1"
 thiserror = "1"
@@ -58,7 +58,6 @@ scrap = "0.5"
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.6"
 winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi", "wingdi", "winuser", "windef"] }
-wmi = "0.13"
 # RDP bridge (Windows only): the agent acts as a loopback RDP client to the
 # host's own Remote Desktop service, so a viewer gets a real RDP session
 # (own virtual display, dynamic resize, audio both ways) even with nobody

@@ -172,7 +172,11 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `datetime_tests.rs` does. Do not call `time` (or any date crate) outside that module. `time` has the `large-dates`
   feature on so that the facade can keep chrono's year range (-262143..=262142); the facade, not `time`, enforces it.
   The one recorded difference: a leap second (`:60`) is read as the first instant of the next minute (chrono kept it
-  distinct and printed `:60` back). `RUSTSEC-2026-0543` must not come back: `cargo tree -i chrono` is empty.
+  distinct and printed `:60` back). The agent has the same seam in `agent/src/clock.rs` (`Timestamp`, the access-log
+  reader, the snapshot names, and the JSON of the watch configuration, which stays RFC 3339 with `Z` so that a
+  `watch.json` written by an older agent still loads); `agent/src/clock/tests.rs` pins it. The agent no longer
+  depends on `wmi` either (it was never used, and it was the other crate that pulled chrono in). `RUSTSEC-2026-0543`
+  must not come back: `cargo tree -i chrono` is empty in both lockfiles.
 - **Landing the formatting commit** `c975708`: land it on its own (merge or fast-forward,
   never squashed with the CI commits) and keep it listed in `.git-blame-ignore-revs`; a later
   in-flight branch can be replayed with

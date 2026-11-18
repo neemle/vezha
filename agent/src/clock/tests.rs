@@ -482,10 +482,6 @@ const SERDE_DE: &[(&str, Option<&str>)] = &[
     ("1.5", None),
     ("true", None),
     ("[]", None),
-    (
-        "\"2020-01-05T10:20:60Z\"",
-        Some("2020-01-05T10:20:60+00:00"),
-    ),
 ];
 
 /// `epoch_date(epoch)`.
@@ -509,36 +505,41 @@ const EPOCH_DATE: &[(i64, Option<&str>)] = &[
     (4102444800_i64, Some("2100-01-01")),
 ];
 
-/// Leap seconds (`:60`) as (reader, input, expected). chrono keeps a leap second as a distinct instant and prints :60.
+/// Leap seconds (`:60`) as (reader, input, expected). The chrono implementation
+/// kept a leap second as a distinct instant and printed it back as `:60`
+/// (`2024-01-05T10:20:60+00:00`); `time` cannot represent one, so it is read as
+/// the first instant of the next minute. The one recorded difference of the
+/// crate replacement (VEZHA-52 phase 3): the instant is the same, only its text
+/// differs, and only where a leap second is both accepted and echoed back.
 const LEAP: &[(&str, &str, &str)] = &[
     (
         "clf",
         "05/Jan/2024:10:20:60 +0000",
-        "2024-01-05T10:20:60+00:00",
+        "2024-01-05T10:21:00+00:00",
     ),
     (
         "clf",
         "31/Dec/2023:23:59:60 +0000",
-        "2023-12-31T23:59:60+00:00",
+        "2024-01-01T00:00:00+00:00",
     ),
     (
         "clf",
         "31/Dec/2023:23:59:60 -0100",
-        "2024-01-01T00:59:60+00:00",
+        "2024-01-01T01:00:00+00:00",
     ),
-    ("snapshot", "20240105T102060Z", "2024-01-05T10:20:60+00:00"),
+    ("snapshot", "20240105T102060Z", "2024-01-05T10:21:00+00:00"),
     (
         "strict",
         "2020-01-05T10:20:60Z",
-        "2020-01-05T10:20:60+00:00",
+        "2020-01-05T10:21:00+00:00",
     ),
     (
         "strict",
         "2020-01-05T23:59:60Z",
-        "2020-01-05T23:59:60+00:00",
+        "2020-01-06T00:00:00+00:00",
     ),
-    ("lax", "2020-01-05T10:20:60Z", "2020-01-05T10:20:60+00:00"),
-    ("lax", "2020-01-05T23:59:60Z", "2020-01-05T23:59:60+00:00"),
+    ("lax", "2020-01-05T10:20:60Z", "2020-01-05T10:21:00+00:00"),
+    ("lax", "2020-01-05T23:59:60Z", "2020-01-06T00:00:00+00:00"),
 ];
 
 #[test]
