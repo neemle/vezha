@@ -5,11 +5,11 @@
 # Baseline of 2026-11-18 (VEZHA-52 phase 1 / VEZHA-186: Rust 1.100.0 and a semver-compatible cargo update): rust-backend/Cargo.lock,
 # cargo-audit 0.23.0, RustSec advisory database of 2026-11-17 (1527 advisories). 3 entries remain: 2 pre-existing vulnerabilities
 # (crypto-bigint 0.5.5 and rsa 0.9.10, both pulled in by jsonwebtoken 10: they need a major upgrade or a replacement) and 1 new
-# unmaintained entry (chrono, RUSTSEC-2026-0543, published after the previous baseline). The update alone cleared the other 24
+# unmaintained entry (chrono, RUSTSEC-2026-0543, only in the RustSec database snapshot of 2026-11-17, not in the 2026-11-15 one). The update alone cleared the other 24
 # entries of the 2026-11-17 baseline. Remediation: VEZHA-52 / VEZHA-185.
 
 # [unmaintained] chrono is unmaintained
-# Reason: RUSTSEC-2026-0543 was published after the 2026-11-17 baseline (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is used all over the code; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
+# Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is used all over the code; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
 RUSTSEC-2026-0543 chrono
 
 # [vulnerability] Multiple timing variability issues in operations intended to be constant-time
