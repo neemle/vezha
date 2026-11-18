@@ -22,7 +22,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = "0.22"
 rustls-pemfile = "2"
 tokio-rustls = "0.25"
-rcgen = "0.12"
 async-trait = "0.1"
 thiserror = "1"
 dirs = "5"
