@@ -3,32 +3,30 @@
 # an entry that is no longer reported can (and should) be deleted. Refresh: scripts/ci/audit-gate.sh --refresh agent
 #
 # Baseline of 2026-11-18 (VEZHA-52 phase 2): agent/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-11-17
-# (1527 advisories). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) left 15 entries; the tonic 0.11 -> 0.14 upgrade
-# of phase 2 (tonic pulled rustls 0.22, rustls-webpki 0.102, h2 0.3 and rustls-pemfile; the agent also had three unused direct
-# dependencies on rustls 0.22, tokio-rustls 0.25 and rustls-pemfile, now removed) cleared 9 of them (h2, rustls x2, rustls-webpki x5,
-# rustls-pemfile). Every remaining entry is either chrono (phase 3), an unmaintained / unsound crate, or the RDP stack that is only
-# compiled for Windows (see the reason of each entry). Remediation of the rest: VEZHA-185 phase 3.
+# (1527 advisories). Phase 1 (Rust 1.100.0 and a semver-compatible cargo update) left 15 entries. Phase 2 cleared 10 of them:
+# tonic 0.11 -> 0.14 (it pulled rustls 0.22, rustls-webpki 0.102, h2 0.3 and rustls-pemfile; three unused direct dependencies on
+# rustls 0.22, tokio-rustls 0.25 and rustls-pemfile were also removed) cleared h2, rustls x2, rustls-webpki x5 and rustls-pemfile;
+# portable-pty 0.8 -> 0.9 cleared serial. 5 entries remain: chrono (phase 3), the RDP stack's rsa (Windows only, held by an exact
+# pin of IronRDP), and three crates that sit in the lockfile but are not compiled for any target the agent ships (memmap2,
+# pin-utils, atomic-polyfill: `cargo tree --target <t> -i <crate>` finds none of them for linux gnu/musl, windows msvc or macOS).
+# Remediation of the rest: VEZHA-185 phase 3.
 
 # [unmaintained] atomic-polyfill is unmaintained
-# Reason: Windows-only and not reachable as a vulnerability: pulled by ironrdp-connector 0.12 -> sspi 0.23 -> winscard 0.4 -> iso7816 0.1 -> heapless 0.7 (smart-card emulation code that the agent's username/password RDP login never calls). Unmaintained is informational (it is a polyfill for atomics on targets without them). It leaves when winscard / iso7816 move to heapless 0.8+, which needs a new IronRDP / sspi release (not available at the 2026-11-18 baseline).
+# Reason: lockfile-only, not compiled for any shipped target (cargo tree finds it for no target): it is the optional polyfill of heapless 0.7, which comes in through ironrdp-connector 0.12 -> sspi 0.23 (`scard` feature) -> winscard 0.4 -> iso7816 0.1 -> heapless 0.7, and heapless only uses it on targets without native compare-and-swap atomics. Unmaintained is informational. It leaves when winscard / iso7816 move to heapless 0.8+, which needs an IronRDP / sspi release that does (none at the 2026-11-18 baseline).
 RUSTSEC-2023-0089 atomic-polyfill
 
 # [unmaintained] chrono is unmaintained
-# Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is used all over the code; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
+# Reason: RUSTSEC-2026-0543 is dated 2026-09-14 but entered the RustSec database after the snapshot of 2026-11-15 that the previous baseline was taken with (chrono 0.4.45 is the latest 0.4 and is still flagged). chrono is a direct dependency used all over the agent; replacing it is phase 3 of VEZHA-185 (item 3: no unmaintained crate), so it is accepted until then.
 RUSTSEC-2026-0543 chrono
 
 # [unsound] Unchecked pointer offset in crate `memmap2`
-# Reason: memmap2 0.8.0 is pulled only by xkbcommon 0.7 <- enigo 0.2 (the optional `enigo` feature, built into the release agents for VNC input injection; the Wayland keymap path). The unsound API is a pointer offset that is not bounds-checked by memmap2; the agent never calls memmap2 itself and xkbcommon maps the keymap file descriptor of the local compositor. Not reachable from the network. It leaves with an enigo / xkbcommon release that uses memmap2 >= 0.9.
+# Reason: lockfile-only, not compiled for any shipped target: memmap2 0.8.0 comes from xkbcommon 0.7 <- enigo 0.2's non-default `wayland` feature (the agent uses enigo's default `xdo` backend), so no build contains it. Even if it were built, the unsound functions (Mmap::advise_range, unchecked_advise_range, flush_range, flush_async_range) are not called by xkbcommon 0.7 (it only uses MmapOptions to map a keymap) or by the agent. A fixed memmap2 (>= 0.9.11) arrives with enigo 0.6 / xkbcommon 0.9; that bump was compiled on Linux but not adopted, see the VEZHA-52 phase 2 report (enigo 0.6 rewrites the input-injection backends on Windows, macOS and Linux and nothing here can run them).
 RUSTSEC-2026-0186 memmap2
 
 # [unmaintained] `pin-utils` is unmaintained
-# Reason: tiny macro crate (pin_mut!) with no known vulnerability; pulled by nix 0.25 <- portable-pty 0.8 (terminal feature) and, on Windows only, by async-dnssd <- sspi 0.23 <- ironrdp-connector. It leaves with portable-pty 0.9 (nix) and a newer sspi.
+# Reason: lockfile-only, not compiled for any shipped target: the only remaining consumer is async-dnssd, a macOS / iOS-only dependency of sspi 0.23 (the Windows-only RDP stack), so it is never built together with sspi. portable-pty 0.8 (nix 0.25) was the other consumer and is gone since 0.9. Unmaintained is informational (macro crate, no vulnerability). It leaves with an sspi release that drops async-dnssd or pin-utils.
 RUSTSEC-2026-0441 pin-utils
 
 # [vulnerability] Marvin Attack: potential key recovery through timing sidechannels
-# Reason: rsa 0.10.0-rc.18 is Windows-only (cfg(windows) RDP bridge, vnc/rdp.rs): picky 7.0.0-rc.26 and sspi 0.23.0 <- ironrdp-connector 0.12. The advisory concerns RSA private-key operations (decryption / signing) observable by a timing oracle. The bridge connects to the host's own Remote Desktop service on 127.0.0.1 with Credentials::UsernamePassword (NTLM / CredSSP); sspi uses its rsa code only in the smart-card and PKU2U (certificate Kerberos) paths and picky for SSH / JOSE / X.509 key handling, none of which the bridge calls, and the peer is the loopback interface, so there is no remote timing oracle. Fix: rsa >= 0.10.0 (final); it arrives with a picky release that depends on it (see the stack-3 commit message for what was tried).
+# Reason: rsa 0.10.0-rc.18 is compiled for Windows only (the cfg(windows) RDP bridge, vnc/rdp.rs) via picky 7.0.0-rc.26 and sspi 0.23.0 <- ironrdp-connector 0.12.0. Fix is rsa >= 0.10.0, but ironrdp-connector 0.12.0 (the latest release) requires `picky = "=7.0.0-rc.26"` exactly, so the lockfile cannot move picky to rc.29 (cargo refuses) until IronRDP publishes a release that does; a git or patched dependency was not taken. Reachability: the Marvin attack is a timing oracle on RSA private-key operations (decryption / signing). The bridge only connects to the host's own Remote Desktop service on 127.0.0.1 with Credentials::UsernamePassword (NTLM / CredSSP over TLS), where the agent only handles the server's public key; sspi runs RSA private-key operations only in its smart-card (winscard) and PKU2U certificate paths, which that login never selects, and the peer is the loopback interface, so there is no remote timing oracle. Removing it needs the IronRDP release above.
 RUSTSEC-2023-0071 rsa
-
-# [unmaintained] `serial` crate is unmaintained
-# Reason: `serial` 0.4.0 is pulled by portable-pty 0.8 (the terminal feature, Unix and Windows PTY creation; the agent opens PTYs only, never a serial port). Unmaintained is informational. It leaves with portable-pty 0.9 if that release drops it.
-RUSTSEC-2017-0008 serial
