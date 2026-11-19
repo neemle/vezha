@@ -522,7 +522,10 @@ an agent that is really connected to the hub.
   `a_refused_otp_call_creates_no_row_where_there_was_none`,
   `the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path`,
   `a_grant_holder_mints_otps_unless_a_member_row_says_otherwise`,
-  `the_otp_role_check_comes_after_authentication_existence_and_membership`, and in
+  `the_otp_role_check_comes_after_authentication_existence_and_membership`,
+  `a_refused_otp_call_writes_nothing_to_any_table` (added by the QA: a hash of EVERY table of the
+  schema before and after a refused Viewer / Manager call; a side effect before the gate that is not an
+  OTP, such as an audit row, passed the three-table check), and in
   `grpc_ingress_tests.rs` `the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_or_manager_mints_none`
   (an Admin's and a platform admin's join OTP enrols a server through the enrollment service, an Admin's
   reconnect OTP reconnects it and rotates the secret, a Viewer and a Manager leave no row). Plain tier:
