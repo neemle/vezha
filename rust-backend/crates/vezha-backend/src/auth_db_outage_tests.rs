@@ -626,6 +626,38 @@ async fn db_with_a_healthy_database_the_decisions_are_unchanged() {
     }
 }
 
+/// Third situation of the rule, called directly with a healthy database: a row that
+/// is not there marks nothing blocked or deleted, so it passes (it is only reachable
+/// when the row vanishes between the two lookups of a request: the first one has
+/// just created or loaded it), and the seeded rows are decided with their own 403
+/// codes. QA of VEZHA-96: a mutation that refused a missing row survived the suite.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes() {
+    let world = World::new().await;
+    let state = &world.app.state;
+    assert!(
+        reject_if_blocked_or_deleted(state, &Uuid::new_v4())
+            .await
+            .is_ok(),
+        "no row: nothing marks the account blocked or deleted"
+    );
+    assert!(
+        reject_if_blocked_or_deleted(state, &world.fx.outsider.id)
+            .await
+            .is_ok()
+    );
+    for (user, code) in [
+        (&world.fx.blocked, 0x0001_0017),
+        (&world.fx.deleted, 0x0001_0016),
+    ] {
+        let err = reject_if_blocked_or_deleted(state, &user.id)
+            .await
+            .expect_err("refused");
+        assert_eq!((err.status, err.code), (StatusCode::FORBIDDEN, code));
+    }
+}
+
 /// An established terminal / VNC / exec session is authorised once, at the
 /// upgrade, and then re-checked every minute by `run_ws_with_session_watchdog`.
 /// A database that cannot answer at a tick does not end the session (a hiccup
