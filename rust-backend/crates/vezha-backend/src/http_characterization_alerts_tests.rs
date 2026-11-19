@@ -162,16 +162,16 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "send-otp writes the code (otps table and memory) and starts the 2-minute resend guard BEFORE it sends the mail: when the SMTP server refuses (550, 554, 535) or drops the connection, or the stored address does not parse, the answer is a 500 but a valid code nobody received is stored, the next try within two minutes is refused with 'verification code already sent, please wait' (proven by the dedicated test: no mail was ever delivered), and the 500 message repeats the SMTP server's own reply text to the caller (`failed to send email: permanent error (550): 5.1.1 no such mailbox`) (VEZHA-103)",
     ),
     (
-        "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report / integrity_watch_create_as_viewer_is_accepted / forensic_start_defaults_to_seven_days",
-        "the agent proxies authorise with 'is a member of the server's cluster' only: a Viewer (and a Manager) can create, change and delete directory-integrity watches on the customer's host, reset a baseline, trigger snapshots and start a web-log forensic scan of up to 30 days; the matrices show every member role relaying the command. The terminal / VNC routes require Admin or Owner (`verify_server_admin_access`), these do not. None of it leaves an audit row (the probes show audit_log 3 -> 3 for every case that writes). Proven by the matrices and the probes (VEZHA-104)",
+        "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report",
+        "SEVERITY LOW (a product question, not a defect of the fix). The nine WRITE routes of the integrity and forensic proxies (watch create / update / delete, reset-baseline, run-now, diff start / delete, forensic start / delete) need the Manager role or higher (`verify_server_forensics_write_access`, 0x000B000B; a Viewer is refused after sign-in and membership and before the licence check, the body and the agent: VEZHA-104, which was a MEDIUM bug: any member, a Viewer included, could change watches on the customer's host and start a 30-day log scan). Manager is allowed on purpose, as for service and container control (VEZHA-137); the terminal and VNC need Admin or Owner, so whether a Manager should be able to reset a baseline or start a 30-day scan when it cannot open a shell is undecided. An allowed, successful call now leaves one audit row (IntegrityWatchCreate / IntegrityWatchUpdate / IntegrityWatchDelete / IntegrityBaselineReset / IntegritySnapshotRun / IntegrityDiffStart / IntegrityDiffDelete / ForensicReportStart / ForensicReportDelete: `audit_log rows 3 -> 4` in the owner's cases); a denied call writes none, like every refusal of this API. The READ routes (list, get, status, snapshots, chunks) stay membership-only and are unchanged (their matrices show the Viewer with 200). Proof: the matrices and the dedicated tests of suite 5 (VEZHA-104)",
     ),
     (
         "create_alert_rule_as_viewer_is_accepted / create_group_as_viewer_is_accepted / create_favorite_as_viewer_is_accepted / matrix_post_alert_rule / matrix_post_alert_rule_group / matrix_post_process_favorite",
         "creating alert rules, rule groups and process favorites needs cluster access only: the Viewer role (read-only everywhere else in the product: a Viewer cannot acknowledge an incident) can create all three, and favorites and groups are shared by the whole cluster. Only outsiders, blocked and deleted accounts are refused. Proven by the snapshots (VEZHA-105)",
     ),
     (
-        "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / integrity_watch_create_relays_the_patterns_joined_by_newlines / forensic_start_relays_the_scan_with_the_requested_days / telegram_link_ok_stores_a_token_for_the_caller",
-        "none of the writes of this suite except the incident acknowledgement leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels, link tokens, integrity watches and forensic scans are unaudited. Proven by the probes (VEZHA-106)",
+        "create_alert_rule_ok / create_group_ok / create_favorite_ok / create_channel_email_builds_the_config_from_the_address / telegram_link_ok_stores_a_token_for_the_caller",
+        "none of the writes of this suite except the incident acknowledgement and (since VEZHA-104) the nine integrity and forensic writes leaves an audit row (audit_log rows 3 -> 3 in each): the fixture's audit table contains a 'CreateAlertRule' action, but no handler writes it; rules, groups, favorites, channels and link tokens are unaudited. Proven by the probes (VEZHA-106)",
     ),
     // ---- silently dead or wrong alerts -------------------------------------
     (
@@ -1957,7 +1957,7 @@ fn proxy_cases() -> Vec<Case> {
             .own_db()
             .probes(none),
         case("forensic_start_defaults_to_seven_days", "POST", FORENSIC)
-            .bearer_of(Viewer)
+            .bearer_of(Owner)
             .json("{}")
             .env(json)
             .shared_db(),
@@ -2034,7 +2034,7 @@ fn proxy_cases() -> Vec<Case> {
             .json(r#"{"path":"/etc","includes":["**/*.conf","**/*.inc"]}"#)
             .env(json)
             .shared_db(),
-        case("integrity_watch_create_as_viewer_is_accepted", "POST", WATCHES)
+        case("integrity_watch_create_as_viewer_is_denied", "POST", WATCHES)
             .bearer_of(Viewer)
             .json(WATCH_BODY)
             .env(json)

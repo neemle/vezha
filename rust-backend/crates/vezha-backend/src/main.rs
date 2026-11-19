@@ -13853,11 +13853,24 @@ async fn forensic_start(
     Json(body): Json<ForensicStartRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // A log scan of up to 30 days runs on the customer's host: Manager or higher
+    // (VEZHA-104). The role is decided before the licence and before anything is sent.
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
     let params = HashMap::from([("days".to_string(), days.to_string())]);
-    run_agent_json_command(&state, server_id, 20, params).await
+    let result = run_agent_json_command(&state, server_id, 20, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "ForensicReportStart",
+        serde_json::json!({ "days": days }),
+    )
+    .await;
+    Ok(result)
 }
 
 async fn forensic_status(
@@ -13902,11 +13915,22 @@ async fn forensic_delete(
     AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
-    let params = HashMap::from([("report_id".to_string(), report_id)]);
-    run_agent_json_command(&state, server_id, 23, params).await
+    let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
+    let result = run_agent_json_command(&state, server_id, 23, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "ForensicReportDelete",
+        serde_json::json!({ "report_id": report_id }),
+    )
+    .await;
+    Ok(result)
 }
 
 // ───── Directory integrity (Total plan) ─────
@@ -13969,10 +13993,23 @@ async fn integrity_watch_create(
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Every write of the integrity feature changes what runs on the host: Manager or
+    // higher (VEZHA-104). The read routes stay membership-only.
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let params = build_watch_set_params(None, &body)?;
-    run_agent_json_command(&state, server_id, 25, params).await
+    let result = run_agent_json_command(&state, server_id, 25, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityWatchCreate",
+        serde_json::json!({ "path": body.path }),
+    )
+    .await;
+    Ok(result)
 }
 
 async fn integrity_watch_get(
@@ -13995,11 +14032,22 @@ async fn integrity_watch_update(
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
-    run_agent_json_command(&state, server_id, 25, params).await
+    let result = run_agent_json_command(&state, server_id, 25, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityWatchUpdate",
+        serde_json::json!({ "watch_id": watch_id, "path": body.path }),
+    )
+    .await;
+    Ok(result)
 }
 
 async fn integrity_watch_delete(
@@ -14008,11 +14056,22 @@ async fn integrity_watch_delete(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
-    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
-    run_agent_json_command(&state, server_id, 26, params).await
+    let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
+    let result = run_agent_json_command(&state, server_id, 26, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityWatchDelete",
+        serde_json::json!({ "watch_id": watch_id }),
+    )
+    .await;
+    Ok(result)
 }
 
 // ───── Per-watch lifecycle ─────
@@ -14023,11 +14082,22 @@ async fn integrity_reset_baseline(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
-    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
-    run_agent_json_command(&state, server_id, 27, params).await
+    let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
+    let result = run_agent_json_command(&state, server_id, 27, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityBaselineReset",
+        serde_json::json!({ "watch_id": watch_id }),
+    )
+    .await;
+    Ok(result)
 }
 
 async fn integrity_snapshot_list(
@@ -14049,11 +14119,22 @@ async fn integrity_snapshot_run_now(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
-    let params = HashMap::from([("watch_id".to_string(), watch_id)]);
-    run_agent_json_command(&state, server_id, 33, params).await
+    let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
+    let result = run_agent_json_command(&state, server_id, 33, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegritySnapshotRun",
+        serde_json::json!({ "watch_id": watch_id }),
+    )
+    .await;
+    Ok(result)
 }
 
 async fn integrity_diff_start(
@@ -14063,17 +14144,33 @@ async fn integrity_diff_start(
     Json(body): Json<IntegrityDiffRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     validate_snapshot_ts(&body.from_ts)?;
     validate_snapshot_ts(&body.to_ts)?;
+    let audit = serde_json::json!({
+        "watch_id": watch_id,
+        "from_ts": body.from_ts,
+        "to_ts": body.to_ts,
+    });
     let params = HashMap::from([
         ("watch_id".to_string(), watch_id),
         ("from_ts".to_string(), body.from_ts),
         ("to_ts".to_string(), body.to_ts),
     ]);
-    run_agent_json_command(&state, server_id, 29, params).await
+    let result = run_agent_json_command(&state, server_id, 29, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityDiffStart",
+        audit,
+    )
+    .await;
+    Ok(result)
 }
 
 async fn integrity_diff_status(
@@ -14133,11 +14230,24 @@ async fn integrity_diff_delete(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
-    let params = HashMap::from([("report_id".to_string(), report_id)]);
-    run_agent_json_command(&state, server_id, 32, params).await
+    let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
+    let result = run_agent_json_command(&state, server_id, 32, params).await?;
+    audit_server_write(
+        &state,
+        &headers,
+        cluster_id,
+        &auth,
+        server_id,
+        "IntegrityDiffDelete",
+        // the watch id of the path is never sent to the agent nor validated by this
+        // route, so it is not written either
+        serde_json::json!({ "report_id": report_id }),
+    )
+    .await;
+    Ok(result)
 }
 
 /// Shared upsert-params builder. The agent treats empty `watch_id` as
@@ -15690,6 +15800,75 @@ async fn verify_server_manager_access(
             "Manager, Admin or Owner role required to control services and docker on a server",
         ))
     }
+}
+
+/// Role gate for the WRITE routes of the directory-integrity and web-forensic
+/// features (VEZHA-104): create / update / delete a watch, reset its baseline,
+/// run a snapshot now, start / delete a diff, start / delete a forensic report
+/// (a log scan of up to 30 days). The agent executes every one of them on the
+/// host, so the read-only Viewer role is refused. Same ladder, platform-admin
+/// and grant-holder rules and membership-first order as
+/// `verify_server_manager_access` (Owner, Admin or Manager pass), with its own
+/// code and text because that message is about services and docker.
+///
+/// Call it right after `require_user`, before the licence check and before
+/// anything is sent to the agent. The read routes (list, get, status, chunk)
+/// stay on `verify_server_access`.
+async fn verify_server_forensics_write_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) =
+        server_role_allows(state, server_id, auth, cluster_role_rank("Manager")).await?;
+    if allowed {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(
+            0x000B000B,
+            "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+        ))
+    }
+}
+
+/// One `audit_log` row for an ALLOWED, SUCCESSFUL write on a server, in the
+/// shape of the terminal rows: `resource_type` "Server", `resource_id` the
+/// server, the client IP, small JSON metadata. Written under the cluster of
+/// the server (the value `verify_server_*` returned), never the path's. A
+/// failed write is only logged (like every other audit row of this API), so the
+/// action the user asked for is never failed by it; with no business database
+/// (the in-memory store) nothing is written.
+async fn audit_server_write(
+    state: &AppState,
+    headers: &HeaderMap,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+    server_id: Uuid,
+    action: &str,
+    metadata: serde_json::Value,
+) {
+    let Some(ref pool) = state.business_db else {
+        return;
+    };
+    let db = match pool.get().await {
+        Ok(db) => db,
+        Err(e) => {
+            warn!(code = e.code, error = %e.message, %action, "audit_log write skipped: no database connection");
+            return;
+        }
+    };
+    let ip = extract_client_ip(headers);
+    write_audit_log(
+        &db,
+        cluster_id,
+        auth.user_id,
+        action,
+        "Server",
+        Some(server_id),
+        Some(&metadata.to_string()),
+        ip.as_deref(),
+    )
+    .await;
 }
 
 /// Membership check plus the caller's effective rank against `max_rank`

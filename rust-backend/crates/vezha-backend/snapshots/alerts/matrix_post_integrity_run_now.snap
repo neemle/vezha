@@ -9,7 +9,7 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}
   owner           200 | agent commands relayed: 1
   Admin           200 | agent commands relayed: 1
   Manager         200 | agent commands relayed: 1
-  Viewer          200 | agent commands relayed: 1
+  Viewer          403 0x000B000B Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server | agent commands relayed: 0
   outsider        403 0x00030022 No access to this server | agent commands relayed: 0
   blocked         403 0x00010017 account has been blocked | agent commands relayed: 0
   deleted         403 0x00010016 account has been deleted | agent commands relayed: 0

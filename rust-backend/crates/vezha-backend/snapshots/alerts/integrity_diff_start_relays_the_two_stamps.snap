@@ -13,7 +13,7 @@ content-type: application/json
 }
 
 database rows, before -> after the call:
-  audit_log rows: 3 -> 3
+  audit_log rows: 3 -> 4
 
 agent commands the backend relayed over NATS:
   1. subject vezha.cmd.<server-web> {"command_type":29,"params":{"from_ts":"baseline","to_ts":"20260422T040000Z","watch_id":"<watch-1>"}}

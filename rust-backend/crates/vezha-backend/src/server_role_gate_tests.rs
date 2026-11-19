@@ -1,5 +1,6 @@
-//! The two server role gates (`verify_server_admin_access` for the remote-control routes,
-//! `verify_server_manager_access` for service / container control and image prune: VEZHA-137)
+//! The three server role gates (`verify_server_admin_access` for the remote-control routes,
+//! `verify_server_manager_access` for service / container control and image prune: VEZHA-137,
+//! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104)
 //! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
 //!
 //! The HTTP characterization suites only reach these gates through the database tier, so the
@@ -15,11 +16,12 @@ use crate::pg_test_harness::TestDb;
 /// What a caller gets from the two gates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expect {
-    /// Admin gate and manager gate both pass (Owner, Admin, platform admin, owner-equivalent grant).
+    /// Every gate passes (Owner, Admin, platform admin, owner-equivalent grant).
     Both,
-    /// Only the manager gate passes (Manager): 0x000B0009 from the admin gate.
+    /// Only the manager-level gates pass (Manager): 0x000B0009 from the admin gate.
     ManagerOnly,
-    /// A member whose role is too low for both (Viewer, an unknown role): 0x000B0009 and 0x000B000A.
+    /// A member whose role is too low for all of them (Viewer, an unknown role): 0x000B0009,
+    /// 0x000B000A and 0x000B000B.
     Neither,
     /// No access to the cluster at all: 0x00030022 from both.
     Outsider,
@@ -40,21 +42,39 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
     for case in cases {
         let admin = code_of(verify_server_admin_access(state, server, &case.auth).await);
         let manager = code_of(verify_server_manager_access(state, server, &case.auth).await);
-        let (want_admin, want_manager) = match case.expect {
-            Expect::Both => (Ok(cluster), Ok(cluster)),
-            Expect::ManagerOnly => (forbidden(0x000B0009), Ok(cluster)),
-            Expect::Neither => (forbidden(0x000B0009), forbidden(0x000B000A)),
-            Expect::Outsider => (forbidden(0x00030022), forbidden(0x00030022)),
+        let forensics =
+            code_of(verify_server_forensics_write_access(state, server, &case.auth).await);
+        let (want_admin, want_manager, want_forensics) = match case.expect {
+            Expect::Both => (Ok(cluster), Ok(cluster), Ok(cluster)),
+            Expect::ManagerOnly => (forbidden(0x000B0009), Ok(cluster), Ok(cluster)),
+            Expect::Neither => (
+                forbidden(0x000B0009),
+                forbidden(0x000B000A),
+                forbidden(0x000B000B),
+            ),
+            Expect::Outsider => (
+                forbidden(0x00030022),
+                forbidden(0x00030022),
+                forbidden(0x00030022),
+            ),
         };
         assert_eq!(admin, want_admin, "admin gate for {}", case.label);
         assert_eq!(manager, want_manager, "manager gate for {}", case.label);
+        assert_eq!(
+            forensics, want_forensics,
+            "integrity / forensic write gate for {}",
+            case.label
+        );
     }
     // An unknown server is a 404 for everyone, from both gates, before any role is looked at.
     for case in cases {
         let unknown = Uuid::new_v4();
         let admin = code_of(verify_server_admin_access(state, unknown, &case.auth).await);
         let manager = code_of(verify_server_manager_access(state, unknown, &case.auth).await);
+        let forensics =
+            code_of(verify_server_forensics_write_access(state, unknown, &case.auth).await);
         assert_eq!(admin, manager, "unknown server, {}", case.label);
+        assert_eq!(admin, forensics, "unknown server, {}", case.label);
         assert_eq!(
             admin.unwrap_err().0,
             StatusCode::NOT_FOUND,
