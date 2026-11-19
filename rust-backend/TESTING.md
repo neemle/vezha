@@ -508,7 +508,7 @@ an agent that is really connected to the hub.
 - **Join and reconnect OTPs (VEZHA-197).** `POST .../servers/generate-otp` (enrol a new server)
   and `POST .../servers/{id}/reconnect-otp` (take a server record over and rotate its identity secret)
   need the cluster Admin or Owner role (`OTP_MINT_MIN_ROLE`, the ONE constant of both routes and both
-  storage paths; platform admins and grant holders rank as Owner). Manager and Viewer get a 403 after
+  storage paths; platform admins pass and grant holders rank as Owner unless a member row says otherwise). Manager and Viewer get a 403 after
   authentication, existence and membership (an outsider keeps `0x0003000C` / `0x00030011`, an unknown
   cluster or server its 404) and before any code is generated: `0x0003002A` (join) and `0x0003002C`
   (reconnect) on the database path, `0x0003002B` and `0x0003002D` in memory; the role is the caller's role

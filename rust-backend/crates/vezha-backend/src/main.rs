@@ -12820,8 +12820,10 @@ fn cluster_role_rank(role: &str) -> u8 {
 /// mint either. ONE constant for both routes and both storage paths: a product decision
 /// to let Managers do it too is a change of this single line (`"Admin"` -> `"Manager"`;
 /// the refusal text follows, and the tests that expect Manager to be refused flip).
-/// Platform admins, cluster owners and grant holders rank as Owner
-/// (`get_caller_cluster_role_db` / `_mem`), so they always pass.
+/// Platform admins and cluster owners always pass. A grant holder passes only when no
+/// `cluster_members` row says otherwise: `get_caller_cluster_role_db` ranks a grant holder as
+/// Owner (TASK-039-J) but reads the member row first, so a Viewer who also holds a grant stays
+/// a Viewer here, exactly as on every other role gate (`verify_server_role`, the audit log).
 const OTP_MINT_MIN_ROLE: &str = "Admin";
 
 /// Whether a caller with this cluster rank (`None`: no role found, which counts as the
