@@ -1,0 +1,549 @@
+//! The blocked / deleted check when the database cannot answer (VEZHA-96).
+//!
+//! Every authenticated request asks the business database twice: who owns this
+//! token (`ensure_oidc_user_db`, by e-mail) and is that account blocked or
+//! deleted (`reject_if_blocked_or_deleted`, by id). The second answer used to be
+//! swallowed when `pool.get()` or the query failed, so a blocked or deleted user
+//! passed. `FaultyPostgres` (see `db_fault_harness`) puts a database that can go
+//! away in front of the real pool; the identity provider stub's JWKS hook breaks
+//! it BETWEEN the two lookups (the JWKS is fetched by `verify_admin_role`, which
+//! runs after the first lookup and before the second).
+//!
+//! * the plain-tier tests call the function against a pool whose connection is
+//!   dead, or whose every statement fails (a fake server, no database);
+//! * the `db_*` tests (`#[ignore]`, see `rust-backend/TESTING.md`) drive the
+//!   whole router over a disposable Postgres.
+//!
+//! `/api/auth/me` is the route that shows the bug in an HTTP answer: after the
+//! extractor it reads the in-memory store only, so nothing else in the request
+//! touches the database. Routes that do touch it fail on their own while the
+//! database is down, which would hide the missing refusal.
+
+use super::db_fault_harness::FaultyPostgres;
+use super::http_harness::{HttpResponse, TestApp, TestRequest};
+use super::oidc_stub::*;
+use super::pg_test_harness::TestDb;
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A route that reads only the in-memory store after the extractor.
+const ME_ROUTE: &str = "/api/auth/me";
+/// A route whose handler uses the database (`require_user`).
+const USER_ROUTE: &str = "/api/clusters";
+/// A platform-admin route (`require_admin`).
+const ADMIN_ROUTE: &str = "/api/platform-admin/users";
+/// Scrape route: its auth is `require_prometheus_auth` (the OIDC extractor too).
+const METRICS_ROUTE: &str = "/metrics";
+
+const ERR_DELETED: &str = "0x00010016";
+const ERR_BLOCKED: &str = "0x00010017";
+const ERR_MISSING_TOKEN: &str = "0x00010023";
+const ERR_METRICS_MISSING_TOKEN: &str = "0x000A0001";
+/// `PgPool::get` could not reconnect (answered by the FIRST lookup).
+const ERR_POOL_UNAVAILABLE: &str = "0x00090001";
+/// A statement of the FIRST lookup failed.
+const ERR_FIRST_LOOKUP_FAILED: &str = "0x00FF0002";
+
+/// A state of `app` whose business pool is `pool` (everything else shared).
+fn app_with_pool(app: TestApp, pool: PgPool) -> TestApp {
+    let mut state = (*app.state).clone();
+    state.business_db = Some(pool);
+    let state = Arc::new(state);
+    TestApp {
+        router: build_router(state.clone(), false),
+        state,
+        ..app
+    }
+}
+
+async fn wait_until_closed(pool: &PgPool) {
+    for _ in 0..500 {
+        if pool.client.read().await.is_closed() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("the pool's connection did not close");
+}
+
+// ---------------------------------------------------------------------------
+// plain tier: the function itself
+// ---------------------------------------------------------------------------
+
+/// Situation (a): no business database. There is no pool and nothing to look
+/// up; that is not an error (it is the in-memory mode of the dev and test
+/// builds), whoever the user is.
+#[tokio::test]
+async fn no_business_database_means_no_status_lookup() {
+    let app = TestApp::in_memory().await;
+    assert!(app.state.business_db.is_none());
+    assert!(
+        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
+            .await
+            .is_ok()
+    );
+}
+
+/// The connection the pool holds is dead and the reconnect is refused (the
+/// database is down): `pool.get()` fails.
+#[tokio::test]
+async fn pinned_a_pool_that_cannot_connect_lets_the_account_through() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    assert!(
+        pool.get().await.is_err(),
+        "premise: the pool cannot get a client"
+    );
+    let app = app_with_pool(TestApp::in_memory().await, pool);
+    // PINNED (VEZHA-96): fails open.
+    assert!(
+        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
+            .await
+            .is_ok()
+    );
+}
+
+/// The pool has a live connection but the statement fails.
+#[tokio::test]
+async fn pinned_a_failing_query_lets_the_account_through() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
+    {
+        let guard = pool.get().await.unwrap();
+        assert!(
+            guard.query_opt("SELECT 1", &[]).await.is_err(),
+            "premise: statements fail"
+        );
+    }
+    let app = app_with_pool(TestApp::in_memory().await, pool);
+    // PINNED (VEZHA-96): fails open.
+    assert!(
+        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
+            .await
+            .is_ok()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// plain tier: the in-memory mode through the router (nothing may change)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn in_memory_mode_authenticates_as_before() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("memory@vezha.test"));
+    let me = app
+        .fetch(TestRequest::new("GET", ME_ROUTE).bearer(&token))
+        .await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text());
+    assert_eq!(me.json()["email"], "memory@vezha.test");
+    // anonymous: refused before any lookup
+    let anonymous = app.fetch(TestRequest::new("GET", ME_ROUTE)).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.json()["code"], ERR_MISSING_TOKEN);
+    // routes that do not use the extractor
+    let healthz = app.fetch(TestRequest::new("GET", "/healthz")).await;
+    assert_eq!(
+        (healthz.status, healthz.text().as_str()),
+        (StatusCode::OK, "ok")
+    );
+    let health = app.fetch(TestRequest::new("GET", "/api/health")).await;
+    assert_eq!(
+        (health.status, health.text().as_str()),
+        (StatusCode::OK, "ok_in_memory")
+    );
+    let metrics = app.fetch(TestRequest::new("GET", METRICS_ROUTE)).await;
+    assert_eq!(metrics.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(metrics.json()["code"], ERR_METRICS_MISSING_TOKEN);
+}
+
+// ---------------------------------------------------------------------------
+// database tier
+// ---------------------------------------------------------------------------
+
+/// How the database fails in the middle of a request.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The connection is closed and the reconnect refused: `pool.get()` fails.
+    ConnectionLost,
+    /// The connection stays up and the statement fails (lock plus
+    /// `statement_timeout`): the query fails.
+    StatementFails,
+}
+
+const FAULTS: [Fault; 2] = [Fault::ConnectionLost, Fault::StatementFails];
+
+/// One disposable database with the standard cast, a fault endpoint in front
+/// of it, and an app whose business pool goes through that endpoint.
+struct World {
+    app: TestApp,
+    fx: AuthFixture,
+    endpoint: Arc<FaultyPostgres>,
+    /// Direct connection to the database (not through the endpoint): holds the
+    /// lock of `Fault::StatementFails` and flips rows.
+    direct: Arc<tokio_postgres::Client>,
+}
+
+/// What came back, and whether the fault really fired before the answer.
+struct Outcome {
+    response: HttpResponse,
+    fired: bool,
+}
+
+impl World {
+    async fn new() -> World {
+        let db = TestDb::create().await.expect("create the test database");
+        let fx = AuthFixture::seed(&db).await;
+        let direct = Arc::new(connect_postgres(db.url(), "outage-direct").await.unwrap());
+        let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+        let app = TestApp::builder()
+            .database_through(db, endpoint.url())
+            .build()
+            .await;
+        World {
+            app,
+            fx,
+            endpoint,
+            direct,
+        }
+    }
+
+    fn pool(&self) -> PgPool {
+        self.app.state.business_db.clone().expect("database-backed")
+    }
+
+    async fn get(&self, route: &str, token: &str) -> HttpResponse {
+        self.app
+            .fetch(TestRequest::new("GET", route).bearer(token))
+            .await
+    }
+
+    /// `GET route` as `token` while the database fails BETWEEN the first lookup
+    /// (already answered) and the second (the status check). Undoes the fault
+    /// afterwards, so the next call starts from a healthy database.
+    async fn get_during(&self, fault: Fault, route: &str, token: &str) -> Outcome {
+        // make the verifier fetch the JWKS (and so run the hook) again
+        self.app.state.oidc.jwks_cache.write().await.fetched_at = None;
+        let fired = Arc::new(AtomicBool::new(false));
+        match fault {
+            Fault::ConnectionLost => {
+                let endpoint = self.endpoint.clone();
+                let pool = self.pool();
+                let fired = fired.clone();
+                self.app.stub.on_jwks_request(move || {
+                    let endpoint = endpoint.clone();
+                    let pool = pool.clone();
+                    let fired = fired.clone();
+                    async move {
+                        endpoint.cut();
+                        wait_until_closed(&pool).await;
+                        fired.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+            Fault::StatementFails => {
+                // the pool's own session gives up on a statement after 500 ms
+                self.pool()
+                    .get()
+                    .await
+                    .expect("healthy pool")
+                    .batch_execute("SET statement_timeout = '500ms'")
+                    .await
+                    .expect("set the statement timeout");
+                let direct = self.direct.clone();
+                let fired = fired.clone();
+                self.app.stub.on_jwks_request(move || {
+                    let direct = direct.clone();
+                    let fired = fired.clone();
+                    async move {
+                        direct
+                            .batch_execute("BEGIN; LOCK TABLE app_users IN ACCESS EXCLUSIVE MODE")
+                            .await
+                            .expect("lock app_users");
+                        fired.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+        let response = self.get(route, token).await;
+        self.app.stub.clear_jwks_hook();
+        match fault {
+            Fault::ConnectionLost => self.endpoint.restore(),
+            Fault::StatementFails => self
+                .direct
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("release the lock"),
+        }
+        Outcome {
+            response,
+            fired: fired.load(Ordering::SeqCst),
+        }
+    }
+
+    fn token(&self, user: &SeedUser) -> String {
+        // The claim must match the stored flag, or the first lookup would write
+        // (and the fault would hit that write instead of the status check).
+        let spec = user.token_spec();
+        self.app
+            .stub
+            .mint(&if user.is_admin { spec.admin() } else { spec })
+    }
+}
+
+/// The reproduction: a blocked or a deleted user, a valid token, the database
+/// failing between the two lookups. The status cannot be determined and the
+/// request goes on: the account gets its own profile.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_pinned_a_blocked_or_deleted_user_passes_when_the_status_lookup_fails() {
+    let world = World::new().await;
+    for (user, healthy_code) in [
+        (&world.fx.blocked, ERR_BLOCKED),
+        (&world.fx.deleted, ERR_DELETED),
+    ] {
+        let token = world.token(user);
+        // control: with a healthy database the same token is refused
+        let control = world.get(ME_ROUTE, &token).await;
+        assert_eq!(control.status, StatusCode::FORBIDDEN);
+        assert_eq!(control.json()["code"], healthy_code);
+        for fault in FAULTS {
+            let outcome = world.get_during(fault, ME_ROUTE, &token).await;
+            assert!(outcome.fired, "{fault:?}: the fault must have happened");
+            // PINNED (VEZHA-96): fails open.
+            assert_eq!(
+                outcome.response.status,
+                StatusCode::OK,
+                "{fault:?} {}: {}",
+                user.email,
+                outcome.response.text()
+            );
+            assert_eq!(outcome.response.json()["email"], user.email.as_str());
+        }
+        // and the database is healthy again
+        let again = world.get(ME_ROUTE, &token).await;
+        assert_eq!(again.json()["code"], healthy_code);
+    }
+}
+
+/// The database is already down when the request arrives: the FIRST lookup
+/// cannot be answered either, and refuses everyone (blocked, deleted and
+/// healthy alike) with the pool's own error. This is why the hole is a window
+/// between the two lookups and not a plain outage.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_an_outage_before_the_request_is_already_refused_by_the_first_lookup() {
+    let world = World::new().await;
+    let tokens: Vec<(String, String)> = [
+        &world.fx.blocked,
+        &world.fx.deleted,
+        &world.fx.outsider,
+        &world.fx.platform_admin,
+    ]
+    .iter()
+    .map(|user| (user.email.clone(), world.token(user)))
+    .collect();
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    let mut bodies = std::collections::BTreeSet::new();
+    for (email, token) in &tokens {
+        for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE, METRICS_ROUTE] {
+            let response = world.get(route, token).await;
+            assert_eq!(
+                response.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{email} {route}: {}",
+                response.text()
+            );
+            assert_eq!(response.json()["code"], ERR_POOL_UNAVAILABLE);
+            bodies.insert(response.text());
+        }
+    }
+    assert_eq!(bodies.len(), 1, "one uniform body: {bodies:?}");
+    // the routes that never use the extractor
+    let healthz = world.app.fetch(TestRequest::new("GET", "/healthz")).await;
+    assert_eq!(
+        (healthz.status, healthz.text().as_str()),
+        (StatusCode::OK, "ok")
+    );
+    let health = world
+        .app
+        .fetch(TestRequest::new("GET", "/api/health"))
+        .await;
+    assert_eq!(
+        (health.status, health.text().as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")
+    );
+    // anonymous callers are refused before any lookup
+    let anonymous = world.app.fetch(TestRequest::new("GET", ME_ROUTE)).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.json()["code"], ERR_MISSING_TOKEN);
+    let metrics = world
+        .app
+        .fetch(TestRequest::new("GET", METRICS_ROUTE))
+        .await;
+    assert_eq!(metrics.json()["code"], ERR_METRICS_MISSING_TOKEN);
+
+    // the database returns: the same pool serves again, decisions as ever
+    world.endpoint.restore();
+    for (user, expected) in [
+        (&world.fx.outsider, None),
+        (&world.fx.blocked, Some(ERR_BLOCKED)),
+        (&world.fx.deleted, Some(ERR_DELETED)),
+    ] {
+        let response = world.get(ME_ROUTE, &world.token(user)).await;
+        match expected {
+            None => assert_eq!(response.status, StatusCode::OK, "{}", response.text()),
+            Some(code) => {
+                assert_eq!(response.status, StatusCode::FORBIDDEN);
+                assert_eq!(response.json()["code"], code);
+            }
+        }
+    }
+}
+
+/// A user the database does not know yet is created by the first lookup, which
+/// is a write; a database that fails in the middle of that request fails the
+/// write, the request is refused (500 from the first lookup) and nothing is
+/// stored. After the database is back the same token logs in and creates the
+/// account.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_first_login_during_an_outage_is_refused_and_works_after_it() {
+    let world = World::new().await;
+    for (fault, email) in [
+        (Fault::ConnectionLost, "newcomer-lost@vezha.test"),
+        (Fault::StatementFails, "newcomer-fails@vezha.test"),
+    ] {
+        let sub = Uuid::new_v4();
+        let token = world.app.stub.mint(&TokenSpec::user(email).sub(sub));
+        let outcome = world.get_during(fault, ME_ROUTE, &token).await;
+        assert!(outcome.fired, "{fault:?}");
+        assert_eq!(
+            outcome.response.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{fault:?}: {}",
+            outcome.response.text()
+        );
+        assert_eq!(outcome.response.json()["code"], ERR_FIRST_LOOKUP_FAILED);
+        let rows = world
+            .direct
+            .query_one("SELECT count(*) FROM app_users WHERE email = $1", &[&email])
+            .await
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(rows, 0, "{fault:?}: nothing was stored");
+
+        let after = world.get(ME_ROUTE, &token).await;
+        assert_eq!(after.status, StatusCode::OK, "{fault:?}: {}", after.text());
+        assert_eq!(after.json()["id"], sub.to_string());
+    }
+}
+
+/// With a healthy database, through the fault endpoint, the decisions are the
+/// ones of `auth_tests`: blocked and deleted refused with their own codes, an
+/// active user and an admin through, anonymous 401.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_with_a_healthy_database_the_decisions_are_unchanged() {
+    let world = World::new().await;
+    for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE, METRICS_ROUTE] {
+        for (user, expected) in [
+            (&world.fx.blocked, Some(ERR_BLOCKED)),
+            (&world.fx.deleted, Some(ERR_DELETED)),
+            (&world.fx.outsider, None),
+            (&world.fx.platform_admin, None),
+        ] {
+            let response = world.get(route, &world.token(user)).await;
+            match expected {
+                Some(code) => {
+                    assert_eq!(
+                        response.status,
+                        StatusCode::FORBIDDEN,
+                        "{route} {}",
+                        user.email
+                    );
+                    assert_eq!(response.json()["code"], code, "{route} {}", user.email);
+                }
+                // an ordinary user is refused by the admin route's own check
+                None if route == ADMIN_ROUTE && !user.is_admin => {
+                    assert_eq!(response.json()["code"], "0x00080038");
+                }
+                None => assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{route} {}: {}",
+                    user.email,
+                    response.text()
+                ),
+            }
+        }
+    }
+}
+
+/// An established terminal / VNC / exec session is authorised once, at the
+/// upgrade, and then re-checked every minute by `run_ws_with_session_watchdog`.
+/// A database that cannot answer at a tick does not end the session (a hiccup
+/// must not kill every open terminal); the next tick that CAN answer does end
+/// the session of a user who was blocked meanwhile.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_ws_watchdog_survives_an_outage_and_still_drops_a_blocked_user() {
+    let world = World::new().await;
+    let user = world.fx.outsider.id;
+    let task = tokio::spawn(run_ws_with_session_watchdog(
+        world.app.state.clone(),
+        user,
+        std::future::pending::<()>(),
+    ));
+    // let the watchdog create its interval before the clock moves
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    let attempts = world.endpoint.accepted();
+    let_the_watchdog_run().await;
+    wait_until(
+        || world.endpoint.accepted() > attempts,
+        "the tick to try the database",
+    )
+    .await;
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "an outage at a tick must not end the session"
+    );
+
+    world.endpoint.restore();
+    world
+        .direct
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = $1",
+            &[&user],
+        )
+        .await
+        .unwrap();
+    let_the_watchdog_run().await;
+    wait_until(|| task.is_finished(), "the blocked user's session to end").await;
+}
+
+/// Moves the clock past the 60 s re-authentication interval without waiting
+/// (the watchdog's database access is real I/O: the clock is paused for the jump
+/// only). Same as the streaming suite's.
+async fn let_the_watchdog_run() {
+    tokio::time::pause();
+    tokio::time::advance(StdDuration::from_secs(61)).await;
+    tokio::time::resume();
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+    for _ in 0..500 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}

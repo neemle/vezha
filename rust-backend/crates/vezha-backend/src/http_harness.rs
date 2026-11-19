@@ -272,6 +272,9 @@ pub(crate) struct TestAppBuilder {
     agent_binary_dir: Option<PathBuf>,
     /// (VEZHA-46) extra `AppConfig` lookup entries; they win over the defaults.
     config_values: Vec<(String, String)>,
+    /// (VEZHA-96) The business pool connects here instead of to `db`
+    /// (a `db_fault_harness::FaultyPostgres` in front of it).
+    business_db_url: Option<String>,
 }
 
 impl TestAppBuilder {
@@ -286,6 +289,15 @@ impl TestAppBuilder {
     /// Back the app with `db` (already seeded by the caller if needed).
     pub(crate) fn database(mut self, db: TestDb) -> Self {
         self.db = Some(db);
+        self
+    }
+
+    /// (VEZHA-96) Back the app with `db` but let its business pool connect to
+    /// `url`, the address of a `FaultyPostgres::forwarding(db.url())`. The
+    /// endpoint must be up while the app is built (start-up hydrates the store).
+    pub(crate) fn database_through(mut self, db: TestDb, url: &str) -> Self {
+        self.db = Some(db);
+        self.business_db_url = Some(url.to_string());
         self
     }
 
@@ -335,7 +347,9 @@ impl TestAppBuilder {
             }
         })
         .expect("test app config");
-        config.business_db_url = self.db.as_ref().map(|db| db.url().to_string());
+        config.business_db_url = self
+            .business_db_url
+            .or_else(|| self.db.as_ref().map(|db| db.url().to_string()));
         config.metrics_db_url = self.metrics_db.as_ref().map(|db| db.url().to_string());
         if let Some(dir) = self.agent_binary_dir {
             config.agent_binary_dir = dir;
@@ -365,6 +379,7 @@ impl TestApp {
             expose_swagger: false,
             agent_binary_dir: None,
             config_values: Vec::new(),
+            business_db_url: None,
         }
     }
 

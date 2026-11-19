@@ -274,7 +274,14 @@ struct StubState {
     jwks_hits: AtomicUsize,
     userinfo_hits: AtomicUsize,
     token_hits: AtomicUsize,
+    /// (VEZHA-96) Runs inside every JWKS request, before the answer. See
+    /// [`OidcStub::on_jwks_request`].
+    jwks_hook: Mutex<Option<JwksHook>>,
 }
+
+/// (VEZHA-96) What a test runs in the middle of an authenticated request.
+type JwksHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 /// The stub identity provider: serves the JWKS and `userinfo` on an
 /// ephemeral loopback port and mints tokens. The server task stops when the
@@ -393,6 +400,10 @@ async fn serve_admin_user(
 
 async fn serve_jwks(State(state): State<Arc<StubState>>) -> Json<serde_json::Value> {
     state.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    let hook = state.jwks_hook.lock().unwrap().clone();
+    if let Some(hook) = hook {
+        hook().await;
+    }
     if *state.admin_mode.lock().unwrap() == AdminMode::Unreachable {
         // From now on every NEW connection is dropped (see AdminMode).
         state.dropping.store(true, Ordering::SeqCst);
@@ -521,6 +532,7 @@ impl OidcStub {
             jwks_hits: AtomicUsize::new(0),
             userinfo_hits: AtomicUsize::new(0),
             token_hits: AtomicUsize::new(0),
+            jwks_hook: Mutex::new(None),
         });
         let router = Router::new()
             .route(
@@ -569,6 +581,28 @@ impl OidcStub {
     /// Number of times the JWKS endpoint was fetched.
     pub(crate) fn jwks_hits(&self) -> usize {
         self.state.jwks_hits.load(Ordering::SeqCst)
+    }
+
+    /// (VEZHA-96) Runs `hook` inside every JWKS request, before the stub answers.
+    ///
+    /// The JWKS is fetched by `verify_admin_role`, which `ensure_oidc_user_db`
+    /// calls AFTER it has loaded the user row and BEFORE `require_user_from_token`
+    /// asks for the blocked / deleted status. So the hook is the one place a test
+    /// can break the database between those two lookups, deterministically. The
+    /// verifier fetches the JWKS only when its cache is cold or lacks the `kid`:
+    /// clear `OidcConfig::jwks_cache.fetched_at` to make the next request fetch
+    /// again.
+    pub(crate) fn on_jwks_request<F, Fut>(&self, hook: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        *self.state.jwks_hook.lock().unwrap() = Some(Arc::new(move || Box::pin(hook())));
+    }
+
+    /// (VEZHA-96) Removes the hook of [`OidcStub::on_jwks_request`].
+    pub(crate) fn clear_jwks_hook(&self) {
+        *self.state.jwks_hook.lock().unwrap() = None;
     }
 
     /// Number of times the userinfo endpoint was called.

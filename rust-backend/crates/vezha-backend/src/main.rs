@@ -36,6 +36,8 @@ mod alert_pipeline;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
+mod auth_db_outage_tests;
+#[cfg(test)]
 mod auth_tests;
 mod ca;
 #[cfg(test)]
@@ -45,6 +47,8 @@ mod cluster_fixture;
 mod datetime;
 #[cfg(test)]
 mod datetime_tests;
+#[cfg(test)]
+mod db_fault_harness;
 #[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
