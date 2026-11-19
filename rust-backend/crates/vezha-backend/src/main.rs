@@ -4098,31 +4098,78 @@ async fn refresh_oidc(
     Ok(oidc_token_to_auth_response(token_response))
 }
 
+/// Code of the refusal `reject_if_blocked_or_deleted` answers (503) when it cannot
+/// read the account status (VEZHA-96). Next free code of the auth family
+/// (0x00010016 / 0x00010017 are its 403 answers, 0x00010027 the last one used).
+const ERR_ACCOUNT_STATUS_UNAVAILABLE: u64 = 0x00010028;
+
+/// The uniform answer when the account status cannot be read: no cause in the
+/// body (the cause goes to the log), the same for every user and every route.
+fn account_status_unavailable() -> ApiError {
+    ApiError::service_unavailable(
+        ERR_ACCOUNT_STATUS_UNAVAILABLE,
+        "account status temporarily unavailable",
+    )
+}
+
 /// Refuse authentication flows for users whose `app_users` row is marked
-/// blocked or deleted. Called from login and refresh so both paths honour
-/// the flags.
+/// blocked or deleted. Called from login, refresh and every authenticated
+/// request (`require_user_from_token`), and by the WebSocket session watchdog.
+///
+/// Three situations, told apart on purpose (VEZHA-96):
+///
+/// * no business database (`state.business_db` is `None`, the in-memory mode of
+///   the dev and test builds): there is no status to look up, so it passes;
+/// * a pool, but the status cannot be read (`pool.get()` fails: the connection is
+///   gone and the reconnect failed; or the query fails): the request is REFUSED
+///   with 503 `0x00010028`, for everybody (a healthy user as well: that account
+///   cannot be told from a blocked one while the database does not answer), and
+///   the cause is logged at warn. It used to pass, so a blocked or deleted user
+///   got through whenever the database broke between the first lookup of the
+///   request (the user row, by e-mail) and this one (the status, by id);
+/// * the lookup succeeds: deleted -> 403 `0x00010016`, blocked -> 403
+///   `0x00010017`, otherwise it passes. A missing row also passes: nothing
+///   marks the account blocked, and `ensure_oidc_user_db` has just created or
+///   loaded the row (first logins are provisioned there, before this check).
+///
+/// No retry: nothing nearby retries a lookup, and the pool already reconnects once
+/// per `get()`. The caller decides what a 503 means for it.
 async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
-    if let Some(ref pool) = state.business_db {
-        if let Ok(guard) = pool.get().await {
-            let client: &tokio_postgres::Client = &*guard;
-            let row = client
-                .query_opt(
-                    "SELECT blocked_at, deleted_at FROM app_users WHERE id = $1",
-                    &[user_id],
-                )
-                .await
-                .ok()
-                .flatten();
-            if let Some(row) = row {
-                let blocked: Option<Timestamp> = row.get("blocked_at");
-                let deleted: Option<Timestamp> = row.get("deleted_at");
-                if deleted.is_some() {
-                    return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
-                }
-                if blocked.is_some() {
-                    return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-                }
-            }
+    let Some(ref pool) = state.business_db else {
+        return Ok(());
+    };
+    let guard = pool.get().await.map_err(|err| {
+        warn!(
+            %user_id,
+            cause_code = format_args!("0x{:08X}", err.code),
+            cause = %err.message,
+            "account status lookup: no database connection; refusing the request"
+        );
+        account_status_unavailable()
+    })?;
+    let client: &tokio_postgres::Client = &*guard;
+    let row = client
+        .query_opt(
+            "SELECT blocked_at, deleted_at FROM app_users WHERE id = $1",
+            &[user_id],
+        )
+        .await
+        .map_err(|err| {
+            warn!(
+                %user_id,
+                ?err,
+                "account status lookup failed; refusing the request"
+            );
+            account_status_unavailable()
+        })?;
+    if let Some(row) = row {
+        let blocked: Option<Timestamp> = row.get("blocked_at");
+        let deleted: Option<Timestamp> = row.get("deleted_at");
+        if deleted.is_some() {
+            return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
+        }
+        if blocked.is_some() {
+            return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
         }
     }
     Ok(())
@@ -15734,13 +15781,27 @@ where
         interval.tick().await; // skip immediate first tick
         loop {
             interval.tick().await;
-            if let Err(err) = reject_if_blocked_or_deleted(&state, &user_id).await {
-                tracing::info!(
-                    code = ?err.code,
-                    user_id = %user_id,
-                    "ws session invalidated mid-flight (user blocked/deleted); closing socket",
-                );
-                return;
+            match reject_if_blocked_or_deleted(&state, &user_id).await {
+                Ok(()) => {}
+                // VEZHA-96: the status could not be read at this tick (the check
+                // answers 503 then). The session was authorised at its upgrade and
+                // a database hiccup must not end every open terminal: keep it,
+                // the next tick asks again. (A new upgrade in the same hiccup is
+                // refused by the extractor.)
+                Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE => {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        "ws session re-check could not read the account status; keeping the session until the next tick",
+                    );
+                }
+                Err(err) => {
+                    tracing::info!(
+                        code = ?err.code,
+                        user_id = %user_id,
+                        "ws session invalidated mid-flight (user blocked/deleted); closing socket",
+                    );
+                    return;
+                }
             }
         }
     };
@@ -16369,6 +16430,14 @@ impl ApiError {
     fn internal(code: u64, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn service_unavailable(code: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: message.into(),
         }

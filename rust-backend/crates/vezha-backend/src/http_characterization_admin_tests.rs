@@ -112,8 +112,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; since VEZHA-48 it is owned and recorded by the streaming suite (`snapshots/streaming/`: 401 / 403 over a real socket, the first snapshot, the `?token=` query parameter, the 3 s cadence)",
     ),
     (
-        "tracked, not exercised: fail-open blocked/deleted check on a DB error (VEZHA-96), pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98)",
-        "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
+        "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98)",
+        "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the fail-open blocked/deleted check on a DB error, VEZHA-96, is fixed and proved by `auth_db_outage_tests.rs`; the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
     ),
     (
         "GET servers/disk-usage against TimescaleDB: hypertable_size, compression, chunk sizes",

@@ -102,7 +102,7 @@ variables, so behind a corporate proxy run these tests with `NO_PROXY=127.0.0.1`
 Still not covered after VEZHA-44: the IdP admin endpoint that creates a Keycloak
 user for self-serve registration (the block / unblock / delete calls are
 covered since VEZHA-46, see below) and behaviours tracked in VEZHA-55 (no
-`aud` check, fail-open blocked check on a DB error).
+`aud` check; the fail-open blocked check on a DB error was fixed by VEZHA-96, see below).
 
 ### Database faults and the status lookup (VEZHA-96)
 
@@ -119,6 +119,12 @@ check, so it is the one deterministic place to break the database between the tw
 (clear `OidcConfig::jwks_cache.fetched_at` to make the next request fetch it again). The tests
 are in `src/auth_db_outage_tests.rs`; its header says which route shows the bug in an HTTP
 answer and why.
+
+The rule they pin (`reject_if_blocked_or_deleted`): no business database (in-memory mode) =
+no lookup, passes; a pool whose `get()` or query fails = 503 `0x00010028`, the same body for
+every user and route, the cause in a warn log, healthy users refused too; a lookup that
+succeeds = 403 `0x00010016` / `0x00010017` or pass. The WebSocket session watchdog keeps an
+open session through a tick that gets the 503 (it only closes on the 403 codes).
 
 ### HTTP characterization suites (VEZHA-44, VEZHA-45, VEZHA-46)
 
@@ -173,7 +179,7 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 38 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (198 tests since the status-lookup outage tests of VEZHA-96 (pins), 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (199 tests since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
@@ -740,7 +746,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 258, DB tier 198;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 258, DB tier 199;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

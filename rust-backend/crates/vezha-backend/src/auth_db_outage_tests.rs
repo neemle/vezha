@@ -84,10 +84,57 @@ async fn no_business_database_means_no_status_lookup() {
     );
 }
 
-/// The connection the pool holds is dead and the reconnect is refused (the
-/// database is down): `pool.get()` fails.
+/// Collects what is logged at warn level or above on THIS thread (the tests run
+/// on a current-thread runtime, so the whole call is on it).
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> LogBuffer {
+        self.clone()
+    }
+}
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (buffer, tracing::subscriber::set_default(subscriber))
+}
+
+/// What the refusal looks like, for every cause: 503, the new code, a fixed
+/// message with no trace of the database.
+fn assert_status_unavailable(err: &ApiError) {
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, 0x0001_0028);
+    assert_eq!(err.message, "account status temporarily unavailable");
+}
+
+/// Situation (b), the connection: the pool's connection is dead and the
+/// reconnect is refused (the database is down), so `pool.get()` fails. The
+/// account is refused, whoever it is, and the cause is logged at warn.
 #[tokio::test]
-async fn pinned_a_pool_that_cannot_connect_lets_the_account_through() {
+async fn a_pool_that_cannot_connect_refuses_the_account() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
     fake.cut();
@@ -97,17 +144,26 @@ async fn pinned_a_pool_that_cannot_connect_lets_the_account_through() {
         "premise: the pool cannot get a client"
     );
     let app = app_with_pool(TestApp::in_memory().await, pool);
-    // PINNED (VEZHA-96): fails open.
+    let user = Uuid::new_v4();
+    let (log, _guard) = capture_warnings();
+    let err = reject_if_blocked_or_deleted(&app.state, &user)
+        .await
+        .expect_err("fail closed");
+    assert_status_unavailable(&err);
+    let log = log.text();
     assert!(
-        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
-            .await
-            .is_ok()
+        log.contains("WARN") && log.contains(&user.to_string()),
+        "the cause is logged at warn, with the user: {log}"
     );
+    assert!(log.contains("no database connection"), "{log}");
+    assert!(log.contains("0x00090001"), "the pool's own code: {log}");
 }
 
-/// The pool has a live connection but the statement fails.
+/// Situation (b), the statement: the pool has a live connection and the
+/// statement fails. Same refusal; the database's own message reaches the log
+/// and never the answer.
 #[tokio::test]
-async fn pinned_a_failing_query_lets_the_account_through() {
+async fn a_failing_query_refuses_the_account() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
     {
@@ -118,11 +174,24 @@ async fn pinned_a_failing_query_lets_the_account_through() {
         );
     }
     let app = app_with_pool(TestApp::in_memory().await, pool);
-    // PINNED (VEZHA-96): fails open.
+    let user = Uuid::new_v4();
+    let (log, _guard) = capture_warnings();
+    let err = reject_if_blocked_or_deleted(&app.state, &user)
+        .await
+        .expect_err("fail closed");
+    assert_status_unavailable(&err);
     assert!(
-        reject_if_blocked_or_deleted(&app.state, &Uuid::new_v4())
-            .await
-            .is_ok()
+        !err.message.contains("fault-endpoint-secret"),
+        "no database text in the answer"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("WARN") && log.contains(&user.to_string()),
+        "{log}"
+    );
+    assert!(
+        log.contains("fault-endpoint-secret"),
+        "the cause is in the log: {log}"
     );
 }
 
@@ -293,38 +362,112 @@ impl World {
     }
 }
 
-/// The reproduction: a blocked or a deleted user, a valid token, the database
-/// failing between the two lookups. The status cannot be determined and the
-/// request goes on: the account gets its own profile.
+/// Words that would betray a database error in an HTTP body.
+const LEAK_MARKERS: [&str; 10] = [
+    "postgres",
+    "sql",
+    "statement",
+    "timeout",
+    "connect",
+    "canceling",
+    "relation",
+    "127.0.0.1",
+    "db error",
+    "app_users",
+];
+
+fn assert_refused_as_unavailable(response: &HttpResponse, what: &str) {
+    assert_eq!(
+        response.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: {}",
+        response.text()
+    );
+    let body = response.json();
+    assert_eq!(body["code"], "0x00010028", "{what}");
+    assert_eq!(
+        body["error"], "account status temporarily unavailable",
+        "{what}"
+    );
+    let text = response.text().to_lowercase();
+    for marker in LEAK_MARKERS {
+        assert!(!text.contains(marker), "{what}: {marker:?} in {text}");
+    }
+}
+
+/// THE FIX. A blocked user, a deleted user, an ordinary user and an admin, each
+/// with a valid token, on every kind of authenticated route, while the database
+/// fails between the two lookups of the request (the connection is lost, or the
+/// statement fails): ALL are refused with the same 503 and the same body,
+/// before any handler runs. Healthy users are refused too: while the status
+/// cannot be read, an active account cannot be told from a blocked one.
+/// (Before the fix a blocked or deleted user got 200 on `/api/auth/me` and
+/// `/metrics`.)
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn db_pinned_a_blocked_or_deleted_user_passes_when_the_status_lookup_fails() {
+async fn db_every_account_is_refused_when_the_status_lookup_fails() {
     let world = World::new().await;
-    for (user, healthy_code) in [
-        (&world.fx.blocked, ERR_BLOCKED),
-        (&world.fx.deleted, ERR_DELETED),
-    ] {
-        let token = world.token(user);
-        // control: with a healthy database the same token is refused
-        let control = world.get(ME_ROUTE, &token).await;
-        assert_eq!(control.status, StatusCode::FORBIDDEN);
-        assert_eq!(control.json()["code"], healthy_code);
-        for fault in FAULTS {
-            let outcome = world.get_during(fault, ME_ROUTE, &token).await;
-            assert!(outcome.fired, "{fault:?}: the fault must have happened");
-            // PINNED (VEZHA-96): fails open.
-            assert_eq!(
-                outcome.response.status,
-                StatusCode::OK,
-                "{fault:?} {}: {}",
-                user.email,
-                outcome.response.text()
-            );
-            assert_eq!(outcome.response.json()["email"], user.email.as_str());
+    let users = [
+        &world.fx.blocked,
+        &world.fx.deleted,
+        &world.fx.outsider,
+        &world.fx.platform_admin,
+    ];
+    let mut bodies = std::collections::BTreeSet::new();
+    for fault in FAULTS {
+        for user in users {
+            let token = world.token(user);
+            for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE, METRICS_ROUTE] {
+                let what = format!("{fault:?} {} {route}", user.email);
+                let outcome = world.get_during(fault, route, &token).await;
+                assert!(outcome.fired, "{what}: the fault must have happened");
+                assert_refused_as_unavailable(&outcome.response, &what);
+                bodies.insert(outcome.response.text());
+            }
         }
-        // and the database is healthy again
-        let again = world.get(ME_ROUTE, &token).await;
-        assert_eq!(again.json()["code"], healthy_code);
+    }
+    assert_eq!(
+        bodies.len(),
+        1,
+        "one uniform body for every cause: {bodies:?}"
+    );
+}
+
+/// Recovery on the SAME pool: after each fault the very next request gets the
+/// decision of a healthy database again (blocked and deleted with their own 403
+/// codes, an ordinary user 200). For the lost connection the pool really
+/// reconnected (the endpoint saw new connections).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_same_pool_decides_again_once_the_database_answers() {
+    let world = World::new().await;
+    let blocked = world.token(&world.fx.blocked);
+    let deleted = world.token(&world.fx.deleted);
+    let active = world.token(&world.fx.outsider);
+    for fault in FAULTS {
+        for token in [&blocked, &deleted, &active] {
+            let outcome = world.get_during(fault, ME_ROUTE, token).await;
+            assert_refused_as_unavailable(&outcome.response, &format!("{fault:?}"));
+        }
+        let before = world.endpoint.accepted();
+        let response = world.get(ME_ROUTE, &blocked).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{fault:?}");
+        assert_eq!(response.json()["code"], ERR_BLOCKED, "{fault:?}");
+        let response = world.get(ME_ROUTE, &deleted).await;
+        assert_eq!(response.json()["code"], ERR_DELETED, "{fault:?}");
+        let response = world.get(USER_ROUTE, &active).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{fault:?}: {}",
+            response.text()
+        );
+        if matches!(fault, Fault::ConnectionLost) {
+            assert!(
+                world.endpoint.accepted() > before,
+                "the pool reconnected through the endpoint"
+            );
+        }
     }
 }
 

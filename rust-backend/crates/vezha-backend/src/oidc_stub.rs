@@ -46,7 +46,9 @@
 //!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
 //!    **403 0x00010017**. (reads: DB only; NO claim is involved. With no
 //!    business DB - the in-memory mode - nothing is checked and it passes.
-//!    A DB error also passes: the check fails open.)
+//!    When the pool cannot get a connection or the query fails the request is
+//!    REFUSED: **503 0x00010028**, for every user (VEZHA-96; it used to pass,
+//!    see `auth_db_outage_tests.rs`).)
 //! 7. `require_admin` only: `AuthContext.is_admin` (the claim result from
 //!    step 4) false -> **403 0x00080038**. Cluster roles
 //!    (`Owner`/`Admin`/`Manager`/`Viewer`) are never read from the token;
