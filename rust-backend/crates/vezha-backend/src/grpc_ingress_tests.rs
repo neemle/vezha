@@ -3010,14 +3010,14 @@ async fn the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_o
                 + (SELECT count(*) FROM server_reconnect_otps) + (SELECT count(*) FROM otps)";
 
     // a Viewer and a Manager get no join code
-    let before = world.count(&rows).await;
+    let before = world.count(rows).await;
     for role in ["Viewer", "Manager"] {
         let response = post_as(&world, &token_of(role), &join_path).await;
         assert_eq!(response.status.as_u16(), 403, "{role}: {}", response.text());
         assert_eq!(response.json()["code"], "0x0003002A", "{role}");
         assert!(response.json().get("otp").is_none(), "{role}");
     }
-    assert_eq!(world.count(&rows).await, before, "a refusal wrote a row");
+    assert_eq!(world.count(rows).await, before, "a refusal wrote a row");
 
     // an Admin gets one, and it enrols a server
     let response = post_as(&world, &token_of("Admin"), &join_path).await;
@@ -3051,14 +3051,14 @@ async fn the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_o
 
     // a Viewer and a Manager get no reconnect code for the server just enrolled
     let reconnect_path = format!("/api/clusters/{cluster}/servers/{server}/reconnect-otp");
-    let before = world.count(&rows).await;
+    let before = world.count(rows).await;
     for role in ["Viewer", "Manager"] {
         let response = post_as(&world, &token_of(role), &reconnect_path).await;
         assert_eq!(response.status.as_u16(), 403, "{role}: {}", response.text());
         assert_eq!(response.json()["code"], "0x0003002C", "{role}");
         assert!(response.json().get("otp").is_none(), "{role}");
     }
-    assert_eq!(world.count(&rows).await, before, "a refusal wrote a row");
+    assert_eq!(world.count(rows).await, before, "a refusal wrote a row");
 
     // an Admin gets one, the agent redeems it and the identity secret is rotated
     let response = post_as(&world, &token_of("Admin"), &reconnect_path).await;
