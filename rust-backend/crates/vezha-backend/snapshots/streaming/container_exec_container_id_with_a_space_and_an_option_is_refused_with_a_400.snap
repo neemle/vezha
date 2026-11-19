@@ -1,15 +1,16 @@
-POST /api/clusters/{cluster_id}/servers/{server_id}/services/nginx%3B%20rm%20-rf%20%2F/restart
+GET /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/exec
 > auth: bearer token of a cluster owner
 > agent: the agent of server web-01 is connected to the hub through the real ingress gRPC server and answers every command with success and `agent output for command <type>`; the hub holds its telemetry sample (2 services, 1 container)
 > database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+> transport: WebSocket handshake over a loopback socket (the router served by axum::serve)
 
-200 OK
+400 Bad Request
 content-type: application/json
 
 {
-  "output": "agent output for command 1",
-  "success": true
+  "code": "0x00030027",
+  "error": "Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit"
 }
 
 messages the agent received over its gRPC stream during the call:
-  command 1 {"service_name":"nginx; rm -rf /"}
+  (none)

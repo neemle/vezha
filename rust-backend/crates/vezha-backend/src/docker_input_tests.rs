@@ -1,0 +1,198 @@
+//! The rule for the container id, the service name and `tail` of the docker and service routes
+//! (VEZHA-196), tested directly (plain tier). The HTTP behaviour (400 and its code after the role
+//! check, nothing sent to the agent, local stream and NATS relay) is in
+//! `http_characterization_streaming_tests.rs`.
+//!
+//! `CONTAINER_IDS` is the same table, value for value, as `CASES` in the agent's
+//! `process/docker_input.rs`: the two crates share no code, so the rule is written twice and the
+//! same cases keep both honest. The values are what the handler sees, after the router has
+//! percent-decoded the path.
+
+use super::*;
+
+/// `(what, value, valid)`; keep in step with `CASES` of the agent.
+const CONTAINER_IDS: &[(&str, &str, bool)] = &[
+    ("a short hex id", "c0ffee0123", true),
+    (
+        "a 64-hex id",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        true,
+    ),
+    ("a name with ._-", "my-app_1.web", true),
+    ("a compose name", "Stack-Web_1", true),
+    ("one letter", "a", true),
+    ("one digit", "0", true),
+    ("a dot inside", "a.b", true),
+    ("a dash at the end", "a-", true),
+    ("inspect query (reads Env)", "web/json?x=", false),
+    (
+        "archive query (reads a file)",
+        "web/archive?path=/etc/hostname&x=",
+        false,
+    ),
+    ("pause query (restart becomes pause)", "web/pause?x=", false),
+    ("kill through the path", "web/kill?signal=9&x=", false),
+    ("empty", "", false),
+    ("a leading dash option", "--privileged", false),
+    ("a single dash", "-", false),
+    ("a leading dash short option", "-it", false),
+    ("a space and an option", "web --privileged $(id)", false),
+    ("a space", "a b", false),
+    ("a tab", "a\tb", false),
+    ("a trailing newline", "web\n", false),
+    ("a NUL inside", "a\0b", false),
+    ("a NUL alone", "\0", false),
+    ("unicode", "caf\u{e9}", false),
+    ("a non-ASCII digit", "\u{661}", false),
+    ("dot", ".", false),
+    ("dot dot", "..", false),
+    ("a leading dot", ".hidden", false),
+    ("a leading underscore", "_x", false),
+    ("dot dot slash", "../../etc", false),
+    ("a slash", "a/b", false),
+    ("a backslash", "a\\b", false),
+    ("a question mark", "a?b", false),
+    ("an ampersand", "a&b", false),
+    ("a hash", "a#b", false),
+    ("an equals sign", "a=b", false),
+    ("a semicolon", "a;b", false),
+    ("a plus", "a+b", false),
+    ("a percent sign", "a%b", false),
+    ("an encoded slash left in the text", "a%2Fb", false),
+    ("an image tag", "web:latest", false),
+    ("an at sign", "a@sha256", false),
+    ("a quote", "a'b", false),
+];
+
+#[test]
+fn the_container_id_rule_matches_the_shared_table() {
+    for (what, value, valid) in CONTAINER_IDS {
+        assert_eq!(is_valid_container_id(value), *valid, "{what}: {value:?}");
+        assert_eq!(
+            validate_container_id(value).is_ok(),
+            *valid,
+            "{what}: {value:?}"
+        );
+    }
+    // the limit is 128 characters, the 129th is refused
+    assert!(is_valid_container_id(&"a".repeat(128)));
+    assert!(!is_valid_container_id(&"a".repeat(129)));
+    assert!(!is_valid_container_id(&"a".repeat(100_000)));
+}
+
+#[test]
+fn the_service_name_rule_is_the_unit_name_charset() {
+    for valid in [
+        "nginx.service",
+        "vezha-agent.service",
+        "systemd-journald.service",
+        "getty@tty1.service",
+        "user@1000.service",
+        "systemd-fsck@dev-disk-by\\x2duuid-1234.service",
+        "dbus-org.freedesktop.resolve1.service",
+        "a:b.service",
+        "com.apple.metadata.mds",
+        "_a",
+        "a",
+        "0",
+    ] {
+        assert!(is_valid_service_name(valid), "{valid:?}");
+        assert!(validate_service_name(valid).is_ok(), "{valid:?}");
+    }
+    for invalid in [
+        "",
+        "nginx; rm -rf /",
+        "nginx;rm",
+        "--now",
+        "-",
+        "-x",
+        "a b",
+        "a\tb",
+        "a\nb",
+        "a\0b",
+        "caf\u{e9}",
+        "a/b",
+        "../../etc/passwd",
+        "a?b",
+        "a$(id)",
+        "a`id`",
+        "a|b",
+        "a&b",
+        "a\"b",
+        "a'b",
+        "a%b",
+        "a%2Fb",
+        ".a",
+        ":a",
+        "@a",
+        "a\u{661}",
+    ] {
+        assert!(!is_valid_service_name(invalid), "{invalid:?}");
+        assert!(validate_service_name(invalid).is_err(), "{invalid:?}");
+    }
+    assert!(is_valid_service_name(&"a".repeat(256)));
+    assert!(!is_valid_service_name(&"a".repeat(257)));
+}
+
+#[test]
+fn tail_is_a_whole_number_from_0_to_10000_and_a_missing_one_is_1000() {
+    assert_eq!(parse_log_tail(None), Some(1000));
+    for (raw, want) in [
+        ("0", 0),
+        ("1", 1),
+        ("25", 25),
+        ("1000", 1000),
+        ("007", 7),
+        ("0000000010", 10),
+        ("10000", 10_000),
+    ] {
+        assert_eq!(parse_log_tail(Some(raw)), Some(want), "{raw:?}");
+    }
+    for raw in [
+        "",
+        "-1",
+        "+5",
+        "1.5",
+        "1e3",
+        "0x10",
+        " 5",
+        "5 ",
+        "5\n",
+        "5\0",
+        "all",
+        "-1; all",
+        "5&follow=true",
+        "\u{661}",
+        "10001",
+        "4294967295",
+        "4294967296",
+        "99999999999999999999",
+        "00000000000",
+    ] {
+        assert_eq!(parse_log_tail(Some(raw)), None, "{raw:?}");
+    }
+}
+
+#[test]
+fn a_refusal_is_a_400_with_its_own_code_in_the_servers_group_and_names_nothing_it_was_sent() {
+    let hostile = "web/json?x=SECRET";
+    let container = validate_container_id(hostile).unwrap_err();
+    let service = validate_service_name(hostile).unwrap_err();
+    let tail = validate_log_tail(Some("SECRET")).unwrap_err();
+    assert_eq!(
+        [container.code, service.code, tail.code],
+        [0x00030027, 0x00030028, 0x00030029]
+    );
+    for error in [&container, &service, &tail] {
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(!error.message.contains("SECRET"), "{}", error.message);
+        assert!(!error.message.contains("web/json"), "{}", error.message);
+    }
+    // each code is written once in the backend (no other error shares it)
+    let source = include_str!("main.rs");
+    for code in ["0x00030027", "0x00030028", "0x00030029"] {
+        assert_eq!(source.matches(code).count(), 1, "{code}");
+    }
+    assert_eq!(validate_log_tail(Some("5")).unwrap(), 5);
+    assert_eq!(validate_log_tail(None).unwrap(), 1000);
+}

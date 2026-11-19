@@ -50,6 +50,8 @@ mod datetime_tests;
 #[cfg(test)]
 mod db_fault_harness;
 #[cfg(test)]
+mod docker_input_tests;
+#[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
@@ -13763,6 +13765,106 @@ fn convert_web_top_url(u: &proto::v1::WebTopUrl) -> WebTopUrlDto {
     }
 }
 
+// ───── Docker and service parameters (VEZHA-196) ─────
+//
+// The container id, the service name and `tail` come out of the URL (percent-decoded by the
+// router) and are handed to the agent as command parameters. The agent builds the Docker API
+// path `/containers/{id}/{action}` from the id and the `docker exec` command line from it, so a
+// `/`, `?` or `#` in it adds a path segment or a query (`web/json?x=` reads the container's
+// environment, `web/archive?path=/etc/hostname&x=` a file, `web/pause?x=` turns a restart into a
+// pause) and a leading `-` is an option. These checks run AFTER the role and membership check of
+// each route (a caller who may not use the route is still told 403 / 404, never what a valid id
+// looks like) and BEFORE anything is sent to the agent, over the local stream or the NATS relay
+// alike. The agent checks the container id again (`agent/src/process/docker_input.rs`): the two
+// crates share no code, so the rule is written twice and both test the same table.
+
+/// A container id or name outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (Docker's own charset).
+const ERR_INVALID_CONTAINER_ID: u64 = 0x00030027;
+/// A service name outside the unit-name charset ([`is_valid_service_name`]).
+const ERR_INVALID_SERVICE_NAME: u64 = 0x00030028;
+/// A `tail` that is not a whole number from 0 to [`MAX_LOG_TAIL`].
+const ERR_INVALID_LOG_TAIL: u64 = 0x00030029;
+
+const MAX_CONTAINER_ID_LEN: usize = 128;
+const MAX_SERVICE_NAME_LEN: usize = 256;
+/// The most log lines one read may ask for: ten times the default of 1000, and what the UI asks
+/// for is the default. The read comes back as ONE command result (one gRPC message, one JSON
+/// body), so it has to stay bounded; a `u32::MAX` would ask the host for the whole log.
+const MAX_LOG_TAIL: u32 = 10_000;
+const DEFAULT_LOG_TAIL: u32 = 1000;
+
+/// `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, byte by byte (no `$` that also matches before a
+/// trailing newline, no Unicode classes). A 64-hex container id and a name both pass.
+fn is_valid_container_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_CONTAINER_ID_LEN
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// `^[A-Za-z0-9_][A-Za-z0-9:_.@\\-]{0,255}$`: the characters of a systemd unit name
+/// (`systemd.unit(5)`: ASCII letters, digits, `:`, `-`, `_`, `.`, `\` and `@` for an instance;
+/// `getty@tty1.service`, `systemd-fsck@dev-disk-by\x2duuid-1234.service`) and of a launchd label
+/// (`com.apple.metadata.mds`), without `/`, whitespace, `;`, `?`, `%`, `$`, quotes or control
+/// characters, and not starting with `-` (an option of the tool that would be handed the name).
+fn is_valid_service_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SERVICE_NAME_LEN
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes.iter().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'\\' | b'-')
+        })
+}
+
+/// `tail` as the agent will be told it: a whole number written with ASCII digits only (no sign,
+/// no space, no fraction, no exponent) from 0 to [`MAX_LOG_TAIL`]. `None` is a missing parameter
+/// and means [`DEFAULT_LOG_TAIL`]; leading zeros are accepted and dropped.
+fn parse_log_tail(raw: Option<&str>) -> Option<u32> {
+    let Some(raw) = raw else {
+        return Some(DEFAULT_LOG_TAIL);
+    };
+    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok().filter(|n| *n <= MAX_LOG_TAIL)
+}
+
+fn validate_container_id(id: &str) -> Result<(), ApiError> {
+    if is_valid_container_id(id) {
+        Ok(())
+    } else {
+        // The text names nothing the caller sent.
+        Err(ApiError::bad_request(
+            ERR_INVALID_CONTAINER_ID,
+            "Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit",
+        ))
+    }
+}
+
+fn validate_service_name(name: &str) -> Result<(), ApiError> {
+    if is_valid_service_name(name) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            ERR_INVALID_SERVICE_NAME,
+            "Invalid service name; use 1 to 256 letters, digits, ':', '_', '.', '@', '\\' or '-', starting with a letter, digit or '_'",
+        ))
+    }
+}
+
+fn validate_log_tail(raw: Option<&str>) -> Result<u32, ApiError> {
+    parse_log_tail(raw).ok_or_else(|| {
+        ApiError::bad_request(
+            ERR_INVALID_LOG_TAIL,
+            "Invalid tail; use a whole number from 0 to 10000",
+        )
+    })
+}
+
 // ───── Services REST ─────
 
 async fn get_telemetry_sample(
@@ -13803,6 +13905,9 @@ async fn control_service(
     let auth = require_user(&headers, &state).await?;
     // Starting or stopping a service changes the host: Manager or higher (VEZHA-137).
     verify_server_manager_access(&state, server_id, &auth).await?;
+    // After the role (a caller below Manager is refused first) and before the name is used for
+    // anything, even the comparison below (VEZHA-196).
+    validate_service_name(&service_name)?;
     if is_agent_service(&state, server_id, &service_name).await {
         return Err(ApiError::forbidden(
             0x0003001F,
@@ -13861,6 +13966,8 @@ async fn control_container(
     let auth = require_user(&headers, &state).await?;
     // Starting or stopping a container changes the host: Manager or higher (VEZHA-137).
     verify_server_manager_access(&state, server_id, &auth).await?;
+    // After the role, before the id goes anywhere near the agent's Docker API path (VEZHA-196).
+    validate_container_id(&container_id)?;
     let cmd_type = match action.as_str() {
         "start" => 12,
         "stop" => 13,
@@ -13888,13 +13995,13 @@ async fn get_container_logs(
     // The role is decided before the container id is read, before any command is built and
     // before anything is sent to the agent (local stream or NATS relay alike).
     verify_server_container_logs_access(&state, server_id, &auth).await?;
-    let tail = query
-        .get("tail")
-        .cloned()
-        .unwrap_or_else(|| "1000".to_string());
+    // Then the id and `tail` (VEZHA-196): a Viewer or Manager never learns what a valid one
+    // looks like. The agent is told `tail` as the plain number (leading zeros dropped).
+    validate_container_id(&container_id)?;
+    let tail = validate_log_tail(query.get("tail").map(String::as_str))?;
     let params = HashMap::from([
         ("container_id".to_string(), container_id),
-        ("tail".to_string(), tail),
+        ("tail".to_string(), tail.to_string()),
     ]);
     execute_agent_command(&state, server_id, 15, params).await
 }
@@ -14948,6 +15055,10 @@ async fn ws_docker_exec(
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
     verify_server_admin_access(&state, server_id, &auth).await?;
+    // After the role, BEFORE the upgrade: a bad id is a plain 400 answer to the handshake (as
+    // every other refusal of this route is), and no session, no start command and no NATS
+    // message exists for it. The id becomes an argument of `docker exec` on the host (VEZHA-196).
+    validate_container_id(&container_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();

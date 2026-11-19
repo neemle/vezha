@@ -1,4 +1,7 @@
 pub mod docker;
+pub mod docker_input;
+#[cfg(all(test, unix))]
+mod docker_tests;
 pub mod services;
 
 use std::collections::{HashMap, HashSet};

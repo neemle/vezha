@@ -5,6 +5,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize, MasterPty, Child}
 use tokio::sync::mpsc;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, TerminalData, TerminalAction};
+use crate::process::docker_input::{docker_exec_args, validate_container_id};
 
 /// Interval at which an idle terminal session emits an empty
 /// `TerminalData` frame on the gRPC stream to the ingress. The frame
@@ -200,6 +201,12 @@ impl PtySession {
         container_id: &str,
         tx: mpsc::Sender<AgentToServer>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // VEZHA-196 — the id is an argument of `docker exec`: build the argument list first,
+        // which refuses anything that is not a container id or name (a leading `-` would be an
+        // option of the CLI) and puts the id behind `--`. Nothing else runs for a bad id: not
+        // the `docker inspect` below, not the PTY.
+        let exec_args = docker_exec_args(container_id)?;
+
         // TASK-040-G — refuse exec into containers that would let the
         // session trivially escape to the host (--privileged, host
         // PID/network/IPC/UTS namespaces, host-mounted filesystem).
@@ -225,7 +232,7 @@ impl PtySession {
         let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
 
         let mut cmd = CommandBuilder::new(docker_cmd);
-        cmd.args(["exec", "-it", container_id, "/bin/sh"]);
+        cmd.args(&exec_args);
 
         let child = pair.slave.spawn_command(cmd)?;
         let child_pid = child.process_id();
@@ -420,6 +427,12 @@ impl Drop for PtySession {
 ///   * `HostConfig.Binds` containing `/:` or `/etc:` style host-fs mounts
 ///   * `HostConfig.CapAdd` containing CAP_SYS_ADMIN / CAP_SYS_PTRACE
 fn container_runs_with_dangerous_privs(container_id: &str) -> bool {
+    // VEZHA-196: an id that is not a container id (a leading `-` would be an option of
+    // `docker inspect`) is never handed to the CLI; it is refused like an unreadable one.
+    if validate_container_id(container_id).is_err() {
+        tracing::warn!("container id rejected before docker inspect; refusing exec");
+        return true;
+    }
     // Use the same docker/podman selection as the exec spawn site so
     // mixed-runtime hosts work consistently.
     let docker_cmd = if which_exists("podman") { "podman" } else { "docker" };
@@ -486,4 +499,37 @@ fn which_exists(name: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::docker_input::CASES;
+
+    /// The bad ids of the shared table never get as far as a child process: no `docker
+    /// inspect`, no PTY, no `docker exec` (all of those need a host with Docker; the refusal
+    /// happens before any of them, so these tests run anywhere and start nothing).
+    #[test]
+    fn a_docker_exec_session_for_a_bad_container_id_is_refused_before_anything_is_started() {
+        for (what, id, valid) in CASES.iter().filter(|c| !c.2) {
+            let (tx, _rx) = mpsc::channel(1);
+            let refused = match PtySession::new_docker_exec("session", id, tx) {
+                Ok(_) => panic!("{what}: {id:?} opened a session ({valid})"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                refused.starts_with("refused: invalid container id"),
+                "{what}: {refused}"
+            );
+        }
+    }
+
+    /// The privilege check fails closed on an id that is not a container id, without running
+    /// `docker inspect` (a leading `-` would be an option of that command).
+    #[test]
+    fn the_privilege_check_refuses_a_bad_container_id_without_running_docker() {
+        for (what, id, _) in CASES.iter().filter(|c| !c.2) {
+            assert!(container_runs_with_dangerous_privs(id), "{what}: {id:?}");
+        }
+    }
 }

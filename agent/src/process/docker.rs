@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+use super::docker_input::{
+    validate_container_action, validate_container_id, validate_log_tail, InvalidDockerInput,
+};
 use crate::grpc::proto::{
     ContainerInfo, ContainerPort, ContainerState, MetricPoint,
     ProcessGroupKind, ProcessGroupSample,
@@ -190,26 +193,63 @@ fn extract_health_status(info: &serde_json::Value) -> String {
 }
 
 /// Execute a Docker container action (start, stop, restart) via socket API.
+///
+/// The id and the action are checked BEFORE any Docker path is built or a connection is
+/// opened (VEZHA-196): the id comes from the backend, which has checked it too, but the agent
+/// does not trust it. A `/`, `?` or `#` in it would add a path segment or a query to the API
+/// URL (`web/json?x=` reads the container's environment, `web/pause?x=` turns a restart into
+/// a pause) and hyper does not object.
 pub async fn docker_action(
     id: &str,
     action: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let socket = docker_socket_path();
-    let path = format!("/containers/{}/{}", id, action);
+    docker_action_at(docker_socket_path(), id, action).await
+}
+
+/// [`docker_action`] on a given socket (the tests serve a fake one).
+pub(super) async fn docker_action_at(
+    socket: &str,
+    id: &str,
+    action: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let path = container_action_path(id, action)?;
     docker_post(socket, &path).await
 }
 
 /// Get container logs via socket API.
+///
+/// Same rule as [`docker_action`]: the id and `tail` are checked before the path is built.
 pub async fn docker_logs(
     id: &str,
     tail: u32,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let socket = docker_socket_path();
-    let path = format!(
-        "/containers/{}/logs?stdout=true&stderr=true&tail={}",
-        id, tail
-    );
+    docker_logs_at(docker_socket_path(), id, tail).await
+}
+
+/// [`docker_logs`] on a given socket (the tests serve a fake one).
+pub(super) async fn docker_logs_at(
+    socket: &str,
+    id: &str,
+    tail: u32,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let path = container_logs_path(id, tail)?;
     docker_get(socket, &path).await
+}
+
+/// The Docker API path of a container action. Pure: no socket, no I/O.
+fn container_action_path(id: &str, action: &str) -> Result<String, InvalidDockerInput> {
+    let id = validate_container_id(id)?;
+    let action = validate_container_action(action)?;
+    Ok(format!("/containers/{id}/{action}"))
+}
+
+/// The Docker API path of a container log read. Pure: no socket, no I/O.
+fn container_logs_path(id: &str, tail: u32) -> Result<String, InvalidDockerInput> {
+    let id = validate_container_id(id)?;
+    let tail = validate_log_tail(tail)?;
+    Ok(format!(
+        "/containers/{id}/logs?stdout=true&stderr=true&tail={tail}"
+    ))
 }
 
 /// Prune unused Docker images via socket API.

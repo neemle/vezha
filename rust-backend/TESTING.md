@@ -194,7 +194,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 66 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 73 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
 | `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 43 tests (37 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
@@ -229,16 +229,16 @@ How the runner behaves (details in the `characterization.rs` header):
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
   about 40 s alone (about 450 clones, plus the stubs); suite 5 adds about 16 s for
-  its snapshot tier and runs its 66 dedicated tests beside it (the longest wait in
+  its snapshot tier and runs its 73 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (226 tests since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (232 tests since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (265 tests) about 4 s.
+  the plain `cargo test` suite (269 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -476,6 +476,32 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Container id, service name and `tail` (VEZHA-196).** The id of `.../docker/containers/{id}/...`
+  (control, logs and exec), the service name of `.../services/{name}/{action}` and the `tail` of the
+  logs route are checked AFTER the role and membership check of each route and before anything goes
+  to the agent (local stream or NATS): a container id must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`
+  (400 `0x00030027`; for exec this is a 400 answer to the handshake, before the upgrade), a service
+  name `^[A-Za-z0-9_][A-Za-z0-9:_.@\\-]{0,255}$` (400 `0x00030028`), `tail` a whole number from 0 to
+  10000 (400 `0x00030029`; absent stays 1000). Before the fix the id was percent-decoded and put
+  into the agent's Docker API URL, so `web%2Fjson%3Fx%3D` read a container's environment and
+  `web%2Fpause%3Fx%3D` turned a restart into a pause. Snapshots (flipped on purpose, they pinned the
+  bug as `*_decoded_and_unchecked` / `*_unvalidated` until VEZHA-196):
+  `control_service_name_with_shell_metacharacters_is_refused_with_a_400`,
+  `control_container_id_with_a_space_and_an_option_is_refused_with_a_400`,
+  `container_logs_tail_that_is_not_a_number_is_refused_with_a_400`,
+  `container_exec_container_id_with_a_space_and_an_option_is_refused_with_a_400`. Dedicated tests (DB tier):
+  `container_ids_outside_the_docker_charset_are_a_400_on_logs_and_control_and_never_reach_the_agent`,
+  `service_names_that_are_not_a_unit_name_are_a_400_and_never_reach_the_agent`,
+  `container_logs_tail_must_be_a_whole_number_up_to_10000_and_anything_else_is_a_400`,
+  `container_exec_refuses_a_bad_container_id_at_the_handshake_and_starts_a_good_one`,
+  `the_role_and_the_membership_are_decided_before_the_id_the_service_name_and_tail_are_checked`
+  (a Viewer, Manager, outsider, blocked or deleted caller and an unknown server keep their 403 / 404 /
+  401 for a hostile id) and `a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_agent_on_another_node`
+  (NATS); the rule itself is the plain-tier `docker_input_tests.rs`, whose table is the same, value for
+  value, as `CASES` in the agent's `process/docker_input.rs`. The agent checks again (id, action and
+  the cap of `tail` before a Docker path is built, the id and a `--` before `docker exec`): its tests
+  are in `agent/src/process/docker_input.rs` and `agent/src/process/docker_tests.rs` (a fake Docker
+  socket that records every request; `cargo test` in `agent/`, not part of the backend floors).
 - **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
   tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
   `test-util`; the clock is resumed at once so real database I/O is not starved);
@@ -812,7 +838,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 265, DB tier 226;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 269, DB tier 232;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

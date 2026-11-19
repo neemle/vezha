@@ -135,11 +135,11 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "container_logs_viewer_is_denied / container_logs_manager_is_denied / container_logs_as_cluster_admin / container_logs_as_platform_admin / matrix_get_container_logs / matrix_get_container_logs_without_an_agent",
-        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (and is not charset-validated: VEZHA-196), `tail` is not validated (VEZHA-140), a log read writes no audit row (VEZHA-142), and the UI offers the logs button to every role (a Viewer or Manager now sees `Failed to load logs`). Proof: snapshots and tests (VEZHA-141)",
+        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (it is charset-validated since VEZHA-196, as is `tail`: see the entry below), a log read writes no audit row (VEZHA-142), and the UI offers the logs button to every role (a Viewer or Manager now sees `Failed to load logs`). Proof: snapshots and tests (VEZHA-141)",
     ),
     (
-        "control_service_name_reaches_the_agent_decoded_and_unchecked / control_container_id_reaches_the_agent_decoded_and_unchecked / container_logs_tail_is_passed_through_unvalidated / container_exec_container_id_reaches_the_agent_decoded_and_unchecked",
-        "SEVERITY HIGH for the container id (was guessed MEDIUM; checked against the agent in the VEZHA-137 tech lead review). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. The agent builds the Docker API path with `format!(\"/containers/{id}/...\")` (agent/src/process/docker.rs: docker_action, docker_logs) and `hyper::Request::builder().uri()` accepts `?` and `/`, so the id `NAME/archive?path=/etc/hostname&x=` becomes `GET /containers/NAME/archive?path=/etc/hostname&x=/logs?...`: reproduced against a real dockerd (inspect with the container's Env, a file read from the container, and `NAME/pause?x=` turning a restart into a pause). Dot-dot segments are not honoured (the daemon answers 301 and the agent does not follow it). The logs route needed membership only until VEZHA-141 and now needs the Admin or Owner role (the container-control route needs Manager), so a Viewer no longer reaches this through the logs but a Manager still does through control; the fix is a strict id charset (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`) in the backend and in the agent. Service names go to no command today (the agent drops commands 1 / 10 / 11). Proof: snapshots show the backend side only (VEZHA-140)",
+        "control_service_name_with_shell_metacharacters_is_refused_with_a_400 / control_container_id_with_a_space_and_an_option_is_refused_with_a_400 / container_logs_tail_that_is_not_a_number_is_refused_with_a_400 / container_exec_container_id_with_a_space_and_an_option_is_refused_with_a_400 / the dedicated tests named under Proof",
+        "SEVERITY LOW now (the defect, SEVERITY HIGH for the container id, is FIXED by VEZHA-196; it was guessed MEDIUM under VEZHA-140 and raised after the VEZHA-137 tech lead review checked it against a real dockerd). The service name, container id and `tail` used to be percent-decoded and handed to the agent unvalidated (`nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reached it as parameters, and neither name had to appear in the agent's last telemetry sample), and the agent put the id into the Docker API path with `format!(\"/containers/{id}/...\")` (docker_action, docker_logs) where `hyper::Request::builder().uri()` accepts `?` and `/`: the id `NAME/archive?path=/etc/hostname&x=` became `GET /containers/NAME/archive?path=/etc/hostname&x=/logs?...` (inspect with the container's Env, a file read out of the container, and `NAME/pause?x=` turning a restart into a pause; dot-dot segments were not honoured: the daemon answers 301 and the agent does not follow it), and for docker exec the id became an argument of `docker exec -it <id>` (a leading `-` is an option). Now, AFTER the role and membership check of each route (a Viewer, Manager or outsider is still answered 403 / 404 first), the backend refuses with a 400 and a code of its own: a container id outside `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (Docker's charset; control, logs and, before the WebSocket upgrade, exec: 0x00030027), a service name outside `^[A-Za-z0-9_][A-Za-z0-9:_.@\\\\-]{0,255}$` (the systemd unit-name charset: 0x00030028), a `tail` that is not a whole number from 0 to 10000 (absent stays 1000; leading zeros are dropped before the agent is told: 0x00030029). Nothing reaches the agent, over the local stream or the NATS relay. The agent checks the container id again, the action and the cap of `tail` before any Docker path is built or the socket is touched, and `docker exec` gets `-it -- <id> /bin/sh`. Proof: the four snapshots (the 400 and `(none)` for the agent), `container_ids_outside_the_docker_charset_are_a_400_on_logs_and_control_and_never_reach_the_agent`, `service_names_that_are_not_a_unit_name_are_a_400_and_never_reach_the_agent`, `container_logs_tail_must_be_a_whole_number_up_to_10000_and_anything_else_is_a_400`, `the_role_and_the_membership_are_decided_before_the_id_the_service_name_and_tail_are_checked`, `container_exec_refuses_a_bad_container_id_at_the_handshake_and_starts_a_good_one`, `a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_agent_on_another_node` and `docker_input_tests` here, the agent's `process/docker_tests.rs` (a fake Docker socket records every request) and `process/docker_input.rs`, and a run against a real dockerd (VEZHA-196). Still open: the id is not checked against the containers the agent reports (a valid name of a container the agent does not list is passed on, and the daemon answers 404), a Manager can still start, stop or restart any container of the host by its id or name, and the service commands 1 / 10 / 11 still reach no handler in the agent (service control times out: pinned above), so the service-name rule protects the day the agent gains one (VEZHA-140)",
     ),
     (
         "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
@@ -724,7 +724,7 @@ fn service_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
-        case("control_service_name_reaches_the_agent_decoded_and_unchecked", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx%3B%20rm%20-rf%20%2F/restart")
+        case("control_service_name_with_shell_metacharacters_is_refused_with_a_400", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/services/nginx%3B%20rm%20-rf%20%2F/restart")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
@@ -785,7 +785,7 @@ fn docker_cases() -> Vec<Case> {
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
-        case("control_container_id_reaches_the_agent_decoded_and_unchecked", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/restart")
+        case("control_container_id_with_a_space_and_an_option_is_refused_with_a_400", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/restart")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
@@ -817,7 +817,7 @@ fn docker_cases() -> Vec<Case> {
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
             .shared_db(),
-        case("container_logs_tail_is_passed_through_unvalidated", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=-1%3B%20all")
+        case("container_logs_tail_that_is_not_a_number_is_refused_with_a_400", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=-1%3B%20all")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db(),
@@ -995,7 +995,7 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .shared_db()
             .websocket(0),
-        case("container_exec_container_id_reaches_the_agent_decoded_and_unchecked", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/exec")
+        case("container_exec_container_id_with_a_space_and_an_option_is_refused_with_a_400", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/exec")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
             .own_db()
@@ -4053,8 +4053,8 @@ async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_
             "{who:?}"
         );
     }
-    // The role is decided before the container id and `tail` are looked at (VEZHA-196 and
-    // VEZHA-140 are not fixed here): a Viewer and a Manager who send an id that is not a container
+    // The role is decided before the container id and `tail` are looked at (the checks of
+    // VEZHA-196 come after it): a Viewer and a Manager who send an id that is not a container
     // id, or an invalid `tail`, are refused for the ROLE and still send nothing.
     let mark = agent.mark();
     for who in [Who::Viewer, Who::Manager] {
@@ -4822,4 +4822,744 @@ async fn service_container_and_prune_commands_ride_nats_when_the_agent_is_on_ano
             "{path}"
         );
     }
+}
+
+// ---- VEZHA-196: the container id, the service name and `tail` are checked ----------------------
+//
+// Every segment below is written as it travels in the URL (percent-encoded): the router decodes it
+// once before a handler sees it, so `%2F` reaches the handler as `/` and `%3F` as `?`. The agent
+// builds its Docker API path from the decoded id (`/containers/{id}/{action}`), which is how the
+// first three ids read a container's environment and a file out of it and turn a `restart` into a
+// `pause` against a real dockerd (the VEZHA-137 tech lead review; the real-dockerd proof of this
+// ticket). The same table, as decoded text, is in `docker_input_tests.rs` (plain tier) and in the
+// agent's `process/docker_input.rs`.
+
+const ERR_CONTAINER_ID: &str = "0x00030027";
+const ERR_SERVICE_NAME: &str = "0x00030028";
+const ERR_LOG_TAIL: &str = "0x00030029";
+const MSG_CONTAINER_ID: &str = "Invalid container id; use 1 to 128 letters, digits, '_', '.' or '-', starting with a letter or digit";
+const MSG_SERVICE_NAME: &str = "Invalid service name; use 1 to 256 letters, digits, ':', '_', '.', '@', '\\' or '-', starting with a letter, digit or '_'";
+const MSG_LOG_TAIL: &str = "Invalid tail; use a whole number from 0 to 10000";
+
+/// Container id segments that are not a Docker container id or name, with what each one tries.
+fn bad_container_ids() -> Vec<(&'static str, String)> {
+    let mut ids: Vec<(&'static str, String)> = [
+        // the router matches an empty segment, so the handler sees an empty id
+        ("empty", ""),
+        ("inspect query (reads Env)", "web%2Fjson%3Fx%3D"),
+        (
+            "archive query (reads a file)",
+            "web%2Farchive%3Fpath%3D%2Fetc%2Fhostname%26x%3D",
+        ),
+        ("pause query (restart becomes pause)", "web%2Fpause%3Fx%3D"),
+        ("kill through the path", "web%2Fkill%3Fsignal%3D9%26x%3D"),
+        ("a leading dash option", "--privileged"),
+        ("a single dash", "-"),
+        ("a leading dash short option", "-it"),
+        ("a space and an option", "web%20--privileged%20%24%28id%29"),
+        ("a space", "a%20b"),
+        ("a tab", "a%09b"),
+        ("a trailing newline", "web%0A"),
+        ("a NUL inside", "a%00b"),
+        ("a NUL alone", "%00"),
+        ("unicode", "caf%C3%A9"),
+        ("a non-ASCII digit", "%D9%A1"),
+        ("dot", "."),
+        ("dot dot", ".."),
+        ("a leading dot", ".hidden"),
+        ("a leading underscore", "_x"),
+        ("dot dot slash", "..%2F..%2Fetc"),
+        ("a slash", "a%2Fb"),
+        ("a backslash", "a%5Cb"),
+        ("a question mark", "a%3Fb"),
+        ("an ampersand", "a%26b"),
+        ("a hash", "a%23b"),
+        ("an equals sign", "a%3Db"),
+        ("a semicolon", "a%3Bb"),
+        ("a plus", "a%2Bb"),
+        ("a percent sign", "a%25b"),
+        ("a double-encoded slash", "a%252Fb"),
+        ("an image tag", "web%3Alatest"),
+        ("an at sign", "a%40sha256"),
+        ("a quote", "a%27b"),
+    ]
+    .into_iter()
+    .map(|(what, segment)| (what, segment.to_string()))
+    .collect();
+    ids.push(("129 characters", "a".repeat(129)));
+    ids
+}
+
+/// Container ids and names that must keep working: the 64-hex id the agent reports, a name with
+/// `_`, `.` and `-`, the shortest ones and the longest (128).
+fn valid_container_ids() -> Vec<(&'static str, String)> {
+    vec![
+        ("a short hex id", "c0ffee0123".to_string()),
+        ("a 64-hex id", "0123456789abcdef".repeat(4)),
+        ("a name with ._-", "my-app_1.web".to_string()),
+        ("a compose name", "Stack-Web_1".to_string()),
+        ("one letter", "a".to_string()),
+        ("one digit", "0".to_string()),
+        ("128 characters", "a".repeat(128)),
+    ]
+}
+
+/// Service names (and the units behind them) that are not a systemd or launchd name.
+fn bad_service_names() -> Vec<(&'static str, String)> {
+    let mut names: Vec<(&'static str, String)> = [
+        ("a command after a semicolon", "nginx%3B%20rm%20-rf%20%2F"),
+        ("a leading dash option", "--now"),
+        ("a single dash", "-"),
+        ("a space", "a%20b"),
+        ("a tab", "a%09b"),
+        ("a newline", "a%0Ab"),
+        ("a NUL", "a%00b"),
+        ("unicode", "caf%C3%A9"),
+        ("a slash", "a%2Fb"),
+        ("a path", "..%2F..%2Fetc%2Fpasswd"),
+        ("a question mark", "a%3Fb"),
+        ("a command substitution", "a%24%28id%29"),
+        ("a backtick", "a%60id%60"),
+        ("a pipe", "a%7Cb"),
+        ("an ampersand", "a%26b"),
+        ("a quote", "a%22b"),
+        ("a percent sign", "a%25b"),
+        ("a leading dot", ".a"),
+        ("a leading colon", "%3Aa"),
+    ]
+    .into_iter()
+    .map(|(what, segment)| (what, segment.to_string()))
+    .collect();
+    names.push(("257 characters", "a".repeat(257)));
+    names
+}
+
+/// Service names that must keep working, decoded as the handler sees them.
+fn valid_service_names() -> Vec<(&'static str, String, String)> {
+    vec![
+        (
+            "a plain unit",
+            "nginx.service".into(),
+            "nginx.service".into(),
+        ),
+        (
+            "a hyphen",
+            "systemd-journald.service".into(),
+            "systemd-journald.service".into(),
+        ),
+        (
+            "an instance",
+            "getty@tty1.service".into(),
+            "getty@tty1.service".into(),
+        ),
+        (
+            "a user instance",
+            "user@1000.service".into(),
+            "user@1000.service".into(),
+        ),
+        (
+            "an escaped unit (backslash)",
+            "systemd-fsck@dev-disk-by%5Cx2duuid-1234.service".into(),
+            "systemd-fsck@dev-disk-by\\x2duuid-1234.service".into(),
+        ),
+        (
+            "a launchd label",
+            "com.apple.metadata.mds".into(),
+            "com.apple.metadata.mds".into(),
+        ),
+        ("a colon", "a:b.service".into(), "a:b.service".into()),
+        ("a leading underscore", "_a".into(), "_a".into()),
+        ("256 characters", "a".repeat(256), "a".repeat(256)),
+    ]
+}
+
+fn container_path(segment: &str, action: &str) -> String {
+    format!(
+        "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/{segment}/{action}"
+    )
+}
+
+fn logs_path(segment: &str, query: &str) -> String {
+    container_path(segment, &format!("logs{query}"))
+}
+
+fn service_path(segment: &str, action: &str) -> String {
+    format!("/api/clusters/{{cluster_id}}/servers/{{server_id}}/services/{segment}/{action}")
+}
+
+/// `who` is answered a 400 with `code` and `message` (and the message names nothing the caller
+/// sent), and the agent, which answers every command it gets, was sent NOTHING.
+async fn assert_refused_400(
+    built: &Built,
+    who: Who,
+    method: &str,
+    path: &str,
+    code: &str,
+    message: &str,
+    what: &str,
+) {
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let mark = agent.mark();
+    let response = call(built, Some(who), method, path, None).await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::BAD_REQUEST, Some(code)),
+        "{what}: {who:?} {method} {path}: {}",
+        response.text()
+    );
+    assert_eq!(
+        response.json()["error"],
+        message,
+        "{what}: {who:?} {method} {path}"
+    );
+    assert!(
+        agent.received_since(mark).is_empty(),
+        "{what}: {who:?} {method} {path}: a refused call reached the agent: {:?}",
+        agent.received_since(mark)
+    );
+}
+
+/// `who` gets a 200 and the agent got EXACTLY ONE command, `command_type` with `params`.
+async fn assert_one_command(
+    built: &Built,
+    who: Who,
+    method: &str,
+    path: &str,
+    command_type: i32,
+    params: serde_json::Value,
+    what: &str,
+) {
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let mark = agent.mark();
+    let response = call(built, Some(who), method, path, None).await;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "{what}: {who:?} {method} {path}: {}",
+        response.text()
+    );
+    let sent = agent.received_since(mark);
+    let [
+        Received::Command {
+            command_type: got,
+            params: got_params,
+            ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("{what}: {method} {path}: expected exactly one command, got {sent:?}");
+    };
+    assert_eq!(*got, command_type, "{what}: {path}");
+    assert_eq!(
+        serde_json::to_value(got_params).unwrap(),
+        params,
+        "{what}: {path}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_ids_outside_the_docker_charset_are_a_400_on_logs_and_control_and_never_reach_the_agent()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for (what, segment) in bad_container_ids() {
+        // control needs Manager, the logs Admin: the right role for each route is refused for the id
+        // alone, whatever the action or the query
+        for (who, method, path) in [
+            (Who::Manager, "POST", container_path(&segment, "restart")),
+            (Who::Owner, "POST", container_path(&segment, "restart")),
+            (Who::ClusterAdmin, "GET", logs_path(&segment, "")),
+            (Who::Admin, "GET", logs_path(&segment, "?tail=5")),
+        ] {
+            assert_refused_400(
+                &built,
+                who,
+                method,
+                &path,
+                ERR_CONTAINER_ID,
+                MSG_CONTAINER_ID,
+                what,
+            )
+            .await;
+        }
+    }
+    // start and stop take the same road as restart
+    for action in ["start", "stop"] {
+        for segment in [
+            "web%2Fjson%3Fx%3D",
+            "web%2Farchive%3Fpath%3D%2Fetc%2Fhostname%26x%3D",
+            "web%2Fpause%3Fx%3D",
+        ] {
+            assert_refused_400(
+                &built,
+                Who::Owner,
+                "POST",
+                &container_path(segment, action),
+                ERR_CONTAINER_ID,
+                MSG_CONTAINER_ID,
+                action,
+            )
+            .await;
+        }
+    }
+    // the ids that must keep working reach the agent unchanged, as the one command
+    for (what, id) in valid_container_ids() {
+        for action in ["start", "stop", "restart"] {
+            let command = match action {
+                "start" => 12,
+                "stop" => 13,
+                _ => 14,
+            };
+            assert_one_command(
+                &built,
+                Who::Manager,
+                "POST",
+                &container_path(&id, action),
+                command,
+                serde_json::json!({ "container_id": id }),
+                what,
+            )
+            .await;
+        }
+        assert_one_command(
+            &built,
+            Who::Admin,
+            "GET",
+            &logs_path(&id, ""),
+            LOGS_COMMAND,
+            serde_json::json!({ "container_id": id, "tail": "1000" }),
+            what,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn service_names_that_are_not_a_unit_name_are_a_400_and_never_reach_the_agent() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for (what, segment) in bad_service_names() {
+        for who in [Who::Manager, Who::Owner] {
+            assert_refused_400(
+                &built,
+                who,
+                "POST",
+                &service_path(&segment, "restart"),
+                ERR_SERVICE_NAME,
+                MSG_SERVICE_NAME,
+                what,
+            )
+            .await;
+        }
+    }
+    for action in ["start", "stop"] {
+        assert_refused_400(
+            &built,
+            Who::Owner,
+            "POST",
+            &service_path("nginx%3B%20rm%20-rf%20%2F", action),
+            ERR_SERVICE_NAME,
+            MSG_SERVICE_NAME,
+            action,
+        )
+        .await;
+    }
+    for (what, segment, decoded) in valid_service_names() {
+        for (action, command) in [("start", 10), ("stop", 11), ("restart", 1)] {
+            assert_one_command(
+                &built,
+                Who::Manager,
+                "POST",
+                &service_path(&segment, action),
+                command,
+                serde_json::json!({ "service_name": decoded }),
+                what,
+            )
+            .await;
+        }
+    }
+    // the answers that were there before stay as they were: an unknown action is the 400
+    // 0x00030020 and the agent's own service is the 403 0x0003001F
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    for (path, status, code) in [
+        (
+            service_path("nginx.service", "reload"),
+            StatusCode::BAD_REQUEST,
+            "0x00030020",
+        ),
+        (
+            service_path("vezha-agent.service", "stop"),
+            StatusCode::FORBIDDEN,
+            "0x0003001F",
+        ),
+        (
+            container_path("c0ffee0123", "kill"),
+            StatusCode::BAD_REQUEST,
+            "0x00030021",
+        ),
+    ] {
+        let response = call(&built, Some(Who::Owner), "POST", &path, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (status, Some(code)),
+            "{path}: {}",
+            response.text()
+        );
+    }
+    assert!(agent.received_since(mark).is_empty());
+}
+
+/// `tail` values that are not a whole number from 0 to 10000, as they travel in the query.
+const BAD_TAILS: &[(&str, &str)] = &[
+    ("a command after a semicolon", "-1%3B%20all"),
+    ("all", "all"),
+    ("empty", ""),
+    ("negative", "-1"),
+    ("a plus sign", "%2B5"),
+    ("a fraction", "1.5"),
+    ("an exponent", "1e3"),
+    ("hex", "0x10"),
+    ("a leading space", "%205"),
+    ("a trailing space", "5%20"),
+    ("a trailing newline", "5%0A"),
+    ("an injected parameter", "5%26follow%3Dtrue"),
+    ("a path", "5%2F..%2F"),
+    ("a non-ASCII digit", "%D9%A1"),
+    ("one above the cap", "10001"),
+    ("u32 max", "4294967295"),
+    ("one above u32", "4294967296"),
+    ("20 digits", "99999999999999999999"),
+    ("a NUL", "5%00"),
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_logs_tail_must_be_a_whole_number_up_to_10000_and_anything_else_is_a_400() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for (what, tail) in BAD_TAILS {
+        assert_refused_400(
+            &built,
+            Who::Owner,
+            "GET",
+            &logs_path("c0ffee0123", &format!("?tail={tail}")),
+            ERR_LOG_TAIL,
+            MSG_LOG_TAIL,
+            what,
+        )
+        .await;
+    }
+    // a repeated `tail`: the value the handler reads (the LAST) is the one judged and the one sent
+    assert_refused_400(
+        &built,
+        Who::Owner,
+        "GET",
+        &logs_path("c0ffee0123", "?tail=5&tail=abc"),
+        ERR_LOG_TAIL,
+        MSG_LOG_TAIL,
+        "the last of two",
+    )
+    .await;
+    assert_one_command(
+        &built,
+        Who::Owner,
+        "GET",
+        &logs_path("c0ffee0123", "?tail=abc&tail=5"),
+        LOGS_COMMAND,
+        serde_json::json!({ "container_id": "c0ffee0123", "tail": "5" }),
+        "the last of two",
+    )
+    .await;
+    // absent keeps the default of 1000; the accepted values reach the agent as the plain number
+    for (what, query, sent) in [
+        ("absent", "", "1000"),
+        ("another parameter only", "?follow=true", "1000"),
+        ("zero", "?tail=0", "0"),
+        ("one", "?tail=1", "1"),
+        ("25", "?tail=25", "25"),
+        ("leading zeros", "?tail=007", "7"),
+        ("the cap", "?tail=10000", "10000"),
+    ] {
+        assert_one_command(
+            &built,
+            Who::Owner,
+            "GET",
+            &logs_path("c0ffee0123", query),
+            LOGS_COMMAND,
+            serde_json::json!({ "container_id": "c0ffee0123", "tail": sent }),
+            what,
+        )
+        .await;
+    }
+    // the id is judged before `tail`: both wrong, the answer names the id
+    assert_refused_400(
+        &built,
+        Who::Owner,
+        "GET",
+        &logs_path("web%2Fjson%3Fx%3D", "?tail=abc"),
+        ERR_CONTAINER_ID,
+        MSG_CONTAINER_ID,
+        "id and tail",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_role_and_the_membership_are_decided_before_the_id_the_service_name_and_tail_are_checked()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let hostile_container = "web%2Farchive%3Fpath%3D%2Fetc%2Fhostname%26x%3D";
+    let hostile_service = "nginx%3B%20rm%20-rf%20%2F";
+    let mark = agent.mark();
+    // control: a Viewer, an outsider, a blocked and a deleted account keep their 403, whatever
+    // the id or the name; an anonymous caller keeps the 401
+    let control = [
+        container_path(hostile_container, "restart"),
+        container_path("--privileged", "stop"),
+        service_path(hostile_service, "restart"),
+        service_path("--now", "stop"),
+    ];
+    for path in &control {
+        for (who, code) in CONTROL_DENIED {
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+        }
+        let response = call(&built, None, "POST", path, None).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    // logs: a Viewer and a Manager (0x000B000C), an outsider, a blocked and a deleted account
+    for path in [
+        logs_path(hostile_container, ""),
+        logs_path("--privileged", "?tail=5"),
+        logs_path("c0ffee0123", "?tail=-1%3B%20all"),
+        logs_path("c0ffee0123", "?tail=99999999999"),
+    ] {
+        for (who, code) in LOGS_DENIED {
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+        }
+        let response = call(&built, None, "GET", &path, None).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    // an unknown server is a 404 for a caller who would be refused for the role
+    for (method, path) in [
+        (
+            "POST",
+            "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/docker/containers/web%2Fjson%3Fx%3D/restart",
+        ),
+        (
+            "POST",
+            "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/services/nginx%3B%20rm/restart",
+        ),
+        (
+            "GET",
+            "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/docker/containers/web%2Fjson%3Fx%3D/logs?tail=x",
+        ),
+    ] {
+        let response = call(&built, Some(Who::Viewer), method, path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            response.text()
+        );
+    }
+    // docker exec: the same, at the handshake (a Viewer 0x000B0009, an outsider 0x00030022)
+    let addr = built.socket().await.addr();
+    for segment in [hostile_container, "--privileged"] {
+        for (who, code) in [(Who::Viewer, "0x000B0009"), (Who::Outsider, "0x00030022")] {
+            let outcome = ws_connect(
+                addr,
+                &resolve(&built, &container_path(segment, "exec")),
+                &auth(&built, who),
+            )
+            .await;
+            let WsOutcome::Refused(response) = outcome else {
+                panic!("{who:?} {segment}: the handshake was accepted");
+            };
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "{who:?} {segment}: {}",
+                response.text()
+            );
+        }
+    }
+    assert!(
+        agent.received_since(mark).is_empty(),
+        "a refused call reached the agent: {:?}",
+        agent.received_since(mark)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_exec_refuses_a_bad_container_id_at_the_handshake_and_starts_a_good_one() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let addr = built.socket().await.addr();
+    let mark = agent.mark();
+    for (what, segment) in bad_container_ids() {
+        let outcome = ws_connect(
+            addr,
+            &resolve(&built, &container_path(&segment, "exec")),
+            &auth(&built, Who::Owner),
+        )
+        .await;
+        let WsOutcome::Refused(response) = outcome else {
+            panic!("{what}: the handshake was accepted");
+        };
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_REQUEST, Some(ERR_CONTAINER_ID)),
+            "{what}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["error"], MSG_CONTAINER_ID, "{what}");
+    }
+    assert!(
+        agent.received_since(mark).is_empty(),
+        "a refused handshake reached the agent: {:?}",
+        agent.received_since(mark)
+    );
+    // an id that is fine opens the session and the agent is told that id, unchanged
+    for (what, id) in valid_container_ids() {
+        let mark = agent.mark();
+        let (mut ws, session) =
+            open_tunnel(&built, Who::Owner, &container_path(&id, "exec"), 16).await;
+        let params = agent_got(&built, "the exec start command", mark, |r| match r {
+            Received::Command {
+                command_type: 16,
+                params,
+                ..
+            } => Some(params.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            params.get("container_id").map(String::as_str),
+            Some(id.as_str()),
+            "{what}"
+        );
+        assert_eq!(params.get("session_id"), Some(&session), "{what}");
+        let stop_mark = agent.mark();
+        ws.send_close(1000, "done").await;
+        agent_got(&built, "the exec stop command", stop_mark, |r| match r {
+            Received::Command {
+                command_type: 17, ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_agent_on_another_node()
+{
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let published = || nats.published_on("vezha.").len();
+    let before = published();
+    for (what, segment) in bad_container_ids() {
+        for (who, method, path) in [
+            (Who::Owner, "POST", container_path(&segment, "restart")),
+            (Who::Admin, "GET", logs_path(&segment, "")),
+        ] {
+            let response = call(&built, Some(who), method, &path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::BAD_REQUEST, Some(ERR_CONTAINER_ID)),
+                "{what}: {path}: {}",
+                response.text()
+            );
+        }
+        let outcome = ws_connect(
+            built.socket().await.addr(),
+            &resolve(&built, &container_path(&segment, "exec")),
+            &auth(&built, Who::Owner),
+        )
+        .await;
+        let WsOutcome::Refused(response) = outcome else {
+            panic!("{what}: the exec handshake was accepted");
+        };
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{what}");
+    }
+    for (what, segment) in bad_service_names() {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            &service_path(&segment, "restart"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_REQUEST, Some(ERR_SERVICE_NAME)),
+            "{what}: {}",
+            response.text()
+        );
+    }
+    for (what, tail) in BAD_TAILS {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            "GET",
+            &logs_path("c0ffee0123", &format!("?tail={tail}")),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_REQUEST, Some(ERR_LOG_TAIL)),
+            "{what}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(published(), before, "a refused call was relayed over NATS");
+    // a good id still rides NATS, with the id unchanged
+    let id = "0123456789abcdef".repeat(4);
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        &container_path(&id, "restart"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let relayed = nats.published_on("vezha.cmd.");
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(
+        relayed[0].json(),
+        serde_json::json!({"command_type": 14, "params": {"container_id": id}})
+    );
+    let (mut ws, _session, start) = open_nats_tunnel(
+        &built,
+        &container_path("my-app_1.web", "exec"),
+        "start-docker-exec",
+    )
+    .await;
+    assert_eq!(start.payload, b"my-app_1.web".to_vec());
+    ws.send_close(1000, "done").await;
 }
