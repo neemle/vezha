@@ -1175,6 +1175,36 @@ async fn agent_got<T>(
         .await
 }
 
+/// The agent got EXACTLY ONE `stop` command for `session` since `mark`: the stop a normal end
+/// sends must disarm the `AgentStopOnDrop` guard (VEZHA-139 QA), or the same stop goes out a
+/// second time from the guard's `Drop`. The wait is a bounded real one: it can only make the
+/// check pass late, never fail a correct run.
+async fn assert_one_local_stop(built: &Built, mark: usize, stop: i32, session: &str) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stops = built
+        .agent
+        .as_ref()
+        .expect("a fake agent")
+        .received_since(mark)
+        .iter()
+        .filter(|r| match r {
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } => {
+                *command_type == stop
+                    && params.get("session_id").map(String::as_str) == Some(session)
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        stops, 1,
+        "the agent must get one stop command {stop} for the session, got {stops}"
+    );
+}
+
 fn terminal_data(session: &str, data: Vec<u8>, action: i32) -> impl Fn(&Received) -> Option<()> {
     let session = session.to_string();
     move |r| match r {
@@ -1437,6 +1467,8 @@ async fn tunnel_terminal_client_close_stops_the_agent_session_and_writes_the_clo
         "1",
     )
     .await;
+    // and told once: the normal path disarms the drop guard
+    assert_one_local_stop(&built, mark, 9, &session).await;
 }
 
 #[tokio::test]
@@ -2492,6 +2524,7 @@ async fn tunnel_vnc_client_close_stops_the_session_and_another_agents_frames_are
     })
     .await;
     assert_eq!(stopped, session);
+    assert_one_local_stop(&built, mark, 4, &session).await;
 }
 
 // ---- docker exec ------------------------------------------------------------
@@ -2552,6 +2585,7 @@ async fn tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container
     })
     .await;
     assert_eq!(stopped, session);
+    assert_one_local_stop(&built, stop_mark, 17, &session).await;
     // no audit trail: neither the open, nor the typed bytes, nor the close
     assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%' OR action LIKE 'Docker%'").await, "0");
 }
@@ -2669,6 +2703,7 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
     .await;
     ws.send_close(1000, "bye").await;
     nats_publishes(&built, to_agent("stop-terminal"), Vec::new()).await;
+    let mut stop_subjects = vec![to_agent("stop-terminal")];
     wait_for_count(
         &built,
         "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
@@ -2690,6 +2725,7 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
     );
     ws.send_close(1000, "bye").await;
     nats_publishes(&built, to_agent("stop-vnc"), Vec::new()).await;
+    stop_subjects.push(to_agent("stop-vnc"));
 
     // ---- docker exec: the container id is the START payload, the data rides the terminal subjects
     let (mut ws, session, start) =
@@ -2700,6 +2736,18 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
     nats_publishes(&built, to_agent("terminal-data"), b"ls\r".to_vec()).await;
     ws.send_close(1000, "bye").await;
     nats_publishes(&built, to_agent("stop-docker-exec"), Vec::new()).await;
+    stop_subjects.push(to_agent("stop-docker-exec"));
+
+    // each stop went out ONCE: the normal path disarms the `AgentStopOnDrop` guard (VEZHA-139
+    // QA). A bounded real wait: it can only make the check pass late, never fail a correct run.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for subject in stop_subjects {
+        assert_eq!(
+            nats.published_on(&subject).len(),
+            1,
+            "{subject}: the stop message must be published once"
+        );
+    }
 }
 
 // ---- the token in the query string ------------------------------------------

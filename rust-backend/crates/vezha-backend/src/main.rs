@@ -16069,7 +16069,7 @@ async fn verify_server_access_with(
 /// membership first (an outsider gets the "No access to this server" answer of every
 /// server route, an unknown server a 404), then the caller's effective rank against
 /// `max_rank` (lower = more privileged, see `cluster_role_rank`) through
-/// `server_role_allows` (platform admins pass, grant holders count as Owner), and
+/// `server_role_allows_with` (platform admins pass, grant holders count as Owner), and
 /// `code` / `text` are the denial of the route family. Returns the server's cluster id.
 /// The `verify_server_*_access` gates below are one call each, so the ladder exists
 /// once and the gates differ only by their rank, code and text.
@@ -16157,7 +16157,7 @@ async fn verify_server_admin_access_with(
 /// logs commonly carry credentials and personal data, and the terminal, VNC and
 /// docker exec routes already need Admin to reach the same data, so the read is
 /// held to the same level: Owner or Admin (rank <= 2). Same ladder
-/// (`server_role_allows`), platform-admin and grant-holder rules and
+/// (`server_role_allows_with`), platform-admin and grant-holder rules and
 /// membership-first order as `verify_server_admin_access`, with its own code and
 /// text because that message is about remote-control sessions.
 ///
