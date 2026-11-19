@@ -15774,7 +15774,13 @@ fn extract_streaming_token<'a>(
 /// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so
 /// blocking a malicious user takes effect within a minute) and only
 /// checks our own DB for blocked/deleted state on the captured
-/// user_id. It deliberately does NOT round-trip Keycloak's userinfo
+/// user_id. "Within a minute" holds while the database answers: a tick
+/// that cannot read the status (503, VEZHA-96) keeps the session and the
+/// next tick asks again, with NO bound, so a user blocked while this
+/// process cannot reach the database keeps the session for the length of
+/// the outage plus up to a minute (closing after N consecutive failed
+/// ticks instead is an open product decision).
+/// It deliberately does NOT round-trip Keycloak's userinfo
 /// endpoint with the streaming-token snapshot from WS upgrade time:
 /// the access cookie has a 5-min TTL but WSes routinely run for
 /// hours, and the SPA's silent refresh rotates the cookie without
