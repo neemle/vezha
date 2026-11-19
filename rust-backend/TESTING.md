@@ -162,6 +162,9 @@ longer keeps the shell, the desktop capture or the exec process of a revoked use
 and NATS), and the `TerminalClose` audit row (the watchdog wraps only the relay in `ws_terminal`,
 the audit rows around it run in any case). Proof: `tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail`
 (local) and the stop messages asserted at the end of `tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster`.
+The other half, that a NORMAL end sends the stop exactly once (the stop that ends the relay disarms
+the guard, or the same stop goes out a second time from its `Drop`), is counted in the client-close
+tests of the three local tunnels and in `tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing`.
 
 The decision is a table in `src/ws_session_recheck_tests.rs` (every user kind against every
 change: removal, demotion, promotion, deleted server, moved server, blocked, deleted, grant
