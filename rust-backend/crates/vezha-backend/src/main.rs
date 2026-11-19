@@ -15860,6 +15860,30 @@ async fn verify_server_access(
     Ok(cluster_id)
 }
 
+/// The one place that turns a minimum cluster role into a 403 for a server route:
+/// membership first (an outsider gets the "No access to this server" answer of every
+/// server route, an unknown server a 404), then the caller's effective rank against
+/// `max_rank` (lower = more privileged, see `cluster_role_rank`) through
+/// `server_role_allows` (platform admins pass, grant holders count as Owner), and
+/// `code` / `text` are the denial of the route family. Returns the server's cluster id.
+/// The `verify_server_*_access` gates below are one call each, so the ladder exists
+/// once and the gates differ only by their rank, code and text.
+async fn verify_server_role(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    max_rank: u8,
+    code: u64,
+    text: &str,
+) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) = server_role_allows(state, server_id, auth, max_rank).await?;
+    if allowed {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(code, text))
+    }
+}
+
 /// Stricter version of `verify_server_access` for "remote control"
 /// endpoints — terminal, VNC, docker-exec — where the user can drive
 /// arbitrary commands on the host. Requires the caller's effective
@@ -15875,16 +15899,15 @@ async fn verify_server_admin_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows(state, server_id, auth, cluster_role_rank("Admin")).await?;
-    if allowed {
-        Ok(cluster_id)
-    } else {
-        Err(ApiError::forbidden(
-            0x000B0009,
-            "Admin or Owner role required for remote-control sessions",
-        ))
-    }
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Admin"),
+        0x000B0009,
+        "Admin or Owner role required for remote-control sessions",
+    )
+    .await
 }
 
 /// Role gate for reading the logs of a docker container (VEZHA-141). Container
@@ -15902,16 +15925,15 @@ async fn verify_server_container_logs_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows(state, server_id, auth, cluster_role_rank("Admin")).await?;
-    if allowed {
-        Ok(cluster_id)
-    } else {
-        Err(ApiError::forbidden(
-            0x000B000C,
-            "Admin or Owner role required to read container logs on a server",
-        ))
-    }
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Admin"),
+        0x000B000C,
+        "Admin or Owner role required to read container logs on a server",
+    )
+    .await
 }
 
 /// Role gate for the routes that change a host without opening an
@@ -15929,16 +15951,15 @@ async fn verify_server_manager_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows(state, server_id, auth, cluster_role_rank("Manager")).await?;
-    if allowed {
-        Ok(cluster_id)
-    } else {
-        Err(ApiError::forbidden(
-            0x000B000A,
-            "Manager, Admin or Owner role required to control services and docker on a server",
-        ))
-    }
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Manager"),
+        0x000B000A,
+        "Manager, Admin or Owner role required to control services and docker on a server",
+    )
+    .await
 }
 
 /// Role gate for the WRITE routes of the directory-integrity and web-forensic
@@ -15958,16 +15979,15 @@ async fn verify_server_forensics_write_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) =
-        server_role_allows(state, server_id, auth, cluster_role_rank("Manager")).await?;
-    if allowed {
-        Ok(cluster_id)
-    } else {
-        Err(ApiError::forbidden(
-            0x000B000B,
-            "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
-        ))
-    }
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Manager"),
+        0x000B000B,
+        "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+    )
+    .await
 }
 
 /// Whether the agent DID what an integrity / forensic write asked for.
