@@ -634,10 +634,13 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
     };
     settle().await;
 
-    // no tick yet: nothing is checked per frame or per second
+    // no tick yet: nothing is checked per frame or per second, and not at the start either: the
+    // Manager's tunnel is already below the gate and must live until the first tick (a watchdog
+    // that ticked immediately would end it here: VEZHA-139 tech lead review)
     tokio::time::advance(StdDuration::from_secs(59)).await;
     settle().await;
     for task in [
+        &removed_tunnel,
         &owner_tunnel,
         &admin_stream,
         &platform_tunnel,
