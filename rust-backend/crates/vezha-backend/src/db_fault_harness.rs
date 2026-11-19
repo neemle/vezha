@@ -316,4 +316,67 @@ mod tests {
         fake.restore();
         assert!(pool.get().await.is_ok(), "the same pool reconnects");
     }
+
+    /// A database that accepts the TCP connection and never answers (what a
+    /// blackhole or a hung postmaster looks like to the client) fails the connect
+    /// when the bound runs out, with a message that says so, instead of waiting for
+    /// the operating system (VEZHA-96 tech lead review).
+    #[tokio::test]
+    async fn a_database_that_never_answers_fails_the_connect_within_its_bound() {
+        let (listener, addr) = bind().await;
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket); // accepted, never read, never answered
+            }
+        });
+        let started = Instant::now();
+        // The guard makes a regression (no bound at all) FAIL here instead of hanging
+        // the plain tier until the operating system gives up.
+        let err = tokio::time::timeout(
+            StdDuration::from_secs(10),
+            connect_postgres_within(
+                &format!("postgres://postgres@{addr}/silent"),
+                "silent-test",
+                StdDuration::from_millis(300),
+            ),
+        )
+        .await
+        .expect("the connect must give up by itself within its bound")
+        .expect_err("no answer, no connection");
+        let waited = started.elapsed();
+        silent.abort();
+        assert!(
+            err.to_string().contains("timed out after 300ms"),
+            "the message names the bound: {err:#}"
+        );
+        assert!(
+            waited >= StdDuration::from_millis(300) && waited < StdDuration::from_secs(10),
+            "waited {waited:?}"
+        );
+    }
+
+    /// The bound does not slow a refusal: a port nobody listens on fails at once,
+    /// with the connect error and not the timeout, even with a long bound.
+    #[tokio::test]
+    async fn a_refused_connection_still_fails_at_once() {
+        let (listener, addr) = bind().await;
+        drop(listener);
+        let started = Instant::now();
+        let err = connect_postgres_within(
+            &format!("postgres://postgres@{addr}/closed"),
+            "closed-test",
+            StdDuration::from_secs(60),
+        )
+        .await
+        .expect_err("nobody listens");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(10),
+            "a refusal must not wait for the bound"
+        );
+        assert!(
+            !err.to_string().contains("timed out"),
+            "a refusal is not a timeout: {err:#}"
+        );
+    }
 }

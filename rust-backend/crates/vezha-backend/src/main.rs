@@ -1985,13 +1985,32 @@ async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()>
     Ok(())
 }
 
+/// How long `connect_postgres` waits for the TCP connect, the startup handshake and the
+/// authentication together (VEZHA-96 tech lead review). Without a bound, a database that
+/// drops packets (a blackhole) or accepts TCP and never answers held every request that
+/// needed the pool for the OS connect timeout (about 2 minutes on Linux): `PgPool::get`
+/// reconnects under the pool's write lock, so the requests queued behind it wait too. A
+/// refused connection or a "starting up" answer still fails at once; this only bounds a
+/// silence.
+const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
 pub(crate) async fn connect_postgres(
     connection: &str,
     label: &str,
 ) -> Result<tokio_postgres::Client> {
+    connect_postgres_within(connection, label, POSTGRES_CONNECT_TIMEOUT).await
+}
+
+/// `connect_postgres` with the bound as a parameter (the tests use a short one).
+pub(crate) async fn connect_postgres_within(
+    connection: &str,
+    label: &str,
+    limit: StdDuration,
+) -> Result<tokio_postgres::Client> {
     let normalized = normalize_pg_connection_string(connection)?;
-    let (client, task) = tokio_postgres::connect(&normalized, NoTls)
+    let (client, task) = tokio::time::timeout(limit, tokio_postgres::connect(&normalized, NoTls))
         .await
+        .map_err(|_| anyhow!("timed out after {limit:?} connecting to {label} database"))?
         .with_context(|| format!("failed to connect to {label} database"))?;
 
     tokio::spawn(async move {
