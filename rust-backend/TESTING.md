@@ -238,7 +238,7 @@ How the runner behaves (details in the `characterization.rs` header):
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (269 tests) about 4 s.
+  the plain `cargo test` suite (270 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -498,7 +498,10 @@ an agent that is really connected to the hub.
   (a Viewer, Manager, outsider, blocked or deleted caller and an unknown server keep their 403 / 404 /
   401 for a hostile id) and `a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_agent_on_another_node`
   (NATS); the rule itself is the plain-tier `docker_input_tests.rs`, whose table is the same, value for
-  value, as `CASES` in the agent's `process/docker_input.rs`. The agent checks again (id, action and
+  value, as `CASES` in the agent's `process/docker_input.rs`, plus
+  `every_ascii_character_is_judged_by_the_charset_not_only_the_characters_the_tables_list` (QA of
+  VEZHA-196: every ASCII character, first and after a letter, so a rule that also lets through a
+  `$` or `*` nobody listed is caught; the agent has the same test). The agent checks again (id, action and
   the cap of `tail` before a Docker path is built, the id and a `--` before `docker exec`): its tests
   are in `agent/src/process/docker_input.rs` and `agent/src/process/docker_tests.rs` (a fake Docker
   socket that records every request; `cargo test` in `agent/`, not part of the backend floors).
@@ -838,7 +841,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 269, DB tier 232;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 270, DB tier 232;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

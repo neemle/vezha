@@ -196,3 +196,76 @@ fn a_refusal_is_a_400_with_its_own_code_in_the_servers_group_and_names_nothing_i
     assert_eq!(validate_log_tail(Some("5")).unwrap(), 5);
     assert_eq!(validate_log_tail(None).unwrap(), 1000);
 }
+
+/// The tables above are samples: a rule that also let through one character nobody listed
+/// (`$`, `*`, `(`, `<`, `|` ...) would still pass them. This judges EVERY ASCII character, in the
+/// first place and after a letter, against the charset spelled out here, and a few non-ASCII ones
+/// (the router has already percent-decoded the path, so these are what a `%C3%A9` becomes).
+#[test]
+fn every_ascii_character_is_judged_by_the_charset_not_only_the_characters_the_tables_list() {
+    for byte in 0u8..=127 {
+        let c = byte as char;
+        let id_first = c.is_ascii_alphanumeric();
+        let id_rest = id_first || matches!(c, '_' | '.' | '-');
+        let svc_first = id_first || c == '_';
+        let svc_rest = id_first || matches!(c, ':' | '_' | '.' | '@' | '\\' | '-');
+        assert_eq!(
+            is_valid_container_id(&format!("{c}")),
+            id_first,
+            "id {byte:#04x} first"
+        );
+        assert_eq!(
+            is_valid_container_id(&format!("a{c}")),
+            id_rest,
+            "id {byte:#04x} last"
+        );
+        assert_eq!(
+            is_valid_container_id(&format!("a{c}b")),
+            id_rest,
+            "id {byte:#04x} inside"
+        );
+        assert_eq!(
+            is_valid_service_name(&format!("{c}")),
+            svc_first,
+            "service {byte:#04x} first"
+        );
+        assert_eq!(
+            is_valid_service_name(&format!("a{c}")),
+            svc_rest,
+            "service {byte:#04x} last"
+        );
+        assert_eq!(
+            is_valid_service_name(&format!("a{c}b")),
+            svc_rest,
+            "service {byte:#04x} inside"
+        );
+        // `tail`: digits only, wherever they sit
+        assert_eq!(
+            parse_log_tail(Some(&format!("1{c}"))).is_some(),
+            c.is_ascii_digit(),
+            "tail {byte:#04x}"
+        );
+        assert_eq!(
+            parse_log_tail(Some(&format!("{c}1"))).is_some(),
+            c.is_ascii_digit(),
+            "tail {byte:#04x} first"
+        );
+    }
+    for c in [
+        '\u{80}',
+        '\u{a0}',
+        '\u{e9}',
+        '\u{ff}',
+        '\u{100}',
+        '\u{661}',
+        '\u{2215}',
+        '\u{ff0f}',
+        '\u{1f600}',
+    ] {
+        for value in [format!("{c}"), format!("a{c}"), format!("a{c}b")] {
+            assert!(!is_valid_container_id(&value), "id {value:?}");
+            assert!(!is_valid_service_name(&value), "service {value:?}");
+        }
+        assert_eq!(parse_log_tail(Some(&format!("1{c}"))), None, "tail {c:?}");
+    }
+}

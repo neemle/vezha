@@ -239,4 +239,52 @@ mod tests {
             assert!(docker_exec_args(dash).is_err(), "{dash}");
         }
     }
+
+    /// `CASES` is a sample: a rule that also let through one character nobody listed (`$`, `*`,
+    /// `(`, `<`, `|` ...) would still pass it. This judges EVERY ASCII character, first and after
+    /// a letter, and a few non-ASCII ones, against the charset spelled out here.
+    #[test]
+    fn every_ascii_character_is_judged_by_the_charset_not_only_the_characters_the_table_lists() {
+        for byte in 0u8..=127 {
+            let c = byte as char;
+            let first = c.is_ascii_alphanumeric();
+            let rest = first || matches!(c, '_' | '.' | '-');
+            assert_eq!(
+                is_valid_container_id(&format!("{c}")),
+                first,
+                "{byte:#04x} first"
+            );
+            assert_eq!(
+                is_valid_container_id(&format!("a{c}")),
+                rest,
+                "{byte:#04x} last"
+            );
+            assert_eq!(
+                is_valid_container_id(&format!("a{c}b")),
+                rest,
+                "{byte:#04x} inside"
+            );
+            // a refused id never becomes an exec argument list
+            assert_eq!(
+                docker_exec_args(&format!("a{c}b")).is_ok(),
+                rest,
+                "{byte:#04x} exec"
+            );
+        }
+        for c in [
+            '\u{80}',
+            '\u{a0}',
+            '\u{e9}',
+            '\u{ff}',
+            '\u{100}',
+            '\u{661}',
+            '\u{2215}',
+            '\u{ff0f}',
+            '\u{1f600}',
+        ] {
+            for value in [format!("{c}"), format!("a{c}"), format!("a{c}b")] {
+                assert!(!is_valid_container_id(&value), "{value:?}");
+            }
+        }
+    }
 }
