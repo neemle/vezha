@@ -178,6 +178,18 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
         store.cluster_members.insert(cluster, members);
     }
     assert_gates(&state, server, cluster, &cases).await;
+    // With no business database the audit helper of the integrity / forensic writes is silent:
+    // it neither panics nor fails (VEZHA-104 QA: a planted `panic!` there survived the suite).
+    audit_server_write(
+        &state,
+        &HeaderMap::new(),
+        cluster,
+        &caller(owner, false),
+        server,
+        "IntegrityWatchCreate",
+        serde_json::json!({ "path": "/srv" }),
+    )
+    .await;
 }
 
 /// `with_grants_table`: `cluster_access_grants` is a table of older deployments that the business
