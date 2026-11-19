@@ -2106,9 +2106,7 @@ async fn tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail
                     command_type,
                     params,
                     ..
-                } if *command_type == stop && params.get("session_id") == Some(&wanted) => {
-                    Some(())
-                }
+                } if *command_type == stop && params.get("session_id") == Some(&wanted) => Some(()),
                 _ => None,
             },
         )
