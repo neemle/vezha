@@ -14832,8 +14832,11 @@ async fn ws_terminal(
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
+    // The watchdog wraps ONLY the relay: the audit rows around it must survive the watchdog
+    // ending the session (a cancelled future never reaches its tail: a session ended by a
+    // revocation used to leave a TerminalOpen row with no TerminalClose).
     Ok(ws.on_upgrade(move |socket| {
-        run_ws_with_session_watchdog(watchdog_state, user_id, recheck, async move {
+        async move {
             // Resolve user email for audit metadata
             let user_email = if let Some(ref pool) = biz_pool {
                 match pool.get().await {
@@ -14875,7 +14878,13 @@ async fn ws_terminal(
                     .await;
                 }
             }
-            run_terminal_session_with_audit(hub, nats, server_id, socket, audit_ctx).await;
+            run_ws_with_session_watchdog(
+                watchdog_state,
+                user_id,
+                recheck,
+                run_terminal_session_with_audit(hub, nats, server_id, socket, audit_ctx),
+            )
+            .await;
             let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
                 if let Ok(db) = pool.get().await {
@@ -14892,7 +14901,7 @@ async fn ws_terminal(
                     .await;
                 }
             }
-        })
+        }
     }))
 }
 
@@ -15055,6 +15064,67 @@ impl TerminalAuditCtx {
     }
 }
 
+/// Sends the agent the STOP command of a tunnel session (terminal, VNC, docker exec) when it
+/// is dropped still armed. The relay functions send the stop after their loop; when the
+/// session watchdog ends a session it cancels the whole future, which never reaches that tail,
+/// and the agent kept the shell, the desktop capture or the exec process of a revoked user.
+/// The normal path sends the stop itself and calls `disarm`.
+struct AgentStopOnDrop {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AgentStopOnDrop {
+    fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            stop: Some(Box::new(stop)),
+        }
+    }
+
+    /// The caller sent the stop itself.
+    fn disarm(&mut self) {
+        self.stop = None;
+    }
+
+    /// Over the local gRPC stream: `stop_cmd` with the session id.
+    fn local(
+        hub: &Arc<grpc_modes::AgentHub>,
+        server_id: Uuid,
+        stop_cmd: i32,
+        session_id: &str,
+    ) -> Self {
+        let hub = hub.clone();
+        let session_id = session_id.to_string();
+        Self::new(move || {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let params = HashMap::from([("session_id".to_string(), session_id)]);
+                    let _ = hub.fire_command(server_id, stop_cmd, params).await;
+                });
+            }
+        })
+    }
+
+    /// Over NATS: an empty message on `subject`.
+    fn nats(nats: &async_nats::Client, subject: String) -> Self {
+        let nats = nats.clone();
+        Self::new(move || {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = nats.publish(subject, Vec::new().into()).await;
+                });
+            }
+        })
+    }
+}
+
+impl Drop for AgentStopOnDrop {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
 async fn run_terminal_session_with_audit(
     hub: Arc<grpc_modes::AgentHub>,
     nats: Option<async_nats::Client>,
@@ -15086,7 +15156,7 @@ async fn run_terminal_session_with_audit(
 }
 
 async fn run_terminal_local_with_audit(
-    hub: &grpc_modes::AgentHub,
+    hub: &Arc<grpc_modes::AgentHub>,
     server_id: Uuid,
     socket: &mut WebSocket,
     audit: &mut TerminalAuditCtx,
@@ -15113,6 +15183,7 @@ async fn run_terminal_local_with_audit(
     let _tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
+    let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 9, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let fire_result = hub.fire_command(server_id, 8, params).await;
     if let Err(ref err) = fire_result {
@@ -15239,6 +15310,7 @@ async fn run_terminal_local_with_audit(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, 9, stop_params).await;
+    stop_guard.disarm();
     // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
@@ -15260,6 +15332,8 @@ async fn run_terminal_nats_with_audit(
         let _ = socket.close().await;
         return;
     }
+    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
+    let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
     // Relay loop with command capture. 10 s keeps us under the 60 s
     // idle-timeout used by typical L7 ingresses.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -15375,8 +15449,8 @@ async fn run_terminal_nats_with_audit(
             }
         }
     }
-    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    stop_guard.disarm();
     let _ = sub.unsubscribe().await;
 }
 
@@ -15428,7 +15502,7 @@ fn nats_stop_kind(cmd: i32) -> &'static str {
 }
 
 async fn run_tunnel_local(
-    hub: &grpc_modes::AgentHub,
+    hub: &Arc<grpc_modes::AgentHub>,
     server_id: Uuid,
     socket: &mut WebSocket,
     start_cmd: i32,
@@ -15442,6 +15516,7 @@ async fn run_tunnel_local(
     let _tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
+    let mut stop_guard = AgentStopOnDrop::local(hub, server_id, stop_cmd, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     if hub
         .fire_command(server_id, start_cmd, params)
@@ -15454,6 +15529,7 @@ async fn run_tunnel_local(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
+    stop_guard.disarm();
     // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
@@ -15566,10 +15642,12 @@ async fn run_tunnel_via_nats(
         let _ = socket.close().await;
         return;
     }
+    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
+    let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
     let final_sub =
         relay_nats_loop(nats, server_id, &session_id, kind, socket, sub, out_subject).await;
-    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
     let _ = nats.publish(stop_subj, Vec::new().into()).await;
+    stop_guard.disarm();
     if let Some(mut s) = final_sub {
         let _ = s.unsubscribe().await;
     }
@@ -15750,7 +15828,7 @@ async fn run_docker_exec_session(
 }
 
 async fn run_docker_exec_local(
-    hub: &grpc_modes::AgentHub,
+    hub: &Arc<grpc_modes::AgentHub>,
     server_id: Uuid,
     container_id: String,
     socket: &mut WebSocket,
@@ -15762,6 +15840,7 @@ async fn run_docker_exec_local(
     let _tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
+    let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 17, &session_id);
     let params = HashMap::from([
         ("session_id".to_string(), session_id.clone()),
         ("container_id".to_string(), container_id),
@@ -15773,6 +15852,7 @@ async fn run_docker_exec_local(
     }
     let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
     let _ = hub.fire_command(server_id, 17, stop_params).await;
+    stop_guard.disarm();
     // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 

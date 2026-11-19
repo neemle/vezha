@@ -155,6 +155,14 @@ gate ladder tells the two worlds apart: a request gate folds a failed membership
 access" (`Deny`, as always), the watchdog asks with `Surface` and gets a 500 it can keep. Without
 a business database the same gates read the in-memory store.
 
+The watchdog cancels the relay future, which therefore never reaches its tail. Two things used
+to be lost with it and are kept by construction (VEZHA-139 QA): the STOP command of the session
+(`AgentStopOnDrop`, armed after the start and disarmed after the normal stop: the agent no
+longer keeps the shell, the desktop capture or the exec process of a revoked user; local stream
+and NATS), and the `TerminalClose` audit row (the watchdog wraps only the relay in `ws_terminal`,
+the audit rows around it run in any case). Proof: `tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail`
+(local) and the stop messages asserted at the end of `tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster`.
+
 The decision is a table in `src/ws_session_recheck_tests.rs` (every user kind against every
 change: removal, demotion, promotion, deleted server, moved server, blocked, deleted, grant
 withdrawn, on the store and on Postgres with and without the legacy grants table; the answers of
@@ -221,7 +229,7 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 66 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (225 tests since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (226 tests since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
@@ -801,7 +809,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 265, DB tier 225;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 265, DB tier 226;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

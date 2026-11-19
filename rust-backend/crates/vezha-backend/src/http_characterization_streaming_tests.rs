@@ -2050,6 +2050,93 @@ async fn tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster
         "removed from the cluster, agent on another node",
     )
     .await;
+    // the agent's side is stopped too (it used to keep the shell, the desktop capture and the
+    // exec process of the revoked user: the watchdog cancels the relay before its stop message)
+    let prefix = format!("vezha.tunnel.{server}.to-agent.");
+    for kind in ["stop-terminal", "stop-vnc", "stop-docker-exec"] {
+        within(&format!("the {kind} message on NATS"), STEP, async {
+            while !nats
+                .published_on(&prefix)
+                .iter()
+                .any(|p| p.subject.ends_with(&format!(".{kind}")))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// The agent is told to stop the session of every tunnel the watchdog ends (local stream), and
+/// the terminal's close audit row is written: the watchdog cancels the relay future, which never
+/// reached its tail (the stop command, the `TerminalClose` row).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let mut sockets = Vec::new();
+    let mut sessions = Vec::new();
+    for (name, template, start, stop) in [
+        ("terminal", TERMINAL_PATH, 8, 9),
+        ("vnc", VNC, 3, 4),
+        ("docker exec", CONTAINER_EXEC, 16, 17),
+    ] {
+        let (ws, session) = open_tunnel(&built, Who::ClusterAdmin, template, start).await;
+        sockets.push((name, ws));
+        sessions.push((name, stop, session));
+    }
+    let mark = built.agent.as_ref().expect("a fake agent").mark();
+    run_sql(
+        &built,
+        "tunnel-revoke",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "removed from the cluster").await;
+    for (name, stop, session) in sessions {
+        let wanted = session.clone();
+        agent_got(
+            &built,
+            &format!("the stop command {stop} of the {name} session"),
+            mark,
+            move |r| match r {
+                Received::Command {
+                    command_type,
+                    params,
+                    ..
+                } if *command_type == stop && params.get("session_id") == Some(&wanted) => {
+                    Some(())
+                }
+                _ => None,
+            },
+        )
+        .await;
+    }
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "audit")
+        .await
+        .expect("connect");
+    let user = fixture.id("admin_user_id");
+    within("the TerminalClose row of the ended terminal", STEP, async {
+        loop {
+            let row = client
+                .query_one(
+                    &format!(
+                        "SELECT count(*)::bigint FROM audit_log \
+                         WHERE action = 'TerminalClose' AND actor_id = '{user}'"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("count the close rows");
+            if row.get::<_, i64>(0) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
 }
 
 /// A live-telemetry stream whose member is revoked ends at the next tick: no more events, the
