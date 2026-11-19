@@ -195,13 +195,14 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 73 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
-| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 43 tests (37 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
+| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 52 tests (46 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
 | `src/agent_hub_tests.rs` | (VEZHA-153) the ownership rule of the agent hub's registrations, no database and no sockets, 14 tests in every `cargo test`: `register` returns a generation, a stream's cleanup `deregister_if_current` removes the registration and the telemetry only while the registration is still that stream's (an old stream ending after the agent reconnected changes nothing; every order of three overlapping streams; every one of the 2520 interleavings of four streams checked against a reference model; the old stream ending before the new one registers; another server's generation), the replaced registration's sender is released, two tests that a send waiting for room in one agent's full channel (a command, a config update) does not stall the other servers of the hub, and three stress tests on a multi-thread runtime, no sleeps, each under one 60 s timeout so that a deadlock fails instead of hanging (stale cleanups against a newer registration, a cleanup racing the registration that replaces it, many streams registering and ending at once). The same scenario through the real ingress is `a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours in suite 5; they wait for `AgentHub::stream_cleanups` (a `cfg(test)` counter of finished stream cleanups), because the cleanup of a replaced stream changes nothing a test could otherwise observe |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
+| `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -232,13 +233,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 73 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (239 tests since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (250 tests since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
-  5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
+  5's dedicated tests, suite 6's 46 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (273 tests) about 4 s.
+  the plain `cargo test` suite (275 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -535,6 +536,50 @@ an agent that is really connected to the hub.
   `server_role_gate_tests.rs` (the constant, the ladder, the refusal text). Whether Manager should keep the
   right is the owner's call (`PINNED_QUESTIONABLE`): it is a change of the constant and of the Manager
   rows and dedicated tests above.
+- **Join and reconnect code attempt limit (VEZHA-165).** The codes the two routes above mint are
+  redeemed through the Enrollment service (`grpc_modes.rs`): `JoinWithOtp` against
+  `cluster_join_otps` (one row per cluster) and `ReconnectWithOtp` against `server_reconnect_otps` (one
+  row per server). Until VEZHA-165 the validators SELECTed the row and compared with `==`, with no
+  counter: 600 wrong join guesses and 300 wrong reconnect guesses all got the ordinary refusal and the
+  right code still worked. Now every stored code takes `ENROLMENT_OTP_MAX_ATTEMPTS` (5, the number of
+  the emailed channel code of VEZHA-102; the owner has not confirmed it, one constant in `grpc_modes.rs`)
+  guesses. The attempt is taken by ONE statement, `UPDATE ... SET attempts = attempts + 1 WHERE <row> AND
+  expires_at > now AND attempts < N RETURNING otp, attempts`, so however many guesses arrive in parallel
+  (connections, replicas: the counter lives in the database) exactly N are compared, and a code that is
+  used up, expired or unknown returns no row and is refused BEFORE any comparison; a locked code
+  refuses even the right one until the mint routes store a NEW code, whose upsert resets `attempts` to 0
+  (and the unified `otps` row too). The comparison is `constant_time_eq` (the VEZHA-102 helper). The
+  refusal is the SAME for a wrong, expired, unknown and locked code (`0x000C0002` join, `0x000C0003`
+  reconnect, `Invalid or expired OTP`): no oracle. The guess that uses a code up logs ONE `warn!` (kind,
+  cluster or server id, the count; never a code). A guess at a cluster or server that has no code writes
+  nothing. The column comes from the schema script that every mode runs at start
+  (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`; there is no migration
+  framework); the in-memory hydration of the legacy tables at start still reads three columns and
+  nothing in enrolment reads the in-memory copy. A request retried after a closed connection
+  (`is_transient_closed`) takes one attempt: the statement that died took none; a retry after the code
+  was counted can only follow a right code, which the redeem deletes. Rolling deploy: an OLD business-api
+  replica that mints over a locked row does not reset the count, so a code it mints stays locked until
+  every replica runs the new build (a re-mint then fixes it). Tests (DB tier, `grpc_ingress_tests.rs`):
+  `five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused` (was
+  `otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards`, flipped on purpose: the
+  600 and 300 guesses stay, the right code is refused), `the_right_code_still_redeems_up_to_the_fifth_attempt_and_is_then_consumed`,
+  `twenty_four_parallel_wrong_guesses_count_exactly_five_and_the_right_code_stays_locked`,
+  `an_expired_code_costs_no_attempt_and_an_unknown_subject_counts_nothing_and_creates_no_row`,
+  `a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server` (through the real mint routes),
+  `the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one` (status, message, details
+  and metadata), `one_codes_lock_does_not_touch_another_clusters_or_servers_code`,
+  `a_wrong_guess_whose_connection_dies_is_retried_and_counted_once`,
+  `the_schema_script_adds_the_attempts_column_to_existing_enrolment_code_tables`; the takeover test of
+  VEZHA-179 is now `a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` (the
+  41-guess window is refused, a code that is HELD still takes the server over). `enrolment_otp_tests.rs`
+  (plain: `the_limit_is_five_the_same_number_as_the_emailed_channel_code`,
+  `the_helper_that_compares_the_codes_is_the_constant_time_one`; DB:
+  `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times`,
+  `a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_resetting_it`,
+  `the_warning_for_a_used_up_code_names_the_subject_and_never_a_code`). No snapshot changed: every
+  matrix row seeds its own code. What is left open is in `PINNED_QUESTIONABLE` (the lock is per code, so
+  anyone who knows a cluster id can lock the outstanding code: a denial of enrolment; no per-IP limit; the
+  codes are still 6 digits; the lock is not distinguishable from a wrong code).
 - **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
   tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
   `test-util`; the clock is resumed at once so real database I/O is not starved);
@@ -556,9 +601,9 @@ an agent that is really connected to the hub.
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
-matrix rows), 43 tests: 6 run in every `cargo test` (the method inventory guard,
+matrix rows), 52 tests: 6 run in every `cargo test` (the method inventory guard,
 the snapshot-files guard, the pinned / uncovered documentation guard, the
-environment guard, the GeoIP builder, the VEZHA-153 reference guard), 37 need the
+environment guard, the GeoIP builder, the VEZHA-153 reference guard), 46 need the
 database. Not a route suite: it drives the REAL gRPC servers
 (`run_enrollment_server`, `run_ingress_server`) over loopback, no production
 change. Dedicated tests write their snapshots through `record()`, which goes
@@ -575,8 +620,8 @@ contains a certificate, a key, the test identity secret or a port.
   (15), the mint matrix (11), what an attacker learns from the error messages
   (`enrollment_error_oracle`: wrong code, unknown cluster / server, expired code
   all answer alike), the persisted rows (server, trial licence, consumed legacy
-  OTP row, the unified `otps` row that stays, no audit row), OTP guessing without
-  a limit, free trial licences without a server limit, two joins with one OTP
+  OTP row, the unified `otps` row that stays, no audit row), the attempt limit of the
+  join and reconnect codes (VEZHA-165, see below), free trial licences without a server limit, two joins with one OTP
   (forced deterministically with two replicas held at their first write by a
   table lock, and the unforced race checked for consistency only), bootstrap
   tokens per process, malformed messages. The web API routes (`generate-otp`,
@@ -871,7 +916,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 273, DB tier 239;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 275, DB tier 250;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

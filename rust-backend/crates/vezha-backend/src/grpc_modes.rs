@@ -2017,42 +2017,124 @@ fn rejected_welcome(message: &str) -> grpc::Welcome {
     }
 }
 
-async fn validate_join_otp(client: &Client, cluster_id: Uuid, otp: &str) -> Result<bool, Status> {
+/// How many guesses one join or reconnect code allows (VEZHA-165), the same number as the
+/// emailed channel code of VEZHA-102 (`EMAIL_VERIFY_MAX_ATTEMPTS`). Once a stored code has
+/// been compared this many times it is locked: every later attempt is refused, the right code
+/// included, until the mint routes (`generate_join_otp` / `generate_reconnect_otp`) store a
+/// NEW code, which resets the count. A product parameter, still to be confirmed by the
+/// owner: raising it makes the 6-digit code easier to walk (each stored code gives a guesser
+/// this many chances in 900 000), lowering it makes a mistyped code, or an agent that
+/// retries after a network error, costlier.
+pub(crate) const ENROLMENT_OTP_MAX_ATTEMPTS: i32 = 5;
+
+/// The two enrolment code kinds. Each lives in its own legacy table, keyed by the thing it
+/// enrols into (a cluster for a join code, a server for a reconnect code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnrolmentOtp {
+    Join,
+    Reconnect,
+}
+
+impl EnrolmentOtp {
+    /// ONE statement checks and counts. Concurrent attempts serialise on the row and each
+    /// re-checks `attempts < N` after the one before it committed, so at most N guesses are
+    /// ever compared per stored code however many arrive at once, through however many
+    /// connections or replicas (a read followed by a write would let every parallel guess
+    /// see the old count). An expired code, a locked code and a missing row all return no
+    /// row, and nothing is ever inserted here.
+    fn take_attempt_sql(self) -> &'static str {
+        match self {
+            EnrolmentOtp::Join => {
+                "UPDATE cluster_join_otps SET attempts = attempts + 1 \
+                 WHERE cluster_id = $1 AND expires_at > $2 AND attempts < $3 \
+                 RETURNING otp, attempts"
+            }
+            EnrolmentOtp::Reconnect => {
+                "UPDATE server_reconnect_otps SET attempts = attempts + 1 \
+                 WHERE server_id = $1 AND expires_at > $2 AND attempts < $3 \
+                 RETURNING otp, attempts"
+            }
+        }
+    }
+}
+
+/// What taking one attempt of a stored enrolment code found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EnrolmentAttempt {
+    /// An attempt was taken: the stored code to compare with the one sent, and how many
+    /// attempts this code has taken now (this one included).
+    Compare(String, i32),
+    /// Nothing was taken: no code, an expired code, or a code whose attempts are used up.
+    /// Deliberately not told apart: the caller answers all three the same way.
+    Refused,
+}
+
+/// Takes one of the attempts of the stored code of `subject` (a cluster id for a join code,
+/// a server id for a reconnect code). Every attempt, right or wrong, takes one; an attempt
+/// that is refused takes none. Whether the code is used up is decided here, in the
+/// statement, before any comparison, so a lock-out is answered the same way for the right
+/// code and for a wrong one.
+pub(crate) async fn take_enrolment_otp_attempt(
+    client: &Client,
+    kind: EnrolmentOtp,
+    subject: Uuid,
+) -> Result<EnrolmentAttempt, Status> {
+    let now = datetime::now();
     let row = client
         .query_opt(
-            "SELECT otp, expires_at FROM cluster_join_otps WHERE cluster_id = $1",
-            &[&cluster_id],
+            kind.take_attempt_sql(),
+            &[&subject, &now, &ENROLMENT_OTP_MAX_ATTEMPTS],
         )
         .await
         .map_err(db_status)?;
-    let Some(record) = row else {
-        return Ok(false);
-    };
-
-    let saved_otp: String = record.get("otp");
-    let expires_at: Timestamp = record.get("expires_at");
-    Ok(saved_otp == otp && expires_at > datetime::now())
+    Ok(match row {
+        Some(row) => EnrolmentAttempt::Compare(row.get("otp"), row.get("attempts")),
+        None => EnrolmentAttempt::Refused,
+    })
 }
 
-async fn validate_reconnect_otp(
+/// Takes an attempt of the stored code and compares it with `otp` in constant time.
+/// `Ok(false)` for a wrong, expired, unknown and locked code alike.
+async fn validate_enrolment_otp(
+    client: &Client,
+    kind: EnrolmentOtp,
+    subject: Uuid,
+    otp: &str,
+) -> Result<bool, Status> {
+    let EnrolmentAttempt::Compare(saved_otp, attempts) =
+        take_enrolment_otp_attempt(client, kind, subject).await?
+    else {
+        return Ok(false);
+    };
+    let right = crate::constant_time_eq(saved_otp.as_bytes(), otp.as_bytes());
+    if !right && attempts >= ENROLMENT_OTP_MAX_ATTEMPTS {
+        // Once per stored code (the guess that used it up), so a guesser cannot flood the
+        // log; the submitted and the stored code are never logged. The owner can see an
+        // attack on the subject here.
+        warn!(
+            kind = ?kind,
+            subject = %subject,
+            attempts,
+            "enrolment code used up by wrong guesses; it is locked until a new code is made"
+        );
+    }
+    Ok(right)
+}
+
+pub(crate) async fn validate_join_otp(
+    client: &Client,
+    cluster_id: Uuid,
+    otp: &str,
+) -> Result<bool, Status> {
+    validate_enrolment_otp(client, EnrolmentOtp::Join, cluster_id, otp).await
+}
+
+pub(crate) async fn validate_reconnect_otp(
     client: &Client,
     server_id: Uuid,
     otp: &str,
 ) -> Result<bool, Status> {
-    let row = client
-        .query_opt(
-            "SELECT otp, expires_at FROM server_reconnect_otps WHERE server_id = $1",
-            &[&server_id],
-        )
-        .await
-        .map_err(db_status)?;
-    let Some(record) = row else {
-        return Ok(false);
-    };
-
-    let saved_otp: String = record.get("otp");
-    let expires_at: Timestamp = record.get("expires_at");
-    Ok(saved_otp == otp && expires_at > datetime::now())
+    validate_enrolment_otp(client, EnrolmentOtp::Reconnect, server_id, otp).await
 }
 
 async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String, Uuid), Status> {

@@ -125,8 +125,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "the metrics database is a plain-Postgres stand-in (VEZHA-31): the evaluator's INSERT is recorded, not the extension's storage behaviour",
     ),
     (
-        "OTP timing: whether the string comparison of an OTP can be timed from outside",
-        "the comparison is a plain `==` after a database read on a shared connection; a timing difference would be far below the noise of the database and the network on a loopback test, so it is listed as code reading in PINNED_QUESTIONABLE and not measured",
+        "OTP timing: whether the comparison of a join or reconnect code can be timed from outside",
+        "since VEZHA-165 the comparison is `constant_time_eq` (no exit on the first differing byte) and the plain `==` is gone; that the enrolment path is wired to the helper is pinned by a source check in `enrolment_otp_tests`, but a timing difference could not be observed anyway: it would be far below the noise of the database round trip and the network on a loopback test, so it is not measured",
     ),
     (
         "the ingress behind its real proxy: X-Forwarded-For trust, h2 limits, connection reuse, IPv6 listening",
@@ -150,7 +150,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_matrix",
-        "SEVERITY HIGH, but only for a server whose `identity_secret` is NULL: a legacy server, or one whose MintCert never completed (JoinWithOtp creates the server with no secret; MintCert writes it). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
+        "SEVERITY HIGH, but only for a server whose `identity_secret` is NULL: a legacy server, or one whose MintCert never completed (JoinWithOtp creates the server with no secret; MintCert writes it). A fully enrolled server has a 32-byte secret and a bare UUID is rejected (`a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out` shows both). For a NULL-secret server the Hello is accepted on the server id alone: any client that knows the UUID is admitted, is told the licence level and expiry, the pinned IP and the owner's IP policy, registers in the hub in place of the real agent, and from then on receives every command and every terminal / VNC byte the hub sends for that server (a typed `sudo` password included). Proof: test (the takeover and the keystrokes at the attacker) and snapshot rows (VEZHA-158)",
     ),
     (
         "a_captured_hello_is_admitted_on_two_connections_and_a_legacy_server_id_alone_takes_over_the_commands / handshake_identity_matrix",
@@ -177,8 +177,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
     (
-        "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards / code reading (validate_join_otp compares with `==`)",
-        "SEVERITY HIGH. A join OTP is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs). There is no attempt limit, no lockout, no per-IP or per-cluster rate limit and no delay: 600 wrong guesses in a row left the code valid (300 for a reconnect OTP). The comparison is a plain string `==`, not constant time (code reading). One valid guess enrols a server into the victim's cluster. Proof: test (600 + 300 guesses; the real rate is not measured), code reading for the comparison (VEZHA-165)",
+        "five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused / the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one",
+        "SEVERITY MEDIUM (was HIGH: VEZHA-165 limits the guesses per code and compares in constant time; what is left is listed here). A join OTP (and a reconnect OTP) is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs) or the server id. Each stored code now takes FIVE guesses (`ENROLMENT_OTP_MAX_ATTEMPTS`, the number of the channel code of VEZHA-102; the number awaits the owner), then it is locked, the right code included, until a new code is minted; the lock is answered like any wrong code. Left open: (a) the lock is per CODE, not per caller: anyone who knows a cluster or server id can lock the outstanding code with five wrong guesses and keep an enrolment from completing until an Admin mints another one (a denial of enrolment, no takeover), and there is no per-IP limit (the peer behind Traefik is the proxy: needs shared state and a trusted-proxy decision); (b) every mint still gives a guesser five chances in 900 000; (c) the codes are still 6 digits; (d) a legitimate agent that retries after a network error spends attempts; (e) the legitimate user is not told why the right code fails (a distinct answer is an owner decision, it would be an oracle). Proof: tests (600 + 300 guesses, 24 in parallel, the mint resets the count) (VEZHA-165)",
     ),
     (
         "two_joins_with_one_otp_can_both_win_when_their_checks_interleave / concurrent_joins_on_one_connection_keep_the_database_consistent",
@@ -233,8 +233,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM (certificate renewal can never succeed). MintCert accepts only a bootstrap token that an OTP join or reconnect issued and that this process remembers, once. The agent's renewal (`try_renew_cert`, code reading, agent side) builds its token as `<server id>:<random uuid>` and calls MintCert, which refuses every such token (`Unauthenticated [0x000C0004]`, the random-suffix row of the mint matrix): a certificate near its 30-day expiry cannot be renewed and the agent keeps the old one; nothing at the ingress checks the certificate, so it goes unnoticed. Proof: snapshot (the refusal), code reading (the agent's token) (VEZHA-178)",
     ),
     (
-        "a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out / otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards",
-        "SEVERITY HIGH. A reconnect OTP (6 digits, 10 minutes, no attempt limit) is enough to take over an ALREADY ENROLLED server that has an identity secret: whoever guesses it gets a bootstrap token, MintCert issues a certificate and a NEW identity secret and replaces the stored one, so the real agent's secret stops working (`Identity proof required`) and only the attacker authenticates. The only input besides the code is the server id. Proof: test (a window of 41 guesses around the real code stands for the 900 000 values) (VEZHA-179)",
+        "a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out / five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused",
+        "SEVERITY HIGH. A reconnect OTP (6 digits, 10 minutes, five guesses since VEZHA-165) is enough to take over an ALREADY ENROLLED server that has an identity secret: whoever HOLDS a code gets a bootstrap token, MintCert issues a certificate and a NEW identity secret and replaces the stored one, so the real agent's secret stops working (`Identity proof required`) and only the attacker authenticates. The code is not bound to the agent, so reading it off the screen or having it passed on is enough; guessing it (a window of 41 codes around the real one, which opened it before VEZHA-165) is now refused after five guesses. The only input besides the code is the server id. Proof: test (VEZHA-179)",
     ),
     (
         "the_database_time_zone_decides_which_licences_count_today / code reading (grpc_modes.rs resolve_license, compute_license_days, issue_trial_license)",
@@ -795,9 +795,54 @@ impl World {
         ))
         .await;
     }
+
+    /// How many guesses the stored join code of `cluster` has taken (VEZHA-165: the
+    /// `attempts` column of `cluster_join_otps`).
+    async fn join_attempts(&self, cluster: &str) -> i64 {
+        self.count(&format!(
+            "SELECT attempts::bigint FROM cluster_join_otps WHERE cluster_id = '{}'",
+            self.id(cluster)
+        ))
+        .await
+    }
+
+    /// The same for the stored reconnect code of `server` (`server_reconnect_otps`).
+    async fn reconnect_attempts(&self, server: &str) -> i64 {
+        self.count(&format!(
+            "SELECT attempts::bigint FROM server_reconnect_otps WHERE server_id = '{}'",
+            self.id(server)
+        ))
+        .await
+    }
 }
 
 const FUTURE: &str = "NOW() + interval '10 minutes'";
+
+/// What every refusal of a join / reconnect code looks like (wrong, expired, unknown, locked).
+const JOIN_REFUSAL: &str = "NotFound [0x000C0002] Invalid or expired OTP";
+const RECONNECT_REFUSAL: &str = "NotFound [0x000C0003] Invalid or expired OTP";
+
+/// The metadata of a status as sorted (name, value) pairs, without the `date` header (the
+/// server stamps every response with the second it was sent in).
+fn metadata_without_date(status: &tonic::Status) -> Vec<(String, Vec<u8>)> {
+    let mut headers = status.metadata().clone().into_headers();
+    headers.remove("date");
+    let mut pairs: Vec<(String, Vec<u8>)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+/// The same answer on every observable: code, message, details and metadata (but for the
+/// time of day).
+fn same_refusal(a: &tonic::Status, b: &tonic::Status) -> bool {
+    a.code() == b.code()
+        && a.message() == b.message()
+        && a.details() == b.details()
+        && metadata_without_date(a) == metadata_without_date(b)
+}
 
 // ---------------------------------------------------------------------------
 // Snapshot plumbing
@@ -2517,23 +2562,45 @@ async fn the_enrollment_error_messages_tell_an_attacker_nothing_about_which_chec
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards() {
+async fn five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused() {
+    // (VEZHA-165) Was `otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards`,
+    // which pinned that 600 wrong join guesses and 300 wrong reconnect guesses left the code
+    // valid and the right code still enrolled / reconnected. A code now takes five guesses;
+    // after that it is locked, and the right code is refused like any wrong one.
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
     let client = enrollment.client().await;
     let main = world.id("c_main");
+    let servers_before = world
+        .count(&format!(
+            "SELECT count(*) FROM servers WHERE cluster_id = '{main}'"
+        ))
+        .await;
     world.seed_join_otp("c_main", "222222", FUTURE).await;
-    // 600 wrong guesses in a row, from one client, on one connection: every one is
-    // an ordinary NotFound; nothing locks, slows (no delay is asserted: no sleep
-    // decides this test) or invalidates the code
+    // 600 wrong guesses in a row, from one client, on one connection: every one is the
+    // same ordinary NotFound (the answer never says that the code is locked)
     for guess in 100_000..100_600 {
         let status = client
             .join_with_otp(join_request(main, &guess.to_string()))
             .await
             .expect_err("a wrong code");
-        assert_eq!(status.code(), tonic::Code::NotFound);
-        assert_eq!(status.message(), "[0x000C0002] Invalid or expired OTP");
+        assert_eq!(status_text(&status), JOIN_REFUSAL);
     }
+    // ... and the right code is refused with the same answer: the code is locked
+    let refused = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the right code after 600 wrong guesses must be refused");
+    assert_eq!(status_text(&refused), JOIN_REFUSAL);
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM servers WHERE cluster_id = '{main}'"
+            ))
+            .await,
+        servers_before,
+        "no server was enrolled"
+    );
     assert_eq!(
         world
             .count(&format!(
@@ -2541,28 +2608,574 @@ async fn otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterw
             ))
             .await,
         1,
-        "the outstanding code survived 600 wrong guesses"
+        "the locked code stays stored until a new one replaces it"
     );
-    // ... and the right code is still accepted (a 6-digit code has 900000
-    // values; the only limit is its 10-minute life)
-    let joined = client
-        .join_with_otp(join_request(main, "222222"))
-        .await
-        .expect("the right code after 600 wrong guesses");
-    assert!(!joined.server_id.is_empty());
-    // the same for reconnect codes
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        5,
+        "only five of the 601 attempts were counted; the rest never reached the comparison"
+    );
+
+    // the same for reconnect codes (300 guesses)
+    let total = world.id("s_total");
     world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
     for guess in 200_000..200_300 {
         let status = client
-            .reconnect_with_otp(reconnect_request(world.id("s_total"), &guess.to_string()))
+            .reconnect_with_otp(reconnect_request(total, &guess.to_string()))
             .await
             .expect_err("a wrong code");
-        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status_text(&status), RECONNECT_REFUSAL);
+    }
+    let refused = client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("the right reconnect code after 300 wrong guesses must be refused");
+    assert_eq!(status_text(&refused), RECONNECT_REFUSAL);
+    assert_eq!(world.reconnect_attempts("s_total").await, 5);
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{total}'"
+            ))
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_right_code_still_redeems_up_to_the_fifth_attempt_and_is_then_consumed() {
+    // (VEZHA-165) The limit must not get in the way of a legitimate agent that mistypes
+    // the code: four wrong guesses and then the right one (the fifth attempt) still
+    // enrol / reconnect, and redeeming consumes the code as before.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    for guess in ["000001", "000002", "000003", "000004"] {
+        let status = client
+            .join_with_otp(join_request(main, guess))
+            .await
+            .expect_err("a wrong code");
+        assert_eq!(status_text(&status), JOIN_REFUSAL);
+    }
+    assert_eq!(world.join_attempts("c_main").await, 4);
+    let joined = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the right code as the fifth attempt still enrols");
+    assert!(!joined.server_id.is_empty());
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{main}'"
+            ))
+            .await,
+        0,
+        "a redeemed code is deleted, count and all"
+    );
+    let again = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the same code again");
+    assert_eq!(status_text(&again), JOIN_REFUSAL);
+
+    // reconnect: two wrong guesses, then the right code reconnects and a certificate is minted
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    for guess in ["000001", "000002"] {
+        let status = client
+            .reconnect_with_otp(reconnect_request(total, guess))
+            .await
+            .expect_err("a wrong code");
+        assert_eq!(status_text(&status), RECONNECT_REFUSAL);
+    }
+    let minted = enrol_again(&client, total, "111111").await;
+    assert!(!minted.identity_secret_hex.is_empty());
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{total}'"
+            ))
+            .await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_four_parallel_wrong_guesses_count_exactly_five_and_the_right_code_stays_locked() {
+    // (VEZHA-165) 24 guesses in flight at once through the Enrollment service, for a join
+    // and for a reconnect code, then the right code. The service reaches the database over
+    // one shared connection, so the exact limit across separate connections (what another
+    // replica does) is proved in `enrolment_otp_tests`.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    let guesses: Vec<String> = (0..24).map(|n| format!("{:06}", 100_000 + n)).collect();
+    let tasks: Vec<_> = guesses
+        .iter()
+        .map(|guess| {
+            let (client, guess) = (client.clone(), guess.clone());
+            tokio::spawn(async move {
+                let join = client.join_with_otp(join_request(main, &guess)).await;
+                let reconnect = client
+                    .reconnect_with_otp(reconnect_request(total, &guess))
+                    .await;
+                (join, reconnect)
+            })
+        })
+        .collect();
+    for task in tasks {
+        let (join, reconnect) = task.await.expect("the guess task");
+        assert_eq!(
+            status_text(&join.expect_err("a wrong join code")),
+            JOIN_REFUSAL
+        );
+        assert_eq!(
+            status_text(&reconnect.expect_err("a wrong reconnect code")),
+            RECONNECT_REFUSAL
+        );
+    }
+    let right_join = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the right join code stays locked");
+    assert_eq!(status_text(&right_join), JOIN_REFUSAL);
+    let right_reconnect = client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("the right reconnect code stays locked");
+    assert_eq!(status_text(&right_reconnect), RECONNECT_REFUSAL);
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        5,
+        "exactly five of 25 join attempts were counted"
+    );
+    assert_eq!(
+        world.reconnect_attempts("s_total").await,
+        5,
+        "exactly five of 25 reconnect attempts were counted"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_expired_code_costs_no_attempt_and_an_unknown_subject_counts_nothing_and_creates_no_row()
+{
+    // (VEZHA-165) Nothing is counted on a code that is not valid, and a guess at a cluster
+    // or server that has no code writes nothing at all: a guesser cannot create rows.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+    // an expired join code: wrong guesses and the right one are refused, none is counted
+    world
+        .seed_join_otp("c_main", "222222", "NOW() - interval '1 second'")
+        .await;
+    for guess in [
+        "000001", "000002", "000003", "000004", "000005", "000006", "222222",
+    ] {
+        let status = client
+            .join_with_otp(join_request(main, guess))
+            .await
+            .expect_err("an expired code");
+        assert_eq!(status_text(&status), JOIN_REFUSAL);
+    }
+    assert_eq!(world.join_attempts("c_main").await, 0);
+    // a code that has two guesses and then expires keeps its count (nothing more is taken)
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    for guess in ["000001", "000002"] {
+        client
+            .join_with_otp(join_request(main, guess))
+            .await
+            .expect_err("wrong");
+    }
+    world
+        .exec(&format!(
+            "UPDATE cluster_join_otps SET expires_at = NOW() - interval '1 second' WHERE cluster_id = '{main}'"
+        ))
+        .await;
+    for guess in ["000003", "000004", "222222"] {
+        client
+            .join_with_otp(join_request(main, guess))
+            .await
+            .expect_err("expired");
+    }
+    assert_eq!(world.join_attempts("c_main").await, 2);
+    // the same for reconnect
+    world
+        .seed_reconnect_otp("s_total", "111111", "NOW() - interval '1 second'")
+        .await;
+    for guess in [
+        "000001", "000002", "000003", "000004", "000005", "000006", "111111",
+    ] {
+        let status = client
+            .reconnect_with_otp(reconnect_request(total, guess))
+            .await
+            .expect_err("an expired code");
+        assert_eq!(status_text(&status), RECONNECT_REFUSAL);
+    }
+    assert_eq!(world.reconnect_attempts("s_total").await, 0);
+
+    // unknown cluster / server, and a real one with no code: no row is created, in either table
+    world
+        .exec(&format!(
+            "DELETE FROM cluster_join_otps WHERE cluster_id = '{main}';
+             DELETE FROM server_reconnect_otps WHERE server_id = '{total}'"
+        ))
+        .await;
+    let rows = |table: &'static str| {
+        let world = &world;
+        async move { world.count(&format!("SELECT count(*) FROM {table}")).await }
+    };
+    let (join_rows, reconnect_rows, unified_rows) = (
+        rows("cluster_join_otps").await,
+        rows("server_reconnect_otps").await,
+        rows("otps").await,
+    );
+    for cluster in [Uuid::new_v4(), world.id("c_other"), main] {
+        for guess in ["000001", "000002", "000003", "000004", "000005", "000006"] {
+            let status = client
+                .join_with_otp(join_request(cluster, guess))
+                .await
+                .expect_err("no code for this cluster");
+            assert_eq!(status_text(&status), JOIN_REFUSAL);
+        }
+    }
+    for server in [Uuid::new_v4(), world.id("s_360"), total] {
+        for guess in ["000001", "000002", "000003", "000004", "000005", "000006"] {
+            let status = client
+                .reconnect_with_otp(reconnect_request(server, guess))
+                .await
+                .expect_err("no code for this server");
+            assert_eq!(status_text(&status), RECONNECT_REFUSAL);
+        }
+    }
+    assert_eq!(rows("cluster_join_otps").await, join_rows);
+    assert_eq!(rows("server_reconnect_otps").await, reconnect_rows);
+    assert_eq!(
+        rows("otps").await,
+        unified_rows,
+        "a guess writes no row anywhere"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server() {
+    // (VEZHA-165) The lock belongs to the stored CODE: the production routes that mint a
+    // code (`generate_join_otp`, `generate_reconnect_otp`) replace it with a count of zero,
+    // so an Admin unlocks enrolment by asking for a new code.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+
+    let first = world.http_join_otp("c_main").await;
+    for guess in 0..5 {
+        client
+            .join_with_otp(join_request(main, &format!("{:06}", 1 + guess)))
+            .await
+            .expect_err("a wrong code");
+    }
+    let locked = client
+        .join_with_otp(join_request(main, &first))
+        .await
+        .expect_err("the minted code is locked after five wrong guesses");
+    assert_eq!(status_text(&locked), JOIN_REFUSAL);
+    assert_eq!(world.join_attempts("c_main").await, 5);
+    // the unified row is told apart from the legacy one: poison its count to see it reset
+    world
+        .exec(&format!(
+            "UPDATE otps SET attempts = 3 WHERE otp_type = 'cluster_join' AND subject_id = '{main}'"
+        ))
+        .await;
+    let second = world.http_join_otp("c_main").await;
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        0,
+        "a new code starts at zero"
+    );
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT attempts::bigint FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{main}'"
+            ))
+            .await,
+        0,
+        "the unified row is re-armed as well"
+    );
+    if second == first {
+        // a 1 in 900 000 draw: the point is the reset, not the value
+        eprintln!("the new join code equals the old one");
+    }
+    let joined = client
+        .join_with_otp(join_request(main, &second))
+        .await
+        .expect("the new code unlocks enrolment");
+    assert!(!joined.server_id.is_empty());
+
+    let first = world.http_reconnect_otp("c_main", total).await;
+    for guess in 0..5 {
+        client
+            .reconnect_with_otp(reconnect_request(total, &format!("{:06}", 1 + guess)))
+            .await
+            .expect_err("a wrong code");
+    }
+    let locked = client
+        .reconnect_with_otp(reconnect_request(total, &first))
+        .await
+        .expect_err("the minted reconnect code is locked");
+    assert_eq!(status_text(&locked), RECONNECT_REFUSAL);
+    assert_eq!(world.reconnect_attempts("s_total").await, 5);
+    world
+        .exec(&format!(
+            "UPDATE otps SET attempts = 3 WHERE otp_type = 'server_reconnect' AND subject_id = '{total}'"
+        ))
+        .await;
+    let second = world.http_reconnect_otp("c_main", total).await;
+    assert_eq!(world.reconnect_attempts("s_total").await, 0);
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT attempts::bigint FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{total}'"
+            ))
+            .await,
+        0
+    );
+    enrol_again(&client, total, &second).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one() {
+    // (VEZHA-165) No oracle: for join and for reconnect the answer to a wrong code, an
+    // expired code, a cluster / server that does not exist, a code of another subject and a
+    // LOCKED code (right or wrong) is the same status, message, details and metadata.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let total = world.id("s_total");
+
+    let mut join: Vec<(&str, tonic::Status)> = Vec::new();
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    join.push((
+        "wrong",
+        client
+            .join_with_otp(join_request(main, "222223"))
+            .await
+            .expect_err("wrong"),
+    ));
+    world
+        .seed_join_otp("c_main", "222222", "NOW() - interval '1 second'")
+        .await;
+    join.push((
+        "expired",
+        client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect_err("expired"),
+    ));
+    join.push((
+        "unknown cluster",
+        client
+            .join_with_otp(join_request(Uuid::new_v4(), "222222"))
+            .await
+            .expect_err("unknown"),
+    ));
+    world.seed_join_otp("c_other", "444444", FUTURE).await;
+    join.push((
+        "code of another cluster",
+        client
+            .join_with_otp(join_request(main, "444444"))
+            .await
+            .expect_err("another cluster's code"),
+    ));
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    for guess in 1..=5 {
+        client
+            .join_with_otp(join_request(main, &format!("{guess:06}")))
+            .await
+            .expect_err("wrong");
+    }
+    join.push((
+        "locked, right code",
+        client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect_err("locked"),
+    ));
+    join.push((
+        "locked, wrong code",
+        client
+            .join_with_otp(join_request(main, "999999"))
+            .await
+            .expect_err("locked"),
+    ));
+    for (label, status) in &join {
+        assert_eq!(status_text(status), JOIN_REFUSAL, "join: {label}");
+        assert!(
+            same_refusal(status, &join[0].1),
+            "join: `{label}` differs from `wrong`: {status:?} vs {:?}",
+            join[0].1
+        );
+    }
+
+    let mut reconnect: Vec<(&str, tonic::Status)> = Vec::new();
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    reconnect.push((
+        "wrong",
+        client
+            .reconnect_with_otp(reconnect_request(total, "111112"))
+            .await
+            .expect_err("wrong"),
+    ));
+    world
+        .seed_reconnect_otp("s_total", "111111", "NOW() - interval '1 second'")
+        .await;
+    reconnect.push((
+        "expired",
+        client
+            .reconnect_with_otp(reconnect_request(total, "111111"))
+            .await
+            .expect_err("expired"),
+    ));
+    reconnect.push((
+        "unknown server",
+        client
+            .reconnect_with_otp(reconnect_request(Uuid::new_v4(), "111111"))
+            .await
+            .expect_err("unknown"),
+    ));
+    world.seed_reconnect_otp("s_360", "777777", FUTURE).await;
+    reconnect.push((
+        "code of another server",
+        client
+            .reconnect_with_otp(reconnect_request(total, "777777"))
+            .await
+            .expect_err("another server's code"),
+    ));
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    for guess in 1..=5 {
+        client
+            .reconnect_with_otp(reconnect_request(total, &format!("{guess:06}")))
+            .await
+            .expect_err("wrong");
+    }
+    reconnect.push((
+        "locked, right code",
+        client
+            .reconnect_with_otp(reconnect_request(total, "111111"))
+            .await
+            .expect_err("locked"),
+    ));
+    reconnect.push((
+        "locked, wrong code",
+        client
+            .reconnect_with_otp(reconnect_request(total, "999999"))
+            .await
+            .expect_err("locked"),
+    ));
+    for (label, status) in &reconnect {
+        assert_eq!(status_text(status), RECONNECT_REFUSAL, "reconnect: {label}");
+        assert!(
+            same_refusal(status, &reconnect[0].1),
+            "reconnect: `{label}` differs from `wrong`: {status:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_codes_lock_does_not_touch_another_clusters_or_servers_code() {
+    // (VEZHA-165) The count belongs to one stored code: locking the code of c_main leaves
+    // c_other's code (even the same digits) and its count alone, and the same for servers.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let (main, other) = (world.id("c_main"), world.id("c_other"));
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    world.seed_join_otp("c_other", "222222", FUTURE).await;
+    for guess in 1..=5 {
+        client
+            .join_with_otp(join_request(main, &format!("{guess:06}")))
+            .await
+            .expect_err("wrong");
     }
     client
-        .reconnect_with_otp(reconnect_request(world.id("s_total"), "111111"))
+        .join_with_otp(join_request(main, "222222"))
         .await
-        .expect("the right reconnect code after 300 wrong guesses");
+        .expect_err("main is locked");
+    assert_eq!(world.join_attempts("c_main").await, 5);
+    assert_eq!(world.join_attempts("c_other").await, 0);
+    client
+        .join_with_otp(join_request(other, "000001"))
+        .await
+        .expect_err("a wrong guess at the other cluster");
+    assert_eq!(world.join_attempts("c_other").await, 1);
+    assert_eq!(world.join_attempts("c_main").await, 5);
+    let joined = client
+        .join_with_otp(join_request(other, "222222"))
+        .await
+        .expect("the other cluster's code, with the same digits, still enrols");
+    assert!(!joined.server_id.is_empty());
+
+    let (total, s360) = (world.id("s_total"), world.id("s_360"));
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    world.seed_reconnect_otp("s_360", "111111", FUTURE).await;
+    for guess in 1..=5 {
+        client
+            .reconnect_with_otp(reconnect_request(total, &format!("{guess:06}")))
+            .await
+            .expect_err("wrong");
+    }
+    client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("s_total is locked");
+    assert_eq!(world.reconnect_attempts("s_total").await, 5);
+    assert_eq!(world.reconnect_attempts("s_360").await, 0);
+    enrol_again(&client, s360, "111111").await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_schema_script_adds_the_attempts_column_to_existing_enrolment_code_tables() {
+    // (VEZHA-165) There is no migration framework: the schema script runs at every start of
+    // every mode, so it must add the column to tables that already hold rows, and be safe
+    // to run again; an old code starts with no guesses taken.
+    let world = World::create().await;
+    world
+        .exec(
+            "ALTER TABLE cluster_join_otps DROP COLUMN IF EXISTS attempts;
+             ALTER TABLE server_reconnect_otps DROP COLUMN IF EXISTS attempts;",
+        )
+        .await;
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    for _ in 0..2 {
+        world.exec(super::BUSINESS_SCHEMA_SQL).await;
+    }
+    assert_eq!(world.join_attempts("c_main").await, 0);
+    assert_eq!(world.reconnect_attempts("s_total").await, 0);
+    for table in ["cluster_join_otps", "server_reconnect_otps"] {
+        let definition = world
+            .text(&format!(
+                "SELECT is_nullable || ' ' || data_type || ' ' || column_default FROM information_schema.columns \
+                 WHERE table_name = '{table}' AND column_name = 'attempts'"
+            ))
+            .await;
+        assert_eq!(definition, "NO integer 0", "{table}");
+    }
 }
 
 #[tokio::test]
@@ -6247,7 +6860,7 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out() {
+async fn a_held_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_real_agent_out() {
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
     let client = enrollment.client().await;
@@ -6278,31 +6891,42 @@ async fn a_guessed_reconnect_otp_takes_over_an_enrolled_server_and_locks_the_rea
     );
 
     // the owner has an outstanding reconnect OTP; the attacker knows only the server id
-    // and guesses (a window of 41 codes around it stands for the 900 000 possible)
+    // and guesses (a window of 41 codes around it stands for the 900 000 possible). Since
+    // VEZHA-165 that no longer opens the enrollment: five guesses lock the code and the
+    // right one, the last of the window, is refused with the rest.
     let outstanding: u32 = world
         .http_reconnect_otp("c_main", server)
         .await
         .parse()
         .expect("a numeric OTP");
+    let window_start = outstanding.saturating_sub(20).max(100_000);
     let mut attempts = 0;
-    let mut bootstrap = None;
-    for guess in outstanding.saturating_sub(40).max(100_000)..1_000_000u32 {
+    for guess in (window_start..window_start + 41).filter(|guess| *guess != outstanding) {
         attempts += 1;
-        match client
+        let status = client
             .reconnect_with_otp(reconnect_request(server, &guess.to_string()))
             .await
-        {
-            Ok(response) => {
-                bootstrap = Some(response.bootstrap_token);
-                break;
-            }
-            Err(status) => assert_eq!(status.code(), tonic::Code::NotFound),
-        }
+            .expect_err("a wrong guess");
+        assert_eq!(status_text(&status), RECONNECT_REFUSAL);
     }
-    assert!(attempts <= 41, "{attempts} guesses");
+    assert_eq!(attempts, 40);
+    let status = client
+        .reconnect_with_otp(reconnect_request(server, &outstanding.to_string()))
+        .await
+        .expect_err("the right code is locked: guessing no longer opens the enrollment");
+    assert_eq!(status_text(&status), RECONNECT_REFUSAL);
+    // What is NOT limited is a code in the wrong hands (VEZHA-179: the code is not bound to the
+    // agent): the owner asks for a new one, the attacker has it (the UI shows it, it was read
+    // over a shoulder, it was mailed on) and redeems it before the real agent.
+    let held: String = world.http_reconnect_otp("c_main", server).await;
+    let bootstrap = client
+        .reconnect_with_otp(reconnect_request(server, &held))
+        .await
+        .expect("a code that is held enrols whoever presents it")
+        .bootstrap_token;
     let reminted = client
         .mint_cert(grpc::MintCertRequest {
-            bootstrap_token: bootstrap.expect("the guess opened the enrollment"),
+            bootstrap_token: bootstrap,
         })
         .await
         .expect("the attacker is issued a certificate and a new identity secret");
@@ -6449,16 +7073,12 @@ async fn a_database_connection_lost_in_the_middle_of_a_join_or_reconnect_is_retr
     let main = world.id("c_main");
     world.seed_join_otp("c_main", "222222", FUTURE).await;
     let before = probe(&world, main, world.id("owner")).await;
-    let result = survive_a_killed_connection(
-        &world,
-        "cluster_join_otps",
-        "SELECT otp, expires_at FROM cluster_join_otps",
-        {
+    let result =
+        survive_a_killed_connection(&world, "cluster_join_otps", "UPDATE cluster_join_otps", {
             let client = client.clone();
             async move { client.join_with_otp(join_request(main, "222222")).await }
-        },
-    )
-    .await;
+        })
+        .await;
     assert!(
         result.is_ok(),
         "the join was retried on a new connection: {result:?}"
@@ -6471,7 +7091,7 @@ async fn a_database_connection_lost_in_the_middle_of_a_join_or_reconnect_is_retr
     let result = survive_a_killed_connection(
         &world,
         "server_reconnect_otps",
-        "SELECT otp, expires_at FROM server_reconnect_otps",
+        "UPDATE server_reconnect_otps",
         {
             let client = client.clone();
             async move {
@@ -6483,6 +7103,63 @@ async fn a_database_connection_lost_in_the_middle_of_a_join_or_reconnect_is_retr
     )
     .await;
     assert!(result.is_ok(), "the reconnect was retried: {result:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_wrong_guess_whose_connection_dies_is_retried_and_counted_once() {
+    // (VEZHA-165) Both Enrollment methods retry once when the database connection dies
+    // (`is_transient_closed`). The attempt is taken by ONE statement, so a retry after a
+    // statement that never ran counts the request once: the killed statement took no
+    // attempt, the retried one takes one. (A retry after the code was already counted can
+    // only follow a RIGHT code, whose row the redeem then deletes.)
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let pool = crate::PgPool::new(&url, "retry-pool")
+        .await
+        .expect("a pool of its own");
+    let enrollment = Enrollment::start_with_pool(&world.app.state, pool).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let result =
+        survive_a_killed_connection(&world, "cluster_join_otps", "UPDATE cluster_join_otps", {
+            let client = client.clone();
+            async move { client.join_with_otp(join_request(main, "000001")).await }
+        })
+        .await;
+    assert_eq!(
+        status_text(&result.expect_err("a wrong code")),
+        JOIN_REFUSAL,
+        "the retried request is answered like any wrong code"
+    );
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        1,
+        "one request, one attempt"
+    );
+
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    let result = survive_a_killed_connection(
+        &world,
+        "server_reconnect_otps",
+        "UPDATE server_reconnect_otps",
+        {
+            let client = client.clone();
+            async move {
+                client
+                    .reconnect_with_otp(reconnect_request(total, "000001"))
+                    .await
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        status_text(&result.expect_err("a wrong code")),
+        RECONNECT_REFUSAL
+    );
+    assert_eq!(world.reconnect_attempts("s_total").await, 1);
 }
 
 #[tokio::test]
@@ -6634,7 +7311,14 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
         &[
             "enrollment_join_matrix",
             "the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed",
-            "otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards",
+            "five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused",
+            "the_right_code_still_redeems_up_to_the_fifth_attempt_and_is_then_consumed",
+            "twenty_four_parallel_wrong_guesses_count_exactly_five_and_the_right_code_stays_locked",
+            "an_expired_code_costs_no_attempt_and_an_unknown_subject_counts_nothing_and_creates_no_row",
+            "a_new_mint_resets_the_count_and_unlocks_a_locked_cluster_or_server",
+            "the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one",
+            "one_codes_lock_does_not_touch_another_clusters_or_servers_code",
+            "a_wrong_guess_whose_connection_dies_is_retried_and_counted_once",
             "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
             "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
             "concurrent_joins_on_one_connection_keep_the_database_consistent",

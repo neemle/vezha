@@ -52,6 +52,8 @@ mod db_fault_harness;
 #[cfg(test)]
 mod docker_input_tests;
 #[cfg(test)]
+mod enrolment_otp_tests;
+#[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
@@ -2215,12 +2217,17 @@ CREATE TABLE IF NOT EXISTS cluster_join_otps (
     otp TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- VEZHA-165: guesses taken by the stored code (grpc_modes::ENROLMENT_OTP_MAX_ATTEMPTS). The
+-- mint upsert resets it to 0 together with the code. Same shape as otps.attempts (VEZHA-102).
+ALTER TABLE cluster_join_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS server_reconnect_otps (
     server_id UUID PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
     otp TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- VEZHA-165: as cluster_join_otps.attempts.
+ALTER TABLE server_reconnect_otps ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS alert_rules (
     id UUID PRIMARY KEY,
@@ -5560,22 +5567,25 @@ async fn generate_join_otp(
 
         let otp = generate_numeric_otp();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
-        // Write to legacy table for backwards compat with grpc_modes.rs
+        // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
+        // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
+        // locked one would stay locked.
         client
             .execute(
                 "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                 ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&cluster_id, &otp, &expires_at],
             )
             .await
             .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
-        // Write to unified otps table
+        // Write to unified otps table (enrolment reads only the legacy table; the count is
+        // reset here too so the two rows never disagree)
         let _ = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('cluster_join', $1, $2, $3) \
                  ON CONFLICT (otp_type, subject_id) DO UPDATE \
-                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&cluster_id, &otp, &expires_at],
             )
             .await;
@@ -5676,22 +5686,23 @@ async fn generate_reconnect_otp(
 
         let otp = generate_numeric_otp();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
-        // Write to legacy table for backwards compat with grpc_modes.rs
+        // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
+        // with no guesses taken (VEZHA-165), as on the join route.
         client
             .execute(
                 "INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                 ON CONFLICT (server_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&server_id, &otp, &expires_at],
             )
             .await
             .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
-        // Write to unified otps table
+        // Write to unified otps table (see the join route)
         let _ = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('server_reconnect', $1, $2, $3) \
                  ON CONFLICT (otp_type, subject_id) DO UPDATE \
-                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                 SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&server_id, &otp, &expires_at],
             )
             .await;
@@ -12692,6 +12703,10 @@ fn is_csrf_exempt_path(path: &str) -> bool {
     )
 }
 
+/// Equality of two secrets without an early exit on the first differing byte (the lengths are
+/// compared first: they are not secret). Used for the emailed channel code (VEZHA-102) and,
+/// through `crate::constant_time_eq`, for the join and reconnect codes of `grpc_modes`
+/// (VEZHA-165).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

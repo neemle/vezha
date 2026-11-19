@@ -3,9 +3,9 @@
 #
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
-#   plain  `cargo test --workspace`: every test that needs no database (~273 tests)
+#   plain  `cargo test --workspace`: every test that needs no database (~275 tests)
 #   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier
-#          (~239 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#          (~250 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
