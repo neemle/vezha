@@ -3137,3 +3137,61 @@ async fn the_in_memory_otp_role_check_comes_after_authentication_and_existence()
     }
     assert!(memory_otps(&world.app.state).await.is_empty());
 }
+
+/// A fingerprint of the WHOLE database: for every table of the public schema, its name and an md5
+/// of all its rows as text. The three OTP tables are not the only place a handler can write before
+/// it checks the role (an audit row, a counter, a login record): comparing this before and after a
+/// refused call shows that the refusal wrote nothing anywhere (VEZHA-197 QA).
+const WHOLE_DATABASE: &str = "SELECT string_agg(table_name || '=' || h, ' ' ORDER BY table_name) FROM ( \
+       SELECT table_name::text AS table_name, \
+              (xpath('/row/h/text()', query_to_xml( \
+                 format('SELECT md5(coalesce(string_agg(t::text, %L ORDER BY t::text), %L)) AS h FROM %I.%I t', \
+                        '|', '', table_schema, table_name), false, true, '')))[1]::text AS h \
+         FROM information_schema.tables \
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE') x";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_otp_call_writes_nothing_to_any_table() {
+    // Added by the VEZHA-197 QA: the matrix above proves that a refusal leaves the three OTP
+    // tables and the in-process store alone; a side effect placed BEFORE the role gate that is
+    // not an OTP (an audit row, a counter) would pass it. Every refused role call must leave
+    // every table of the database byte for byte as it was.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let table_count = scalar(
+        &built,
+        "SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .await;
+    assert!(
+        table_count.parse::<usize>().unwrap() > 20,
+        "the fingerprint covers the whole schema ({table_count} tables)"
+    );
+    for who in [Who::Viewer, Who::Manager] {
+        // the first request of a user may record a login; that is not what is under test
+        let warm_up = call(&built, Some(who), "GET", "/api/auth/me", None).await;
+        assert_eq!(warm_up.status, StatusCode::OK, "{who:?}");
+        for route in OtpRoute::ALL {
+            let before = scalar(&built, WHOLE_DATABASE).await;
+            let response = call(&built, Some(who), "POST", route.template(), None).await;
+            assert_eq!(
+                denial_of(&response),
+                refusal(StatusCode::FORBIDDEN, route.role_denial(false)),
+                "{route:?} as {who:?}"
+            );
+            let after = scalar(&built, WHOLE_DATABASE).await;
+            let changed: Vec<&str> = before
+                .split(' ')
+                .zip(after.split(' '))
+                .filter(|(b, a)| b != a)
+                .map(|(b, _)| b.split('=').next().unwrap_or_default())
+                .collect();
+            assert!(
+                changed.is_empty(),
+                "{route:?} as {who:?}: a refused call changed {changed:?}"
+            );
+            assert_eq!(before, after);
+        }
+    }
+}
