@@ -3819,6 +3819,52 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
     assert_eq!(scalar(&failing, all_rows).await, seeded.to_string());
 }
 
+/// The real agent answers `success: true` to every integrity and forensic command and
+/// reports a refusal INSIDE the output (`{"ok":false,"error":...}`, or a bare
+/// `{"error":...}` for a diff). The route passes that reply through, but the operation did
+/// not happen, so it must leave no audit row (VEZHA-104 tech lead review).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_do_not_audit_an_operation_the_agent_refused() {
+    let expected = [
+        (
+            super::characterization::AgentReply::Refused,
+            serde_json::json!({"ok": false, "error": "watch not found"}),
+        ),
+        (
+            super::characterization::AgentReply::ErrorOnly,
+            serde_json::json!({"error": "from snapshot not found: baseline"}),
+        ),
+    ];
+    for (reply, body) in expected {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        let all_rows = "SELECT count(*)::text FROM audit_log";
+        let seeded = scalar(&built, all_rows).await;
+        for route in &INTEGRITY_WRITES {
+            let response = call(
+                &built,
+                Some(Who::Owner),
+                route.method,
+                route.path,
+                route.body,
+            )
+            .await;
+            // the reply is passed through as it always was ...
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{reply:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_eq!(response.json(), body, "{reply:?} {}", route.path);
+        }
+        // ... but nothing was done on the host, so nothing is recorded
+        assert_eq!(scalar(&built, all_rows).await, seeded, "{reply:?}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_failing_audit_write_does_not_fail_an_integrity_write() {

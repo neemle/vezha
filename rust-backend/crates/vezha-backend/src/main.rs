@@ -13860,16 +13860,18 @@ async fn forensic_start(
     let days = body.days.unwrap_or(7).clamp(1, 30);
     let params = HashMap::from([("days".to_string(), days.to_string())]);
     let result = run_agent_json_command(&state, server_id, 20, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "ForensicReportStart",
-        serde_json::json!({ "days": days }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "ForensicReportStart",
+            serde_json::json!({ "days": days }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -13920,16 +13922,18 @@ async fn forensic_delete(
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
     let result = run_agent_json_command(&state, server_id, 23, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "ForensicReportDelete",
-        serde_json::json!({ "report_id": report_id }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "ForensicReportDelete",
+            serde_json::json!({ "report_id": report_id }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -13999,16 +14003,18 @@ async fn integrity_watch_create(
     require_total_license(&state, server_id).await?;
     let params = build_watch_set_params(None, &body)?;
     let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityWatchCreate",
-        serde_json::json!({ "path": body.path }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityWatchCreate",
+            serde_json::json!({ "path": body.path }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14037,16 +14043,18 @@ async fn integrity_watch_update(
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
     let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityWatchUpdate",
-        serde_json::json!({ "watch_id": watch_id, "path": body.path }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityWatchUpdate",
+            serde_json::json!({ "watch_id": watch_id, "path": body.path }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14061,16 +14069,18 @@ async fn integrity_watch_delete(
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     let result = run_agent_json_command(&state, server_id, 26, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityWatchDelete",
-        serde_json::json!({ "watch_id": watch_id }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityWatchDelete",
+            serde_json::json!({ "watch_id": watch_id }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14087,16 +14097,18 @@ async fn integrity_reset_baseline(
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     let result = run_agent_json_command(&state, server_id, 27, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityBaselineReset",
-        serde_json::json!({ "watch_id": watch_id }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityBaselineReset",
+            serde_json::json!({ "watch_id": watch_id }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14124,16 +14136,18 @@ async fn integrity_snapshot_run_now(
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
     let result = run_agent_json_command(&state, server_id, 33, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegritySnapshotRun",
-        serde_json::json!({ "watch_id": watch_id }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegritySnapshotRun",
+            serde_json::json!({ "watch_id": watch_id }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14160,16 +14174,18 @@ async fn integrity_diff_start(
         ("to_ts".to_string(), body.to_ts),
     ]);
     let result = run_agent_json_command(&state, server_id, 29, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityDiffStart",
-        audit,
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityDiffStart",
+            audit,
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -14235,18 +14251,20 @@ async fn integrity_diff_delete(
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
     let result = run_agent_json_command(&state, server_id, 32, params).await?;
-    audit_server_write(
-        &state,
-        &headers,
-        cluster_id,
-        &auth,
-        server_id,
-        "IntegrityDiffDelete",
-        // the watch id of the path is never sent to the agent nor validated by this
-        // route, so it is not written either
-        serde_json::json!({ "report_id": report_id }),
-    )
-    .await;
+    if agent_reply_accepted(&result.0) {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "IntegrityDiffDelete",
+            // the watch id of the path is never sent to the agent nor validated by this
+            // route, so it is not written either
+            serde_json::json!({ "report_id": report_id }),
+        )
+        .await;
+    }
     Ok(result)
 }
 
@@ -15829,6 +15847,22 @@ async fn verify_server_forensics_write_access(
             "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
         ))
     }
+}
+
+/// Whether the agent DID what an integrity / forensic write asked for.
+///
+/// `run_agent_json_command` only checks `CommandResult.success`, and the agent
+/// sets that to true for every one of these commands (`send_cmd_json`, the
+/// forensic arms of `grpc/stream.rs`): a refusal travels INSIDE the output, as
+/// `{"ok": false, "error": "..."}` (watch set, reset baseline, an invalid id) or
+/// as a bare `{"error": "..."}` (diff start: watch or snapshot not found, a
+/// panicked worker). The route still passes such a reply through unchanged (the
+/// UI reads it), but nothing happened on the host, so no audit row is written
+/// for it. `{"ok": true, ...}` and the `{"reportId": ...}` of a started scan or
+/// diff are accepted.
+fn agent_reply_accepted(reply: &serde_json::Value) -> bool {
+    reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false)
+        && reply.get("error").is_none_or(serde_json::Value::is_null)
 }
 
 /// One `audit_log` row for an ALLOWED, SUCCESSFUL write on a server, in the

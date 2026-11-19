@@ -192,6 +192,35 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
     .await;
 }
 
+/// The audit row of an integrity / forensic write follows what the agent REPORTED: the agent
+/// answers `success: true` to every command and puts a refusal in the output (VEZHA-104 tech
+/// lead review; `agent/src/integrity.rs`, `agent/src/grpc/stream.rs`).
+#[test]
+fn the_agent_reply_of_a_refused_integrity_write_is_not_accepted() {
+    use serde_json::json;
+    let accepted = [
+        json!({"ok": true, "watchId": "w1", "baselineBuilding": true}),
+        json!({"ok": true}),
+        json!({"ok": true, "note": "watch did not exist"}),
+        json!({"reportId": "r1"}),
+        json!({"stub": true, "commandType": 25}),
+        json!({"error": null}),
+        json!({}),
+    ];
+    for reply in accepted {
+        assert!(agent_reply_accepted(&reply), "{reply} must be accepted");
+    }
+    let refused = [
+        json!({"ok": false, "error": "path must be absolute"}),
+        json!({"ok": false}),
+        json!({"error": "from snapshot not found: baseline"}),
+        json!({"ok": true, "error": "partial"}),
+    ];
+    for reply in refused {
+        assert!(!agent_reply_accepted(&reply), "{reply} must be refused");
+    }
+}
+
 /// `with_grants_table`: `cluster_access_grants` is a table of older deployments that the business
 /// schema never creates (the handlers fall back on "undefined table"); a grant holder acts as the
 /// owner only where the table exists, and a member row wins over a grant (a Viewer who also holds

@@ -431,6 +431,12 @@ pub(crate) enum AgentReply {
     NotJson,
     /// `success` with an empty output.
     Empty,
+    /// `success` with the output `{"ok":false,"error":"watch not found"}`: how the real
+    /// agent refuses a directory-integrity command (it sets `success` for every one).
+    Refused,
+    /// `success` with the output `{"error":"from snapshot not found: baseline"}`: the
+    /// other refusal shape of the real agent (diff start), with no `ok` at all.
+    ErrorOnly,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -947,6 +953,17 @@ async fn start_stubs(env: Env) -> Stubs {
                     AgentReply::Failure => (false, String::new(), "watch not found on the agent"),
                     AgentReply::NotJson => (true, "this is not json".to_string(), ""),
                     AgentReply::Empty => (true, String::new(), ""),
+                    AgentReply::Refused => (
+                        true,
+                        serde_json::json!({"ok": false, "error": "watch not found"}).to_string(),
+                        "",
+                    ),
+                    AgentReply::ErrorOnly => (
+                        true,
+                        serde_json::json!({"error": "from snapshot not found: baseline"})
+                            .to_string(),
+                        "",
+                    ),
                 };
                 Some(
                     serde_json::json!({"success": success, "output": output, "error": error})
@@ -1204,6 +1221,8 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 AgentReply::Failure => "success=false and an error text",
                 AgentReply::NotJson => "success and an output that is not JSON",
                 AgentReply::Empty => "success and an empty output",
+                AgentReply::Refused => "success and the output {\"ok\":false,\"error\":...}",
+                AgentReply::ErrorOnly => "success and the output {\"error\":...}",
             }
         )],
         Env::Agent(script) => vec![format!(
