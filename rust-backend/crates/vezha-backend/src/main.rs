@@ -13868,7 +13868,11 @@ async fn get_container_logs(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Container logs can carry credentials and personal data, and the terminal, VNC and
+    // docker exec already need Admin to reach the same data: Admin or higher (VEZHA-141).
+    // The role is decided before the container id is read, before any command is built and
+    // before anything is sent to the agent (local stream or NATS relay alike).
+    verify_server_container_logs_access(&state, server_id, &auth).await?;
     let tail = query
         .get("tail")
         .cloned()
@@ -15879,6 +15883,33 @@ async fn verify_server_admin_access(
         Err(ApiError::forbidden(
             0x000B0009,
             "Admin or Owner role required for remote-control sessions",
+        ))
+    }
+}
+
+/// Role gate for reading the logs of a docker container (VEZHA-141). Container
+/// logs commonly carry credentials and personal data, and the terminal, VNC and
+/// docker exec routes already need Admin to reach the same data, so the read is
+/// held to the same level: Owner or Admin (rank <= 2). Same ladder
+/// (`server_role_allows`), platform-admin and grant-holder rules and
+/// membership-first order as `verify_server_admin_access`, with its own code and
+/// text because that message is about remote-control sessions.
+///
+/// Call it right after `require_user`, before the container id is used and before
+/// anything is sent to the agent.
+async fn verify_server_container_logs_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) =
+        server_role_allows(state, server_id, auth, cluster_role_rank("Admin")).await?;
+    if allowed {
+        Ok(cluster_id)
+    } else {
+        Err(ApiError::forbidden(
+            0x000B000C,
+            "Admin or Owner role required to read container logs on a server",
         ))
     }
 }

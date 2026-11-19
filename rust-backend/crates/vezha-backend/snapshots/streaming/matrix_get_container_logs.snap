@@ -8,8 +8,8 @@ GET /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/
   platform admin  200
   owner           200
   Admin           200
-  Manager         200
-  Viewer          200
+  Manager         403 0x000B000C Admin or Owner role required to read container logs on a server
+  Viewer          403 0x000B000C Admin or Owner role required to read container logs on a server
   outsider        403 0x00030022 No access to this server
   blocked         403 0x00010017 account has been blocked
   deleted         403 0x00010016 account has been deleted

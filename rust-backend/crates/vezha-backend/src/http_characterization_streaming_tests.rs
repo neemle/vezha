@@ -134,12 +134,12 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW (a product question, not a defect of the fix). Starting, stopping and restarting services and containers and pruning docker images need the Manager role or higher (`verify_server_manager_access`, 0x000B000A; a Viewer and an outsider are refused before anything reaches the agent: VEZHA-137, which was a HIGH bug: any member, a Viewer included, could do it). Manager is allowed on purpose and pinned; the terminal, VNC and docker exec need Admin or Owner (0x000B0009), so whether a Manager should be able to prune images (deleting data on the host), or to stop a service, when it cannot open a shell is undecided. Tech lead review: keep Manager. BR-017 gives no per-operation matrix, SDD-028-D and SDD-028-E reserve membership and server CRUD for Owner and Admin, UC-011 and UC-012 name no role, and an Admin-only rule would take the day-to-day operator role away from Manager without a spec reason. Also: the agent has no handler for the service commands 1 / 10 / 11 (agent/src/grpc/stream.rs ends in `_ => {}`; no commit ever added one), so a service start / stop / restart is accepted by the backend and then times out after 30 s with a 504: only container control and image prune act on a host today. Proof: snapshots (VEZHA-137)",
     ),
     (
-        "container_logs_default_tail_is_1000 / matrix_get_container_logs",
-        "SEVERITY MEDIUM. A Viewer or Manager can read the logs of ANY container by id (a command to the agent, `tail` defaulting to 1000 lines); container logs commonly carry credentials and personal data, and the id is not checked against the containers the agent reports. Proof: snapshots (VEZHA-141)",
+        "container_logs_viewer_is_denied / container_logs_manager_is_denied / container_logs_as_cluster_admin / container_logs_as_platform_admin / matrix_get_container_logs / matrix_get_container_logs_without_an_agent",
+        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (and is not charset-validated: VEZHA-196), `tail` is not validated (VEZHA-140), a log read writes no audit row (VEZHA-142), and the UI offers the logs button to every role (a Viewer or Manager now sees `Failed to load logs`). Proof: snapshots and tests (VEZHA-141)",
     ),
     (
         "control_service_name_reaches_the_agent_decoded_and_unchecked / control_container_id_reaches_the_agent_decoded_and_unchecked / container_logs_tail_is_passed_through_unvalidated / container_exec_container_id_reaches_the_agent_decoded_and_unchecked",
-        "SEVERITY HIGH for the container id (was guessed MEDIUM; checked against the agent in the VEZHA-137 tech lead review). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. The agent builds the Docker API path with `format!(\"/containers/{id}/...\")` (agent/src/process/docker.rs: docker_action, docker_logs) and `hyper::Request::builder().uri()` accepts `?` and `/`, so the id `NAME/archive?path=/etc/hostname&x=` becomes `GET /containers/NAME/archive?path=/etc/hostname&x=/logs?...`: reproduced against a real dockerd (inspect with the container's Env, a file read from the container, and `NAME/pause?x=` turning a restart into a pause). Dot-dot segments are not honoured (the daemon answers 301 and the agent does not follow it). The logs route needs membership only (VEZHA-141), so a Viewer reaches this; the fix is a strict id charset (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`) in the backend and in the agent. Service names go to no command today (the agent drops commands 1 / 10 / 11). Proof: snapshots show the backend side only (VEZHA-140)",
+        "SEVERITY HIGH for the container id (was guessed MEDIUM; checked against the agent in the VEZHA-137 tech lead review). The service name, container id and `tail` are percent-decoded and handed to the agent unvalidated: `nginx; rm -rf /`, `web --privileged $(id)` and `-1; all` reach the agent as parameters, and neither the service name nor the container id has to appear in the agent's last telemetry sample. The agent builds the Docker API path with `format!(\"/containers/{id}/...\")` (agent/src/process/docker.rs: docker_action, docker_logs) and `hyper::Request::builder().uri()` accepts `?` and `/`, so the id `NAME/archive?path=/etc/hostname&x=` becomes `GET /containers/NAME/archive?path=/etc/hostname&x=/logs?...`: reproduced against a real dockerd (inspect with the container's Env, a file read from the container, and `NAME/pause?x=` turning a restart into a pause). Dot-dot segments are not honoured (the daemon answers 301 and the agent does not follow it). The logs route needed membership only until VEZHA-141 and now needs the Admin or Owner role (the container-control route needs Manager), so a Viewer no longer reaches this through the logs but a Manager still does through control; the fix is a strict id charset (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`) in the backend and in the agent. Service names go to no command today (the agent drops commands 1 / 10 / 11). Proof: snapshots show the backend side only (VEZHA-140)",
     ),
     (
         "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
@@ -797,10 +797,26 @@ fn docker_cases() -> Vec<Case> {
             .env(FAILING)
             .shared_db(),
         case("container_logs_default_tail_is_1000", "GET", CONTAINER_LOGS)
-            .bearer_of(Who::Viewer)
+            .bearer_of(Who::Owner)
             .env(OBLIGING)
             .shared_db()
             .probes(&[AUDIT_ALL]),
+        case("container_logs_as_cluster_admin", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::ClusterAdmin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("container_logs_as_platform_admin", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Admin)
+            .env(OBLIGING)
+            .shared_db(),
+        case("container_logs_manager_is_denied", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Manager)
+            .env(OBLIGING)
+            .shared_db(),
+        case("container_logs_viewer_is_denied", "GET", CONTAINER_LOGS)
+            .bearer_of(Who::Viewer)
+            .env(OBLIGING)
+            .shared_db(),
         case("container_logs_tail_is_passed_through_unvalidated", "GET", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=-1%3B%20all")
             .bearer_of(Who::Owner)
             .env(OBLIGING)
@@ -1064,6 +1080,10 @@ fn matrices() -> Vec<Matrix> {
         plain_get("get_containers", CONTAINERS, OBLIGING),
         plain_post("post_control_container", CONTAINER_RESTART),
         plain_get("get_container_logs", CONTAINER_LOGS, OBLIGING),
+        // The agent of web-01 is offline: a caller below Admin must still get the role
+        // denial (never the 502 that would show it the route reached the agent lookup).
+        matrix("get_container_logs_without_an_agent", ACTORS, Db::Shared)
+            .route("GET", CONTAINER_LOGS),
         plain_post("post_prune_images", PRUNE),
         matrix("terminal", ACTORS, Db::Own)
             .env(OBLIGING)
@@ -3328,6 +3348,204 @@ async fn control_routes_refuse_a_viewer_before_anything_is_published_to_an_agent
                 "params": serde_json::from_str::<serde_json::Value>(params).unwrap()
             }),
             "{path}"
+        );
+    }
+}
+
+/// The container logs route (VEZHA-141): the id of a container the fixture agent reports, the
+/// agent's command 15 and the parameters the backend builds (`tail` defaults to 1000).
+const LOGS_COMMAND: i32 = 15;
+const LOGS_PARAMS: &str = r#"{"container_id":"c0ffee0123","tail":"1000"}"#;
+
+/// Every caller that must be refused on the logs route: the role gate of VEZHA-141 (a Manager
+/// and a Viewer, 0x000B000C), the membership check (an outsider) and the account checks
+/// (blocked, deleted), which stay as they were. Anonymous (401) is tested apart (no `Who`).
+const LOGS_DENIED: [(Who, &str); 5] = [
+    (Who::Viewer, "0x000B000C"),
+    (Who::Manager, "0x000B000C"),
+    (Who::Outsider, "0x00030022"),
+    (Who::Blocked, "0x00010017"),
+    (Who::Deleted, "0x00010016"),
+];
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    // Denied: 403 (401 for anonymous) and the agent, which answers every command it gets, was
+    // sent NOTHING. (Before VEZHA-141 a Viewer's and a Manager's call was a 200 that had made the
+    // agent read the container's log.)
+    for (who, code) in LOGS_DENIED {
+        let mark = agent.mark();
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some(code)),
+            "{who:?}: {}",
+            response.text()
+        );
+        assert!(
+            agent.received_since(mark).is_empty(),
+            "{who:?}: a refused call reached the agent: {:?}",
+            agent.received_since(mark)
+        );
+    }
+    let mark = agent.mark();
+    let response = call(&built, None, "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::UNAUTHORIZED, Some("0x00010023")),
+        "{}",
+        response.text()
+    );
+    assert!(agent.received_since(mark).is_empty());
+    // The denial names what was refused (the remote-control text of 0x000B0009 would be wrong).
+    for who in [Who::Viewer, Who::Manager] {
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(
+            response.json()["error"],
+            "Admin or Owner role required to read container logs on a server",
+            "{who:?}"
+        );
+    }
+    // Admin, Owner and a platform admin keep the route: 200 and exactly the one command.
+    for who in [Who::ClusterAdmin, Who::Owner, Who::Admin] {
+        let mark = agent.mark();
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{who:?}");
+        assert_eq!(
+            response.json(),
+            serde_json::json!({
+                "output": format!("agent output for command {LOGS_COMMAND}"),
+                "success": true
+            }),
+            "{who:?}"
+        );
+        let sent = agent.received_since(mark);
+        let [
+            Received::Command {
+                command_type: got,
+                params: got_params,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{who:?}: expected exactly one command, got {sent:?}");
+        };
+        assert_eq!(*got, LOGS_COMMAND, "{who:?}");
+        assert_eq!(
+            serde_json::to_value(got_params).unwrap(),
+            serde_json::from_str::<serde_json::Value>(LOGS_PARAMS).unwrap(),
+            "{who:?}"
+        );
+    }
+    // The role is decided before the container id and `tail` are looked at (VEZHA-196 and
+    // VEZHA-140 are not fixed here): a Viewer and a Manager who send an id that is not a container
+    // id, or an invalid `tail`, are refused for the ROLE and still send nothing.
+    let mark = agent.mark();
+    for who in [Who::Viewer, Who::Manager] {
+        for path in [
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/logs",
+            "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs?tail=-1%3B%20all",
+        ] {
+            let response = call(&built, Some(who), "GET", path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some("0x000B000C")),
+                "{who:?} {path}: {}",
+                response.text()
+            );
+        }
+    }
+    assert!(agent.received_since(mark).is_empty());
+    // An unknown server stays a 404 for a caller below Admin (existence and membership come
+    // first, as on every server route).
+    let response = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}/servers/11111111-1111-1111-1111-111111111111/docker/containers/c0ffee0123/logs",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let relayed = || {
+        built
+            .nats
+            .as_ref()
+            .unwrap()
+            .published_on("vezha.cmd.")
+            .len()
+    };
+    for (who, code) in LOGS_DENIED {
+        let before = relayed();
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some(code)),
+            "{who:?}: {}",
+            response.text()
+        );
+        assert_eq!(relayed(), before, "{who:?}: a refused call was relayed");
+    }
+    let before = relayed();
+    let response = call(&built, None, "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(relayed(), before, "an anonymous call was relayed");
+    // A refused Manager with a hostile id and tail is refused all the same.
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged%20%24%28id%29/logs?tail=-1%3B%20all",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::FORBIDDEN, Some("0x000B000C")),
+        "{}",
+        response.text()
+    );
+    assert_eq!(relayed(), before);
+    // Admin, Owner and a platform admin are relayed, one command each.
+    for who in [Who::ClusterAdmin, Who::Owner, Who::Admin] {
+        let before = relayed();
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        let relayed_now = built.nats.as_ref().unwrap().published_on("vezha.cmd.");
+        assert_eq!(relayed_now.len(), before + 1, "{who:?}");
+        assert_eq!(
+            relayed_now.last().unwrap().json(),
+            serde_json::json!({
+                "command_type": LOGS_COMMAND,
+                "params": serde_json::from_str::<serde_json::Value>(LOGS_PARAMS).unwrap()
+            }),
+            "{who:?}"
         );
     }
 }

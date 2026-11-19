@@ -1,4 +1,5 @@
-//! The three server role gates (`verify_server_admin_access` for the remote-control routes,
+//! The four server role gates (`verify_server_admin_access` for the remote-control routes,
+//! `verify_server_container_logs_access` for the container logs read: VEZHA-141,
 //! `verify_server_manager_access` for service / container control and image prune: VEZHA-137,
 //! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104)
 //! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
@@ -18,10 +19,11 @@ use crate::pg_test_harness::TestDb;
 enum Expect {
     /// Every gate passes (Owner, Admin, platform admin, owner-equivalent grant).
     Both,
-    /// Only the manager-level gates pass (Manager): 0x000B0009 from the admin gate.
+    /// Only the manager-level gates pass (Manager): 0x000B0009 from the admin gate and 0x000B000C
+    /// from the container logs gate, which is Admin-level too.
     ManagerOnly,
     /// A member whose role is too low for all of them (Viewer, an unknown role): 0x000B0009,
-    /// 0x000B000A and 0x000B000B.
+    /// 0x000B000C, 0x000B000A and 0x000B000B.
     Neither,
     /// No access to the cluster at all: 0x00030022 from both.
     Outsider,
@@ -41,14 +43,21 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
     let forbidden = |code: u64| Err((StatusCode::FORBIDDEN, code));
     for case in cases {
         let admin = code_of(verify_server_admin_access(state, server, &case.auth).await);
+        let logs = code_of(verify_server_container_logs_access(state, server, &case.auth).await);
         let manager = code_of(verify_server_manager_access(state, server, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, server, &case.auth).await);
-        let (want_admin, want_manager, want_forensics) = match case.expect {
-            Expect::Both => (Ok(cluster), Ok(cluster), Ok(cluster)),
-            Expect::ManagerOnly => (forbidden(0x000B0009), Ok(cluster), Ok(cluster)),
+        let (want_admin, want_logs, want_manager, want_forensics) = match case.expect {
+            Expect::Both => (Ok(cluster), Ok(cluster), Ok(cluster), Ok(cluster)),
+            Expect::ManagerOnly => (
+                forbidden(0x000B0009),
+                forbidden(0x000B000C),
+                Ok(cluster),
+                Ok(cluster),
+            ),
             Expect::Neither => (
                 forbidden(0x000B0009),
+                forbidden(0x000B000C),
                 forbidden(0x000B000A),
                 forbidden(0x000B000B),
             ),
@@ -56,9 +65,11 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
                 forbidden(0x00030022),
                 forbidden(0x00030022),
                 forbidden(0x00030022),
+                forbidden(0x00030022),
             ),
         };
         assert_eq!(admin, want_admin, "admin gate for {}", case.label);
+        assert_eq!(logs, want_logs, "container logs gate for {}", case.label);
         assert_eq!(manager, want_manager, "manager gate for {}", case.label);
         assert_eq!(
             forensics, want_forensics,
@@ -70,9 +81,11 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
     for case in cases {
         let unknown = Uuid::new_v4();
         let admin = code_of(verify_server_admin_access(state, unknown, &case.auth).await);
+        let logs = code_of(verify_server_container_logs_access(state, unknown, &case.auth).await);
         let manager = code_of(verify_server_manager_access(state, unknown, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, unknown, &case.auth).await);
+        assert_eq!(admin, logs, "unknown server, {}", case.label);
         assert_eq!(admin, manager, "unknown server, {}", case.label);
         assert_eq!(admin, forensics, "unknown server, {}", case.label);
         assert_eq!(

@@ -1,0 +1,14 @@
+matrix: get_container_logs_without_an_agent
+> every cell reads one shared fixture database; the routes do not change it
+> database: disposable Postgres with the cluster fixture of suite 2 (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+GET /api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/logs
+  anonymous       401 0x00010023 missing bearer token
+  platform admin  502 0x000D0011 Agent not connected
+  owner           502 0x000D0011 Agent not connected
+  Admin           502 0x000D0011 Agent not connected
+  Manager         403 0x000B000C Admin or Owner role required to read container logs on a server
+  Viewer          403 0x000B000C Admin or Owner role required to read container logs on a server
+  outsider        403 0x00030022 No access to this server
+  blocked         403 0x00010017 account has been blocked
+  deleted         403 0x00010016 account has been deleted
