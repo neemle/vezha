@@ -677,6 +677,7 @@ async fn db_the_ws_watchdog_survives_an_outage_and_still_drops_a_blocked_user() 
     let task = tokio::spawn(run_ws_with_session_watchdog(
         world.app.state.clone(),
         user,
+        SessionRecheck::Account,
         std::future::pending::<()>(),
     ));
     // let the watchdog create its interval before the clock moves

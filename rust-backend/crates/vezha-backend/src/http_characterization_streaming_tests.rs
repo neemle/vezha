@@ -121,7 +121,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "the watchdog of the dashboard WebSocket",
-        "`stream_admin_dashboard` wraps its socket in the same `run_ws_with_session_watchdog` as the tunnels; it is proved for the terminal (`tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership`) and not repeated per route",
+        "`stream_admin_dashboard` wraps its socket in the same `run_ws_with_session_watchdog` as the tunnels, with `SessionRecheck::Account` (the account status only: its gate is the platform-admin claim of the token, which is not in our database); the blocked-user drop is proved for the terminal (`tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick`) and not repeated per route, and `ws_session_recheck_tests` pins that `Account` asks for nothing more",
     ),
 ];
 
@@ -150,8 +150,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY HIGH (reduced by VEZHA-138 part A, the recording itself is OPEN). The terminal audit buffers every typed line and stores it as a `TerminalCommand` row (not in the `TerminalClose` row: that one holds only the user's email), including a password typed at a `sudo` prompt (the buffer cannot know the echo is off); (the paste quirk, a block pasted in ONE frame stored as one merged line, is its own bug VEZHA-156, pinned by `tunnel_terminal_audit_parser_edits_the_line_like_a_terminal_would_but_cannot_split_a_paste`). Since VEZHA-138 part A the cluster audit log is read by Owner and Admin only (suite 2, `matrix_get_audit`, 403 0x00070005 for Manager and Viewer), so a Viewer or Manager can no longer read an Admin's typed passwords, but any Admin, the Owner and a platform admin still can, and the rows hold the secrets at rest. Not fixed: the backend cannot tell an unechoed line from a command, and every option (record no input, redact by comparing with the echoed output, agent-side ECHO flag) is an audit-policy decision for the owner. Proof: test (VEZHA-138)",
     ),
     (
-        "tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership / tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership / sse_live_telemetry_keeps_streaming_after_the_user_is_blocked",
-        "SEVERITY HIGH. An open session is authorised once, at the upgrade. A user who is blocked or deleted keeps a working terminal / VNC / exec / dashboard for up to 60 s (the watchdog interval; proved by moving the clock) and is then dropped with no close frame and no reason; a user who is REMOVED from the cluster or demoted is never dropped (the watchdog reads only the blocked / deleted state, by design per its comment); and the SSE live-telemetry stream has no watchdog at all, so a blocked user keeps receiving telemetry indefinitely. Proof: tests (the 60 s bound by the paused clock) (VEZHA-139)",
+        "tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick / tunnel_watchdog_ends_all_three_tunnels_* / tunnel_watchdog_never_closes_a_session_that_is_still_authorised / sse_live_telemetry_ends_at_the_next_tick_* / sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked / sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted",
+        "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s plus the tick's queries, between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage keeps a revoked user's session for its whole length plus up to a minute, with no bound (VEZHA-96 decision, the bound is VEZHA-214); (3) the platform-admin claim lives in the identity provider and is read at the upgrade only, so a platform admin whose claim is withdrawn keeps tunnels and the dashboard socket until they end; (4) the dashboard socket is re-checked for the account status only; (5) the historical-metrics SSE stream is authorised once and not re-checked (it is finite: it ends after its last chunk). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
         "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
@@ -1560,7 +1560,7 @@ async fn tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_o
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_membership() {
+async fn tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, session) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
     ws.send_binary(b"before").await;
@@ -1587,8 +1587,9 @@ async fn tunnel_terminal_keeps_relaying_after_the_user_is_blocked_or_loses_the_m
         )
         .await
         .expect("block the user");
-    // the session is not re-checked per frame: both directions still work (the
-    // 60 s watchdog only looks at blocked / deleted, see PINNED_QUESTIONABLE)
+    // the session is not re-checked per frame, only by the 60 s watchdog tick (no tick
+    // has happened here): both directions still work until the next one (VEZHA-139; the
+    // tick itself is proved by the `tunnel_watchdog_*` tests below)
     ws.send_binary(b"after revocation").await;
     agent_got(
         &built,
@@ -1631,12 +1632,29 @@ async fn let_the_watchdog_run() {
     tokio::time::resume();
 }
 
+/// A tick, then a bounded REAL wait for the tick's queries: the jump of the clock returns
+/// before the watchdog's database round trips have finished, so a test that wants to assert
+/// a session is STILL open must give the check the time to (not) close it, or it proves
+/// nothing (a mutation that made every tick close the session survived such a test: VEZHA-139).
+/// A session that is expected to END is waited for with `expect_end` / `read_to_end` instead.
+async fn tick_and_settle() {
+    let_the_watchdog_run().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Is the stream still open? Drains what is already buffered (without waiting) and reports
+/// whether the server ended it.
+async fn sse_is_still_open(stream: &mut SseStream) -> bool {
+    while stream.poll_event().await.is_some() {}
+    !stream.ended()
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_the_membership() {
+async fn tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // A: a cluster Admin whose membership is removed; C: a platform admin who is blocked
-    let (mut removed_member, removed_session) =
+    let (mut removed_member, _removed_session) =
         open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
     let (mut blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "watchdog")
@@ -1666,18 +1684,472 @@ async fn tunnel_watchdog_drops_the_socket_of_a_blocked_user_but_never_looks_at_t
         .expect_end("the watchdog to end the blocked user's session", STEP)
         .await;
     assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-    // the other session, whose owner lost the membership, goes on: a second tick
-    // later it still answers pings and relays
-    let_the_watchdog_run().await;
-    assert!(ping_barrier(&mut removed_member).await.is_empty());
-    removed_member.send_binary(b"still allowed").await;
-    agent_got(
-        &built,
-        "bytes of the session whose member was removed",
-        0,
-        terminal_data(&removed_session, b"still allowed".to_vec(), 1),
+    // the other session, whose owner lost the membership, is dropped at the SAME tick
+    // (VEZHA-139: it used to go on for the rest of the session, a removed Admin kept a
+    // root shell), the same way: no close frame and no reason
+    let end = removed_member
+        .expect_end("the watchdog to end the removed member's session", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+// ---- session watchdog: membership and role (VEZHA-139) ------------------------
+//
+// An open tunnel or live-telemetry stream is authorised at its upgrade; every 60 s the
+// watchdog asks the SAME gate again (the Admin gate for the three tunnels, the membership
+// gate for the SSE stream). A 403 / 404 answer ends the session; a transient failure does
+// not (the unit tests of `ws_session_recheck_tests` and the database outage test of
+// `auth_db_outage_tests` pin that half). The tests here prove the wiring end to end: real
+// sockets, real rows changed behind the open session, the clock jumped past one tick.
+
+/// What happens to the rows behind an open session.
+#[derive(Clone, Copy, Debug)]
+enum Revoke {
+    /// `app_users.blocked_at` (decided before the role: the pinned VEZHA-96 behaviour).
+    Block,
+    /// `app_users.deleted_at`.
+    Delete,
+    /// The `cluster_members` row of the cluster that owns web-01 is deleted.
+    RemoveMember,
+    DemoteToManager,
+    DemoteToViewer,
+    /// The server row is deleted.
+    DeleteServer,
+    /// web-01 moves to cluster-b, which the member does not belong to.
+    MoveServerToAClusterOfNoAccess,
+}
+
+impl Revoke {
+    fn sql(self, fixture: &Fixture, user: &str) -> String {
+        let (user, cluster, server) = (
+            fixture.id(user),
+            fixture.id("cluster_id"),
+            fixture.id("server_id"),
+        );
+        match self {
+            Revoke::Block => format!("UPDATE app_users SET blocked_at = NOW() WHERE id = '{user}'"),
+            Revoke::Delete => {
+                format!("UPDATE app_users SET deleted_at = NOW() WHERE id = '{user}'")
+            }
+            Revoke::RemoveMember => format!(
+                "DELETE FROM cluster_members WHERE user_id = '{user}' AND cluster_id = '{cluster}'"
+            ),
+            Revoke::DemoteToManager => format!(
+                "UPDATE cluster_members SET role = 'Manager' WHERE user_id = '{user}' AND cluster_id = '{cluster}'"
+            ),
+            Revoke::DemoteToViewer => format!(
+                "UPDATE cluster_members SET role = 'Viewer' WHERE user_id = '{user}' AND cluster_id = '{cluster}'"
+            ),
+            Revoke::DeleteServer => format!("DELETE FROM servers WHERE id = '{server}'"),
+            Revoke::MoveServerToAClusterOfNoAccess => format!(
+                "UPDATE servers SET cluster_id = '{}' WHERE id = '{server}'",
+                fixture.id("other_cluster_id")
+            ),
+        }
+    }
+}
+
+/// Runs `statement` on the test database behind `built`.
+async fn run_sql(built: &Built, what: &str, statement: &str) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), what)
+        .await
+        .expect("connect");
+    client
+        .batch_execute(statement)
+        .await
+        .unwrap_or_else(|err| panic!("{what}: `{statement}` failed: {err}"));
+}
+
+/// The three remote-control tunnels of `who` on web-01, each with its own session.
+async fn open_all_tunnels(built: &Built, who: Who) -> Vec<(&'static str, WsClient)> {
+    vec![
+        (
+            "terminal",
+            open_tunnel(built, who, TERMINAL_PATH, 8).await.0,
+        ),
+        ("vnc", open_tunnel(built, who, VNC, 3).await.0),
+        (
+            "docker exec",
+            open_tunnel(built, who, CONTAINER_EXEC, 16).await.0,
+        ),
+    ]
+}
+
+/// Every socket answers a ping (open and in sync).
+async fn assert_all_open(sockets: &mut [(&'static str, WsClient)], when: &str) {
+    for (name, ws) in sockets {
+        assert!(
+            ping_barrier(ws).await.is_empty(),
+            "the {name} tunnel {when}"
+        );
+    }
+}
+
+/// Every socket is over, with no close frame (the convention of the watchdog since
+/// VEZHA-96: the browser cannot tell a revocation from a network error).
+async fn assert_all_ended(sockets: &mut [(&'static str, WsClient)], what: &str) {
+    for (name, ws) in sockets {
+        let end = ws
+            .expect_end(&format!("the {name} tunnel to end ({what})"), STEP)
+            .await;
+        assert!(
+            matches!(end, WsEvent::Ended | WsEvent::Error(_)),
+            "{name}: {end:?}"
+        );
+    }
+}
+
+/// A cluster Admin has a terminal, a VNC and a docker exec session open; `revoke` happens;
+/// at the next tick all three end. One tick BEFORE the revocation closes nothing.
+async fn the_watchdog_ends_all_three_tunnels_when(revoke: Revoke) {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut sockets = open_all_tunnels(&built, Who::ClusterAdmin).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
     )
     .await;
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "tunnel-revoke",
+        &revoke.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, &format!("{revoke:?}")).await;
+}
+
+macro_rules! tunnel_revocation_tests {
+    ($($name:ident => $revoke:expr,)*) => {$(
+        #[tokio::test]
+        #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+        async fn $name() {
+            the_watchdog_ends_all_three_tunnels_when($revoke).await;
+        }
+    )*};
+}
+
+tunnel_revocation_tests! {
+    tunnel_watchdog_ends_all_three_tunnels_of_a_blocked_user => Revoke::Block,
+    tunnel_watchdog_ends_all_three_tunnels_of_a_deleted_user => Revoke::Delete,
+    tunnel_watchdog_ends_all_three_tunnels_of_a_member_removed_from_the_cluster => Revoke::RemoveMember,
+    tunnel_watchdog_ends_all_three_tunnels_of_an_admin_demoted_to_manager => Revoke::DemoteToManager,
+    tunnel_watchdog_ends_all_three_tunnels_of_an_admin_demoted_to_viewer => Revoke::DemoteToViewer,
+    tunnel_watchdog_ends_all_three_tunnels_when_the_server_is_deleted => Revoke::DeleteServer,
+    tunnel_watchdog_ends_all_three_tunnels_when_the_server_moves_to_a_cluster_of_no_access => Revoke::MoveServerToAClusterOfNoAccess,
+}
+
+/// Nobody who is still authorised is ever closed, however many ticks pass: the Owner, a
+/// platform admin and a grant holder (an Owner-equivalent of the cluster). The marker that the
+/// watchdogs really ran is the session of a cluster Admin whose membership IS removed: it ends
+/// at the first tick, the others are then ticked four more times and must still answer and relay.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (cluster, outsider) = (fixture.id("cluster_id"), fixture.id("outsider_user_id"));
+    // the grant holder: the outsider with a row of `cluster_access_grants` (an older
+    // deployment's table that the test schema does not create)
+    run_sql(
+        &built,
+        "grant",
+        &format!(
+            "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster}', '{outsider}')"
+        ),
+    )
+    .await;
+    let (mut owner, owner_session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let mut keepers = vec![
+        ("owner", open_tunnel(&built, Who::Owner, VNC, 3).await.0),
+        (
+            "platform admin",
+            open_tunnel(&built, Who::Admin, CONTAINER_EXEC, 16).await.0,
+        ),
+        (
+            "grant holder",
+            open_tunnel(&built, Who::Outsider, TERMINAL_PATH, 8).await.0,
+        ),
+    ];
+    let mut marker = open_all_tunnels(&built, Who::ClusterAdmin).await;
+    run_sql(
+        &built,
+        "revoke the marker",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut marker, "the marker session of the removed member").await;
+    for tick in 1..=4 {
+        let_the_watchdog_run().await;
+        // a bounded real wait for the tick's queries (the clock is resumed)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
+        assert!(
+            ping_barrier(&mut owner).await.is_empty(),
+            "the owner's terminal at tick {tick}"
+        );
+    }
+    // and it still relays
+    owner.send_binary(b"still the owner").await;
+    agent_got(
+        &built,
+        "bytes of the owner after five ticks",
+        0,
+        terminal_data(&owner_session, b"still the owner".to_vec(), 1),
+    )
+    .await;
+}
+
+/// A grant holder is an Owner-equivalent only while the grant row exists: delete the row and
+/// the next tick ends the session, like any membership.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_ends_the_session_of_a_grant_holder_when_the_grant_is_deleted() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (cluster, outsider) = (fixture.id("cluster_id"), fixture.id("outsider_user_id"));
+    run_sql(
+        &built,
+        "grant",
+        &format!(
+            "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster}', '{outsider}')"
+        ),
+    )
+    .await;
+    let mut sockets = vec![(
+        "grant holder terminal",
+        open_tunnel(&built, Who::Outsider, TERMINAL_PATH, 8).await.0,
+    )];
+    tick_and_settle().await;
+    assert_all_open(&mut sockets, "was closed while the grant exists").await;
+    run_sql(
+        &built,
+        "delete the grant",
+        &format!("DELETE FROM cluster_access_grants WHERE user_id = '{outsider}'"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "the grant was deleted").await;
+}
+
+/// A change that leaves the session authorised does not end it: the member loses a DIFFERENT
+/// cluster, or the server moves to a cluster where the member is still an Admin.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_keeps_a_session_when_the_change_leaves_the_member_an_admin() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (admin, cluster_a, cluster_c, server) = (
+        fixture.id("admin_user_id"),
+        fixture.id("cluster_id"),
+        fixture.id("empty_cluster_id"),
+        fixture.id("server_id"),
+    );
+    let mut sockets = open_all_tunnels(&built, Who::ClusterAdmin).await;
+    // the member loses cluster-c (a cluster that does not own web-01): nothing to end
+    run_sql(
+        &built,
+        "unrelated membership",
+        &format!(
+            "DELETE FROM cluster_members WHERE user_id = '{admin}' AND cluster_id = '{cluster_c}'"
+        ),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_all_open(
+        &mut sockets,
+        "was closed when another cluster's membership went",
+    )
+    .await;
+    // the server moves to cluster-c, where the same user is also an Admin (re-added)
+    run_sql(
+        &built,
+        "move the server",
+        &format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{cluster_c}', '{admin}', 'Admin'); \
+             UPDATE servers SET cluster_id = '{cluster_c}' WHERE id = '{server}'; \
+             DELETE FROM cluster_members WHERE user_id = '{admin}' AND cluster_id = '{cluster_a}'"
+        ),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_all_open(
+        &mut sockets,
+        "was closed when the server moved to a cluster where it is an Admin",
+    )
+    .await;
+}
+
+/// The three tunnels of an agent on ANOTHER node ride NATS (`run_*_session` takes the NATS
+/// branch); the watchdog wraps the session the same way, so a removed member's NATS terminal
+/// ends too.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let fixture = built.fixture.as_ref().unwrap();
+    let server = fixture.id("server_id");
+    let addr = built.socket().await.addr();
+    let mut sockets = Vec::new();
+    for (name, template, kind) in [
+        ("terminal", TERMINAL_PATH, "start-terminal"),
+        ("vnc", VNC, "start-vnc"),
+        ("docker exec", CONTAINER_EXEC, "start-docker-exec"),
+    ] {
+        let outcome = ws_connect(
+            addr,
+            &resolve(&built, template),
+            &auth(&built, Who::ClusterAdmin),
+        )
+        .await;
+        let WsOutcome::Open(ws, _) = outcome else {
+            panic!("the {name} handshake was refused");
+        };
+        let prefix = format!("vezha.tunnel.{server}.to-agent.");
+        within(&format!("the {kind} message on NATS"), STEP, async {
+            while !nats
+                .published_on(&prefix)
+                .iter()
+                .any(|p| p.subject.ends_with(&format!(".{kind}")))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        sockets.push((name, *ws));
+    }
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+    run_sql(
+        &built,
+        "tunnel-revoke",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    assert_all_ended(
+        &mut sockets,
+        "removed from the cluster, agent on another node",
+    )
+    .await;
+}
+
+/// A live-telemetry stream whose member is revoked ends at the next tick: no more events, the
+/// body is closed (a plain end of the stream, like the WebSocket watchdog's plain drop; no final
+/// event). `read_to_end` bounds how many events may still slip out while the tick's queries run.
+async fn the_sse_stream_ends_at_the_next_tick_when(revoke: Revoke, who: Who, user: &str) {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut stream = open_sse(&built, who, LIVE).await;
+    assert_eq!(
+        data_json(&stream.expect_event("the first event", STEP).await)["seq"],
+        7
+    );
+    tick_and_settle().await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a tick that found the user authorised ended the stream"
+    );
+    assert_eq!(
+        data_json(
+            &stream
+                .expect_event("an event after a tick that found it authorised", STEP)
+                .await
+        )["seq"],
+        7
+    );
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(&built, "sse-revoke", &revoke.sql(fixture, user)).await;
+    let_the_watchdog_run().await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(stream.ended(), "{revoke:?}: the stream must have ended");
+    assert!(
+        leftovers.len() <= 5,
+        "{revoke:?}: events kept coming after the tick"
+    );
+}
+
+macro_rules! sse_revocation_tests {
+    ($($name:ident => ($revoke:expr, $who:expr, $user:expr),)*) => {$(
+        #[tokio::test]
+        #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+        async fn $name() {
+            the_sse_stream_ends_at_the_next_tick_when($revoke, $who, $user).await;
+        }
+    )*};
+}
+
+sse_revocation_tests! {
+    sse_live_telemetry_ends_at_the_next_tick_when_the_user_is_blocked => (Revoke::Block, Who::Viewer, "user_id"),
+    sse_live_telemetry_ends_at_the_next_tick_when_the_user_is_deleted => (Revoke::Delete, Who::Viewer, "user_id"),
+    sse_live_telemetry_ends_at_the_next_tick_when_the_member_is_removed => (Revoke::RemoveMember, Who::Viewer, "user_id"),
+    sse_live_telemetry_ends_at_the_next_tick_when_the_server_is_deleted => (Revoke::DeleteServer, Who::Viewer, "user_id"),
+    sse_live_telemetry_ends_at_the_next_tick_when_the_server_moves_to_a_cluster_of_no_access => (Revoke::MoveServerToAClusterOfNoAccess, Who::Viewer, "user_id"),
+}
+
+/// What does NOT end a live-telemetry stream: a tick that finds the member authorised, and a
+/// DEMOTION (the stream needs membership, not a role: an Admin demoted to Viewer still reads
+/// the metrics the Viewer role reads). The marker that the watchdogs ran is the stream of a
+/// Manager who is removed meanwhile: it ends, the other two go on across four more ticks.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut viewer = open_sse(&built, Who::Viewer, LIVE).await;
+    let mut admin = open_sse(&built, Who::ClusterAdmin, LIVE).await;
+    let mut marker = open_sse(&built, Who::Manager, LIVE).await;
+    for stream in [&mut viewer, &mut admin, &mut marker] {
+        stream.expect_event("the first event", STEP).await;
+    }
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "demote the admin and remove the manager",
+        &format!(
+            "{}; {}",
+            Revoke::DemoteToViewer.sql(fixture, "admin_user_id"),
+            Revoke::RemoveMember.sql(fixture, "manager_user_id")
+        ),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    marker.read_to_end(STEP, 6).await;
+    assert!(marker.ended(), "the removed manager's stream must end");
+    for tick in 1..=4 {
+        // a REAL wait after each tick (see `tick_and_settle`): without it the checks of
+        // these two streams have not run yet when the stream is looked at
+        tick_and_settle().await;
+        for (name, stream) in [("viewer", &mut viewer), ("demoted admin", &mut admin)] {
+            assert!(
+                sse_is_still_open(stream).await,
+                "the {name} stream ended at extra tick {tick}"
+            );
+            let event = stream
+                .expect_event(
+                    &format!("an event of the {name} at extra tick {tick}"),
+                    STEP,
+                )
+                .await;
+            assert_eq!(data_json(&event)["seq"], 7, "{name}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2362,15 +2834,16 @@ async fn sse_live_telemetry_follows_the_agent_and_drives_the_on_demand_collector
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn sse_live_telemetry_keeps_streaming_after_the_user_is_blocked() {
+async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let mut stream = open_sse(&built, Who::Viewer, LIVE).await;
     assert_eq!(
         data_json(&stream.expect_event("the first event", STEP).await)["seq"],
         7
     );
-    // the stream has no session watchdog (the WebSockets have one): blocking the
-    // user does not end it, and the next events still carry the server's metrics
+    // the stream is authorised at its start and re-checked by the 60 s watchdog tick
+    // (VEZHA-139), not per event: blocking the user does not end it before the tick, and
+    // the next events still carry the server's metrics
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "sse-block")
         .await
         .expect("connect");
@@ -2388,6 +2861,13 @@ async fn sse_live_telemetry_keeps_streaming_after_the_user_is_blocked() {
             7
         );
     }
+    // the tick ends it
+    let_the_watchdog_run().await;
+    stream.read_to_end(STEP, 6).await;
+    assert!(
+        stream.ended(),
+        "the tick must end the blocked user's stream"
+    );
     // a NEW stream for the same user is refused
     let addr = built.socket().await.addr();
     let refused = http_request(

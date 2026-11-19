@@ -89,6 +89,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod telegram_stub;
+#[cfg(test)]
+mod ws_session_recheck_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
 /// version differs from this, the UI will surface an "upgrade" affordance.
@@ -8708,6 +8710,7 @@ async fn stream_admin_dashboard(
             run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
+                SessionRecheck::Account,
                 stream_admin_dashboard_socket(socket, app_state),
             )
         })
@@ -13417,7 +13420,19 @@ async fn stream_live_telemetry(
         features,
         server_id,
     );
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+    // VEZHA-139: the stream is authorised once, here; the watchdog asks the membership
+    // gate again every `WS_REAUTH_INTERVAL` (and the account status, as for the sockets).
+    // When it decides the access is gone the stream simply ENDS (a plain close of the body,
+    // no final event, as the WebSocket watchdog drops its socket without a close frame); the
+    // viewer guard inside the stream is dropped with it. A tick that cannot get an answer
+    // keeps the stream. No role is looked at: a demotion does not end it.
+    let user_id = auth.user_id;
+    let watchdog = session_watchdog(
+        state,
+        user_id,
+        SessionRecheck::ServerAccess { server_id, auth },
+    );
+    Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
 }
 
 /// Guard that decrements viewer counts when dropped (SSE client disconnects).
@@ -14816,8 +14831,9 @@ async fn ws_terminal(
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: Option<PgPool> = state.business_db.clone();
+    let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |socket| {
-        run_ws_with_session_watchdog(watchdog_state, user_id, async move {
+        run_ws_with_session_watchdog(watchdog_state, user_id, recheck, async move {
             // Resolve user email for audit metadata
             let user_email = if let Some(ref pool) = biz_pool {
                 match pool.get().await {
@@ -14898,10 +14914,12 @@ async fn ws_vnc(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |socket| {
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
+            recheck,
             run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
         )
     }))
@@ -14925,10 +14943,12 @@ async fn ws_docker_exec(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |socket| {
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
+            recheck,
             run_docker_exec_session(hub, nats, server_id, container_id, socket),
         )
     }))
@@ -15770,70 +15790,163 @@ fn extract_streaming_token<'a>(
     extract_bearer_token(headers)
 }
 
-/// TASK-039-E — wrap a long-lived WebSocket session future with a
-/// periodic re-auth check. Without this, a user blocked or deleted
-/// mid-session sees no effect: the socket keeps streaming until the
-/// user closes the tab.
+/// TASK-039-E, VEZHA-139 — the periodic re-check of a long-lived session: a WebSocket
+/// (`run_ws_with_session_watchdog`) or the live-telemetry SSE stream (`stream_live_telemetry`).
+/// Without it a session is authorised once, at its upgrade, and a user blocked, deleted,
+/// removed from the cluster or demoted mid-session keeps it until they close the tab.
 ///
-/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so
-/// blocking a malicious user takes effect within a minute) and only
-/// checks our own DB for blocked/deleted state on the captured
-/// user_id. "Within a minute" holds while the database answers: a tick
-/// that cannot read the status (503, VEZHA-96) keeps the session and the
-/// next tick asks again, with NO bound, so a user blocked while this
-/// process cannot reach the database keeps the session for the length of
-/// the outage plus up to a minute (closing after N consecutive failed
-/// ticks instead is an open product decision).
-/// It deliberately does NOT round-trip Keycloak's userinfo
-/// endpoint with the streaming-token snapshot from WS upgrade time:
-/// the access cookie has a 5-min TTL but WSes routinely run for
-/// hours, and the SPA's silent refresh rotates the cookie without
-/// updating the snapshot — so the snapshot was guaranteed to fail
-/// userinfo within a few minutes, killing terminals / VNC / docker
-/// exec for no security benefit. The token-validity check at
-/// upgrade time is sufficient; the watchdog's job is just to react
-/// to admin block / delete actions on our side.
+/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so that revoking a user takes
+/// effect within a minute) and asks our own database, in this order:
 ///
-/// Trade-off vs the original implementation: a Keycloak-side role
-/// change (e.g., demoting an admin) takes effect on the next
-/// upgrade rather than within 60s on existing sockets. Acceptable
-/// since role changes are rare and the user is already authorized
-/// for the resources they had access to at upgrade time.
+/// 1. the account status of the captured user id (`reject_if_blocked_or_deleted`): a 403
+///    (blocked, deleted) ends the session;
+/// 2. only when that passed, the SAME gate the route used at its upgrade
+///    (`SessionRecheck`): the Admin gate `verify_server_admin_access` for the three remote
+///    control tunnels (terminal, VNC, docker exec), the membership gate
+///    `verify_server_access` for the SSE stream. A removal from the cluster, a demotion below
+///    Admin (tunnels only), the deletion of the server and a server that moved to a cluster the
+///    caller cannot reach all answer 403 or 404 and end the session. Platform admins and grant
+///    holders are decided as at the upgrade (`AuthContext` is the one captured there).
+///
+/// What does NOT end a session (VEZHA-96, VEZHA-139): a tick that cannot get an answer. The
+/// status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 (see
+/// [`LookupFailure::Surface`]). Both keep the session and ask again at the next tick, with NO
+/// bound, so a user revoked while this process cannot reach the database keeps the session for
+/// the length of the outage plus up to a minute (closing after N consecutive failed ticks
+/// instead is an open product decision, VEZHA-214). Only a 403 / 404 closes.
+///
+/// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
+/// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
+/// for hours, and the SPA's silent refresh rotates the cookie without updating the snapshot,
+/// so the snapshot was guaranteed to fail within a few minutes, killing terminals / VNC /
+/// docker exec for no security benefit. The cost: whatever lives only in the identity provider
+/// (the platform-admin claim of `AuthContext::is_admin`) is read at the upgrade and not again,
+/// so a platform admin whose claim is withdrawn keeps a session until it ends; everything
+/// that lives in OUR database (status, cluster membership, cluster role, grants, the
+/// server's cluster) is re-read each tick.
+///
+/// Cost of one tick per open session, all primary-key or two-column lookups: 1 (status), plus
+/// the gate. Platform admin: 1 (the server's cluster) = 2 queries. Cluster Owner: 1 + 1 +
+/// 1 (owner) + 1 (role: owner) = 4. Admin member: 1 + 1 + 2 (owner, member-or-grant) + 2
+/// (owner, member) = 6. Grant holder: 1 + 1 + 2 + 3 = 7. SSE (membership only): 1 + 1 + the
+/// membership part (platform admin 2, Owner 3, member 4).
 const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
-async fn run_ws_with_session_watchdog<F>(state: Arc<AppState>, user_id: Uuid, session: F)
-where
+/// What the session watchdog asks again at every tick, besides the account status.
+#[derive(Clone)]
+enum SessionRecheck {
+    /// The account only: the platform-admin dashboard socket, whose gate is the platform-admin
+    /// claim of the token (not in our database, see `WS_REAUTH_INTERVAL`).
+    Account,
+    /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade.
+    RemoteControl { server_id: Uuid, auth: AuthContext },
+    /// The live-telemetry stream: the membership gate of its upgrade. No role is looked at:
+    /// a demotion that leaves the user a member does not end the stream.
+    ServerAccess { server_id: Uuid, auth: AuthContext },
+}
+
+/// What one tick of the watchdog decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionVerdict {
+    Keep,
+    End,
+}
+
+/// A gate answer that is a REFUSAL of the user's access (403: not a member, role too low;
+/// 404: the server is gone). Anything else (500 database error, 503) is a failure to ask.
+fn is_access_refusal(err: &ApiError) -> bool {
+    err.status == StatusCode::FORBIDDEN || err.status == StatusCode::NOT_FOUND
+}
+
+/// One tick: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
+async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck) -> SessionVerdict {
+    match reject_if_blocked_or_deleted(state, &user_id).await {
+        Ok(()) => {}
+        // VEZHA-96: the status could not be read at this tick (the check answers 503
+        // then). The session was authorised at its upgrade and a database hiccup must
+        // not end every open terminal: keep it, the next tick asks again. (A new upgrade
+        // in the same hiccup is refused by the extractor.)
+        Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE => {
+            tracing::warn!(
+                user_id = %user_id,
+                "session re-check could not read the account status; keeping the session until the next tick",
+            );
+            return SessionVerdict::Keep;
+        }
+        Err(err) => {
+            tracing::info!(
+                code = ?err.code,
+                user_id = %user_id,
+                "session invalidated mid-flight (user blocked/deleted); closing",
+            );
+            return SessionVerdict::End;
+        }
+    }
+    let (server_id, gate) = match recheck {
+        SessionRecheck::Account => return SessionVerdict::Keep,
+        SessionRecheck::RemoteControl { server_id, auth } => (
+            *server_id,
+            verify_server_admin_access_with(state, *server_id, auth, LookupFailure::Surface).await,
+        ),
+        SessionRecheck::ServerAccess { server_id, auth } => (
+            *server_id,
+            verify_server_access_with(state, *server_id, auth, LookupFailure::Surface).await,
+        ),
+    };
+    gate_verdict(user_id, server_id, gate)
+}
+
+/// What a tick decides from the answer of the gate: only a REFUSAL (403, 404) ends the
+/// session; an answer that is not one (a failed lookup: 500, an unavailable status: 503)
+/// keeps it and is logged at warn. Kept apart from `session_tick` so the table of answers
+/// is a plain function.
+fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) -> SessionVerdict {
+    match gate {
+        Ok(_) => SessionVerdict::Keep,
+        Err(err) if is_access_refusal(&err) => {
+            tracing::info!(
+                code = format_args!("0x{:08X}", err.code),
+                user_id = %user_id,
+                %server_id,
+                "session invalidated mid-flight (access to the server withdrawn); closing",
+            );
+            SessionVerdict::End
+        }
+        // The gate could not answer (a database error): not a refusal. Keep the session.
+        Err(err) => {
+            tracing::warn!(
+                code = format_args!("0x{:08X}", err.code),
+                user_id = %user_id,
+                %server_id,
+                "session re-check of the server access failed; keeping the session until the next tick",
+            );
+            SessionVerdict::Keep
+        }
+    }
+}
+
+/// Resolves when a tick decides the session must end (never otherwise). Shared by the
+/// WebSocket wrapper below and the SSE stream (`take_until`).
+async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+    let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
+    interval.tick().await; // skip immediate first tick
+    loop {
+        interval.tick().await;
+        if session_tick(&state, user_id, &recheck).await == SessionVerdict::End {
+            return;
+        }
+    }
+}
+
+async fn run_ws_with_session_watchdog<F>(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+    session: F,
+) where
     F: std::future::Future<Output = ()>,
 {
-    let watchdog = async move {
-        let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
-        interval.tick().await; // skip immediate first tick
-        loop {
-            interval.tick().await;
-            match reject_if_blocked_or_deleted(&state, &user_id).await {
-                Ok(()) => {}
-                // VEZHA-96: the status could not be read at this tick (the check
-                // answers 503 then). The session was authorised at its upgrade and
-                // a database hiccup must not end every open terminal: keep it,
-                // the next tick asks again. (A new upgrade in the same hiccup is
-                // refused by the extractor.)
-                Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE => {
-                    tracing::warn!(
-                        user_id = %user_id,
-                        "ws session re-check could not read the account status; keeping the session until the next tick",
-                    );
-                }
-                Err(err) => {
-                    tracing::info!(
-                        code = ?err.code,
-                        user_id = %user_id,
-                        "ws session invalidated mid-flight (user blocked/deleted); closing socket",
-                    );
-                    return;
-                }
-            }
-        }
-    };
+    let watchdog = session_watchdog(state, user_id, recheck);
     tokio::pin!(session);
     tokio::pin!(watchdog);
     tokio::select! {
@@ -15849,11 +15962,23 @@ async fn verify_server_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
+    verify_server_access_with(state, server_id, auth, LookupFailure::Deny).await
+}
+
+/// `verify_server_access` with a choice of what a membership lookup that FAILS means (see
+/// [`LookupFailure`]): the request gates use `Deny` (no access, as always), the session
+/// watchdog `Surface` (a 500 that is not a refusal).
+async fn verify_server_access_with(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    on_failure: LookupFailure,
+) -> Result<Uuid, ApiError> {
     if auth.is_admin {
         return get_server_cluster_id(state, server_id).await;
     }
     let cluster_id = get_server_cluster_id(state, server_id).await?;
-    let has_access = has_cluster_membership(state, cluster_id, auth).await;
+    let has_access = has_cluster_membership_with(state, cluster_id, auth, on_failure).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030022, "No access to this server"));
     }
@@ -15876,7 +16001,31 @@ async fn verify_server_role(
     code: u64,
     text: &str,
 ) -> Result<Uuid, ApiError> {
-    let (cluster_id, allowed) = server_role_allows(state, server_id, auth, max_rank).await?;
+    verify_server_role_with(
+        state,
+        server_id,
+        auth,
+        max_rank,
+        code,
+        text,
+        LookupFailure::Deny,
+    )
+    .await
+}
+
+/// `verify_server_role` with a choice of what a membership lookup that FAILS means (see
+/// [`LookupFailure`]); the ladder is the same.
+async fn verify_server_role_with(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    max_rank: u8,
+    code: u64,
+    text: &str,
+    on_failure: LookupFailure,
+) -> Result<Uuid, ApiError> {
+    let (cluster_id, allowed) =
+        server_role_allows_with(state, server_id, auth, max_rank, on_failure).await?;
     if allowed {
         Ok(cluster_id)
     } else {
@@ -15899,13 +16048,27 @@ async fn verify_server_admin_access(
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    verify_server_role(
+    verify_server_admin_access_with(state, server_id, auth, LookupFailure::Deny).await
+}
+
+/// The remote-control gate with a choice of what a membership lookup that FAILS means (see
+/// [`LookupFailure`]). The upgrade of the three tunnels calls it as `Deny` (through
+/// `verify_server_admin_access`); the session watchdog asks it again every tick as `Surface`
+/// (VEZHA-139): one ladder, one code and one text.
+async fn verify_server_admin_access_with(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+    on_failure: LookupFailure,
+) -> Result<Uuid, ApiError> {
+    verify_server_role_with(
         state,
         server_id,
         auth,
         cluster_role_rank("Admin"),
         0x000B0009,
         "Admin or Owner role required for remote-control sessions",
+        on_failure,
     )
     .await
 }
@@ -16050,14 +16213,16 @@ async fn audit_server_write(
 /// (lower = more privileged, see `cluster_role_rank`). Returns the server's
 /// cluster id and whether the rank is high enough; a caller without any
 /// access to the server's cluster is an error here, like everywhere else.
-/// Platform admins always pass.
-async fn server_role_allows(
+/// Platform admins always pass. `on_failure` is what a membership lookup that FAILS
+/// means (see [`LookupFailure`]).
+async fn server_role_allows_with(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
     max_rank: u8,
+    on_failure: LookupFailure,
 ) -> Result<(Uuid, bool), ApiError> {
-    let cluster_id = verify_server_access(state, server_id, auth).await?;
+    let cluster_id = verify_server_access_with(state, server_id, auth, on_failure).await?;
     if auth.is_admin {
         return Ok((cluster_id, true));
     }
@@ -16101,23 +16266,71 @@ async fn get_server_cluster_id(state: &AppState, server_id: Uuid) -> Result<Uuid
         .ok_or_else(|| ApiError::not_found(0x00030025, "Server not found"))
 }
 
-async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthContext) -> bool {
+/// What a gate does with a lookup that FAILS (no database connection, a query error), as
+/// opposed to one that answers "no" (VEZHA-139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookupFailure {
+    /// The request gates: a lookup that cannot answer is "no access" (fail closed).
+    Deny,
+    /// The session watchdog: the failure is returned as an error (500), so that "this user
+    /// was removed" (end the session) can be told from "the database did not answer" (keep
+    /// the session, ask again at the next tick).
+    Surface,
+}
+
+/// Code of the error a lookup that failed answers in [`LookupFailure::Surface`] mode.
+const ERR_MEMBERSHIP_LOOKUP_FAILED: u64 = 0x00030026;
+
+impl LookupFailure {
+    /// `Ok(())`: carry on as if the lookup had found nothing; `Err`: give the error up.
+    fn fold(self, err: ApiError) -> Result<(), ApiError> {
+        match self {
+            LookupFailure::Deny => Ok(()),
+            LookupFailure::Surface => Err(err),
+        }
+    }
+
+    fn query_failed(self, err: &tokio_postgres::Error) -> Result<(), ApiError> {
+        if self == LookupFailure::Surface {
+            warn!(?err, "cluster membership lookup failed");
+        }
+        self.fold(ApiError::internal(
+            ERR_MEMBERSHIP_LOOKUP_FAILED,
+            "database error",
+        ))
+    }
+}
+
+/// Is the caller the owner, a member or a grant holder of the cluster? With
+/// [`LookupFailure::Deny`] the answer is the historical one (a lookup that FAILS counts as no
+/// membership, and the result is never an `Err`), with [`LookupFailure::Surface`] a failed
+/// lookup is an `Err` (500).
+async fn has_cluster_membership_with(
+    state: &AppState,
+    cluster_id: Uuid,
+    auth: &AuthContext,
+    on_failure: LookupFailure,
+) -> Result<bool, ApiError> {
     if let Some(ref pool) = state.business_db {
         let client = match pool.get().await {
             Ok(g) => g,
-            Err(_) => return false,
+            Err(err) => return on_failure.fold(err).map(|()| false),
         };
-        let is_owner = client
+        let is_owner = match client
             .query_opt(
                 "SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2",
                 &[&cluster_id, &auth.user_id],
             )
             .await
-            .ok()
-            .flatten()
-            .is_some();
+        {
+            Ok(row) => row.is_some(),
+            Err(err) => {
+                on_failure.query_failed(&err)?;
+                false
+            }
+        };
         if is_owner {
-            return true;
+            return Ok(true);
         }
         // TASK-039-J — also accept `cluster_access_grants` rows.
         // Per product intent ("if user is added to cluster they can act
@@ -16134,34 +16347,37 @@ async fn has_cluster_membership(state: &AppState, cluster_id: Uuid, auth: &AuthC
             )
             .await;
         return match access {
-            Ok(row) => row.is_some(),
+            Ok(row) => Ok(row.is_some()),
             // `cluster_access_grants` is optional in the schema (older
             // deployments may not have run the grants migration yet).
             // Fall back to the membership-only check so we don't
             // 500 on a legit member.
-            Err(err) if is_undefined_table(&err) => client
-                .query_opt(
-                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
-                    &[&cluster_id, &auth.user_id],
-                )
-                .await
-                .ok()
-                .flatten()
-                .is_some(),
-            Err(_) => false,
+            Err(err) if is_undefined_table(&err) => {
+                match client
+                    .query_opt(
+                        "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
+                        &[&cluster_id, &auth.user_id],
+                    )
+                    .await
+                {
+                    Ok(row) => Ok(row.is_some()),
+                    Err(err) => on_failure.query_failed(&err).map(|()| false),
+                }
+            }
+            Err(err) => on_failure.query_failed(&err).map(|()| false),
         };
     }
     let store = state.store.read().await;
     if let Some(c) = store.clusters.get(&cluster_id) {
         if c.owner_id == auth.user_id {
-            return true;
+            return Ok(true);
         }
     }
-    store
+    Ok(store
         .cluster_members
         .get(&cluster_id)
         .map(|members| members.contains_key(&auth.user_id))
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 async fn spa_fallback(
