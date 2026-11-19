@@ -2957,6 +2957,129 @@ async fn an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on
     drop(agent);
 }
 
+/// `POST path` as `token` over the production router.
+async fn post_as(world: &World, token: &str, path: &str) -> crate::http_harness::HttpResponse {
+    world
+        .app
+        .fetch(
+            TestRequest::new("POST", path)
+                .bearer(token)
+                .client_ip(&next_client_ip()),
+        )
+        .await
+}
+
+/// VEZHA-197: the two OTP routes need the cluster Admin role (Owner, Admin, platform admin). The
+/// codes an Admin or a platform admin mints still work end to end (a join OTP enrols a server, a
+/// reconnect OTP reconnects it and rotates its secret), and a Viewer or a Manager gets a 403 and
+/// leaves no row behind.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_or_manager_mints_none()
+ {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let cluster = world.id("c_main");
+    let mut tokens: Vec<(&str, String)> = Vec::new();
+    for (email, role) in [
+        ("c-admin@vezha.test", "Admin"),
+        ("c-manager@vezha.test", "Manager"),
+        ("c-viewer@vezha.test", "Viewer"),
+    ] {
+        let user = SeedUser::new(email);
+        user.insert(&world.db).await;
+        world
+            .exec(&format!(
+                "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{cluster}', '{}', '{role}')",
+                user.id
+            ))
+            .await;
+        tokens.push((role, world.app.stub.mint(&user.token_spec())));
+    }
+    let token_of = |role: &str| -> String {
+        tokens
+            .iter()
+            .find(|(r, _)| *r == role)
+            .map(|(_, t)| t.clone())
+            .expect("a token")
+    };
+    let join_path = format!("/api/clusters/{cluster}/servers/generate-otp");
+    // every OTP row of the database, whatever its subject
+    let rows = "SELECT (SELECT count(*) FROM cluster_join_otps) \
+                + (SELECT count(*) FROM server_reconnect_otps) + (SELECT count(*) FROM otps)";
+
+    // a Viewer and a Manager get no join code
+    let before = world.count(&rows).await;
+    for role in ["Viewer", "Manager"] {
+        let response = post_as(&world, &token_of(role), &join_path).await;
+        assert_eq!(response.status.as_u16(), 403, "{role}: {}", response.text());
+        assert_eq!(response.json()["code"], "0x0003002A", "{role}");
+        assert!(response.json().get("otp").is_none(), "{role}");
+    }
+    assert_eq!(world.count(&rows).await, before, "a refusal wrote a row");
+
+    // an Admin gets one, and it enrols a server
+    let response = post_as(&world, &token_of("Admin"), &join_path).await;
+    assert_eq!(response.status.as_u16(), 200, "{}", response.text());
+    let otp = response.json()["otp"].as_str().expect("an otp").to_string();
+    let join = client
+        .join_with_otp(join_request(cluster, &otp))
+        .await
+        .expect("an Admin's join OTP enrols a server");
+    let minted = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: join.bootstrap_token.clone(),
+        })
+        .await
+        .expect("mint the certificate");
+    let server: Uuid = join.server_id.parse().expect("a server id");
+
+    // the platform admin (no membership) gets one as well, and it enrols too
+    let root = world.app.stub.mint(
+        &crate::oidc_stub::TokenSpec::user("root@vezha.test")
+            .sub(world.id("root"))
+            .admin(),
+    );
+    let response = post_as(&world, &root, &join_path).await;
+    assert_eq!(response.status.as_u16(), 200, "{}", response.text());
+    let root_otp = response.json()["otp"].as_str().expect("an otp").to_string();
+    client
+        .join_with_otp(join_request(cluster, &root_otp))
+        .await
+        .expect("a platform admin's join OTP enrols a server");
+
+    // a Viewer and a Manager get no reconnect code for the server just enrolled
+    let reconnect_path = format!("/api/clusters/{cluster}/servers/{server}/reconnect-otp");
+    let before = world.count(&rows).await;
+    for role in ["Viewer", "Manager"] {
+        let response = post_as(&world, &token_of(role), &reconnect_path).await;
+        assert_eq!(response.status.as_u16(), 403, "{role}: {}", response.text());
+        assert_eq!(response.json()["code"], "0x0003002C", "{role}");
+        assert!(response.json().get("otp").is_none(), "{role}");
+    }
+    assert_eq!(world.count(&rows).await, before, "a refusal wrote a row");
+
+    // an Admin gets one, the agent redeems it and the identity secret is rotated
+    let response = post_as(&world, &token_of("Admin"), &reconnect_path).await;
+    assert_eq!(response.status.as_u16(), 200, "{}", response.text());
+    let otp = response.json()["otp"].as_str().expect("an otp").to_string();
+    let reconnect = client
+        .reconnect_with_otp(reconnect_request(server, &otp))
+        .await
+        .expect("an Admin's reconnect OTP reopens the enrollment");
+    let reminted = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: reconnect.bootstrap_token,
+        })
+        .await
+        .expect("mint again");
+    assert_ne!(
+        reminted.identity_secret_hex, minted.identity_secret_hex,
+        "the secret was rotated"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AGENTCONTROL: the hello matrices
 // ---------------------------------------------------------------------------

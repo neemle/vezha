@@ -191,7 +191,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/snapshot.rs` | `Normalizer` (UUIDs, timestamps, dates, JWTs, opaque tokens, the stub origin -> placeholders; secret-named keys such as `otp`; ids a fixture NAMED -> `<label>`; keys sorted; header allowlist; cookie values dropped), `render` / `render_named`, line diff, `check_snapshot` / `verify_snapshot` / `assert_snapshot` |
 | `src/characterization.rs` | the reusable runner: case DSL (`Case`, `case()`, `Who` actors incl. the cluster roles, `Creds`, `Idp`, `Env`, `Db`), `Matrix`, `Suite` (a suite as data), `run_suite`, the shared guards, `inventory_routes()` (the ONLY adapter to the route inventory), the deferred route groups |
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
-| `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) |
+| `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) and, since VEZHA-197, for the Admin role of the join and reconnect OTP routes (both storage paths, nothing written by a refusal, the role of the server's own cluster) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 73 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
@@ -232,13 +232,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 73 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (232 tests since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (238 tests since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (270 tests) about 4 s.
+  the plain `cargo test` suite (273 tests) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -505,6 +505,33 @@ an agent that is really connected to the hub.
   the cap of `tail` before a Docker path is built, the id and a `--` before `docker exec`): its tests
   are in `agent/src/process/docker_input.rs` and `agent/src/process/docker_tests.rs` (a fake Docker
   socket that records every request; `cargo test` in `agent/`, not part of the backend floors).
+- **Join and reconnect OTPs (VEZHA-197).** `POST .../servers/generate-otp` (enrol a new server)
+  and `POST .../servers/{id}/reconnect-otp` (take a server record over and rotate its identity secret)
+  need the cluster Admin or Owner role (`OTP_MINT_MIN_ROLE`, the ONE constant of both routes and both
+  storage paths; platform admins and grant holders rank as Owner). Manager and Viewer get a 403 after
+  authentication, existence and membership (an outsider keeps `0x0003000C` / `0x00030011`, an unknown
+  cluster or server its 404) and before any code is generated: `0x0003002A` (join) and `0x0003002C`
+  (reconnect) on the database path, `0x0003002B` and `0x0003002D` in memory; the role is the caller's role
+  in the cluster of the SERVER (the reconnect route ignores the `{cluster_id}` of its path). Until
+  VEZHA-197 any member, a Viewer included, got a live code. Snapshots (flipped on purpose; they pinned
+  the hole as `*_as_viewer_is_allowed`): `generate_join_otp_as_viewer_is_denied`,
+  `generate_reconnect_otp_as_viewer_is_denied` and the Manager and Viewer rows of `matrix_post_generate_otp`
+  and `matrix_post_reconnect_otp`. Dedicated tests (DB tier, in `http_characterization_clusters_tests.rs`):
+  `the_join_and_reconnect_otp_routes_need_the_admin_role_on_the_database` (every actor on both routes; a refusal
+  leaves the three OTP tables and the in-process store byte for byte as they were),
+  `a_refused_otp_call_creates_no_row_where_there_was_none`,
+  `the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path`,
+  `a_grant_holder_mints_otps_unless_a_member_row_says_otherwise`,
+  `the_otp_role_check_comes_after_authentication_existence_and_membership`, and in
+  `grpc_ingress_tests.rs` `the_otps_a_cluster_admin_mints_still_enrol_and_reconnect_and_a_viewer_or_manager_mints_none`
+  (an Admin's and a platform admin's join OTP enrols a server through the enrollment service, an Admin's
+  reconnect OTP reconnects it and rotates the secret, a Viewer and a Manager leave no row). Plain tier:
+  `the_join_and_reconnect_otp_routes_need_the_admin_role_without_a_business_database` and
+  `the_in_memory_otp_role_check_comes_after_authentication_and_existence` (the in-memory store as the
+  database path does), and `the_otp_minimum_role_is_admin_on_the_ladder_and_unknown_roles_are_refused` in
+  `server_role_gate_tests.rs` (the constant, the ladder, the refusal text). Whether Manager should keep the
+  right is the owner's call (`PINNED_QUESTIONABLE`): it is a change of the constant and of the Manager
+  rows and dedicated tests above.
 - **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
   tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
   `test-util`; the clock is resumed at once so real database I/O is not starved);
@@ -841,7 +868,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 270, DB tier 232;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 273, DB tier 238;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

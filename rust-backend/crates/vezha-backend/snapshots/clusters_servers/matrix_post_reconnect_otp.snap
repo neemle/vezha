@@ -7,8 +7,8 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
   platform admin  200 | db: seeded reconnect OTP still stored 1->0
   owner           200 | db: seeded reconnect OTP still stored 1->0
   Admin           200 | db: seeded reconnect OTP still stored 1->0
-  Manager         200 | db: seeded reconnect OTP still stored 1->0
-  Viewer          200 | db: seeded reconnect OTP still stored 1->0
+  Manager         403 0x0003002C Admin role or higher required to generate a server reconnect OTP | db: unchanged
+  Viewer          403 0x0003002C Admin role or higher required to generate a server reconnect OTP | db: unchanged
   outsider        403 0x00030011 server access denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged
   deleted         403 0x00010016 account has been deleted | db: unchanged

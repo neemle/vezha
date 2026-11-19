@@ -5551,6 +5551,12 @@ async fn generate_join_otp(
         if !has_access {
             return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
         }
+        // VEZHA-197: membership is not enough to enrol a server (see `OTP_MINT_MIN_ROLE`);
+        // checked before any code is generated or stored.
+        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+        if !caller_may_mint_otp(caller_rank) {
+            return Err(otp_role_denied(0x0003002A, "generate a server join OTP"));
+        }
 
         let otp = generate_numeric_otp();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
@@ -5597,6 +5603,10 @@ async fn generate_join_otp(
 
     if !has_cluster_access(&store, cluster, &auth) {
         return Err(ApiError::forbidden(0x0003000E, "cluster access denied"));
+    }
+    // VEZHA-197, as on the database path, with its own code.
+    if !caller_may_mint_otp(get_caller_cluster_role_mem(&store, cluster_id, &auth)) {
+        return Err(otp_role_denied(0x0003002B, "generate a server join OTP"));
     }
 
     let otp = generate_numeric_otp();
@@ -5652,6 +5662,17 @@ async fn generate_reconnect_otp(
         if !has_access {
             return Err(ApiError::forbidden(0x00030011, "server access denied"));
         }
+        // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
+        // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
+        // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
+        // {cluster_id}, which this route ignores. Checked before any code is generated.
+        let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+        if !caller_may_mint_otp(caller_rank) {
+            return Err(otp_role_denied(
+                0x0003002C,
+                "generate a server reconnect OTP",
+            ));
+        }
 
         let otp = generate_numeric_otp();
         let expires_at = datetime::plus_minutes(datetime::now(), 10);
@@ -5704,6 +5725,14 @@ async fn generate_reconnect_otp(
 
     if !has_cluster_access(&store, cluster, &auth) {
         return Err(ApiError::forbidden(0x00030014, "server access denied"));
+    }
+    // VEZHA-197, as on the database path (the role in the SERVER's cluster), with its own code.
+    let caller_rank = get_caller_cluster_role_mem(&store, server.cluster_id, &auth);
+    if !caller_may_mint_otp(caller_rank) {
+        return Err(otp_role_denied(
+            0x0003002D,
+            "generate a server reconnect OTP",
+        ));
     }
 
     let otp = generate_numeric_otp();
@@ -12782,6 +12811,32 @@ fn cluster_role_rank(role: &str) -> u8 {
         "Viewer" => 4,
         _ => u8::MAX,
     }
+}
+
+/// The lowest cluster role that may mint a server JOIN OTP (`generate_join_otp`) or a
+/// server RECONNECT OTP (`generate_reconnect_otp`) (VEZHA-197). A join OTP lets whoever
+/// holds it enrol a server into the cluster and a reconnect OTP lets an agent take over
+/// a server record and rotate its identity secret, so the read-only Viewer role must not
+/// mint either. ONE constant for both routes and both storage paths: a product decision
+/// to let Managers do it too is a change of this single line (`"Admin"` -> `"Manager"`;
+/// the refusal text follows, and the tests that expect Manager to be refused flip).
+/// Platform admins, cluster owners and grant holders rank as Owner
+/// (`get_caller_cluster_role_db` / `_mem`), so they always pass.
+const OTP_MINT_MIN_ROLE: &str = "Admin";
+
+/// Whether a caller with this cluster rank (`None`: no role found, which counts as the
+/// lowest) may mint a join or reconnect OTP. The one comparison of both routes.
+fn caller_may_mint_otp(caller_rank: Option<u8>) -> bool {
+    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(OTP_MINT_MIN_ROLE)
+}
+
+/// The 403 of a caller whose role is below [`OTP_MINT_MIN_ROLE`]. `code` is the route's
+/// own code for its storage path; the text names the role, not anything the caller sent.
+fn otp_role_denied(code: u64, what: &str) -> ApiError {
+    ApiError::forbidden(
+        code,
+        format!("{OTP_MINT_MIN_ROLE} role or higher required to {what}"),
+    )
 }
 
 /// Returns the caller's cluster role rank via DB lookup.

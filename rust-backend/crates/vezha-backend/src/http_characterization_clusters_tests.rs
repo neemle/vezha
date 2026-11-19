@@ -178,8 +178,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "any member (Viewer, Manager) can read a server, but metric ranges, historical metrics, licence assignments and the licence log need cluster Admin (require_server_cluster_admin_db): a Viewer sees the server and not its history; read access is not one rule across the read routes",
     ),
     (
-        "matrix_post_generate_otp / matrix_post_reconnect_otp",
-        "any cluster MEMBER, a Viewer included, can mint the OTP that enrols a new server or re-enrols an existing one (has_cluster_access only); every other server write needs Admin",
+        "matrix_post_generate_otp / matrix_post_reconnect_otp / generate_join_otp_as_viewer_is_denied / generate_reconnect_otp_as_viewer_is_denied",
+        "OPEN PRODUCT QUESTION (VEZHA-197): minting the OTP that enrols a new server (join) or re-enrols an existing one (reconnect) used to need cluster membership only, so a Viewer got a live code. It now needs Admin or Owner (`OTP_MINT_MIN_ROLE`, 403 0x0003002A join / 0x0003002C reconnect on the database path, 0x0003002B / 0x0003002D in memory): Manager and Viewer are refused, platform admins and grant holders rank as Owner. Admin is the tech lead's working decision, in step with the other server writes; a Manager could enrol a server before, and the spec only says 'User' (UC-004), so whether Manager should keep it is the owner's call: flip the one constant and the Manager rows of these two matrices",
     ),
     (
         "matrix_get_audit / audit_as_viewer_is_denied / audit_as_manager_is_denied",
@@ -1205,7 +1205,7 @@ fn otp_and_upgrade_cases() -> Vec<Case> {
             .own_db()
             .probes(join_otps),
         case(
-            "generate_join_otp_as_viewer_is_allowed",
+            "generate_join_otp_as_viewer_is_denied",
             "POST",
             GENERATE_OTP,
         )
@@ -1232,7 +1232,7 @@ fn otp_and_upgrade_cases() -> Vec<Case> {
             .own_db()
             .probes(reconnect_otps),
         case(
-            "generate_reconnect_otp_as_viewer_is_allowed",
+            "generate_reconnect_otp_as_viewer_is_denied",
             "POST",
             RECONNECT_OTP,
         )
@@ -2424,4 +2424,716 @@ async fn the_audit_log_needs_the_admin_role_without_a_business_database() {
         ),
         "outsider"
     );
+}
+
+// ---- join and reconnect OTPs need the Admin role (VEZHA-197) ---------------
+//
+// `POST .../servers/generate-otp` and `POST .../servers/{id}/reconnect-otp` mint the
+// code that lets its holder enrol a server into the cluster, or take over a server
+// record and rotate its identity secret. Until VEZHA-197 any cluster member, a Viewer
+// included, got a live code. The tests below pin the minimum role (`OTP_MINT_MIN_ROLE`,
+// Admin: Owner and Admin pass, platform admins and grant holders count as Owner;
+// Manager and Viewer are refused), on both storage paths, with no OTP written by a
+// refusal, and the order of the checks: authentication, existence, membership, role.
+
+const JOIN_OTP_DENIAL: &str = "Admin role or higher required to generate a server join OTP";
+const RECONNECT_OTP_DENIAL: &str =
+    "Admin role or higher required to generate a server reconnect OTP";
+
+/// The two routes that mint an OTP, with every code they answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtpRoute {
+    Join,
+    Reconnect,
+}
+
+impl OtpRoute {
+    const ALL: [OtpRoute; 2] = [OtpRoute::Join, OtpRoute::Reconnect];
+
+    /// The route template, `{cluster_id}` and `{server_id}` of cluster A / the web server.
+    fn template(self) -> &'static str {
+        match self {
+            OtpRoute::Join => GENERATE_OTP,
+            OtpRoute::Reconnect => RECONNECT_OTP,
+        }
+    }
+
+    /// `(code, text)` of the role refusal on the database path / in memory.
+    fn role_denial(self, in_memory: bool) -> (&'static str, &'static str) {
+        match (self, in_memory) {
+            (OtpRoute::Join, false) => ("0x0003002A", JOIN_OTP_DENIAL),
+            (OtpRoute::Join, true) => ("0x0003002B", JOIN_OTP_DENIAL),
+            (OtpRoute::Reconnect, false) => ("0x0003002C", RECONNECT_OTP_DENIAL),
+            (OtpRoute::Reconnect, true) => ("0x0003002D", RECONNECT_OTP_DENIAL),
+        }
+    }
+
+    /// `(code, text)` of the membership refusal of an outsider, unchanged by VEZHA-197.
+    fn outsider_denial(self, in_memory: bool) -> (&'static str, &'static str) {
+        match (self, in_memory) {
+            (OtpRoute::Join, false) => ("0x0003000C", "cluster access denied"),
+            (OtpRoute::Join, true) => ("0x0003000E", "cluster access denied"),
+            (OtpRoute::Reconnect, false) => ("0x00030011", "server access denied"),
+            (OtpRoute::Reconnect, true) => ("0x00030014", "server access denied"),
+        }
+    }
+
+    /// `(code, text)` of the 404 of an unknown cluster (join) or server (reconnect).
+    fn unknown_subject(self, in_memory: bool) -> (&'static str, &'static str) {
+        match (self, in_memory) {
+            (OtpRoute::Join, false) => ("0x0003000B", "cluster not found"),
+            (OtpRoute::Join, true) => ("0x0003000D", "cluster not found"),
+            (OtpRoute::Reconnect, false) => ("0x0003000F", "server not found"),
+            (OtpRoute::Reconnect, true) => ("0x00030012", "server not found"),
+        }
+    }
+}
+
+fn refusal(status: StatusCode, (code, text): (&str, &str)) -> (StatusCode, String, String) {
+    (status, code.to_string(), text.to_string())
+}
+
+/// Every row of the three OTP tables as one text, so that a refused call can be shown to
+/// have changed none of them (a replaced code, a new row, a changed expiry).
+const OTP_TABLES: &str = "SELECT COALESCE(string_agg(t, ' | ' ORDER BY t), '') FROM ( \
+       SELECT 'join ' || cluster_id || ' ' || otp || ' ' || expires_at AS t FROM cluster_join_otps \
+       UNION ALL SELECT 'reconnect ' || server_id || ' ' || otp || ' ' || expires_at FROM server_reconnect_otps \
+       UNION ALL SELECT 'unified ' || otp_type || ' ' || subject_id || ' ' || otp || ' ' || expires_at FROM otps \
+     ) o";
+
+/// The in-process OTP store, as sorted text (the database path fills it as well).
+async fn memory_otps(state: &crate::AppState) -> Vec<String> {
+    let store = state.store.read().await;
+    let mut rows: Vec<String> = store
+        .otps
+        .iter()
+        .map(|((kind, subject), record)| {
+            format!(
+                "{kind} {subject} {} {}",
+                record.otp,
+                crate::to_rfc3339(record.expires_at)
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The OTP tables of the database and the in-process store, together.
+async fn all_otps(built: &super::characterization::Built) -> (String, Vec<String>) {
+    (
+        scalar(built, OTP_TABLES).await,
+        memory_otps(&built.app.state).await,
+    )
+}
+
+fn is_six_digits(otp: &str) -> bool {
+    otp.len() == 6 && otp.chars().all(|c| c.is_ascii_digit())
+}
+
+/// What `who` gets from `route` on the fixture (cluster A, the web server) over the
+/// database path: `None` for a minted code (200), else the refusal.
+fn database_otp_refusal(
+    actor: Actor,
+    route: OtpRoute,
+) -> Option<(StatusCode, &'static str, &'static str)> {
+    let role = route.role_denial(false);
+    let outsider = route.outsider_denial(false);
+    match actor {
+        Actor::Anonymous => Some((
+            StatusCode::UNAUTHORIZED,
+            "0x00010023",
+            "missing bearer token",
+        )),
+        Actor::As(Who::Admin | Who::Owner | Who::ClusterAdmin) => None,
+        Actor::As(Who::Manager | Who::Viewer) => Some((StatusCode::FORBIDDEN, role.0, role.1)),
+        Actor::As(Who::Outsider | Who::User) => {
+            Some((StatusCode::FORBIDDEN, outsider.0, outsider.1))
+        }
+        Actor::As(Who::Blocked) => Some((
+            StatusCode::FORBIDDEN,
+            "0x00010017",
+            "account has been blocked",
+        )),
+        Actor::As(Who::Deleted) => Some((
+            StatusCode::FORBIDDEN,
+            "0x00010016",
+            "account has been deleted",
+        )),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_join_and_reconnect_otp_routes_need_the_admin_role_on_the_database() {
+    // The matrix actor x route on the database path. The refusals run first, on one
+    // database: each must leave the three OTP tables and the in-process store exactly
+    // as they were (the seeded codes stay, none is replaced, none is added). Then the
+    // callers that may mint get a live code that is stored in all of them.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for route in OtpRoute::ALL {
+        let before = all_otps(&built).await;
+        assert!(
+            !before.0.is_empty() && !before.1.is_empty(),
+            "the fixture has OTPs"
+        );
+        for actor in DB_ACTORS {
+            let Some((status, code, text)) = database_otp_refusal(*actor, route) else {
+                continue;
+            };
+            let who = match actor {
+                Actor::Anonymous => None,
+                Actor::As(who) => Some(*who),
+            };
+            let response = call(&built, who, "POST", route.template(), None).await;
+            assert_eq!(
+                denial_of(&response),
+                refusal(status, (code, text)),
+                "{route:?} as {actor:?}"
+            );
+            assert!(
+                !response.text().contains("\"otp\"") && !response.text().contains("expiresAt"),
+                "{route:?} as {actor:?}: the refusal carries no code: {}",
+                response.text()
+            );
+            assert_eq!(
+                all_otps(&built).await,
+                before,
+                "{route:?} as {actor:?}: a refused call wrote an OTP"
+            );
+        }
+    }
+    for route in OtpRoute::ALL {
+        for actor in DB_ACTORS {
+            if database_otp_refusal(*actor, route).is_some() {
+                continue;
+            }
+            let Actor::As(who) = actor else {
+                unreachable!("an anonymous caller is always refused")
+            };
+            let response = call(&built, Some(*who), "POST", route.template(), None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{route:?} as {who:?}: {}",
+                response.text()
+            );
+            let otp = response.json()["otp"].as_str().unwrap().to_string();
+            assert!(is_six_digits(&otp), "{otp}");
+            let (legacy, unified) = match route {
+                OtpRoute::Join => (
+                    "SELECT otp FROM cluster_join_otps WHERE cluster_id = '{cluster_id}'",
+                    "SELECT otp FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster_id}'",
+                ),
+                OtpRoute::Reconnect => (
+                    "SELECT otp FROM server_reconnect_otps WHERE server_id = '{server_id}'",
+                    "SELECT otp FROM otps WHERE otp_type = 'server_reconnect' AND subject_id = '{server_id}'",
+                ),
+            };
+            assert_eq!(scalar(&built, legacy).await, otp, "{route:?} as {who:?}");
+            assert_eq!(scalar(&built, unified).await, otp, "{route:?} as {who:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_refused_otp_call_creates_no_row_where_there_was_none() {
+    // The fixture seeds a code for cluster A and the web server, so the matrix above can
+    // only show that a refusal leaves a code alone. Here the subject has NO code: the
+    // db server of cluster A, and cluster B with its server, where the Viewer and the
+    // Manager (also members of B) are refused and the Admin of B mints.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "otp-no-row",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let cluster_b = fixture.id("other_cluster_id");
+    let (viewer, manager, admin) = (
+        fixture.id("user_id"),
+        fixture.id("manager_user_id"),
+        fixture.id("admin_user_id"),
+    );
+    client
+        .batch_execute(&format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
+             ('{cluster_b}', '{viewer}', 'Viewer'), \
+             ('{cluster_b}', '{manager}', 'Manager'), \
+             ('{cluster_b}', '{admin}', 'Admin')"
+        ))
+        .await
+        .expect("add members to cluster B");
+    let join_b = "/api/clusters/{other_cluster_id}/servers/generate-otp";
+    let reconnect_b = "/api/clusters/{other_cluster_id}/servers/{other_server_id}/reconnect-otp";
+    let reconnect_db = "/api/clusters/{cluster_id}/servers/{db_server_id}/reconnect-otp";
+    let rows_of = |subject: &'static str| {
+        format!(
+            "SELECT ((SELECT count(*) FROM cluster_join_otps WHERE cluster_id = '{subject}') \
+             + (SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{subject}') \
+             + (SELECT count(*) FROM otps WHERE subject_id = '{subject}'))::text"
+        )
+    };
+    for (route, path, subject) in [
+        (OtpRoute::Join, join_b, "{other_cluster_id}"),
+        (OtpRoute::Reconnect, reconnect_b, "{other_server_id}"),
+        (OtpRoute::Reconnect, reconnect_db, "{db_server_id}"),
+    ] {
+        for who in [Who::Viewer, Who::Manager] {
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(
+                denial_of(&response),
+                refusal(StatusCode::FORBIDDEN, route.role_denial(false)),
+                "{path} as {who:?}"
+            );
+            assert_eq!(
+                scalar(&built, &rows_of(subject)).await,
+                "0",
+                "{path} as {who:?}: the refusal created a row"
+            );
+            assert!(
+                memory_otps(&built.app.state)
+                    .await
+                    .iter()
+                    .all(|row| !row.contains(&fixture.resolve(subject))),
+                "{path} as {who:?}: the refusal created an in-process entry"
+            );
+        }
+        // the Admin (of A, and of B through the member row added above) mints
+        let allowed = call(&built, Some(Who::ClusterAdmin), "POST", path, None).await;
+        assert_eq!(allowed.status, StatusCode::OK, "{path}: {}", allowed.text());
+        assert_eq!(
+            scalar(&built, &rows_of(subject)).await,
+            "2",
+            "{path}: an allowed call writes the legacy and the unified row"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_otp_role_is_the_callers_role_in_the_servers_own_cluster_not_the_one_in_the_path() {
+    // `reconnect-otp` ignores the {cluster_id} of its path (see PINNED_QUESTIONABLE): the
+    // role must come from the cluster of the SERVER, or a path naming a cluster where the
+    // caller is an Admin would open a server of one where they are a Viewer.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "otp-path-cluster",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (cluster_b, viewer) = (fixture.id("other_cluster_id"), fixture.id("user_id"));
+    // the Viewer of cluster A is an Admin of cluster B
+    client
+        .batch_execute(&format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{cluster_b}', '{viewer}', 'Admin')"
+        ))
+        .await
+        .expect("make the Viewer an Admin of B");
+    let web_through_b = "/api/clusters/{other_cluster_id}/servers/{server_id}/reconnect-otp";
+    let b_through_a = "/api/clusters/{cluster_id}/servers/{other_server_id}/reconnect-otp";
+    let before = all_otps(&built).await;
+    let refused = call(&built, Some(Who::Viewer), "POST", web_through_b, None).await;
+    assert_eq!(
+        denial_of(&refused),
+        refusal(
+            StatusCode::FORBIDDEN,
+            OtpRoute::Reconnect.role_denial(false)
+        ),
+        "a Viewer of A with B in the path"
+    );
+    assert_eq!(all_otps(&built).await, before);
+    // the Admin of A is no member of B: B's server stays closed through A's path
+    let outsider = call(&built, Some(Who::ClusterAdmin), "POST", b_through_a, None).await;
+    assert_eq!(
+        denial_of(&outsider),
+        refusal(
+            StatusCode::FORBIDDEN,
+            OtpRoute::Reconnect.outsider_denial(false)
+        ),
+        "an Admin of A, outsider of B, with A in the path"
+    );
+    assert_eq!(all_otps(&built).await, before);
+    // the Viewer, an Admin of B, mints for B's server, whichever cluster the path names
+    let allowed = call(&built, Some(Who::Viewer), "POST", b_through_a, None).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text());
+    // and for a join, the cluster of the path is the subject: Admin of B only there
+    let join_b = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        "/api/clusters/{other_cluster_id}/servers/generate-otp",
+        None,
+    )
+    .await;
+    assert_eq!(join_b.status, StatusCode::OK, "{}", join_b.text());
+    let join_a = call(&built, Some(Who::Viewer), "POST", GENERATE_OTP, None).await;
+    assert_eq!(
+        denial_of(&join_a),
+        refusal(StatusCode::FORBIDDEN, OtpRoute::Join.role_denial(false))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_grant_holder_mints_otps_unless_a_member_row_says_otherwise() {
+    // `cluster_access_grants` exists only on older deployments; where it does, a grant
+    // holder acts as the owner (get_caller_cluster_role_db), a member row outranks it.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let client = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "otp-grants",
+    )
+    .await
+    .expect("connect the probe");
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let (cluster, outsider, viewer) = (
+        fixture.id("cluster_id"),
+        fixture.id("outsider_user_id"),
+        fixture.id("user_id"),
+    );
+    for route in OtpRoute::ALL {
+        let before = call(&built, Some(Who::Outsider), "POST", route.template(), None).await;
+        assert_eq!(
+            denial_of(&before),
+            refusal(StatusCode::FORBIDDEN, route.outsider_denial(false)),
+            "{route:?}: without the table the outsider has no access"
+        );
+    }
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) \
+             VALUES ('{cluster}', '{outsider}'), ('{cluster}', '{viewer}')"
+        ))
+        .await
+        .expect("create the grants table");
+    for route in OtpRoute::ALL {
+        let granted = call(&built, Some(Who::Outsider), "POST", route.template(), None).await;
+        assert_eq!(
+            granted.status,
+            StatusCode::OK,
+            "{route:?}: a grant holder: {}",
+            granted.text()
+        );
+        let before = all_otps(&built).await;
+        let viewer_with_grant =
+            call(&built, Some(Who::Viewer), "POST", route.template(), None).await;
+        assert_eq!(
+            denial_of(&viewer_with_grant),
+            refusal(StatusCode::FORBIDDEN, route.role_denial(false)),
+            "{route:?}: a Viewer member who also holds a grant stays a Viewer"
+        );
+        assert_eq!(all_otps(&built).await, before);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_otp_role_check_comes_after_authentication_existence_and_membership() {
+    // A caller who is refused earlier keeps the answer the route gave before VEZHA-197,
+    // so an outsider cannot tell from a response that a role gate exists, and a Viewer
+    // asking for a cluster or server that does not exist still gets the 404. Every row
+    // here is the same before and after the role gate was added.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let before = all_otps(&built).await;
+    let dead = "00000000-0000-4000-8000-00000000dead";
+    for who in [Who::Viewer, Who::Manager, Who::Outsider] {
+        let join = call(
+            &built,
+            Some(who),
+            "POST",
+            &format!("/api/clusters/{dead}/servers/generate-otp"),
+            None,
+        )
+        .await;
+        let reconnect = call(
+            &built,
+            Some(who),
+            "POST",
+            &format!("/api/clusters/{{cluster_id}}/servers/{dead}/reconnect-otp"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            denial_of(&join),
+            refusal(StatusCode::NOT_FOUND, OtpRoute::Join.unknown_subject(false)),
+            "an unknown cluster as {who:?}"
+        );
+        assert_eq!(
+            denial_of(&reconnect),
+            refusal(
+                StatusCode::NOT_FOUND,
+                OtpRoute::Reconnect.unknown_subject(false)
+            ),
+            "an unknown server as {who:?}"
+        );
+    }
+    for route in OtpRoute::ALL {
+        // a malformed id is a 400 before anything else, for a caller of any role
+        let bad_path = route
+            .template()
+            .replace("{cluster_id}", "not-a-uuid")
+            .replace("{server_id}", "not-a-uuid");
+        for who in [Who::Viewer, Who::Owner] {
+            let response = call(&built, Some(who), "POST", &bad_path, None).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::BAD_REQUEST, Some("0x00FF0006")),
+                "{route:?} {bad_path} as {who:?}"
+            );
+        }
+        // a caller without a session never reaches the role check
+        let anonymous = call(&built, None, "POST", route.template(), None).await;
+        assert_eq!(
+            (anonymous.status, code_of(&anonymous).as_deref()),
+            (StatusCode::UNAUTHORIZED, Some("0x00010023")),
+            "{route:?} anonymous"
+        );
+        // the outsider gets the membership refusal, not the role one
+        let outsider = call(&built, Some(Who::Outsider), "POST", route.template(), None).await;
+        assert_eq!(
+            denial_of(&outsider),
+            refusal(StatusCode::FORBIDDEN, route.outsider_denial(false)),
+            "{route:?} outsider"
+        );
+    }
+    assert_eq!(all_otps(&built).await, before, "none of these wrote an OTP");
+}
+
+/// The in-memory store, the cluster of `Memory` and the tokens of every kind of caller.
+struct MemoryOtpWorld {
+    app: super::http_harness::TestApp,
+    cluster: uuid::Uuid,
+    server: uuid::Uuid,
+    tokens: Vec<(&'static str, String)>,
+}
+
+async fn memory_otp_world() -> MemoryOtpWorld {
+    let app = super::http_harness::TestApp::in_memory().await;
+    let token = |email: &str, admin: bool| {
+        let spec = TokenSpec::user(email);
+        app.stub.mint(&if admin { spec.admin() } else { spec })
+    };
+    let owner = token("owner@memory.test", false);
+    let created = app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .client_ip(&next_client_ip())
+                .bearer(&owner)
+                .json_body(NEW_CLUSTER),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let cluster: uuid::Uuid = created.json()["id"].as_str().unwrap().parse().unwrap();
+    let server = uuid::Uuid::new_v4();
+    {
+        let mut store = app.state.store.write().await;
+        store.servers.insert(
+            server,
+            crate::Server {
+                id: server,
+                cluster_id: cluster,
+                name: "s".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: crate::datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+    }
+    let mut tokens = vec![("cluster owner", owner)];
+    for (label, email, role) in [
+        ("member Admin", "admin@memory.test", "Admin"),
+        ("member Manager", "manager@memory.test", "Manager"),
+        ("member Viewer", "viewer@memory.test", "Viewer"),
+        (
+            "member with an unknown role",
+            "odd@memory.test",
+            "Superuser",
+        ),
+        (
+            "member with a lower-case role",
+            "lower@memory.test",
+            "admin",
+        ),
+        ("member with an empty role", "empty@memory.test", ""),
+    ] {
+        let t = token(email, false);
+        // the first request creates the user in the store
+        let me = app
+            .fetch(
+                TestRequest::new("GET", "/api/auth/me")
+                    .client_ip(&next_client_ip())
+                    .bearer(&t),
+            )
+            .await;
+        assert_eq!(me.status, StatusCode::OK);
+        let id = {
+            let store = app.state.store.read().await;
+            *store.users_by_email.get(email).expect("user created")
+        };
+        app.state
+            .store
+            .write()
+            .await
+            .cluster_members
+            .entry(cluster)
+            .or_default()
+            .insert(id, role.to_string());
+        tokens.push((label, t));
+    }
+    tokens.push(("platform admin", token("root@memory.test", true)));
+    tokens.push(("outsider", token("outsider@memory.test", false)));
+    MemoryOtpWorld {
+        app,
+        cluster,
+        server,
+        tokens,
+    }
+}
+
+impl MemoryOtpWorld {
+    fn path(&self, route: OtpRoute) -> String {
+        match route {
+            OtpRoute::Join => format!("/api/clusters/{}/servers/generate-otp", self.cluster),
+            OtpRoute::Reconnect => format!(
+                "/api/clusters/{}/servers/{}/reconnect-otp",
+                self.cluster, self.server
+            ),
+        }
+    }
+
+    async fn post(&self, path: &str, token: Option<&str>) -> super::http_harness::HttpResponse {
+        let mut request = TestRequest::new("POST", path).client_ip(&next_client_ip());
+        if let Some(token) = token {
+            request = request.bearer(token);
+        }
+        self.app.fetch(request).await
+    }
+}
+
+#[tokio::test]
+async fn the_join_and_reconnect_otp_routes_need_the_admin_role_without_a_business_database() {
+    // The in-memory path (a dev fallback) applies the same ladder with its own codes
+    // (0x0003002B join, 0x0003002D reconnect); a stored role that is not on the ladder
+    // is refused too. A refusal leaves the store without an entry, a pass stores the code.
+    let world = memory_otp_world().await;
+    assert!(world.app.state.business_db.is_none());
+    assert!(memory_otps(&world.app.state).await.is_empty());
+    for route in OtpRoute::ALL {
+        let path = world.path(route);
+        for (label, token) in &world.tokens {
+            let allowed = matches!(*label, "cluster owner" | "member Admin" | "platform admin");
+            let before = memory_otps(&world.app.state).await;
+            let response = world.post(&path, Some(token)).await;
+            if allowed {
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{route:?} as {label}: {}",
+                    response.text()
+                );
+                let otp = response.json()["otp"].as_str().unwrap().to_string();
+                assert!(is_six_digits(&otp), "{otp}");
+                let stored = memory_otps(&world.app.state).await;
+                assert!(
+                    stored.iter().any(|row| row.contains(&format!(" {otp} "))),
+                    "{route:?} as {label}: the minted code is the stored one"
+                );
+            } else {
+                let expected = if *label == "outsider" {
+                    route.outsider_denial(true)
+                } else {
+                    route.role_denial(true)
+                };
+                assert_eq!(
+                    denial_of(&response),
+                    refusal(StatusCode::FORBIDDEN, expected),
+                    "{route:?} as {label}"
+                );
+                assert!(
+                    !response.text().contains("\"otp\"") && !response.text().contains("expiresAt"),
+                    "{route:?} as {label}: the refusal carries no code"
+                );
+                assert_eq!(
+                    memory_otps(&world.app.state).await,
+                    before,
+                    "{route:?} as {label}: a refused call stored a code"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_in_memory_otp_role_check_comes_after_authentication_and_existence() {
+    let world = memory_otp_world().await;
+    let token_of = |label: &str| -> String {
+        world
+            .tokens
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|(_, t)| t.clone())
+            .expect("a token")
+    };
+    let dead = "00000000-0000-4000-8000-00000000dead";
+    for label in ["member Viewer", "member Manager", "outsider"] {
+        let token = token_of(label);
+        let join = world
+            .post(
+                &format!("/api/clusters/{dead}/servers/generate-otp"),
+                Some(&token),
+            )
+            .await;
+        assert_eq!(
+            denial_of(&join),
+            refusal(StatusCode::NOT_FOUND, OtpRoute::Join.unknown_subject(true)),
+            "an unknown cluster as {label}"
+        );
+        let reconnect = world
+            .post(
+                &format!(
+                    "/api/clusters/{}/servers/{dead}/reconnect-otp",
+                    world.cluster
+                ),
+                Some(&token),
+            )
+            .await;
+        assert_eq!(
+            denial_of(&reconnect),
+            refusal(
+                StatusCode::NOT_FOUND,
+                OtpRoute::Reconnect.unknown_subject(true)
+            ),
+            "an unknown server as {label}"
+        );
+    }
+    for route in OtpRoute::ALL {
+        let anonymous = world.post(&world.path(route), None).await;
+        assert_eq!(
+            (anonymous.status, code_of(&anonymous).as_deref()),
+            (StatusCode::UNAUTHORIZED, Some("0x00010023")),
+            "{route:?} anonymous"
+        );
+    }
+    assert!(memory_otps(&world.app.state).await.is_empty());
 }

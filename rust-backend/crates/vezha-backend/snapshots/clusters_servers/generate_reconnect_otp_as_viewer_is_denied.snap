@@ -2,12 +2,12 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp
 > auth: bearer token of a cluster Viewer member
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
 
-200 OK
+403 Forbidden
 content-type: application/json
 
 {
-  "expiresAt": "<ts>",
-  "otp": "<secret>"
+  "code": "0x0003002C",
+  "error": "Admin role or higher required to generate a server reconnect OTP"
 }
 
 database rows, before -> after the call:

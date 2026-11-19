@@ -205,6 +205,45 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
     .await;
 }
 
+/// The join and reconnect OTP routes (VEZHA-197) are cluster-level, not server-level, so they do
+/// not go through the four gates above; they share ONE minimum role, `OTP_MINT_MIN_ROLE`, and the
+/// one comparison `caller_may_mint_otp` on the same ladder. The HTTP tests of both routes are in
+/// `http_characterization_clusters_tests`; this pins the ladder itself, the fail-closed cases and
+/// the refusal text, so that a change of the constant is a visible, deliberate edit.
+#[test]
+fn the_otp_minimum_role_is_admin_on_the_ladder_and_unknown_roles_are_refused() {
+    assert_eq!(
+        OTP_MINT_MIN_ROLE, "Admin",
+        "the working decision of VEZHA-197"
+    );
+    for (role, allowed) in [
+        ("Owner", true),
+        ("Admin", true),
+        ("Manager", false),
+        ("Viewer", false),
+        ("Superuser", false),
+        ("admin", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            caller_may_mint_otp(Some(cluster_role_rank(role))),
+            allowed,
+            "role {role:?}"
+        );
+    }
+    assert!(!caller_may_mint_otp(None), "no role at all");
+    assert!(!caller_may_mint_otp(Some(u8::MAX)));
+    let denied = otp_role_denied(0x0003002A, "generate a server join OTP");
+    assert_eq!(
+        (denied.status, denied.code, denied.message.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            0x0003002A,
+            "Admin role or higher required to generate a server join OTP"
+        )
+    );
+}
+
 /// The audit row of an integrity / forensic write follows what the agent REPORTED: the agent
 /// answers `success: true` to every command and puts a refusal in the output (VEZHA-104 tech
 /// lead review; `agent/src/integrity.rs`, `agent/src/grpc/stream.rs`).
