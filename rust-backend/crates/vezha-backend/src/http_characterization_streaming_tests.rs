@@ -3832,9 +3832,9 @@ async fn control_routes_need_the_manager_role_and_a_denied_caller_sends_the_agen
                 response.text()
             );
             assert!(
-                agent.received_since(mark).is_empty(),
+                sent_since(agent, mark).is_empty(),
                 "{who:?} {path}: a refused call reached the agent: {:?}",
-                agent.received_since(mark)
+                sent_since(agent, mark)
             );
         }
         let viewer = call(&built, Some(Who::Viewer), "POST", path, None).await;
@@ -3856,7 +3856,7 @@ async fn control_routes_need_the_manager_role_and_a_denied_caller_sends_the_agen
                 }),
                 "{who:?} {path}"
             );
-            let sent = agent.received_since(mark);
+            let sent = sent_since(agent, mark);
             let [
                 Received::Command {
                     command_type: got,
@@ -3893,7 +3893,7 @@ async fn control_routes_need_the_manager_role_and_a_denied_caller_sends_the_agen
             response.text()
         );
     }
-    assert!(agent.received_since(mark).is_empty());
+    assert!(sent_since(agent, mark).is_empty());
     let response = call(
         &built,
         Some(Who::Viewer),
@@ -3999,9 +3999,9 @@ async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_
             response.text()
         );
         assert!(
-            agent.received_since(mark).is_empty(),
+            sent_since(agent, mark).is_empty(),
             "{who:?}: a refused call reached the agent: {:?}",
-            agent.received_since(mark)
+            sent_since(agent, mark)
         );
     }
     let mark = agent.mark();
@@ -4012,7 +4012,7 @@ async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_
         "{}",
         response.text()
     );
-    assert!(agent.received_since(mark).is_empty());
+    assert!(sent_since(agent, mark).is_empty());
     // The denial names what was refused (the remote-control text of 0x000B0009 would be wrong).
     for who in [Who::Viewer, Who::Manager] {
         let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
@@ -4035,7 +4035,7 @@ async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_
             }),
             "{who:?}"
         );
-        let sent = agent.received_since(mark);
+        let sent = sent_since(agent, mark);
         let [
             Received::Command {
                 command_type: got,
@@ -4071,7 +4071,7 @@ async fn container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_
             );
         }
     }
-    assert!(agent.received_since(mark).is_empty());
+    assert!(sent_since(agent, mark).is_empty());
     // An unknown server stays a 404 for a caller below Admin (existence and membership come
     // first, as on every server route).
     let response = call(
@@ -4297,7 +4297,7 @@ async fn integrity_write_routes_reach_the_agent_for_a_manager_an_admin_the_owner
                 "{who:?} {}",
                 route.path
             );
-            let sent = agent.received_since(mark);
+            let sent = sent_since(agent, mark);
             let [
                 Received::Command {
                     command_type,
@@ -4491,7 +4491,7 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         .await;
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{unknown}");
     }
-    assert!(agent.received_since(mark).is_empty());
+    assert!(sent_since(agent, mark).is_empty());
     // the read routes of the same features stay open to a Viewer (not part of VEZHA-104)
     for path in [
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
