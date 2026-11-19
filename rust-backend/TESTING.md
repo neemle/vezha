@@ -124,7 +124,11 @@ The rule they pin (`reject_if_blocked_or_deleted`): no business database (in-mem
 no lookup, passes; a pool whose `get()` or query fails = 503 `0x00010028`, the same body for
 every user and route, the cause in a warn log, healthy users refused too; a lookup that
 succeeds = 403 `0x00010016` / `0x00010017` or pass. The WebSocket session watchdog keeps an
-open session through a tick that gets the 503 (it only closes on the 403 codes).
+open session through a tick that gets the 503 (it only closes on the 403 codes). The routes
+that hand out tokens (`login`, `oidc-exchange`, `refresh`, `refresh-cookie`) check the status
+after the identity provider has issued them: in that 503 they set no cookie and return no
+token, for a blocked and for an active account (the single-use code or refresh token is
+already spent at the IdP, as it was when the first lookup failed).
 
 `connect_postgres` gives up after 10 s (`POSTGRES_CONNECT_TIMEOUT`: the TCP connect, the
 handshake and the authentication together), so a database that drops packets or accepts
@@ -186,7 +190,7 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 38 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (200 tests since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (201 tests since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 37 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
@@ -753,7 +757,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 260, DB tier 200;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 260, DB tier 201;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

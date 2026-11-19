@@ -20,7 +20,7 @@
 //! database is down, which would hide the missing refusal.
 
 use super::db_fault_harness::FaultyPostgres;
-use super::http_harness::{HttpResponse, TestApp, TestRequest};
+use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
 use super::*;
@@ -293,6 +293,12 @@ impl World {
     /// (already answered) and the second (the status check). Undoes the fault
     /// afterwards, so the next call starts from a healthy database.
     async fn get_during(&self, fault: Fault, route: &str, token: &str) -> Outcome {
+        self.send_during(fault, TestRequest::new("GET", route).bearer(token))
+            .await
+    }
+
+    /// `get_during` for any request (the token routes are POSTs).
+    async fn send_during(&self, fault: Fault, request: TestRequest) -> Outcome {
         // make the verifier fetch the JWKS (and so run the hook) again
         self.app.state.oidc.jwks_cache.write().await.fetched_at = None;
         let fired = Arc::new(AtomicBool::new(false));
@@ -336,7 +342,7 @@ impl World {
                 });
             }
         }
-        let response = self.get(route, token).await;
+        let response = self.app.fetch(request).await;
         self.app.stub.clear_jwks_hook();
         match fault {
             Fault::ConnectionLost => self.endpoint.restore(),
@@ -721,4 +727,88 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+/// What a request to one of the four token routes looks like, from a fresh
+/// client address each time (login and refresh are rate limited per address).
+type TokenRoute = (&'static str, fn() -> TestRequest);
+
+const TOKEN_ROUTES: [TokenRoute; 4] = [
+    ("login", || {
+        TestRequest::new("POST", "/api/auth/login")
+            .json_body(r#"{"email":"someone@vezha.test","password":"correct horse"}"#)
+            .client_ip(&next_client_ip())
+    }),
+    ("oidc-exchange", || {
+        TestRequest::new("POST", "/api/auth/oidc-exchange")
+            .json_body(r#"{"code":"c","code_verifier":"v","redirect_uri":"http://vezha.test/cb"}"#)
+            .client_ip(&next_client_ip())
+    }),
+    ("refresh", || {
+        TestRequest::new("POST", "/api/auth/refresh")
+            .json_body(r#"{"refreshToken":"the-old-refresh-token"}"#)
+            .client_ip(&next_client_ip())
+    }),
+    ("refresh-cookie", || {
+        TestRequest::new("POST", "/api/auth/refresh-cookie")
+            .cookie("auth_refresh_token", "the-old-refresh-token")
+            .client_ip(&next_client_ip())
+    }),
+];
+
+/// The routes that HAND OUT tokens run the status check after the identity
+/// provider has issued them (login, code exchange, refresh): a refusal at that
+/// point must not let anything out. While the status cannot be read the answer is
+/// the uniform 503 with no `Set-Cookie` and no token in the body, for a blocked and
+/// for an active account alike; once the database answers, the same routes decide
+/// as ever (an active account gets its cookies, a blocked one its 403).
+/// (Tech lead review of VEZHA-96. Before the fix a blocked account got 200 WITH
+/// tokens from `/api/auth/login` in this window: QA saw it live.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_token_routes_issue_nothing_while_the_status_cannot_be_read() {
+    let world = World::new().await;
+    for fault in FAULTS {
+        for user in [&world.fx.blocked, &world.fx.outsider] {
+            world
+                .app
+                .stub
+                .set_token_mode(TokenMode::Issue(user.token_spec()));
+            for (name, request) in TOKEN_ROUTES {
+                let what = format!("{fault:?} {name} {}", user.email);
+                let outcome = world.send_during(fault, request()).await;
+                assert!(outcome.fired, "{what}: the fault must have happened");
+                assert_refused_as_unavailable(&outcome.response, &what);
+                assert!(
+                    outcome.response.header_all("set-cookie").is_empty(),
+                    "{what}: no cookie may be set"
+                );
+                let text = outcome.response.text();
+                assert!(
+                    !text.contains("access_token") && !text.contains("refresh"),
+                    "{what}: no token in the body: {text}"
+                );
+
+                // the database is back: the same route decides as a healthy one
+                let after = world.app.fetch(request()).await;
+                let cookies = after.header_all("set-cookie").join("; ");
+                if user.blocked {
+                    assert_eq!(
+                        after.status,
+                        StatusCode::FORBIDDEN,
+                        "{what}: {}",
+                        after.text()
+                    );
+                    assert_eq!(after.json()["code"], ERR_BLOCKED, "{what}");
+                    assert!(
+                        cookies.is_empty(),
+                        "{what}: a blocked account gets no cookie"
+                    );
+                } else {
+                    assert_eq!(after.status, StatusCode::OK, "{what}: {}", after.text());
+                    assert!(cookies.contains("auth_token="), "{what}: {cookies}");
+                }
+            }
+        }
+    }
 }
