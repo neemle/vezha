@@ -187,7 +187,7 @@ How the runner behaves (details in the `characterization.rs` header):
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
   about 40 s alone (about 450 clones, plus the stubs); suite 5 adds about 16 s for
-  its snapshot tier and runs its 38 dedicated tests beside it (the longest wait in
+  its snapshot tier and runs its 49 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
   Windows development machine (203 tests since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
@@ -365,7 +365,7 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
 ### Suite 5: server operations, tunnels, streams (VEZHA-48)
 
 `src/http_characterization_streaming_tests.rs`, snapshots under
-`snapshots/streaming/` (126 cases, 12 matrices; 21 cases run without a database,
+`snapshots/streaming/` (133 cases, 13 matrices; 21 cases run without a database,
 the rest and every matrix need it). It follows the suite 3 / 4 conventions and
 adds two things the earlier suites could not do: requests over a real socket, and
 an agent that is really connected to the hub.
