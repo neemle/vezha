@@ -4445,9 +4445,9 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         );
     }
     assert!(
-        agent.received_since(mark).is_empty(),
+        sent_since(agent, mark).is_empty(),
         "a refused call reached the agent: {:?}",
-        agent.received_since(mark)
+        sent_since(agent, mark)
     );
     // Order against the licence check (server db-01 has no Total licence): a
     // Viewer is refused for its ROLE first; a Manager and a platform admin, who
@@ -5013,10 +5013,22 @@ async fn assert_refused_400(
         "{what}: {who:?} {method} {path}"
     );
     assert!(
-        agent.received_since(mark).is_empty(),
+        sent_since(agent, mark).is_empty(),
         "{what}: {who:?} {method} {path}: a refused call reached the agent: {:?}",
-        agent.received_since(mark)
+        sent_since(agent, mark)
     );
+}
+
+/// What the agent was sent since `mark` that a call could have caused: commands and tunnel bytes.
+/// The hub also pushes a `ConfigUpdate` and a `PolicyUpdate` after the agent registers, on its own
+/// schedule (late under CPU load: the planted-failure and flakiness runs of the VEZHA-196 QA saw them
+/// land inside a refused call's window), so they are not counted: they are not the call's doing.
+fn sent_since(agent: &fake_agent::FakeAgent, mark: usize) -> Vec<Received> {
+    agent
+        .received_since(mark)
+        .into_iter()
+        .filter(|r| !matches!(r, Received::ConfigUpdate { .. } | Received::PolicyUpdate))
+        .collect()
 }
 
 /// `who` gets a 200 and the agent got EXACTLY ONE command, `command_type` with `params`.
@@ -5038,7 +5050,7 @@ async fn assert_one_command(
         "{what}: {who:?} {method} {path}: {}",
         response.text()
     );
-    let sent = agent.received_since(mark);
+    let sent = sent_since(agent, mark);
     let [
         Received::Command {
             command_type: got,
@@ -5207,7 +5219,7 @@ async fn service_names_that_are_not_a_unit_name_are_a_400_and_never_reach_the_ag
             response.text()
         );
     }
-    assert!(agent.received_since(mark).is_empty());
+    assert!(sent_since(agent, mark).is_empty());
 }
 
 /// `tail` values that are not a whole number from 0 to 10000, as they travel in the query.
@@ -5398,9 +5410,9 @@ async fn the_role_and_the_membership_are_decided_before_the_id_the_service_name_
         }
     }
     assert!(
-        agent.received_since(mark).is_empty(),
+        sent_since(agent, mark).is_empty(),
         "a refused call reached the agent: {:?}",
-        agent.received_since(mark)
+        sent_since(agent, mark)
     );
 }
 
@@ -5430,9 +5442,9 @@ async fn container_exec_refuses_a_bad_container_id_at_the_handshake_and_starts_a
         assert_eq!(response.json()["error"], MSG_CONTAINER_ID, "{what}");
     }
     assert!(
-        agent.received_since(mark).is_empty(),
+        sent_since(agent, mark).is_empty(),
         "a refused handshake reached the agent: {:?}",
-        agent.received_since(mark)
+        sent_since(agent, mark)
     );
     // an id that is fine opens the session and the agent is told that id, unchanged
     for (what, id) in valid_container_ids() {
