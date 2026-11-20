@@ -155,7 +155,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY MEDIUM, residual after VEZHA-201 (the QA of VEZHA-201 raised it from LOW: points (3) and (7) are open, measured live; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, lower-cased (a display name in front of it, `Name <a@x.test>`, is not another address: fixed by the QA of VEZHA-201, it was open to anyone), and nothing more: `a+1@x.test` and Gmail's `a.b@gmail.com` are other addresses to the cap, so one mailbox can be reached under unlimited spellings, each with its own allowance, and each spelling is also its own target for guessing. It is NOT limited to the ten spellings of a member's ten unverified channels: the cap counts unverified channels that exist now, so add, send, delete and add again gives a new spelling every time (measured live: 40 codes, mailed to one mailbox under 40 plus-tags, in 5 s from one account, the same speed as before the fix; no per-user send cap exists); folding them needs provider-specific rules and is a product decision, a per-user daily cap on verification sends would bound it without any; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are not limited at all: one member can add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client) and the platform mails every one of them, each leaving a send-log row of about 330 bytes (kept for a day) and an orphaned `otps` row (the delete route never removed it, older than VEZHA-201); (8) `send_email` logs every recipient address (`error!`/`info!` with `%to`): third-party addresses end up in the logs. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY MEDIUM, residual after VEZHA-201 (the QA of VEZHA-201 raised it from LOW: points (3) and (7) are open, measured live; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are not limited at all: one member can add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client) and the platform mails every one of them, each leaving a send-log row of about 330 bytes (kept for a day) and an orphaned `otps` row (the delete route never removed it, older than VEZHA-201); (8) `send_email` logs every recipient address (`error!`/`info!` with `%to`): third-party addresses end up in the logs. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -3333,8 +3333,8 @@ async fn a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and
 }
 
 /// The cap belongs to the ADDRESS: three channels of two users and three spellings of one address
-/// (case only) share it; plus-addressing and a dotted local part are other addresses (nothing is
-/// folded beyond case and surrounding blanks), and so is any different address.
+/// (case only) share it; a dotted local part outside Gmail is another address, and so is any
+/// different address.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_address_cap_spans_channels_users_and_spelling_but_not_other_addresses() {
@@ -3377,25 +3377,22 @@ async fn the_address_cap_spans_channels_users_and_spelling_but_not_other_address
     assert!(is_address_capped(&fifth), "{}", fifth.text());
     assert_eq!(mails(&built), 3);
 
-    // other addresses are not touched: plus-addressing, a dotted local part, a different mailbox
-    for (n, address) in [
-        (2, "shared+1@vezha.test"),
-        (3, "sha.red@vezha.test"),
-        (4, "someone-else@vezha.test"),
-    ] {
+    // other addresses are not touched: a dotted local part (dots count outside Gmail) and a
+    // different mailbox (a +tag is the same mailbox since the TL review, see the tests of the folding)
+    for (n, address) in [(3, "sha.red@vezha.test"), (4, "someone-else@vezha.test")] {
         add_email_channel(&built, n, "owner_user_id", address).await;
         let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
         assert_eq!(sent.status, StatusCode::OK, "{address}: {}", sent.text());
     }
-    assert_eq!(mails(&built), 6);
+    assert_eq!(mails(&built), 5);
     assert_eq!(
         scalar(
             &built,
             "SELECT count(*)::text FROM email_verification_sends"
         )
         .await,
-        "4",
-        "four distinct addresses, one row each"
+        "3",
+        "three distinct addresses, one row each"
     );
 }
 
@@ -3570,7 +3567,7 @@ async fn the_address_window_slides_by_the_hour_and_by_the_day() {
 /// more, however it arrives.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_address_key_ignores_case_and_surrounding_blanks_only() {
+async fn the_address_key_ignores_case_and_surrounding_blanks_and_other_mailboxes_stay_apart() {
     assert_clean_environment();
     let db = TestDb::create().await.expect("create the test database");
     let client = raw_client(&db, "address-spelling").await;
@@ -3589,7 +3586,6 @@ async fn the_address_key_ignores_case_and_surrounding_blanks_only() {
         );
     }
     for other in [
-        "mixed+1@vezha.test",
         "mi.xed@vezha.test",
         "mixed@vezha.test.example",
         "mixed2@vezha.test",
@@ -4397,9 +4393,9 @@ fn the_send_log_key_is_the_hash_of_the_trimmed_lower_cased_address() {
     );
     assert_eq!(key("person@vezha.test").len(), 64);
     assert!(!key("person@vezha.test").contains("person"));
-    // NOT folded: plus-addressing and Gmail's dots are other addresses to this cap
-    assert_ne!(key("person+1@vezha.test"), key("person@vezha.test"));
-    assert_ne!(key("pe.rson@gmail.com"), key("person@gmail.com"));
+    // dots are significant outside Gmail (see the TL test of the folding rules below), and a
+    // different domain or a trailing dot is another address
+    assert_ne!(key("pe.rson@vezha.test"), key("person@vezha.test"));
     assert_ne!(key("person@vezha.test"), key("person@vezha.test."));
 }
 
@@ -4433,8 +4429,8 @@ fn the_send_log_key_is_the_mailbox_not_the_text_it_was_typed_in() {
     assert_eq!(key("Another Friend <PERSON@Vezha.TEST>"), plain);
     assert_eq!(key("  <person@vezha.test>\n"), plain);
     assert_eq!(key("\"Doe, Jane\" <person@vezha.test>"), plain);
-    // still not folded
-    assert_ne!(key("Friend <person+1@vezha.test>"), plain);
+    // a different mailbox is a different address (a +tag is folded since the TL review)
+    assert_eq!(key("Friend <person+1@vezha.test>"), plain);
     assert_ne!(key("Friend <other@vezha.test>"), plain);
     // text that is not a mailbox is never mailed: keyed as it stands, never the same as a mailbox
     assert_eq!(key("not an address"), key("  NOT AN ADDRESS "));
@@ -4495,6 +4491,132 @@ async fn display_name_spellings_of_one_mailbox_share_one_address_cap() {
         "1",
         "one mailbox, one row"
     );
+}
+
+/// TL review: the key folds what costs nothing to fold and cannot be a different mailbox for the
+/// purpose of this cap: case, blanks, a display name, the quotes of a quoted local part, a `+tag`
+/// (the key only: the stored address and the mail's recipient are untouched, and over-blocking one
+/// verification mail is harmless), and, for Gmail alone, the dots of the local part and the
+/// `googlemail.com` alias. Everything else stays apart: another local part, another domain, dots
+/// outside Gmail (their meaning is the provider's), a tag that is the whole local part.
+#[test]
+fn the_send_log_key_folds_case_display_names_quotes_plus_tags_and_gmail_dots_only() {
+    let key = super::email_verify_address_key;
+    let plain = key("victim@vezha.test");
+    for same in [
+        "victim+1@vezha.test",
+        "victim+2@vezha.test",
+        "VICTIM+Anything.At-All@Vezha.TEST",
+        "victim+@vezha.test",
+        "victim+a+b@vezha.test",
+        "Name <victim+7@vezha.test>",
+        "\"Doe, Jane\" <Victim+x@VEZHA.test>",
+        " <victim+3@vezha.test>\n",
+        "\"victim\"@vezha.test",
+        "\"victim+9\"@vezha.test",
+        "Name <\"victim\"@vezha.test>",
+    ] {
+        assert_eq!(key(same), plain, "{same:?} is the same mailbox");
+    }
+    for other in [
+        "victim2@vezha.test",
+        "vic.tim@vezha.test",
+        "victi@vezha.test",
+        "+victim@vezha.test",
+        "victim@vezha.test.example",
+        "victim@other.test",
+        "\"vic tim\"@vezha.test",
+        "\"a\\\"b\"@vezha.test",
+        "victim-1@vezha.test",
+    ] {
+        assert_ne!(key(other), plain, "{other:?} is another mailbox");
+    }
+    // a plus-sign local part of its own is not folded into the empty mailbox of every domain
+    assert_ne!(key("+a@vezha.test"), key("+b@vezha.test"));
+    // Gmail: dots, tags and the alias fold; elsewhere the dots do not
+    let gmail = key("person@gmail.com");
+    for same in [
+        "pe.rson@gmail.com",
+        "p.e.r.s.o.n+tag@gmail.com",
+        "Person@GMail.com",
+        "person@googlemail.com",
+        "pe.rson+x@GoogleMail.com",
+        "N <pe.rson@gmail.com>",
+    ] {
+        assert_eq!(key(same), gmail, "{same:?} is the same Gmail mailbox");
+    }
+    assert_ne!(key("pe.rson@gmail.com.test"), gmail);
+    assert_ne!(key("pe.rson@notgmail.com"), key("person@notgmail.com"));
+    assert_ne!(key("person2@gmail.com"), gmail);
+    // text that is no mailbox is never mailed: kept as it stands, never folded into a mailbox
+    assert_ne!(key("victim+1"), plain);
+    assert_eq!(key("not an address"), key(" NOT an Address "));
+}
+
+/// TL review: the plus-tag bypass the QA measured (40 mails to one mailbox in 5 s under fresh
+/// `victim+N@` spellings) is closed: every spelling of one mailbox, written with a +tag, a display
+/// name, quotes or other case, shares ONE allowance; the mails that did go out went to the same
+/// mailbox; a different mailbox is not affected.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn plus_tag_quoted_and_display_name_spellings_of_one_mailbox_share_one_address_cap() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    // (JSON-escaped: they go into config_json as they are)
+    let spellings = [
+        "victim+1@vezha.test",
+        "Friend <VICTIM+2@Vezha.Test>",
+        "\\\"victim\\\"@vezha.test",
+        "victim+3@vezha.test",
+        "victim+4@vezha.test",
+        "victim@vezha.test",
+        "\\\"victim+5\\\"@vezha.test",
+    ];
+    for (n, address) in spellings.iter().enumerate() {
+        add_email_channel(&built, n as u32 + 1, "owner_user_id", address).await;
+    }
+    add_email_channel(&built, 50, "owner_user_id", "victim2@vezha.test").await;
+    let mut answers = Vec::new();
+    for n in 1..=spellings.len() as u32 {
+        answers.push(send_to(&built, Who::Owner, &channel_uuid(n)).await);
+    }
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let capped = answers.iter().filter(|a| is_address_capped(a)).count();
+    assert_eq!(
+        (sent, capped),
+        (3, spellings.len() - 3),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    let delivered = built.mail.as_ref().expect("a mail env").messages();
+    assert_eq!(delivered.len(), 3);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "one mailbox, one row, whatever the spelling"
+    );
+    // the stored address is untouched (the fold is for the key only)
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT config_json FROM notification_channels WHERE id = '{}'",
+                channel_uuid(2)
+            )
+        )
+        .await,
+        r#"{"email":"Friend <VICTIM+2@Vezha.Test>"}"#
+    );
+    // another mailbox of the same domain still has its own allowance
+    let other = send_to(&built, Who::Owner, &channel_uuid(50)).await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text());
 }
 
 /// QA: the edges of the sliding windows are exact (a send exactly an hour or a day old no longer

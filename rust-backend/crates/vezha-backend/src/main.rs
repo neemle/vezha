@@ -7332,23 +7332,53 @@ const EMAIL_VERIFY_LIFETIME_FAILURES: i32 = 25;
 const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
 
 /// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
-/// MAILBOX the mail goes to, in lower case, with the surrounding blanks removed. `send_email`
-/// parses the stored text as a mailbox, so `Name <a@x.test>` and `Other <a@x.test>` (the channel
-/// route only wants an `@` and a `.`) are mailed at `a@x.test` and must share its allowance: the key
-/// is the address part of what the mail is addressed to (VEZHA-201 QA: keyed on the raw text, every
-/// display name was another address and the per-address cap was open to anyone). Text that does
-/// not parse as a mailbox is never mailed; it is keyed as it stands (trimmed, lower-cased).
-/// Plus-addressing (`a+1@x.test`) and Gmail's dots (`a.b@gmail.com` = `ab@gmail.com`) are
-/// deliberately NOT folded: the rules differ per provider, so they cannot be applied to an address in
-/// general, and an address written another way stays a separate address for this cap.
+/// MAILBOX the mail goes to, folded by `canonical_mailbox`. `send_email` parses the stored text as a
+/// mailbox with the very parser used here (`lettre::message::Mailbox`), so `Name <a@x.test>` and
+/// `Other <a@x.test>` (the channel route only wants an `@` and a `.`) are mailed at `a@x.test` and
+/// must share its allowance: the key is the address part of what the mail is addressed to (VEZHA-201
+/// QA: keyed on the raw text, every display name was another address and the per-address cap was open
+/// to anyone). Text that does not parse as a mailbox is never mailed; it is keyed as it stands
+/// (trimmed, lower-cased).
 fn email_verify_address_key(address: &str) -> String {
     use sha2::Digest;
     let trimmed = address.trim();
-    let mailbox = trimmed
-        .parse::<lettre::message::Mailbox>()
-        .map(|mailbox| mailbox.email.to_string())
-        .unwrap_or_else(|_| trimmed.to_string());
-    hex::encode(Sha256::digest(mailbox.to_lowercase().as_bytes()))
+    let canonical = match trimmed.parse::<lettre::message::Mailbox>() {
+        Ok(mailbox) => canonical_mailbox(mailbox.email.user(), mailbox.email.domain()),
+        Err(_) => trimmed.to_lowercase(),
+    };
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// The mailbox as the per-address cap sees it (the KEY only: the stored address and the mail's
+/// recipient are never changed). Lower case, and the spellings of one mailbox that cost nothing
+/// to write are folded, because each would otherwise be an address of its own with its own
+/// allowance (VEZHA-201 TL review: `victim+1@`, `victim+2@`, ... was 40 mails in 5 s):
+/// the quotes of a quoted local part (`"a"@x.test` is `a@x.test` to every mail server), a `+tag`
+/// (everything from the first `+`, unless the `+` starts the local part), and, for Gmail only,
+/// the dots of the local part and the `googlemail.com` alias. Over-folding is harmless (a
+/// verification mail is delayed, never lost; two real mailboxes `a+x@corp` and `a+y@corp` share an
+/// allowance); under-folding is the hole. What is NOT folded, because its meaning belongs to the
+/// provider: dots elsewhere, `-tag` or sub-domain addressing, Unicode and punycode spellings of a
+/// domain; the per-user daily cap (`EMAIL_VERIFY_SENDS_PER_USER_PER_DAY`) bounds those.
+fn canonical_mailbox(local: &str, domain: &str) -> String {
+    let mut domain = domain.to_lowercase();
+    let mut local = local.to_lowercase();
+    let unquoted = local
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|inner| !inner.contains(['"', '\\']))
+        .map(str::to_string);
+    if let Some(unquoted) = unquoted {
+        local = unquoted;
+    }
+    if let Some(plus) = local.find('+').filter(|plus| *plus > 0) {
+        local.truncate(plus);
+    }
+    if domain == "gmail.com" || domain == "googlemail.com" {
+        domain = "gmail.com".to_string();
+        local.retain(|c| c != '.');
+    }
+    format!("{local}@{domain}")
 }
 
 /// What `reserve_email_verify_send` decided.
