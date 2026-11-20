@@ -134,6 +134,13 @@ run_tier() {
     echo "  A server that is full or restarting during the run; see rust-backend/TESTING.md, \"Stale databases\"." >&2
     return 1
   fi
+  # VEZHA-238: a server with max_connections below the tier's need makes the harness refuse every test
+  # database (one panic per test, all alike). Say it once, at the end, where the eye is.
+  if [ "$name" = db ] && grep -qF 'the disposable Postgres allows only max_connections=' "$log_dir/${name}.log"; then
+    echo "backend-tests: ${name}: FAIL: the disposable Postgres has too few connections; the harness refused every test database (once per test above):" >&2
+    grep -m1 -oE 'the disposable Postgres allows only max_connections=.*' "$log_dir/${name}.log" >&2 || true
+    return 1
+  fi
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "backend-tests: ${name}: FAIL: TIMED OUT after ${bound} s (exit ${rc})." >&2
     echo "  A test is hanging. For the db tier the usual cause is a Postgres that accepts TCP connections but never answers:" >&2

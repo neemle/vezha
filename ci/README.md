@@ -73,7 +73,7 @@ uses `vezha-ci-pg-<run id or pid>-<attempt>`.
 The server is started with `-c max_connections=100` (VEZHA-238): the tier peaks at about 60
 connections at 8 threads and needs 100, Postgres's default, which a run must not depend on. The
 harness checks `SHOW max_connections` once per process and fails every test database creation with
-one message that names the fix when it is below 100 (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`; a
+one message that names the fix when it is below 100 (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`; `backend-tests.sh` repeats the message once at the end of the tier; a
 test pins that `start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` stay at or above
 it). A test database that the harness could not remove after retries is logged as `pg_test_harness:
 LEAKED DATABASE <name>` and `backend-tests.sh` fails the tier on that line.
