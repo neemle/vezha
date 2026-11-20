@@ -241,6 +241,18 @@ How the runner behaves (details in the `characterization.rs` header):
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
   the plain `cargo test` suite (320 tests since the TL review of VEZHA-182 (one more in `grpc_modes/db_outage_tests.rs`: the reconnect failure logs the connection error chain and never the connection string); 319 tests since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 317 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
+- Under CPU load the in-memory tier used to fail on its `/metrics` cases (`health_auth/metrics_with_admin_token`,
+  `_with_user_token`, and `_with_garbage_token` with `0x0001001D` in place of `0x0001001E`): 3 runs of 5 of the
+  whole plain tier under 48 busy loops, on the base too (VEZHA-182 TL review). The cause is not the cases: the suite
+  runs its 88 apps and identity-provider stubs on ONE thread, a request to the stub waits for the CPU among all of
+  them, and the production bound of one call to the identity provider (the HTTP client built by
+  `OidcConfig`, 10 s) turned a slow loopback answer into a transport error, which the code answers as `0x0001001D`
+  (`reqwest` `TimedOut`, seen by a diagnostic print). `OIDC_HTTP_TIMEOUT` is 10 s in the binary and 300 s in a test
+  process (`cfg(test)`): no test models an identity provider that never answers (`drop_connections` closes at once).
+  The test `agent_hub_tests::a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set` has its own 60 s
+  starvation guard and still fires when the process gets a few percent of one CPU (`docker run --cpus 4` plus 48
+  busy loops; not seen at 48 busy loops without a quota); the guard measures starvation of the process, not only
+  a deadlock.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
