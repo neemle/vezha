@@ -815,7 +815,10 @@ contains a certificate, a key, the test identity secret or a port.
   drives the 30 s refresh, `the_license_metric_counts_whole_days_on_the_database_calendar_in_every_time_zone`
   (`alert_eval/tests.rs`) the evaluator's metric, and the plain
   `the_licence_paths_take_their_dates_from_the_database_not_from_the_application_clock` keeps
-  `datetime::today()` out of `grpc_modes.rs` and `alert_eval.rs`. To run the WHOLE database tier in
+  the identifiers `today`, `tomorrow` and `now_utc` out of the production code of `grpc_modes.rs` and
+  `alert_eval.rs` (comments, literals and the inline test module are not scanned), and
+  `the_trial_licence_and_its_assignment_are_written_together_or_not_at_all` shows that the trial's licence and
+  assignment are one statement. To run the WHOLE database tier in
   another zone, set the server's default zone (`ALTER SYSTEM SET timezone TO 'Etc/GMT+12'` and
   `SELECT pg_reload_conf()` on the disposable Postgres, or start it with `-c timezone=...`): the tier
   must stay green in any zone (checked for Etc/GMT+12 and Pacific/Kiritimati at the VEZHA-180 fix). The hours in which a
@@ -825,8 +828,15 @@ contains a certificate, a key, the test identity secret or a port.
   under such a shift whatever the code does (41 of 291 on the base, 37 of 295 on the fix at VEZHA-180), so compare the
   failing SETS of two builds, not the count (under the shift `handshake_policy_refresh`, `telemetry_acceptance` and
   `an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect` fail on the base and pass with the fix:
-  they fail on the base only because of the licence date). Still on the UTC date, and NOT part of the fix (display only, they never decide
-  an ingest mode): the `is_active` / `is_pending` labels of the web API's licence responses
+  they fail on the base only because of the licence date). A cleaner way to see the licence tests at any hour of the day
+  (VEZHA-180 QA): run a Debian `postgres` (the disposable pg.lite is one static executable and cannot be preloaded) AND the
+  test binary with the SAME libfaketime offset (`FAKETIME="<seconds>s"` against the real clock, computed once for both), so the
+  application's UTC date and the database's `CURRENT_DATE` come from one clock that says the hour you want; then nothing
+  that compares the database's `NOW()` with the application clock fails, and the four zone tests are red on the unfixed code at
+  every hour (the policy-refresh test too since the QA made it compare the telemetry's days with the database's own count; the
+  evaluator test of the old licence metric stays green on the unfixed code, because it runs in the server's own zone). Still on the UTC date, and NOT part of the fix (display only, they never decide
+  an ingest mode; but a trial made on the database's day shows as `isPending`/not `isActive` in the web API until UTC midnight
+  when the database is AHEAD of UTC, observed live at Pacific/Kiritimati and Europe/Paris at 23:00-24:00 UTC): the `is_active` / `is_pending` labels of the web API's licence responses
   (`license_response_from_row(.., datetime::today())`, `list_server_license_assignments`,
   `assign_license_to_server`, `cancel_license`), the default start of `create_license`
   (`datetime::tomorrow()`) and the activation day of `assign_license_to_server`
