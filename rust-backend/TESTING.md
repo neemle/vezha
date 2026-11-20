@@ -233,13 +233,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 73 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (270 tests since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (276 tests since the QA of VEZHA-201: 6 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 46 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (278 tests, 276 before the two plain tests of VEZHA-201) about 4 s.
+  the plain `cargo test` suite (279 tests, 276 before the three plain tests of VEZHA-201 and its QA) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -552,7 +552,10 @@ an agent that is really connected to the hub.
   the caller to request a new code, which send-otp refuses while the lock runs. No answer carries the
   address or a count.
   Design: cap 1 is ONE upsert on `email_verification_sends` (one row per address, key = SHA-256 of the
-  address lower-cased and trimmed, NOTHING more: plus-addressing and Gmail dots are other addresses), the
+  MAILBOX the mail goes to, lower-cased and trimmed (a display name in front of the address is not another
+  address; the QA of VEZHA-201 found that keying the raw text left the cap open to anyone), NOTHING more:
+  plus-addressing and Gmail dots are other addresses, and since only the channels that exist now are counted
+  (cap 2) one member can still rotate through unlimited spellings, see `PINNED_QUESTIONABLE`), the
   `WHERE` of its `ON CONFLICT DO UPDATE` checks both windows on the locked, latest version of the row,
   so exactly the allowance gets through under any number of connections or replicas
   (`forty_connections_record_exactly_three_sends_to_one_address`, the daily twin, and a two-replica live
@@ -597,7 +600,15 @@ an agent that is really connected to the hub.
   `an_expired_code_costs_no_lifetime_attempt`, `forty_connections_are_given_exactly_25_lifetime_attempts`,
   `the_schema_script_adds_the_verification_cap_state_to_an_existing_database` (database tier) and
   `the_send_log_key_is_the_hash_of_the_trimmed_lower_cased_address`, `the_verification_caps_are_the_agreed_numbers`
-  (plain). No recorded snapshot changed (no existing case reaches a cap); the refusals are pinned by these tests.
+  (plain). QA additions: `the_send_log_key_is_the_mailbox_not_the_text_it_was_typed_in` (plain),
+  `display_name_spellings_of_one_mailbox_share_one_address_cap`,
+  `the_window_edges_are_exact_a_backwards_clock_frees_nothing_and_the_row_stays_bounded`,
+  `another_users_channel_can_neither_be_locked_nor_mailed`,
+  `every_table_shape_the_insert_has_always_accepted_still_takes_a_channel` (the eight column variants),
+  `the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_address` and
+  `two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_own_rows` (the repair step, forced
+  with a slow trigger: the 40-connection test cannot promise it runs) (database tier).
+  No recorded snapshot changed (no existing case reaches a cap); the refusals are pinned by these tests.
 - **Join and reconnect code attempt limit (VEZHA-165).** The codes the two routes above mint are
   redeemed through the Enrollment service (`grpc_modes.rs`): `JoinWithOtp` against
   `cluster_join_otps` (one row per cluster) and `ReconnectWithOtp` against `server_reconnect_otps` (one

@@ -155,7 +155,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY LOW, residual after VEZHA-201 (it was MEDIUM: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is normalised by case and surrounding blanks only: `a+1@x.test` and Gmail's `a.b@gmail.com` are other addresses to the cap, so one mailbox can be reached under many spellings, each with its own allowance, and each spelling is also its own target for guessing (a member's ten unverified channels can use ten spellings: up to 100 mails a day to one mailbox from one account; more accounts, more); folding them needs provider-specific rules and is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY MEDIUM, residual after VEZHA-201 (the QA of VEZHA-201 raised it from LOW: points (3) and (7) are open, measured live; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, lower-cased (a display name in front of it, `Name <a@x.test>`, is not another address: fixed by the QA of VEZHA-201, it was open to anyone), and nothing more: `a+1@x.test` and Gmail's `a.b@gmail.com` are other addresses to the cap, so one mailbox can be reached under unlimited spellings, each with its own allowance, and each spelling is also its own target for guessing. It is NOT limited to the ten spellings of a member's ten unverified channels: the cap counts unverified channels that exist now, so add, send, delete and add again gives a new spelling every time (measured live: 40 codes, mailed to one mailbox under 40 plus-tags, in 5 s from one account, the same speed as before the fix; no per-user send cap exists); folding them needs provider-specific rules and is a product decision, a per-user daily cap on verification sends would bound it without any; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are not limited at all: one member can add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client) and the platform mails every one of them, each leaving a send-log row of about 330 bytes (kept for a day) and an orphaned `otps` row (the delete route never removed it, older than VEZHA-201); (8) `send_email` logs every recipient address (`error!`/`info!` with `%to`): third-party addresses end up in the logs. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -4572,6 +4572,242 @@ async fn the_window_edges_are_exact_a_backwards_clock_frees_nothing_and_the_row_
     assert!(
         longest <= super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY as i32,
         "the row held {longest} send times"
+    );
+}
+
+/// QA: `insert_notification_channel` replaced eight hand-written INSERT variants (a `config_json`
+/// or a `config` column, with or without `created_at` and `verified`). Every one of the eight table
+/// shapes still takes a channel, stores its config, applies the per-user cap to Email channels only
+/// (a table without `verified` has no verified channels, so every Email channel counts), and lets
+/// other types through.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "table-shapes").await;
+    for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
+        for has_created_at in [true, false] {
+            for has_verified in [true, false] {
+                let shape = format!("{config_column} created_at={has_created_at} verified={has_verified}");
+                let mut ddl = format!(
+                    "DROP TABLE IF EXISTS notification_channels CASCADE; \
+                     CREATE TABLE notification_channels (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
+                     type TEXT NOT NULL, {config_column} {config_type} NOT NULL"
+                );
+                if has_created_at {
+                    ddl.push_str(", created_at TIMESTAMPTZ NOT NULL DEFAULT now()");
+                }
+                if has_verified {
+                    ddl.push_str(", verified BOOLEAN NOT NULL DEFAULT FALSE");
+                }
+                ddl.push(')');
+                client.batch_execute(&ddl).await.expect(&shape);
+                let user = Uuid::new_v4();
+                for n in 0..10 {
+                    let outcome =
+                        super::insert_notification_channel(&client, &email_channel_of(user, n))
+                            .await
+                            .map_err(|err| format!("{err:?}"));
+                    assert!(
+                        matches!(outcome, Ok(super::ChannelInsert::Created)),
+                        "{shape}: email {n}"
+                    );
+                }
+                let eleventh =
+                    super::insert_notification_channel(&client, &email_channel_of(user, 10))
+                        .await
+                        .map_err(|err| format!("{err:?}"));
+                assert!(
+                    matches!(eleventh, Ok(super::ChannelInsert::CapReached)),
+                    "{shape}: the eleventh"
+                );
+                let mut telegram = email_channel_of(user, 99);
+                telegram.channel_type = "Telegram".to_string();
+                telegram.config_json = r#"{"chat_id":1}"#.to_string();
+                let outcome = super::insert_notification_channel(&client, &telegram)
+                    .await
+                    .map_err(|err| format!("{err:?}"));
+                assert!(
+                    matches!(outcome, Ok(super::ChannelInsert::Created)),
+                    "{shape}: telegram"
+                );
+                let rows: i64 = client
+                    .query_one("SELECT count(*) FROM notification_channels", &[])
+                    .await
+                    .expect(&shape)
+                    .get(0);
+                assert_eq!(rows, 11, "{shape}");
+                let stored: String = client
+                    .query_one(
+                        &format!(
+                            "SELECT {config_column}::text FROM notification_channels \
+                             WHERE type = 'Telegram'"
+                        ),
+                        &[],
+                    )
+                    .await
+                    .expect(&shape)
+                    .get(0);
+                assert!(stored.contains("chat_id"), "{shape}: {stored}");
+            }
+        }
+    }
+}
+
+/// QA: the per-user cap counts the user's own unverified Email channels and nobody else's: ten
+/// channels of one user at an address do not stop another user from adding a channel at the same
+/// address (that is the per-ADDRESS cap's business), and one user at the cap does not stop another
+/// who has none.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_per_user_cap_counts_only_the_users_own_channels_even_at_the_same_address() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "cap-two-users").await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, name) in [(first, "first"), (second, "second")] {
+        client
+            .execute(
+                "INSERT INTO app_users (id, email, password, name, is_admin) \
+                 VALUES ($1, $2, 'x', $3, false)",
+                &[&id, &format!("{name}@vezha.test"), &name],
+            )
+            .await
+            .expect("a user");
+    }
+    let same_address = |user: Uuid| {
+        let mut channel = email_channel_of(user, 0);
+        channel.config_json = r#"{"email":"shared@vezha.test"}"#.to_string();
+        channel
+    };
+    for n in 0..10 {
+        let outcome = super::insert_notification_channel(&client, &same_address(first))
+            .await
+            .map_err(|err| format!("{err:?}"));
+        assert!(
+            matches!(outcome, Ok(super::ChannelInsert::Created)),
+            "first user, channel {n}"
+        );
+    }
+    assert!(matches!(
+        super::insert_notification_channel(&client, &same_address(first)).await,
+        Ok(super::ChannelInsert::CapReached)
+    ));
+    for n in 0..10 {
+        let outcome = super::insert_notification_channel(&client, &same_address(second))
+            .await
+            .map_err(|err| format!("{err:?}"));
+        assert!(
+            matches!(outcome, Ok(super::ChannelInsert::Created)),
+            "second user, channel {n}: the first user's channels at the same address are not hers"
+        );
+    }
+    assert!(matches!(
+        super::insert_notification_channel(&client, &same_address(second)).await,
+        Ok(super::ChannelInsert::CapReached)
+    ));
+}
+
+/// QA: the REPAIR step of the per-user cap, forced. A slow trigger on the insert makes two creates
+/// (two connections, as two replicas would be) both read nine channels before either has stored its
+/// row, so the guard of the INSERT lets both through and only the recount afterwards can keep the user
+/// at ten. It must take back its OWN new row (never an older channel of the user, which may be in use),
+/// leave at most ten, and every answer must match the table: `Created` is a row that is there,
+/// `CapReached` is a row that is not. (The 40-connection test cannot promise that the repair runs at
+/// all: its statements are too short to overlap reliably.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_own_rows() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "repair-setup").await;
+    let user = Uuid::new_v4();
+    admin
+        .execute(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ($1, 'repair@vezha.test', 'x', 'repair', false)",
+            &[&user],
+        )
+        .await
+        .expect("a user");
+    let mut old = Vec::new();
+    for n in 0..9 {
+        let channel = email_channel_of(user, n);
+        old.push(channel.id);
+        assert!(matches!(
+            super::insert_notification_channel(&admin, &channel).await,
+            Ok(super::ChannelInsert::Created)
+        ));
+    }
+    admin
+        .batch_execute(
+            "CREATE TABLE qa_deleted (id UUID); \
+             CREATE FUNCTION qa_slow() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$; \
+             CREATE TRIGGER qa_slow BEFORE INSERT ON notification_channels \
+               FOR EACH ROW WHEN (NEW.config_json LIKE '%slow%') EXECUTE FUNCTION qa_slow(); \
+             CREATE FUNCTION qa_log_delete() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN INSERT INTO qa_deleted VALUES (OLD.id); RETURN OLD; END $$; \
+             CREATE TRIGGER qa_log_delete AFTER DELETE ON notification_channels \
+               FOR EACH ROW EXECUTE FUNCTION qa_log_delete();",
+        )
+        .await
+        .expect("the probes");
+
+    let slow = |n: u32| {
+        let mut channel = email_channel_of(user, 100 + n);
+        channel.config_json = format!(r#"{{"email":"slow{n}@vezha.test"}}"#);
+        channel
+    };
+    let (first, second) = (slow(1), slow(2));
+    let (a, b) = (
+        raw_client(&db, "repair-a").await,
+        raw_client(&db, "repair-b").await,
+    );
+    let (ra, rb) = tokio::join!(
+        super::insert_notification_channel(&a, &first),
+        super::insert_notification_channel(&b, &second)
+    );
+    let created = |outcome: Result<super::ChannelInsert, super::ApiError>| {
+        matches!(outcome, Ok(super::ChannelInsert::Created))
+    };
+    let (a_created, b_created) = (created(ra), created(rb));
+    assert!(
+        !(a_created && b_created),
+        "the user would be left with eleven channels"
+    );
+
+    let rows: Vec<Uuid> = admin
+        .query(
+            "SELECT id FROM notification_channels WHERE type = 'Email' AND NOT verified",
+            &[],
+        )
+        .await
+        .expect("rows")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(rows.len() <= 10, "{} unverified channels", rows.len());
+    for id in &old {
+        assert!(rows.contains(id), "an older channel of the user was taken back");
+    }
+    assert_eq!(rows.contains(&first.id), a_created, "answer and row differ (first)");
+    assert_eq!(rows.contains(&second.id), b_created, "answer and row differ (second)");
+    let deleted: Vec<Uuid> = admin
+        .query("SELECT id FROM qa_deleted", &[])
+        .await
+        .expect("deleted")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(
+        !deleted.is_empty(),
+        "the race did not happen: the repair never ran"
+    );
+    assert!(
+        deleted.iter().all(|id| *id == first.id || *id == second.id),
+        "the repair took back a row that was not its own: {deleted:?}"
     );
 }
 

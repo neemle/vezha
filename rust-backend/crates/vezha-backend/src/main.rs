@@ -6986,10 +6986,17 @@ async fn insert_notification_channel(
         values.push(format!("${}::timestamptz", params.len()));
     }
     params.push(&cap);
+    // A table without a `verified` column (a shape the start-up script never leaves behind, but
+    // this function has always accepted) has no verified channels: every Email channel counts.
+    let unverified_only = if has_verified {
+        " AND verified = false"
+    } else {
+        ""
+    };
     let sql = format!(
         "INSERT INTO notification_channels ({}) SELECT {} \
          WHERE $3::text <> 'Email' OR (SELECT count(*) FROM notification_channels \
-         WHERE user_id = $2::uuid AND type = 'Email' AND verified = false) < ${}::bigint",
+         WHERE user_id = $2::uuid AND type = 'Email'{unverified_only}) < ${}::bigint",
         columns.join(", "),
         values.join(", "),
         params.len()
@@ -7005,8 +7012,10 @@ async fn insert_notification_channel(
     if channel.channel_type == "Email" {
         let total: i64 = client
             .query_one(
-                "SELECT count(*) FROM notification_channels \
-                 WHERE user_id = $1 AND type = 'Email' AND verified = false",
+                &format!(
+                    "SELECT count(*) FROM notification_channels \
+                     WHERE user_id = $1 AND type = 'Email'{unverified_only}"
+                ),
                 &[&channel.user_id],
             )
             .await
