@@ -6979,8 +6979,12 @@ async fn the_licence_check_and_the_day_count_agree_at_the_day_boundary_in_every_
     // on the database's today is valid with 0 days left, ending yesterday it is over (-1),
     // ending tomorrow it is valid with 1 day left, and one that starts tomorrow does not count
     // yet; in every zone.
+    let mut other_day = 0;
     for zone in LICENCE_ZONES {
         let world = World::create_in_zone(zone).await;
+        if world.today != datetime::today() {
+            other_day += 1;
+        }
         let ingress = Ingress::start(&world.app.state).await;
         let enrollment = Enrollment::start(&world.app.state).await;
         let client = enrollment.client().await;
@@ -7026,6 +7030,11 @@ async fn the_licence_check_and_the_day_count_agree_at_the_day_boundary_in_every_
             "zone {zone}: a licence that starts tomorrow: {w:?}"
         );
     }
+    // a zone list reduced to UTC would make this test pass vacuously on the unfixed code too
+    assert!(
+        other_day >= 1,
+        "the zones must include one whose calendar day differs from UTC's right now"
+    );
 }
 
 #[tokio::test]
@@ -7216,9 +7225,19 @@ fn the_pin_of_the_licence_paths_sees_code_and_only_code() {
         .filter(|(_, word)| *word == "today")
         .map(|(line, _)| line)
         .collect();
-    assert_eq!(calls, vec![6], "only the spaced-out call, on its own line: {code:?}");
-    assert!(code.contains("crate::datetime::\n    today ();"), "{code:?}");
-    assert!(!code.contains("more"), "the test module is cut off: {code:?}");
+    assert_eq!(
+        calls,
+        vec![6],
+        "only the spaced-out call, on its own line: {code:?}"
+    );
+    assert!(
+        code.contains("crate::datetime::\n    today ();"),
+        "{code:?}"
+    );
+    assert!(
+        !code.contains("more"),
+        "the test module is cut off: {code:?}"
+    );
 }
 
 #[test]
@@ -7274,7 +7293,9 @@ async fn the_trial_licence_and_its_assignment_are_written_together_or_not_at_all
         async move {
             let sql = match table {
                 "licenses" => "SELECT count(*) FROM licenses WHERE customer_id = $1",
-                _ => "SELECT count(*) FROM server_license_assignments sla JOIN licenses l ON l.id = sla.license_id WHERE l.customer_id = $1",
+                _ => {
+                    "SELECT count(*) FROM server_license_assignments sla JOIN licenses l ON l.id = sla.license_id WHERE l.customer_id = $1"
+                }
             };
             db.query_one(sql, &[&owner]).await.unwrap().get::<_, i64>(0)
         }
@@ -7283,7 +7304,10 @@ async fn the_trial_licence_and_its_assignment_are_written_together_or_not_at_all
 
     let missing_server = Uuid::new_v4();
     let refused = crate::grpc_modes::issue_trial_license(&world.db, missing_server, owner).await;
-    assert!(refused.is_err(), "a server that does not exist cannot get a licence");
+    assert!(
+        refused.is_err(),
+        "a server that does not exist cannot get a licence"
+    );
     assert_eq!(
         (count("licenses").await, count("assignments").await),
         (licences, assignments),
