@@ -6645,7 +6645,7 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
 
     // the lock is released: the request completes on the connection it was on
     client.batch_execute("ROLLBACK").await.expect("release");
-    let status = within("the request to complete", STEP, async { request.await })
+    let status = within("the request to complete", STEP, request)
         .await
         .expect("the request task");
     assert!(status.contains(" 200 "), "{status}");
