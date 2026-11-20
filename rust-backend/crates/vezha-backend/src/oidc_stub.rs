@@ -31,13 +31,18 @@
 //!    when the `kid` is missing), `Validation::new(RS256)` with `exp`
 //!    checked (default leeway 60 s), `iss` must equal `issuer_url` OR
 //!    `external_issuer_url`, `aud` NOT validated, then
-//!    `realm_access.roles` must contain `platform-admin`. Every failure
-//!    yields `false` (= "not admin"), never an error: **this check can only
-//!    deny admin, it cannot reject the request**. (reads: claims only; the
-//!    JWKS is the only other input)
+//!    `realm_access.roles` must contain `platform-admin`. The answer is an
+//!    `AdminVerdict` (VEZHA-213), never an error: **this check can only
+//!    deny admin, it cannot reject the request**. `Admin` and `NotAdmin` are
+//!    decisions (`NotAdmin` covers a verified token without the role AND every
+//!    failed authentication: bad signature, expired, wrong issuer, no `kid`, a
+//!    `kid` the fetched JWKS does not publish); `Unknown` means the JWKS could not
+//!    be fetched or parsed, so the token was never checked. (reads: claims only;
+//!    the JWKS is the only other input)
 //! 5. The result is written back: `app_users.is_admin` is overwritten with
-//!    the claim result when it differs (DB) - the token claim, not the
-//!    stored flag, is authoritative. Exception (read from the code, not
+//!    the claim result when it differs (DB) and the verdict is a decision - the
+//!    token claim, not the stored flag, is authoritative; on `Unknown` nothing is
+//!    written and the request is merely not elevated. Exception (read from the code, not
 //!    reachable by these tests): a user found only in the legacy `users`
 //!    table is returned by `ensure_oidc_user_db` with the legacy
 //!    `is_platform_admin` flag before any claim sync, so on that first
@@ -208,6 +213,19 @@ pub(crate) enum UserinfoMode {
     Fixed { status: u16, body: &'static str },
 }
 
+/// (VEZHA-213) How the stub's JWKS endpoint answers. Everything but `Serve` is "the
+/// identity provider's key set cannot be used" while userinfo keeps working: the
+/// state of a backend whose hourly JWKS cache expired during a key-set outage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JwksMode {
+    /// The published keys (the default).
+    Serve,
+    /// This status with a JSON error body (a 500 from a struggling Keycloak).
+    Status(u16),
+    /// 200 with a body that is not a key set.
+    Garbage,
+}
+
 /// (VEZHA-44) How the stub's `/token` endpoint behaves. The login, refresh
 /// and code-exchange routes of the backend POST a form here.
 #[derive(Clone, Debug)]
@@ -270,6 +288,8 @@ struct StubState {
     /// Published JWKS entries: `(kid, key)`.
     published: Mutex<Vec<(String, &'static TestKey)>>,
     userinfo_mode: Mutex<UserinfoMode>,
+    /// (VEZHA-213) See [`JwksMode`].
+    jwks_mode: Mutex<JwksMode>,
     token_mode: Mutex<TokenMode>,
     /// Raw `application/x-www-form-urlencoded` body of the last `/token` call.
     last_token_form: Mutex<Option<String>>,
@@ -400,11 +420,21 @@ async fn serve_admin_user(
     }
 }
 
-async fn serve_jwks(State(state): State<Arc<StubState>>) -> Json<serde_json::Value> {
+async fn serve_jwks(State(state): State<Arc<StubState>>) -> Response {
     state.jwks_hits.fetch_add(1, Ordering::SeqCst);
     let hook = state.jwks_hook.lock().unwrap().clone();
     if let Some(hook) = hook {
         hook().await;
+    }
+    let jwks_mode = *state.jwks_mode.lock().unwrap();
+    match jwks_mode {
+        JwksMode::Serve => {}
+        JwksMode::Status(status) => {
+            return fixed_json_response(status, r#"{"error":"stub_jwks_failure"}"#.to_string());
+        }
+        JwksMode::Garbage => {
+            return fixed_json_response(200, "<html>this is not a key set</html>".to_string());
+        }
     }
     if *state.admin_mode.lock().unwrap() == AdminMode::Unreachable {
         // From now on every NEW connection is dropped (see AdminMode).
@@ -417,7 +447,7 @@ async fn serve_jwks(State(state): State<Arc<StubState>>) -> Json<serde_json::Val
         .iter()
         .map(|(kid, key)| key.jwk(kid))
         .collect();
-    Json(serde_json::json!({ "keys": keys }))
+    Json(serde_json::json!({ "keys": keys })).into_response()
 }
 
 /// Claims as the stub reads them back; superset of what the backend needs.
@@ -526,6 +556,7 @@ impl OidcStub {
             dropping: std::sync::atomic::AtomicBool::new(false),
             published: Mutex::new(vec![(PRIMARY_KID.to_string(), &PRIMARY)]),
             userinfo_mode: Mutex::new(UserinfoMode::Strict),
+            jwks_mode: Mutex::new(JwksMode::Serve),
             token_mode: Mutex::new(TokenMode::Fixed {
                 status: 400,
                 body: r#"{"error":"invalid_grant"}"#.to_string(),
@@ -614,6 +645,13 @@ impl OidcStub {
 
     pub(crate) fn set_userinfo_mode(&self, mode: UserinfoMode) {
         *self.state.userinfo_mode.lock().unwrap() = mode;
+    }
+
+    /// (VEZHA-213) How the JWKS endpoint answers from now on. Userinfo is not
+    /// affected, so `Status` / `Garbage` model a key-set outage with a working
+    /// identity provider otherwise.
+    pub(crate) fn set_jwks_mode(&self, mode: JwksMode) {
+        *self.state.jwks_mode.lock().unwrap() = mode;
     }
 
     /// (VEZHA-44) Number of times the `/token` endpoint was called.

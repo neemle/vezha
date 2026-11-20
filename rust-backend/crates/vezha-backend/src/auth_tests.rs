@@ -48,7 +48,7 @@ async fn verifier_accepts_a_valid_admin_token() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(verify_admin_role(&oidc, &token).await);
+    assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1, "the JWKS was fetched from the stub");
 }
 
@@ -77,7 +77,11 @@ async fn verifier_denies_admin_without_the_platform_admin_role() {
     ];
     for (label, spec) in cases {
         let token = stub.mint(&spec);
-        assert!(!verify_admin_role(&oidc, &token).await, "{label}");
+        assert_eq!(
+            verify_admin_role(&oidc, &token).await,
+            AdminVerdict::NotAdmin,
+            "{label}"
+        );
     }
 }
 
@@ -108,7 +112,11 @@ async fn verifier_rejects_a_token_signed_by_an_unknown_key() {
         ("real key, unpublished kid", real_key_unknown_kid),
     ] {
         let oidc = stub.oidc_config(); // cold cache each time
-        assert!(!verify_admin_role(&oidc, &token).await, "{label}");
+        assert_eq!(
+            verify_admin_role(&oidc, &token).await,
+            AdminVerdict::NotAdmin,
+            "{label}"
+        );
     }
 }
 
@@ -129,23 +137,29 @@ async fn unknown_key_rejection_is_real_not_a_cache_artefact() {
 
     // Warm the cache with a legitimate token: one JWKS fetch, key cached.
     let valid = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(verify_admin_role(&oidc, &valid).await);
+    assert_eq!(verify_admin_role(&oidc, &valid).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 1);
 
     // Cache fresh, `kid` missing -> the verifier must go back to the JWKS
     // (fetch #2) and still say no: a real lookup, not a stale-cache miss.
-    assert!(!verify_admin_role(&oidc, &rogue).await);
+    assert_eq!(
+        verify_admin_role(&oidc, &rogue).await,
+        AdminVerdict::NotAdmin
+    );
     assert_eq!(stub.jwks_hits(), 2, "an unknown kid forces a JWKS refresh");
 
     // Control: publish the rogue key too; the same token now verifies.
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY), (ROGUE_KID, &ROGUE)]);
-    assert!(verify_admin_role(&oidc, &rogue).await);
+    assert_eq!(verify_admin_role(&oidc, &rogue).await, AdminVerdict::Admin);
     assert_eq!(stub.jwks_hits(), 3);
 
     // Withdraw it again: a cold config rejects the very same token.
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
     let cold = stub.oidc_config();
-    assert!(!verify_admin_role(&cold, &rogue).await);
+    assert_eq!(
+        verify_admin_role(&cold, &rogue).await,
+        AdminVerdict::NotAdmin
+    );
 }
 
 /// Documents current behaviour (not an endorsement; tracked as VEZHA-55, so a
@@ -158,14 +172,18 @@ async fn verifier_keeps_trusting_a_cached_key_after_it_is_withdrawn() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(verify_admin_role(&oidc, &token).await);
+    assert_eq!(verify_admin_role(&oidc, &token).await, AdminVerdict::Admin);
     stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
-    assert!(
+    assert_eq!(
         verify_admin_role(&oidc, &token).await,
+        AdminVerdict::Admin,
         "cache hit: no refetch while the cache is fresh and the kid is present"
     );
     assert_eq!(stub.jwks_hits(), 1);
-    assert!(!verify_admin_role(&stub.oidc_config(), &token).await);
+    assert_eq!(
+        verify_admin_role(&stub.oidc_config(), &token).await,
+        AdminVerdict::NotAdmin
+    );
 }
 
 #[tokio::test]
@@ -173,22 +191,38 @@ async fn verifier_rejects_expired_and_malformed_tokens() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
     let expired = stub.mint(&TokenSpec::user("a@vezha.test").admin().expired());
-    assert!(!verify_admin_role(&oidc, &expired).await, "expired");
+    assert_eq!(
+        verify_admin_role(&oidc, &expired).await,
+        AdminVerdict::NotAdmin,
+        "expired"
+    );
 
     let no_kid = stub.mint(&TokenSpec::user("a@vezha.test").admin().without_kid());
-    assert!(!verify_admin_role(&oidc, &no_kid).await, "no kid header");
+    assert_eq!(
+        verify_admin_role(&oidc, &no_kid).await,
+        AdminVerdict::NotAdmin,
+        "no kid header"
+    );
 
     let hs256 = stub.mint_hs256_confusion("a@vezha.test");
-    assert!(!verify_admin_role(&oidc, &hs256).await, "HS256 confusion");
+    assert_eq!(
+        verify_admin_role(&oidc, &hs256).await,
+        AdminVerdict::NotAdmin,
+        "HS256 confusion"
+    );
 
     for junk in ["", "not-a-jwt", "a.b.c"] {
-        assert!(!verify_admin_role(&oidc, junk).await, "junk {junk:?}");
+        assert_eq!(
+            verify_admin_role(&oidc, junk).await,
+            AdminVerdict::NotAdmin,
+            "junk {junk:?}"
+        );
     }
 
     // Control: the same minter with no knob set is accepted, so the above
     // failures are the knobs' doing.
     let good = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(verify_admin_role(&oidc, &good).await);
+    assert_eq!(verify_admin_role(&oidc, &good).await, AdminVerdict::Admin);
 }
 
 #[tokio::test]
@@ -196,28 +230,37 @@ async fn verifier_checks_the_issuer_against_the_configured_urls() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
     let wrong = stub.mint(&TokenSpec::user("a@vezha.test").admin().wrong_issuer());
-    assert!(!verify_admin_role(&oidc, &wrong).await, "wrong issuer");
+    assert_eq!(
+        verify_admin_role(&oidc, &wrong).await,
+        AdminVerdict::NotAdmin,
+        "wrong issuer"
+    );
 
     // The external issuer URL is accepted as well as the internal one.
     let external = "https://auth.vezha.test/realms/vezha-test";
     let oidc = build_oidc_config_from(stub.settings(&[("OIDC_EXTERNAL_ISSUER_URL", external)]))
         .expect("config");
     let via_external = stub.mint(&TokenSpec::user("a@vezha.test").admin().issuer(external));
-    assert!(
+    assert_eq!(
         verify_admin_role(&oidc, &via_external).await,
+        AdminVerdict::Admin,
         "external issuer"
     );
     let via_internal = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(
+    assert_eq!(
         verify_admin_role(&oidc, &via_internal).await,
+        AdminVerdict::Admin,
         "internal issuer"
     );
-    assert!(
-        !verify_admin_role(&oidc, &wrong).await,
+    assert_eq!(
+        verify_admin_role(&oidc, &wrong).await,
+        AdminVerdict::NotAdmin,
         "wrong issuer still denied"
     );
 }
 
+/// Fails closed (no elevation) AND says so: the token could not be checked, which is
+/// `Unknown`, not the decision "not an admin" (VEZHA-213).
 #[tokio::test]
 async fn verifier_fails_closed_when_the_jwks_endpoint_is_unreachable() {
     let stub = OidcStub::start().await;
@@ -226,7 +269,12 @@ async fn verifier_fails_closed_when_the_jwks_endpoint_is_unreachable() {
         build_oidc_config_from(stub.settings(&[("OIDC_JWKS_URL", "http://127.0.0.1:1/certs")]))
             .expect("config");
     let token = stub.mint(&TokenSpec::user("a@vezha.test").admin());
-    assert!(!verify_admin_role(&oidc, &token).await);
+    let verdict = verify_admin_role(&oidc, &token).await;
+    assert_eq!(verdict, AdminVerdict::Unknown);
+    assert!(
+        !verdict.is_admin(),
+        "an unverified token never elevates the request"
+    );
 }
 
 // ---------------------------------------------------------------------------

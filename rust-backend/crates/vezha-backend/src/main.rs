@@ -36,6 +36,8 @@ mod alert_pipeline;
 #[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
+mod auth_admin_sync_tests;
+#[cfg(test)]
 mod auth_db_outage_tests;
 #[cfg(test)]
 mod auth_tests;
@@ -284,7 +286,45 @@ struct OidcConfig {
     /// Service account client credentials (preferred over admin user/password)
     service_client_id: Option<String>,
     service_client_secret: Option<String>,
+    /// Bounds the warning `verify_admin_role` logs when it cannot verify a token
+    /// (VEZHA-213): while the JWKS endpoint is down EVERY authenticated request
+    /// ends there, so an unbounded warning would be one line per request.
+    admin_unverified_warn: Arc<WarnThrottle>,
 }
+
+/// At most one log line per window, counting what it swallowed (VEZHA-213).
+struct WarnThrottle {
+    /// When the last line was let through, and how many were held back since.
+    state: std::sync::Mutex<(Option<Instant>, u64)>,
+}
+
+impl WarnThrottle {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((None, 0)),
+        }
+    }
+
+    /// `Some(held_back)` when the caller should log now (`held_back` lines were
+    /// swallowed since the previous one), `None` when this one is swallowed.
+    fn admit(&self, now: Instant, window: StdDuration) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.0 {
+            Some(last) if now.saturating_duration_since(last) < window => {
+                state.1 += 1;
+                None
+            }
+            _ => {
+                let held_back = state.1;
+                *state = (Some(now), 0);
+                Some(held_back)
+            }
+        }
+    }
+}
+
+/// One "could not verify the admin role" warning per this long (VEZHA-213).
+const ADMIN_UNVERIFIED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 struct JwksCacheInner {
     /// kid -> decoding key. Empty until first refresh.
@@ -1975,6 +2015,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         realm,
         service_client_id,
         service_client_secret,
+        admin_unverified_warn: Arc::new(WarnThrottle::new()),
     }))
 }
 
@@ -4046,7 +4087,10 @@ async fn auth_me(
         id: user.id.to_string(),
         email: user.email.clone(),
         name: user.name.clone(),
-        is_platform_admin: user.is_admin,
+        // What THIS request was authorised as (`auth.is_admin`), not the stored flag
+        // the store mirrors: when the admin role could not be verified the two differ
+        // (VEZHA-213) and the answer must not claim an elevation the request lacks.
+        is_platform_admin: auth.is_admin,
     }))
 }
 
@@ -4320,20 +4364,43 @@ async fn ensure_oidc_user_for_access_token(
     let oidc = &state.oidc;
     let profile = fetch_oidc_profile(oidc, token).await?;
 
-    let user = if let Some(ref pool) = state.business_db {
+    let synced = if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*_pool_guard;
         ensure_oidc_user_db(client, oidc, &profile, token).await?
     } else {
         ensure_oidc_user_in_memory(state, &profile, token).await?
     };
+    let OidcUserSync {
+        user: stored,
+        admin_unverified,
+    } = synced;
 
+    // The mirror in the store holds the STORED flag: when the admin role could not be
+    // verified (VEZHA-213) the stored flag was left alone, and the mirror follows it.
     let mut store = state.store.write().await;
-    store.users_by_email.insert(user.email.clone(), user.id);
-    store.users.insert(user.id, user.clone());
+    store.users_by_email.insert(stored.email.clone(), stored.id);
+    store.users.insert(stored.id, stored.clone());
     drop(store);
 
+    // What THIS request may do: an unverified admin claim grants no elevation, whatever
+    // the stored flag says (the answer is for this request only; nothing is written).
+    let mut user = stored;
+    if admin_unverified {
+        user.is_admin = false;
+    }
     Ok(user)
+}
+
+/// The user an OIDC token maps to, as stored, and whether the token's admin role
+/// could be checked for this request (VEZHA-213).
+struct OidcUserSync {
+    /// The user as stored: `is_admin` is the stored flag, synced from the token only
+    /// when the verdict was a decision (`AdminVerdict::Admin` / `NotAdmin`).
+    user: User,
+    /// `verify_admin_role` answered `AdminVerdict::Unknown`: the request is not
+    /// elevated and the stored flag was not written.
+    admin_unverified: bool,
 }
 
 async fn fetch_oidc_profile(
@@ -4388,10 +4455,15 @@ async fn ensure_oidc_user_db(
     oidc: &OidcConfig,
     profile: &OidcUserInfoResponse,
     token: &str,
-) -> Result<User, ApiError> {
+) -> Result<OidcUserSync, ApiError> {
     if let Some(mut user) = load_user_by_email(client, &profile.email).await? {
-        let kc_admin = verify_admin_role(oidc, token).await;
-        if user.is_admin != kc_admin {
+        // The token's admin claim is authoritative, but only when it was VERIFIED
+        // (VEZHA-213): `Unknown` (the JWKS could not be fetched or parsed) writes
+        // nothing, so an identity-provider hiccup never demotes (or promotes) anyone.
+        let verdict = verify_admin_role(oidc, token).await;
+        if let Some(kc_admin) = verdict.decided()
+            && user.is_admin != kc_admin
+        {
             client
                 .execute(
                     "UPDATE app_users SET is_admin = $2 WHERE id = $1",
@@ -4401,21 +4473,30 @@ async fn ensure_oidc_user_db(
                 .map_err(|e| db_error("sync admin role", e))?;
             user.is_admin = kc_admin;
         }
-        return Ok(user);
+        return Ok(OidcUserSync {
+            user,
+            admin_unverified: verdict == AdminVerdict::Unknown,
+        });
     }
 
+    let mut admin_unverified = false;
     let user = if let Some(legacy_user) = load_legacy_user_by_email(client, &profile.email).await? {
         legacy_user
     } else {
         // Use the Keycloak `sub` as the app_users.id so the row is
         // identifiable in Keycloak admin calls (block/unblock/delete/sync).
         let kc_id = Uuid::parse_str(&profile.sub).unwrap_or_else(|_| Uuid::new_v4());
+        // A brand-new account starts as an ordinary user unless the role is
+        // VERIFIED; an unverified claim (VEZHA-213) leaves it unelevated, and the
+        // next request that can verify the token syncs it.
+        let verdict = verify_admin_role(oidc, token).await;
+        admin_unverified = verdict == AdminVerdict::Unknown;
         User {
             id: kc_id,
             email: profile.email.clone(),
             password: format!("oidc:{}", profile.sub),
             name: oidc_display_name(profile),
-            is_admin: verify_admin_role(oidc, token).await,
+            is_admin: verdict.is_admin(),
             created_at: datetime::now(),
             license_level: "Total".to_string(),
             license_expires_at: None,
@@ -4450,9 +4531,13 @@ async fn ensure_oidc_user_db(
         .await
         .map_err(|err| db_error("failed to upsert OIDC user", err))?;
 
-    load_user_by_email(client, &profile.email)
+    let user = load_user_by_email(client, &profile.email)
         .await?
-        .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))
+        .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
+    Ok(OidcUserSync {
+        user,
+        admin_unverified,
+    })
 }
 
 async fn load_legacy_user_by_email(
@@ -4484,15 +4569,21 @@ async fn ensure_oidc_user_in_memory(
     state: &AppState,
     profile: &OidcUserInfoResponse,
     token: &str,
-) -> Result<User, ApiError> {
-    let kc_admin = verify_admin_role(&state.oidc, token).await;
+) -> Result<OidcUserSync, ApiError> {
+    let verdict = verify_admin_role(&state.oidc, token).await;
+    let admin_unverified = verdict == AdminVerdict::Unknown;
     let mut store = state.store.write().await;
     if let Some(user_id) = store.users_by_email.get(&profile.email).copied() {
         if let Some(user) = store.users.get_mut(&user_id) {
-            if user.is_admin != kc_admin {
+            // `Unknown` leaves the stored flag alone (VEZHA-213), as the database
+            // path does.
+            if let Some(kc_admin) = verdict.decided() {
                 user.is_admin = kc_admin;
             }
-            return Ok(user.clone());
+            return Ok(OidcUserSync {
+                user: user.clone(),
+                admin_unverified,
+            });
         }
     }
 
@@ -4502,7 +4593,7 @@ async fn ensure_oidc_user_in_memory(
         email: profile.email.clone(),
         password: format!("oidc:{}", profile.sub),
         name: oidc_display_name(profile),
-        is_admin: kc_admin,
+        is_admin: verdict.is_admin(),
         created_at: datetime::now(),
         license_level: "Total".to_string(),
         license_expires_at: None,
@@ -4513,7 +4604,10 @@ async fn ensure_oidc_user_in_memory(
     };
     store.users_by_email.insert(user.email.clone(), user.id);
     store.users.insert(user.id, user.clone());
-    Ok(user)
+    Ok(OidcUserSync {
+        user,
+        admin_unverified,
+    })
 }
 
 fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
@@ -4524,36 +4618,90 @@ fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
     profile.email.clone()
 }
 
+/// What `verify_admin_role` established about a token's admin claim (VEZHA-213).
+///
+/// Three answers, because "the token says the user is not an admin" and "the token
+/// could not be checked" are different facts and the caller must not treat them alike:
+/// demoting a stored admin because the identity provider's key set was unreachable for
+/// a moment is a false demotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminVerdict {
+    /// Verified: the signature, issuer and expiry check out and
+    /// `realm_access.roles` contains `platform-admin`.
+    Admin,
+    /// A decision against admin: the token was checked and does not carry the role,
+    /// OR it failed authentication (no `kid`, a `kid` the key set does not publish,
+    /// a bad signature, an expired token, the wrong issuer, ...). Either way this
+    /// request is not elevated, and the stored flag follows (a verified non-admin is
+    /// demoted, as ever).
+    NotAdmin,
+    /// Could not verify: the JWKS endpoint could not be fetched or parsed, so the token
+    /// was never checked. This request is not elevated, and nothing is written: the
+    /// stored flag is neither cleared nor set.
+    Unknown,
+}
+
+impl AdminVerdict {
+    /// Only a verified admin elevates the request.
+    fn is_admin(self) -> bool {
+        self == AdminVerdict::Admin
+    }
+
+    /// The verdict as a decision to act on (`Some(is_admin)`), `None` for `Unknown`.
+    fn decided(self) -> Option<bool> {
+        match self {
+            AdminVerdict::Admin => Some(true),
+            AdminVerdict::NotAdmin => Some(false),
+            AdminVerdict::Unknown => None,
+        }
+    }
+}
+
 /// Verify the token's signature against Keycloak's JWKS, then check
 /// for the `platform-admin` role inside `realm_access.roles`.
 /// (TASK-039-H — defence-in-depth.)
 ///
-/// Failure modes — all return false (deny admin):
-///   * Token has no `kid` header.
-///   * No matching key in the JWKS cache, even after a refresh.
+/// Only `AdminVerdict::Admin` elevates. The other two answers both deny
+/// elevation for the request; they differ in what the caller may do with the
+/// STORED flag (VEZHA-213):
+///
+/// `NotAdmin` (a decision; the stored flag follows it):
+///   * Token has no `kid` header, or its header does not parse.
+///   * The JWKS was fetched (or is fresh) and has no key for the token's `kid`.
 ///   * Signature verification fails (alg mismatch, tampered token,
-///     wrong key, expired).
+///     wrong key, expired, wrong issuer): a failed authentication.
 ///   * `realm_access.roles` array missing or doesn't contain
 ///     `platform-admin`.
+///
+/// `Unknown` (the token was NOT checked; nothing is written):
+///   * The JWKS endpoint could not be fetched (transport error, timeout,
+///     non-2xx) or its body could not be parsed. The cache is left as it was.
 ///
 /// Note on issuer validation: Keycloak token-bound issuers can be
 /// either the internal or external URL depending on deployment, so
 /// we accept either. `aud` is not validated — Keycloak's default
 /// audience policy doesn't include our backend's client_id. The exp
 /// check is automatic via jsonwebtoken's `validate_exp = true`.
-async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> bool {
+async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
     let header = match jsonwebtoken::decode_header(token) {
         Ok(h) => h,
-        Err(_) => return false,
+        Err(_) => return AdminVerdict::NotAdmin,
     };
-    let Some(kid) = header.kid else { return false };
+    let Some(kid) = header.kid else {
+        return AdminVerdict::NotAdmin;
+    };
 
     // Try the cache once; on miss, refresh and try again. We don't
     // refresh on every call — only when the kid isn't in the cache or
     // the cache is older than JWKS_CACHE_TTL.
     let key = match get_jwks_key(oidc, &kid).await {
-        Some(k) => k,
-        None => return false,
+        Ok(Some(k)) => k,
+        // The key set answered and does not publish this kid.
+        Ok(None) => return AdminVerdict::NotAdmin,
+        Err(unavailable) => {
+            warn_admin_unverified(oidc, &unavailable);
+            return AdminVerdict::Unknown;
+        }
     };
 
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
@@ -4575,19 +4723,54 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> bool {
     }
 
     match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
-        Ok(data) => data
-            .claims
-            .realm_access
-            .map(|ra| ra.roles.iter().any(|r| r == "platform-admin"))
-            .unwrap_or(false),
-        Err(_) => false,
+        Ok(data) => {
+            let has_role = data
+                .claims
+                .realm_access
+                .map(|ra| ra.roles.iter().any(|r| r == "platform-admin"))
+                .unwrap_or(false);
+            if has_role {
+                AdminVerdict::Admin
+            } else {
+                AdminVerdict::NotAdmin
+            }
+        }
+        // A failed authentication (signature, expiry, issuer, ...): not Unknown.
+        Err(_) => AdminVerdict::NotAdmin,
     }
 }
 
+/// Why the JWKS could not be used: the endpoint did not give a key set (VEZHA-213).
+/// Carries the cause for the log only; it never holds a token or a claim.
+struct JwksUnavailable(String);
+
+/// The one warning of an `AdminVerdict::Unknown` (rate limited per config). Names
+/// the consequence for the operator and logs the cause (the JWKS URL and the fetch
+/// or parse error); never the token, never a claim.
+fn warn_admin_unverified(oidc: &OidcConfig, cause: &JwksUnavailable) {
+    let Some(held_back) = oidc
+        .admin_unverified_warn
+        .admit(Instant::now(), ADMIN_UNVERIFIED_WARN_WINDOW)
+    else {
+        return;
+    };
+    warn!(
+        jwks_url = %oidc.jwks_url,
+        cause = %cause.0,
+        similar_warnings_held_back = held_back,
+        "could not verify the admin role (JWKS unavailable); this request is not elevated \
+         and the stored admin flag is left unchanged"
+    );
+}
+
 /// Look up a JWK by `kid`. On cache miss or stale cache, refetch the
-/// JWKS once and look again. Returns `None` if either the key isn't
-/// available or the JWKS endpoint is unreachable.
-async fn get_jwks_key(oidc: &OidcConfig, kid: &str) -> Option<jsonwebtoken::DecodingKey> {
+/// JWKS once and look again. `Ok(None)`: the key set (fresh or just fetched)
+/// publishes no such key. `Err`: the JWKS endpoint could not be fetched or its
+/// body parsed; the cache is left exactly as it was.
+async fn get_jwks_key(
+    oidc: &OidcConfig,
+    kid: &str,
+) -> Result<Option<jsonwebtoken::DecodingKey>, JwksUnavailable> {
     {
         let cache = oidc.jwks_cache.read().await;
         let fresh = cache
@@ -4596,7 +4779,7 @@ async fn get_jwks_key(oidc: &OidcConfig, kid: &str) -> Option<jsonwebtoken::Deco
             .unwrap_or(false);
         if fresh {
             if let Some(k) = cache.keys.get(kid) {
-                return Some(k.clone());
+                return Ok(Some(k.clone()));
             }
             // Cache fresh but kid missing — Keycloak rotated keys.
             // Fall through to refresh.
@@ -4617,13 +4800,12 @@ async fn get_jwks_key(oidc: &OidcConfig, kid: &str) -> Option<jsonwebtoken::Deco
                 cache.keys = new_keys;
                 cache.fetched_at = Some(Instant::now());
             }
-            Err(err) => {
-                error!(jwks_url = %oidc.jwks_url, %err, "JWKS refresh failed");
-                return None;
-            }
+            // The cache is not touched: a failed fetch neither empties it nor
+            // marks it fresh.
+            Err(err) => return Err(JwksUnavailable(format!("{err:#}"))),
         }
     }
-    cache.keys.get(kid).cloned()
+    Ok(cache.keys.get(kid).cloned())
 }
 
 /// Fetch and parse Keycloak's JWKS endpoint. Only RSA RS256 keys are
