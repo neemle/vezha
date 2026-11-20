@@ -1861,10 +1861,9 @@ fn upgrade_params_sent(built: &mut Built) -> Option<std::collections::HashMap<St
     let mut found = None;
     while let Ok(Ok(message)) = rx.try_recv() {
         if let Some(crate::proto::v1::server_to_agent::Payload::Command(command)) = message.payload
+            && command.command_type == 19
         {
-            if command.command_type == 19 {
-                found = Some(command.params);
-            }
+            found = Some(command.params);
         }
     }
     found

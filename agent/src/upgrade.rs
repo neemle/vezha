@@ -76,9 +76,13 @@ pub async fn perform_upgrade(
     // Clean up any leftover from a previous failed attempt
     let _ = fs::remove_file(&tmp_path);
     // 3. Download (bounded, streamed, hashed as it arrives) and verify SHA256
-    let actual_sha =
-        download_verified(url, expected_sha256, &tmp_path, &download_limits(expected_size))
-            .await?;
+    let actual_sha = download_verified(
+        url,
+        expected_sha256,
+        &tmp_path,
+        &download_limits(expected_size),
+    )
+    .await?;
 
     // 4. Verify Ed25519 signature over the SHA256 bytes (when enforced).
     if !SIGNING_PUBKEY_HEX.is_empty() {
@@ -347,16 +351,19 @@ async fn download_file(
     dest: &Path,
     limits: &DownloadLimits,
 ) -> Result<String, BoxError> {
-    let outcome =
-        match tokio::time::timeout(limits.total_timeout, download_stream(url, dest, limits)).await
-        {
-            Ok(result) => result,
-            Err(_) => Err(format!(
-                "download timed out after {} s",
-                limits.total_timeout.as_secs_f64()
-            )
-            .into()),
-        };
+    let outcome = match tokio::time::timeout(
+        limits.total_timeout,
+        download_stream(url, dest, limits),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "download timed out after {} s",
+            limits.total_timeout.as_secs_f64()
+        )
+        .into()),
+    };
     if outcome.is_err() {
         let _ = fs::remove_file(dest);
     }
@@ -373,7 +380,11 @@ async fn download_stream(
 
     let origin = reqwest::Url::parse(url).map_err(|e| format!("invalid download_url: {e}"))?;
     if !matches!(origin.scheme(), "http" | "https") {
-        return Err(format!("download refused: scheme {:?} is not http(s)", origin.scheme()).into());
+        return Err(format!(
+            "download refused: scheme {:?} is not http(s)",
+            origin.scheme()
+        )
+        .into());
     }
     let client = reqwest::Client::builder()
         .connect_timeout(limits.connect_timeout)

@@ -536,32 +536,48 @@ async fn run_stream(config: &AgentConfig) -> Result<(), Box<dyn std::error::Erro
                     }
                     CommandType::UpgradeAgent => {
                         let url = cmd.params.get("download_url").cloned().unwrap_or_default();
-                        let sha = cmd.params.get("expected_sha256").cloned().unwrap_or_default();
-                        let ver = cmd.params.get("target_version").cloned().unwrap_or_default();
+                        let sha = cmd
+                            .params
+                            .get("expected_sha256")
+                            .cloned()
+                            .unwrap_or_default();
+                        let ver = cmd
+                            .params
+                            .get("target_version")
+                            .cloned()
+                            .unwrap_or_default();
                         let sig = cmd.params.get("signature_b64").cloned().unwrap_or_default();
                         // The size of the binary, from the backend (VEZHA-225); an older backend
                         // sends none, and the download is then bounded by the named cap.
-                        let size = cmd.params.get("expected_size").and_then(|v| v.parse::<u64>().ok());
+                        let size = cmd
+                            .params
+                            .get("expected_size")
+                            .and_then(|v| v.parse::<u64>().ok());
                         let cmd_id = cmd.command_id.clone();
                         let tx_cmd = tx.clone();
                         tokio::spawn(async move {
-                            let result = match crate::upgrade::perform_upgrade(&url, &sha, &ver, &sig, size).await {
-                                Ok(_) => CommandResult {
-                                    command_id: cmd_id,
-                                    success: true,
-                                    output: format!("Upgrading to {}", ver),
-                                    ..Default::default()
-                                },
-                                Err(e) => CommandResult {
-                                    command_id: cmd_id,
-                                    success: false,
-                                    error: e.to_string(),
-                                    ..Default::default()
-                                },
-                            };
-                            let _ = tx_cmd.send(AgentToServer {
-                                payload: Some(agent_to_server::Payload::CommandResult(result)),
-                            }).await;
+                            let result =
+                                match crate::upgrade::perform_upgrade(&url, &sha, &ver, &sig, size)
+                                    .await
+                                {
+                                    Ok(_) => CommandResult {
+                                        command_id: cmd_id,
+                                        success: true,
+                                        output: format!("Upgrading to {}", ver),
+                                        ..Default::default()
+                                    },
+                                    Err(e) => CommandResult {
+                                        command_id: cmd_id,
+                                        success: false,
+                                        error: e.to_string(),
+                                        ..Default::default()
+                                    },
+                                };
+                            let _ = tx_cmd
+                                .send(AgentToServer {
+                                    payload: Some(agent_to_server::Payload::CommandResult(result)),
+                                })
+                                .await;
                         });
                     }
                     CommandType::WebForensicStart => {
