@@ -16,10 +16,14 @@
 //! * the `db_*` tests (`#[ignore]`, see `rust-backend/TESTING.md`) drive the router
 //!   over a disposable Postgres and read the stored flag back.
 
+use super::cluster_fixture;
 use super::enrolment_otp_tests::capture_warnings;
+use super::http_harness::{TestRequest, next_client_ip};
 use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
+use super::socket_harness::{SocketServer, WsOutcome, sse_open, ws_connect};
 use super::*;
+use futures_util::future::join_all;
 
 /// A platform-admin-only route (`require_admin`).
 const ADMIN_ROUTE: &str = "/api/platform-admin/users";
@@ -520,6 +524,371 @@ async fn app_a_userinfo_failure_refuses_the_request_before_the_verifier() {
 }
 
 // ---------------------------------------------------------------------------
+// plain tier: what the QA of VEZHA-213 added (the stored flag is never a way in)
+// ---------------------------------------------------------------------------
+
+const DASHBOARD_ROUTE: &str = "/api/platform-admin/dashboard";
+const ERR_DASHBOARD_NOT_ADMIN: &str = "0x0008000B";
+const ERR_NO_SERVER_ACCESS: &str = "0x00030022";
+
+fn bearer_header(token: &str) -> Vec<(String, String)> {
+    vec![("authorization".to_string(), format!("Bearer {token}"))]
+}
+
+/// A key set that has been cached for longer than `JWKS_CACHE_TTL` (the hourly expiry
+/// with the keys STILL in the cache, as in production) is not trusted when its refresh
+/// fails: the verdict is `Unknown` (not `Admin` from the stale keys, not `NotAdmin`), the
+/// stale keys stay where they were, and the first answer from the endpoint repairs it.
+#[tokio::test]
+async fn a_stale_cache_is_not_trusted_when_its_refresh_fails() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 1);
+
+    let stale_since = Instant::now()
+        .checked_sub(JWKS_CACHE_TTL + StdDuration::from_secs(1))
+        .expect("the monotonic clock is older than the cache lifetime");
+    oidc.jwks_cache.write().await.fetched_at = Some(stale_since);
+    for mode in [JwksMode::Status(500), JwksMode::Garbage] {
+        stub.set_jwks_mode(mode);
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Unknown,
+            "{mode:?}: the stale keys are not used, the token is not checked"
+        );
+        let cache = oidc.jwks_cache.read().await;
+        assert_eq!(cache.fetched_at, Some(stale_since), "{mode:?}: still stale");
+        assert!(cache.keys.contains_key(PRIMARY_KID), "{mode:?}: keys kept");
+    }
+    assert_eq!(stub.jwks_hits(), 3, "each call tried the endpoint again");
+
+    stub.set_jwks_mode(JwksMode::Serve);
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    assert_eq!(stub.jwks_hits(), 4);
+    let fresh = oidc.jwks_cache.read().await.fetched_at.expect("fetched");
+    assert!(fresh > stale_since, "the refresh replaced the stale time");
+}
+
+/// A key set that ANSWERS (200, parsed) but does not publish the token's `kid` is a
+/// decision, `NotAdmin`, after exactly one refresh attempt per call (a key rotation is
+/// looked for, not assumed); only a fetch or parse FAILURE is `Unknown`. An empty key set
+/// is the same decision (documents current behaviour, not an endorsement: a realm always
+/// has an active signing key, so an empty answer is more likely a broken proxy than an
+/// answer about this token; it demotes for one request and the next request refetches).
+#[tokio::test]
+async fn a_key_set_that_answers_without_the_kid_is_a_decision_not_unknown() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+
+    stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::NotAdmin
+    );
+    assert_eq!(stub.jwks_hits(), 1);
+    assert!(
+        oidc.jwks_cache.read().await.fetched_at.is_some(),
+        "an answered fetch is a fetch"
+    );
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::NotAdmin
+    );
+    assert_eq!(
+        stub.jwks_hits(),
+        2,
+        "a fresh cache without the kid looks again"
+    );
+
+    stub.publish_only(vec![]);
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::NotAdmin,
+        "an empty key set"
+    );
+    assert_eq!(stub.jwks_hits(), 3);
+
+    stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::Admin,
+        "the very next call repairs it"
+    );
+    assert_eq!(stub.jwks_hits(), 4);
+}
+
+/// Many requests meeting a dead key-set endpoint at once (a cold cache, every
+/// authenticated request ends in the verifier): each is `Unknown`, none is `Admin`, and
+/// the refresh is serialised behind the cache's write lock, so the endpoint sees one fetch
+/// per request in turn (no negative cache, no back-off: a failure is not cached). The
+/// first answer that works warms the cache for everybody queued behind it: ONE fetch for
+/// all of them. Only the first of them logs.
+#[tokio::test]
+async fn concurrent_verifications_during_an_outage_are_all_unknown_and_recovery_is_one_fetch() {
+    const CALLERS: usize = 16;
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+
+    stub.set_jwks_mode(JwksMode::Status(503));
+    let verdicts = join_all((0..CALLERS).map(|_| verify_admin_role(&oidc, &admin))).await;
+    assert!(
+        verdicts.iter().all(|v| *v == AdminVerdict::Unknown),
+        "{verdicts:?}"
+    );
+    assert_eq!(stub.jwks_hits(), CALLERS, "one fetch per caller, in turn");
+    assert!(oidc.jwks_cache.read().await.fetched_at.is_none());
+
+    stub.set_jwks_mode(JwksMode::Serve);
+    let verdicts = join_all((0..CALLERS).map(|_| verify_admin_role(&oidc, &admin))).await;
+    assert!(
+        verdicts.iter().all(|v| *v == AdminVerdict::Admin),
+        "{verdicts:?}"
+    );
+    assert_eq!(
+        stub.jwks_hits(),
+        CALLERS + 1,
+        "the callers queued behind the first fetch use its keys"
+    );
+}
+
+/// The platform-admin dashboard socket (`stream_admin_dashboard`, the most privileged
+/// upgrade, which also takes `?token=`): a verified admin gets the upgrade; the same admin
+/// whose role cannot be verified is refused before the upgrade (403), by the bearer and by
+/// the query form alike, and the stored flag stays.
+#[tokio::test]
+async fn app_in_memory_the_dashboard_socket_refuses_an_unverified_admin() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
+        StatusCode::OK,
+        "premise: a verified admin, stored as one"
+    );
+    let server = SocketServer::start(app.router.clone()).await;
+
+    expire_jwks_cache(&app).await;
+    let WsOutcome::Open(mut socket, _) =
+        ws_connect(server.addr(), DASHBOARD_ROUTE, &bearer_header(&token)).await
+    else {
+        panic!("a verified admin must get the dashboard upgrade");
+    };
+    socket.send_close(1000, "premise done").await;
+
+    app.stub.set_jwks_mode(JwksMode::Status(500));
+    let by_query = format!("{DASHBOARD_ROUTE}?token={token}");
+    for (how, path, headers) in [
+        ("bearer", DASHBOARD_ROUTE, bearer_header(&token)),
+        ("?token=", by_query.as_str(), Vec::new()),
+    ] {
+        expire_jwks_cache(&app).await;
+        let WsOutcome::Refused(response) = ws_connect(server.addr(), path, &headers).await else {
+            panic!("{how}: an admin whose role could not be verified got the dashboard socket");
+        };
+        assert_eq!(
+            (
+                response.status,
+                response.json()["code"].as_str().map(String::from)
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                Some(ERR_DASHBOARD_NOT_ADMIN.to_string())
+            ),
+            "{how}"
+        );
+    }
+    assert_eq!(
+        in_memory_admin_flag(&app, "root@vezha.test").await,
+        Some(true),
+        "the stored flag is untouched"
+    );
+}
+
+/// EVERY platform-admin route that needs no request body (the others fail on their
+/// extractor, before and after alike): a verified admin gets past the admin gate; the
+/// same stored admin whose role cannot be verified is answered by the gate itself, 403
+/// `0x00080038`, whatever the route does (a read, a block, a delete, a vacuum).
+/// The route list is the inventory's `/api/platform-admin/*` routes minus the bodied ones
+/// and the dashboard socket (own test), so a new bodiless admin route that skips
+/// `require_admin` is caught by `every_platform_admin_route_is_in_the_sweep`.
+const BODYLESS_ADMIN_ROUTES: [(&str, &str); 20] = [
+    ("GET", "/api/platform-admin/users"),
+    ("GET", "/api/platform-admin/clusters"),
+    ("GET", "/api/platform-admin/servers"),
+    ("GET", "/api/platform-admin/customers"),
+    ("GET", "/api/platform-admin/customers/{id}/licenses"),
+    ("POST", "/api/platform-admin/customers/{id}/block"),
+    ("POST", "/api/platform-admin/customers/{id}/unblock"),
+    ("DELETE", "/api/platform-admin/customers/{id}"),
+    ("GET", "/api/platform-admin/geo-blocks/user/{id}"),
+    ("DELETE", "/api/platform-admin/geo-blocks/{id}"),
+    ("GET", "/api/platform-admin/global-geo-blocks"),
+    ("DELETE", "/api/platform-admin/global-geo-blocks/{id}"),
+    ("PUT", "/api/platform-admin/licenses/{id}/unpause"),
+    ("DELETE", "/api/platform-admin/licenses/{id}"),
+    ("PUT", "/api/platform-admin/servers/{id}/block"),
+    ("PUT", "/api/platform-admin/servers/{id}/unblock"),
+    (
+        "GET",
+        "/api/platform-admin/servers/{id}/license-assignments",
+    ),
+    ("GET", "/api/platform-admin/servers/disk-usage"),
+    ("POST", "/api/platform-admin/servers/{id}/clear-metrics"),
+    ("POST", "/api/platform-admin/vacuum-metrics"),
+];
+
+#[tokio::test]
+async fn app_in_memory_every_bodyless_platform_admin_route_refuses_an_unverified_admin() {
+    let app = TestApp::in_memory().await;
+    let token = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
+    let send = |method: &'static str, template: &'static str| {
+        let path = template.replace("{id}", &Uuid::new_v4().to_string());
+        let token = token.clone();
+        let app = &app;
+        async move {
+            let response = app
+                .fetch(
+                    TestRequest::new(method, &path)
+                        .bearer(&token)
+                        .client_ip(&next_client_ip()),
+                )
+                .await;
+            (
+                response.status,
+                response.json()["code"].as_str().map(String::from),
+            )
+        }
+    };
+    // verified: past the gate (whatever the route then says about its random ids)
+    for (method, template) in BODYLESS_ADMIN_ROUTES {
+        expire_jwks_cache(&app).await;
+        let (status, code) = send(method, template).await;
+        assert_ne!(
+            code.as_deref(),
+            Some(ERR_NOT_ADMIN),
+            "{method} {template}: a verified admin must pass the gate ({status})"
+        );
+    }
+    // not verified: the gate answers
+    app.stub.set_jwks_mode(JwksMode::Status(500));
+    for (method, template) in BODYLESS_ADMIN_ROUTES {
+        expire_jwks_cache(&app).await;
+        let (status, code) = send(method, template).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::FORBIDDEN, Some(ERR_NOT_ADMIN)),
+            "{method} {template}"
+        );
+    }
+    assert_eq!(
+        in_memory_admin_flag(&app, "root@vezha.test").await,
+        Some(true)
+    );
+}
+
+/// The sweep above is only as good as its list: every `/api/platform-admin/*` route of the
+/// inventory is either in it, the dashboard socket, or one of the eleven routes that read a
+/// JSON body (their extractor answers before the handler; the characterization suite covers
+/// them with a body).
+#[test]
+fn every_platform_admin_route_is_in_the_sweep() {
+    const BODIED_OR_SOCKET: [&str; 12] = [
+        "get:stream_admin_dashboard",
+        "post:create_geo_block_by_user",
+        "post:create_global_geo_block",
+        "post:create_license",
+        "put:pause_license",
+        "put:cancel_license",
+        "post:issue_license_to_server",
+        "put:admin_set_ip_stick_mode",
+        "put:update_user_license",
+        "put:update_user_pause",
+        "put:update_user_ip_policy",
+        "put:update_user_role",
+    ];
+    let inventory = include_str!("route_inventory.snap");
+    let mut admin_routes = 0;
+    for line in inventory.lines() {
+        let Some(rest) = line.strip_prefix("route /api/platform-admin/") else {
+            continue;
+        };
+        let (path, handlers) = rest.split_once(" => ").expect("a route line");
+        for handler in handlers.split(',') {
+            admin_routes += 1;
+            let (method, _) = handler.split_once(':').expect("method:handler");
+            let in_sweep = BODYLESS_ADMIN_ROUTES.iter().any(|(m, template)| {
+                m.eq_ignore_ascii_case(method)
+                    && template
+                        .strip_prefix("/api/platform-admin/")
+                        .map(|t| {
+                            // the inventory names its parameters ({customer_id}, ...)
+                            let strip = |s: &str| -> String {
+                                s.split('/')
+                                    .map(|seg| if seg.starts_with('{') { "{}" } else { seg })
+                                    .collect::<Vec<_>>()
+                                    .join("/")
+                            };
+                            strip(t) == strip(path)
+                        })
+                        .unwrap_or(false)
+            });
+            assert!(
+                in_sweep || BODIED_OR_SOCKET.contains(&handler),
+                "/api/platform-admin/{path} {handler} is neither in BODYLESS_ADMIN_ROUTES nor a known bodied route or socket"
+            );
+        }
+    }
+    assert_eq!(admin_routes, 32, "the inventory's platform-admin routes");
+}
+
+/// The answers that CARRY the admin flag to the browser (`/api/auth/oidc-exchange`, the
+/// `refresh-cookie` answer): a stored admin whose role cannot be verified is not told it
+/// is one (the SPA caches this profile), and the stored flag stays; a verified request is.
+#[tokio::test]
+async fn app_in_memory_the_exchange_and_refresh_answers_claim_no_unverified_elevation() {
+    let app = TestApp::in_memory().await;
+    let spec = TokenSpec::user("root@vezha.test").admin();
+    let token = app.stub.mint(&spec);
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+    app.stub.set_token_mode(TokenMode::Issue(spec));
+    let exchange = || {
+        TestRequest::new("POST", "/api/auth/oidc-exchange")
+            .json_body(r#"{"code":"c","code_verifier":"v","redirect_uri":"http://vezha.test/cb"}"#)
+            .client_ip(&next_client_ip())
+    };
+    let refresh = || {
+        TestRequest::new("POST", "/api/auth/refresh-cookie")
+            .cookie("auth_refresh_token", "the-refresh-token")
+            .client_ip(&next_client_ip())
+    };
+    for (jwks, claimed) in [(JwksMode::Serve, true), (JwksMode::Status(500), false)] {
+        app.stub.set_jwks_mode(jwks);
+        for (route, request) in [("oidc-exchange", exchange()), ("refresh-cookie", refresh())] {
+            expire_jwks_cache(&app).await;
+            let response = app.fetch(request).await;
+            assert_eq!(response.status, StatusCode::OK, "{route} {jwks:?}");
+            assert_eq!(
+                response.json()["user"]["isPlatformAdmin"],
+                serde_json::json!(claimed),
+                "{route} {jwks:?}: {}",
+                response.text()
+            );
+        }
+        assert_eq!(
+            in_memory_admin_flag(&app, "root@vezha.test").await,
+            Some(true),
+            "{jwks:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // database tier
 // ---------------------------------------------------------------------------
 
@@ -724,4 +1093,142 @@ async fn db_a_userinfo_failure_refuses_the_request_and_touches_nothing() {
         assert!(stored_admin_flag(&app, admin.id).await, "userinfo {status}");
     }
     assert_eq!(app.stub.jwks_hits(), 0, "the verifier never ran");
+}
+
+/// The stored flag is `true` and the request is not verified: every place a platform admin
+/// is let past the cluster / server membership checks (`has_cluster_access_db`,
+/// `verify_server_access`, `get_cluster_my_role`, the live-telemetry stream, the terminal
+/// tunnel) treats it exactly like a user with no membership: the answer is the outsider's
+/// answer, to the byte. With the role verified the same routes let the admin in.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_an_unverified_stored_admin_gets_no_shortcut_past_cluster_and_server_access() {
+    let db = TestDb::create().await.expect("create the test database");
+    let fx = cluster_fixture::seed(&db).await;
+    let app = TestApp::with_database(db).await;
+    let (admin, outsider) = (&fx.auth.platform_admin, &fx.auth.outsider);
+    let cluster = fx.id("cluster_id");
+    let server = fx.id("server_id");
+    assert!(stored_admin_flag(&app, admin.id).await, "premise");
+    let admin_token = app.stub.mint(&admin.token_spec().admin());
+    let outsider_token = app.stub.mint(&outsider.token_spec());
+    let socket = SocketServer::start(app.router.clone()).await;
+
+    let cluster_path = format!("/api/clusters/{cluster}");
+    let my_role = format!("{cluster_path}/my-role");
+    let server_path = format!("{cluster_path}/servers/{server}");
+    let live = format!("{server_path}/live-telemetry");
+    let terminal = format!("{server_path}/terminal");
+    let plain_routes = [
+        cluster_path.as_str(),
+        my_role.as_str(),
+        server_path.as_str(),
+        "/api/clusters",
+    ];
+
+    // the yardstick: what a user outside the cluster is answered
+    let mut outsider_answers = Vec::new();
+    for path in plain_routes {
+        expire_jwks_cache(&app).await;
+        outsider_answers.push(app.request("GET", path, Some(&outsider_token)).await);
+    }
+    expire_jwks_cache(&app).await;
+    let outsider_live = sse_open(socket.addr(), &live, &bearer_header(&outsider_token))
+        .await
+        .read_body()
+        .await;
+    assert_eq!(
+        (outsider_live.status, outsider_live.json()["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some(ERR_NO_SERVER_ACCESS)),
+        "the yardstick: {}",
+        outsider_live.text()
+    );
+
+    // premise: a VERIFIED admin is let in where the outsider is not
+    for (path, outsider_answer) in plain_routes.iter().zip(&outsider_answers).take(3) {
+        expire_jwks_cache(&app).await;
+        let answer = app.request("GET", path, Some(&admin_token)).await;
+        assert_eq!(
+            answer.0,
+            StatusCode::OK,
+            "verified admin: {path}: {}",
+            answer.1
+        );
+        assert_ne!(answer, *outsider_answer, "verified admin: {path}");
+    }
+    expire_jwks_cache(&app).await;
+    let admin_live = sse_open(socket.addr(), &live, &bearer_header(&admin_token)).await;
+    assert_eq!(
+        admin_live.head.status,
+        StatusCode::OK,
+        "verified admin: live"
+    );
+    drop(admin_live);
+
+    // the role cannot be verified: the outsider's answers, byte for byte
+    for (label, mode) in JWKS_FAILURES {
+        app.stub.set_jwks_mode(mode);
+        for (path, outsider_answer) in plain_routes.iter().zip(&outsider_answers) {
+            expire_jwks_cache(&app).await;
+            let answer = app.request("GET", path, Some(&admin_token)).await;
+            assert_eq!(answer, *outsider_answer, "{label}: {path}");
+        }
+        expire_jwks_cache(&app).await;
+        let live_answer = sse_open(socket.addr(), &live, &bearer_header(&admin_token))
+            .await
+            .read_body()
+            .await;
+        assert_eq!(
+            (live_answer.status, live_answer.json()["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some(ERR_NO_SERVER_ACCESS)),
+            "{label}: live telemetry: {}",
+            live_answer.text()
+        );
+        expire_jwks_cache(&app).await;
+        let WsOutcome::Refused(refused) =
+            ws_connect(socket.addr(), &terminal, &bearer_header(&admin_token)).await
+        else {
+            panic!("{label}: an admin whose role could not be verified got the terminal tunnel");
+        };
+        assert_eq!(
+            (refused.status, refused.json()["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some(ERR_NO_SERVER_ACCESS)),
+            "{label}: terminal: {}",
+            refused.text()
+        );
+        assert!(
+            stored_admin_flag(&app, admin.id).await,
+            "{label}: the stored flag is untouched"
+        );
+    }
+}
+
+/// A burst of requests of a stored admin while the key set is down (a cold cache: each one
+/// ends in the verifier) all get the unelevated answer and none of them writes the flag;
+/// when the endpoint is back the same burst is all admin again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_burst_of_requests_during_an_outage_never_writes_the_flag() {
+    const BURST: usize = 12;
+    let (app, fx) = seeded_app().await;
+    let admin = &fx.platform_admin;
+    let token = app.stub.mint(&admin.token_spec().admin());
+    for (label, mode) in JWKS_FAILURES {
+        app.stub.set_jwks_mode(mode);
+        expire_jwks_cache(&app).await;
+        let answers =
+            join_all((0..BURST).map(|_| app.request("GET", ADMIN_ROUTE, Some(&token)))).await;
+        for (status, body) in &answers {
+            assert_not_admin_but_authenticated(*status, body, label);
+        }
+        assert!(stored_admin_flag(&app, admin.id).await, "{label}");
+    }
+    app.stub.set_jwks_mode(JwksMode::Serve);
+    expire_jwks_cache(&app).await;
+    let answers = join_all((0..BURST).map(|_| app.request("GET", ADMIN_ROUTE, Some(&token)))).await;
+    assert!(
+        answers.iter().all(|(status, _)| *status == StatusCode::OK),
+        "{answers:?}"
+    );
+    assert!(stored_admin_flag(&app, admin.id).await);
 }
