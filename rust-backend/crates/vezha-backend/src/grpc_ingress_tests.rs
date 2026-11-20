@@ -7082,15 +7082,15 @@ async fn a_fresh_agent_keeps_its_trial_through_the_policy_refresh_in_zones_a_day
             .await;
         let days = within("telemetry with the licence metric", STEP, async {
             loop {
-                if let Some(t) = hub.latest_telemetry(server).await {
-                    if t.seq == 5 {
-                        return t
-                            .metrics
-                            .iter()
-                            .filter(|m| m.metric_key == "license.days_until_expiry")
-                            .map(|m| m.value)
-                            .collect::<Vec<_>>();
-                    }
+                if let Some(t) = hub.latest_telemetry(server).await
+                    && t.seq == 5
+                {
+                    return t
+                        .metrics
+                        .iter()
+                        .filter(|m| m.metric_key == "license.days_until_expiry")
+                        .map(|m| m.value)
+                        .collect::<Vec<_>>();
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
