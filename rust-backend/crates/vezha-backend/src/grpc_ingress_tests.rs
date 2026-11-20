@@ -6602,6 +6602,15 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
         !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901),
         "the stalled tunnel's own agent made progress"
     );
+    // its COMMAND RESULT waits behind the stalled send too (VEZHA-241): the command reaches the
+    // agent (the hub's outbound channel is not the stalled one), the answer is queued behind
+    let command = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.send_command(a, 10, std::collections::HashMap::new())
+                .await
+        })
+    };
     // the other agent's world: a new tunnel registration, and its own tunnel data + telemetry
     let registering = {
         let hub = hub.clone();
@@ -6641,11 +6650,221 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
         !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901),
         "the stalled tunnel's own agent made progress"
     );
+    assert!(
+        !command.is_finished(),
+        "the stalled tunnel's own agent answered a command"
+    );
     // the consumer drains: its agent's queued frames and telemetry complete (the cause)
     for _ in 0..3 {
         recv_exact(&mut rx_a, "a stalled frame").await;
     }
     wait_sample(&hub, a, 901).await;
+    let answer = within("the command result", STEP, command)
+        .await
+        .expect("the command task")
+        .expect("the agent answers");
+    assert!(answer.success);
+    // (the stall above is far shorter than the bound of VEZHA-241, 5 s: nothing was cut off)
+    assert_eq!(hub.tunnel_count().await, 2);
+}
+
+/// What `FakeAgent` of this server was sent as the stop of `session` (a command of `stop_cmd`).
+fn stop_of(session: &'static str, stop_cmd: i32) -> impl Fn(&Received) -> Option<()> {
+    move |r| match r {
+        Received::Command {
+            command_type,
+            params,
+            ..
+        } if *command_type == stop_cmd
+            && params.get("session_id").map(String::as_str) == Some(session) =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_tunnel_consumer_stalled_past_the_bound_is_closed_and_its_agent_carries_on() {
+    // VEZHA-241: the frame that waits for room in a full tunnel channel is awaited by the stream
+    // task of the agent, so a browser that never reads again froze that agent's telemetry,
+    // command results and the end of its stream for as long as it stayed stalled. The wait is
+    // bounded now: at the bound THAT tunnel is closed (its entry goes, its flag is set, its
+    // channel reads closed after the bytes already queued, the agent is told to stop the
+    // session) and the stream goes on. The agent's other tunnel is not touched.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_tunnel_send_timeout(Duration::from_millis(2000));
+    let a = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    // capacity 1 stands for "the consumer's channel is full" (production: 2048)
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let stalled = hub
+        .register_tunnel_with_stop(a, "sa".to_string(), tx, Some(9))
+        .await;
+    // a second tunnel of the same agent whose browser reads
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let reading = hub
+        .register_tunnel_with_stop(a, "sa2".to_string(), tx2, Some(9))
+        .await;
+    let mark = agent.mark();
+    for n in 0..3u8 {
+        agent.send_terminal("sa", &[n], 1).await;
+    }
+    agent
+        .send_telemetry({
+            let mut t = sample_telemetry(a);
+            t.seq = 901;
+            t
+        })
+        .await;
+    let command = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.send_command(a, 10, std::collections::HashMap::new())
+                .await
+        })
+    };
+    // inside the bound the agent is held and the tunnel is open (absence, bounded in real time)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901),
+        "the agent went on before the bound"
+    );
+    assert!(!stalled.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 2);
+
+    // at the bound: the telemetry and the command result get through, the tunnel is closed
+    wait_sample(&hub, a, 901).await;
+    let answer = within("the command result", STEP, command)
+        .await
+        .expect("the command task")
+        .expect("the agent answers");
+    assert!(answer.success);
+    assert!(
+        stalled.agent_stream_ended(),
+        "the flag of the closed tunnel"
+    );
+    assert_eq!(hub.tunnel_count().await, 1, "only the stalled tunnel went");
+    // what was queued is read, then the channel reads closed: the frame that found no room was
+    // dropped with the tunnel, the one after it found no entry
+    assert_eq!(recv_exact(&mut rx, "the queued frame").await, vec![0]);
+    assert_eq!(
+        within("the closed channel", STEP, rx.recv()).await,
+        None,
+        "the stalled tunnel's channel did not close"
+    );
+    // the agent was told to stop the session (terminal stop = command 9), once
+    agent
+        .wait_for(
+            "the stop of the closed tunnel",
+            mark,
+            STEP,
+            stop_of("sa", 9),
+        )
+        .await;
+    // the other tunnel of the agent still relays
+    agent.send_terminal("sa2", b"alive", 1).await;
+    assert_eq!(
+        recv_exact(&mut rx2, "the other tunnel's frame").await,
+        b"alive"
+    );
+    assert!(!reading.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 1);
+    let stops = agent
+        .received_since(mark)
+        .iter()
+        .filter(|r| stop_of("sa", 9)(r).is_some())
+        .count();
+    assert_eq!(stops, 1, "the stop was sent more than once");
+    assert!(hub.is_online(a).await);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_end_of_a_stream_stuck_on_its_own_stalled_consumer_is_cleaned_up_at_the_bound() {
+    // VEZHA-241: the agent goes away while its stream task is stuck on a stalled consumer. Before,
+    // the loop did not get to see the end of the stream (and the hub kept the dead registration
+    // online) until the browser read again; now the stuck send ends at the bound, the loop sees
+    // the end and the cleanup runs, with the browser still not reading.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_tunnel_send_timeout(Duration::from_millis(1000));
+    let a = world.id("s_total");
+    let mut agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let guard = hub
+        .register_tunnel_with_stop(a, "sa".to_string(), tx, Some(9))
+        .await;
+    for n in 0..3u8 {
+        agent.send_terminal("sa", &[n], 1).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cleanups = hub.stream_cleanups();
+    agent.disconnect();
+    within("the cleanup of the stream at the bound", STEP, async {
+        while hub.stream_cleanups() < cleanups + 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(!hub.is_online(a).await, "the dead stream stayed registered");
+    assert!(guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 0);
+    // the consumer never read: it finds the queued frame, then the end
+    assert_eq!(recv_exact(&mut rx, "the queued frame").await, vec![0]);
+    assert_eq!(within("the closed channel", STEP, rx.recv()).await, None);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_slow_tunnel_consumer_that_keeps_reading_inside_the_bound_keeps_its_tunnel() {
+    // VEZHA-241: the bound is per frame, not for the whole stream: a consumer that reads one frame
+    // every 250 ms (a full channel for the whole run, 12 frames, 3 s in all: twice the bound of
+    // 1.5 s) is slow, not stalled. Nothing is closed, nothing is lost, in order.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    let a = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let guard = hub
+        .register_tunnel_with_stop(a, "slow".to_string(), tx, Some(9))
+        .await;
+    let mark = agent.mark();
+    for n in 0..12u8 {
+        agent.send_terminal("slow", &[n], 1).await;
+    }
+    agent
+        .send_telemetry({
+            let mut t = sample_telemetry(a);
+            t.seq = 905;
+            t
+        })
+        .await;
+    let mut got = Vec::new();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        got.push(recv_exact(&mut rx, "a frame of the slow consumer").await);
+    }
+    assert_eq!(got, (0..12u8).map(|n| vec![n]).collect::<Vec<_>>());
+    wait_sample(&hub, a, 905).await;
+    assert!(!guard.agent_stream_ended(), "a slow reader was cut off");
+    assert_eq!(hub.tunnel_count().await, 1);
+    assert!(
+        !agent
+            .received_since(mark)
+            .iter()
+            .any(|r| stop_of("slow", 9)(r).is_some()),
+        "the hub stopped the session of a consumer that was reading"
+    );
 }
 
 #[tokio::test]
