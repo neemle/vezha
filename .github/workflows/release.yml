@@ -359,9 +359,16 @@ jobs:
           path: vezha-agent-macos-${{ matrix.suffix }}
           key: agent-macos-${{ matrix.suffix }}-${{ needs.detect-changes.outputs.agent-native-hash }}
 
+      # The toolchain version has ONE source, ci/RUST_VERSION (VEZHA-190; see ci.yml and
+      # scripts/ci/check-toolchain-pin.sh).
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@1.100.0
+        id: rust-version
+        shell: bash
+        run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
           targets: ${{ matrix.target }}
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: arduino/setup-protoc@v3
@@ -421,8 +428,13 @@ jobs:
           key: agent-windows-x86_64-${{ needs.detect-changes.outputs.agent-native-hash }}
 
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@1.100.0
+        id: rust-version
+        shell: bash
+        run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
           targets: x86_64-pc-windows-msvc
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: arduino/setup-protoc@v3

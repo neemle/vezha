@@ -8,7 +8,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain; **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
 
@@ -32,8 +32,24 @@ on a Windows machine with `core.autocrlf=true`.
 fmt, clippy and audit. Since VEZHA-52 the other pins follow it: the Dockerfiles use `rust:1.100`
 (`Dockerfile.production` and `docker/Dockerfile.agent-linux` through `ARG RUST_VERSION=1.100`;
 the patch version floats), and the macOS and Windows agent jobs of `ci.yml` and `release.yml`
-use `dtolnay/rust-toolchain@1.100.0` (no longer `@stable`, so a new stable cannot change what
-those builds compile). A toolchain bump changes the clippy and rustfmt baselines, see below.
+no longer float with `@stable`, so a new stable cannot change what those builds compile.
+A toolchain bump changes the clippy and rustfmt baselines, see below.
+
+**One source (VEZHA-190).** The workflows do not carry the version: the four agent jobs have a step
+`bash scripts/ci/rust-version.sh` (prints and validates `ci/RUST_VERSION`, the same script
+`setup-rust.sh` uses) and pass its output to `dtolnay/rust-toolchain` as `with: toolchain:`. That
+action is pinned by revision (`@df2a88e9...`, its `master`): with the old `@1.100.0` form the ref is
+a branch of the action repository whose only difference to `master` is a hard-coded toolchain, i.e. a
+second place for the version. The Dockerfiles (`FROM rust:1.100-...`, `ARG RUST_VERSION=1.100`) and
+the `README.md` stack table cannot run a script, so they keep a literal, and
+`scripts/ci/check-toolchain-pin.sh` (first step of `lint-rust`, no Rust needed) fails when any
+literal in `.github/workflows`, `Dockerfile*`, `docker/Dockerfile*` or `README.md` differs from
+`ci/RUST_VERSION` (MAJOR.MINOR for the Docker tags, the full version otherwise) or when a
+`dtolnay/rust-toolchain` step does not take its version from the `rust-version` step. The
+Dockerfile ARGs are deliberately NOT fed from the file by the `docker/build-push-action` steps:
+the ARG is MAJOR.MINOR (the patch floats), the file is MAJOR.MINOR.PATCH, and the local builds
+(`docker compose`, `scripts/build-*.sh`) use the defaults anyway, so the guard is what keeps them
+in step. A bump is: edit `ci/RUST_VERSION`, then the guard lists every other file to change.
 
 ### The database tier
 
@@ -128,10 +144,10 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `cfg(windows/macos)` code.
 - **Rust version.** `ci/RUST_VERSION` also pins the lint set: a bump changes the clippy and fmt
   results, refresh both baselines in the same commit. Every Dockerfile that builds Rust
-  (`Dockerfile.production`, `Dockerfile.services`, `Dockerfile.tests`, `docker/Dockerfile.agent-*`),
-  the `dtolnay/rust-toolchain@<version>` steps of `ci.yml` / `release.yml` and the
-  `README.md` stack table use the same major.minor (`rust:1.100`, `@1.100.0`); keep them in step
-  by hand (`grep -rn "1\.100" ci/RUST_VERSION Dockerfile* docker .github README.md`).
+  (`Dockerfile.production`, `Dockerfile.services`, `Dockerfile.tests`, `docker/Dockerfile.agent-*`)
+  and the `README.md` stack table use the same major.minor (`rust:1.100`); the `dtolnay/rust-toolchain`
+  steps of `ci.yml` / `release.yml` read `ci/RUST_VERSION` themselves. `scripts/ci/check-toolchain-pin.sh`
+  (see "One source" above) fails when they drift apart.
 - **Held-back dependency update.** `rust-backend/Cargo.lock` keeps `uuid` at 1.23.1 although
   1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
   the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`
@@ -272,6 +288,13 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   group, like the other steps of that file); `actionlint` 1.7.7 reports nothing for the workflows.
   `shellcheck` still reports SC1007 (`CDPATH= cd`, `scripts/build-prod-image.sh`) and SC2034
   (`scripts/test-db.sh:92`, unused loop variable), both outside this scope.
+- **The four agent toolchain steps** (VEZHA-190: macOS and Windows jobs of `ci.yml` and `release.yml`):
+  `actionlint` accepts them and `scripts/ci/rust-version.sh` and the guard were run in a container, but
+  the steps never ran on a GitHub runner: that `dtolnay/rust-toolchain` at the pinned revision accepts
+  `toolchain: 1.100.0` plus `targets:` on `macos-14` and `windows-latest` (its `action.yml` was read at that
+  revision: the only difference to the `@1.100.0` branch is the input), that `shell: bash` with
+  `bash scripts/ci/rust-version.sh` works in Git Bash on the Windows runner and with the macOS system bash 3.2,
+  and the Windows / macOS builds themselves (also not run here: only `x86_64-pc-windows-gnu` was checked).
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).

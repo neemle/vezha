@@ -11,11 +11,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-version=$(tr -d '[:space:]' <"$root/ci/RUST_VERSION")
-if [ -z "$version" ]; then
-  echo "ci/RUST_VERSION is empty" >&2
-  exit 1
-fi
+version=$(bash "$root/scripts/ci/rust-version.sh")
 
 rustup toolchain install "$version" --profile minimal --component clippy --component rustfmt --no-self-update
 rustup default "$version"
