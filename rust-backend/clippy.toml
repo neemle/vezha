@@ -11,4 +11,8 @@
 # If tonic's Status grows, result_large_err returns at the Status sites: raise this value (and say
 # why here) or box the error. If it shrinks, nothing changes. 64-bit targets (the size is pointer-width
 # dependent; the backend is only built for x86_64 and aarch64).
+#
+# crates/vezha-backend/tests/clippy_threshold_canary.rs pins the value: it returns a 177-byte error
+# under `#[expect(clippy::result_large_err)]`, so raising the threshold above 177 turns the
+# expectation into a warning that the clippy gate rejects. Change that array length with this value.
 large-error-threshold = 177
