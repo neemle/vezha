@@ -2594,6 +2594,132 @@ async fn tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container
     assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%' OR action LIKE 'Docker%'").await, "0");
 }
 
+// ---- VEZHA-241 QA: a browser that stops reading ----------------------------------------------
+
+/// Through the real route, the real relay loop, a real socket and the real ingress: the browser
+/// opens a tunnel of this kind and then reads NOTHING while the agent floods it. The kernel
+/// buffers and the 8 MiB channel of the tunnel fill, the stream task of the agent waits for room,
+/// and at the bound (lowered to 1.5 s here) the hub closes that tunnel and queues the stop of its
+/// kind to the agent: exactly one, however the relay ends (the relay sends none of its own,
+/// because the hub set the flag of its guard before it closed the channel). The agent's stream
+/// went on (its telemetry arrives behind the flood), the browser that reads again gets what was
+/// queued and then the end of its socket, and the same agent opens a new tunnel of the same kind.
+async fn a_browser_that_stops_reading_loses_its_tunnel_at_the_bound_and_its_session_is_stopped_once(
+    template: &str,
+    start_cmd: i32,
+    stop_cmd: i32,
+    vnc: bool,
+) {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, template, start_cmd).await;
+    let mark = agent.mark();
+    let stop_seen = || {
+        agent.received_since(mark).iter().any(|r| match r {
+            Received::Command {
+                command_type,
+                params,
+                ..
+            } => {
+                *command_type == stop_cmd
+                    && params.get("session_id").map(String::as_str) == Some(session.as_str())
+            }
+            _ => false,
+        })
+    };
+    // flood, in batches, until the hub has stopped the session (the bound passed on a full
+    // channel): the number of frames that fill the kernel buffers is not known, the stop is
+    let frame = vec![b'y'; 4096];
+    within(
+        "the flood to stall the tunnel and the hub to close it",
+        Duration::from_secs(120),
+        async {
+            for _ in 0..600 {
+                for _ in 0..512 {
+                    if vnc {
+                        agent.send_vnc(&session, &frame, 1).await;
+                    } else {
+                        agent.send_terminal(&session, &frame, 1).await;
+                    }
+                }
+                if stop_seen() {
+                    return;
+                }
+            }
+            panic!("1.2 GB of frames did not stall a browser that reads nothing");
+        },
+    )
+    .await;
+    // the agent's stream went on: its telemetry behind the flood is stored
+    let mut sample = fake_agent::sample_telemetry(server);
+    sample.seq = 777;
+    agent.send_telemetry(sample).await;
+    wait_for_telemetry_seq(&hub, server, 777).await;
+    assert_eq!(
+        hub.tunnel_count().await,
+        0,
+        "the tunnel is still registered"
+    );
+    // the browser reads again: what was queued, then the end of its socket
+    let end = ws
+        .expect_end(
+            "the end of the closed tunnel's socket",
+            Duration::from_secs(60),
+        )
+        .await;
+    eprintln!("the browser of the closed {template} tunnel saw: {end:?}");
+    // the stop went out once, and the relay that ended sent no second one of its own
+    assert_one_local_stop(&built, mark, stop_cmd, &session).await;
+    // the same agent opens a new tunnel of that kind and it relays
+    let (mut ws2, session2) = open_tunnel(&built, Who::Owner, template, start_cmd).await;
+    if vnc {
+        agent.send_vnc(&session2, b"alive", 1).await;
+    } else {
+        agent.send_terminal(&session2, b"alive", 1).await;
+    }
+    assert_eq!(
+        expect_binary(&mut ws2, "a frame of the new tunnel").await,
+        b"alive"
+    );
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_terminal_whose_browser_stops_reading_is_closed_at_the_bound_and_stopped_once() {
+    a_browser_that_stops_reading_loses_its_tunnel_at_the_bound_and_its_session_is_stopped_once(
+        TERMINAL_PATH,
+        8,
+        9,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_vnc_whose_browser_stops_reading_is_closed_at_the_bound_and_stopped_once() {
+    a_browser_that_stops_reading_loses_its_tunnel_at_the_bound_and_its_session_is_stopped_once(
+        VNC, 3, 4, true,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_docker_exec_whose_browser_stops_reading_is_closed_at_the_bound_and_stopped_once() {
+    a_browser_that_stops_reading_loses_its_tunnel_at_the_bound_and_its_session_is_stopped_once(
+        CONTAINER_EXEC,
+        16,
+        17,
+        false,
+    )
+    .await;
+}
+
 // ---- tunnels to an agent on ANOTHER node (the NATS relay) -------------------
 
 /// Opens a tunnel against an app whose agent is NOT in this node's hub but NATS

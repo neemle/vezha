@@ -1700,6 +1700,481 @@ async fn a_lowered_bound_closes_a_stalled_tunnel_in_real_time_and_a_gone_consume
 }
 
 // ---------------------------------------------------------------------------------------------
+// VEZHA-241 QA: the order of the frames across a timed-out send, a replacement during the wait,
+// two agents, the stop of every kind, the agent's own full channel, and what N stalled tunnels
+// of one agent cost its stream task. Paused clock, the hub driven directly.
+// ---------------------------------------------------------------------------------------------
+
+/// A tunnel of `server` whose channel holds `capacity` frames.
+async fn open_tunnel_of(
+    hub: &AgentHub,
+    server: Uuid,
+    session: &str,
+    capacity: usize,
+    stop_cmd: Option<i32>,
+) -> (TunnelGuard, TunnelRx) {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(capacity);
+    let guard = hub
+        .register_tunnel_with_stop(server, session.to_string(), tx, stop_cmd)
+        .await;
+    (guard, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_tunnel_takes_no_later_frame_even_when_its_consumer_makes_room() {
+    bounded("a_closed_tunnel_takes_no_later_frame", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, mut stream_rx) = open_stream(&hub, server).await;
+        let (stalled, mut rx) = open_tunnel_of(&hub, server, "t", 2, Some(9)).await;
+        let (_ok, mut ok_rx) = open_tunnel_of(&hub, server, "ok", 32, Some(9)).await;
+        hub.deliver_tunnel_data("t", vec![0], server).await;
+        hub.deliver_tunnel_data("t", vec![1], server).await;
+        let waiting = deliver_in_the_background(&hub, server, "t", vec![2]);
+        settle().await;
+        assert!(
+            !waiting.is_finished(),
+            "the send found room in a full channel"
+        );
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(waiting.is_finished());
+        assert!(stalled.agent_stream_ended());
+        // the consumer wakes up and makes room: the channel of the closed tunnel has a free slot
+        assert_eq!(rx.recv().await, Some(vec![0]));
+        // the later frames of both sessions, interleaved: the closed one takes none of them even
+        // with room in its channel, the other one takes all, in order
+        for n in 3..9u8 {
+            hub.deliver_tunnel_data("t", vec![n], server).await;
+            hub.deliver_tunnel_data("ok", vec![n], server).await;
+        }
+        assert_eq!(rx.recv().await, Some(vec![1]));
+        assert_eq!(
+            rx.recv().await,
+            None,
+            "a later frame reached a closed tunnel"
+        );
+        for n in 3..9u8 {
+            assert_eq!(ok_rx.try_recv().ok(), Some(vec![n]));
+        }
+        assert!(is_open(&mut ok_rx));
+        // the stop of the closed session went out once
+        assert_eq!(
+            drain(&mut stream_rx),
+            (vec!["command 9 t".to_string()], false)
+        );
+        // the same session id registered again after the close (a new relay): it gets its own
+        // frames only, and the guard of the closed tunnel dropping later takes nothing of it
+        let (newer, mut newer_rx) = open_tunnel_of(&hub, server, "t", 2, Some(9)).await;
+        hub.deliver_tunnel_data("t", b"new".to_vec(), server).await;
+        drop(stalled);
+        assert_eq!(hub.tunnel_count().await, 2);
+        hub.deliver_tunnel_data("t", b"newer".to_vec(), server)
+            .await;
+        assert_eq!(newer_rx.recv().await.as_deref(), Some(&b"new"[..]));
+        assert_eq!(newer_rx.recv().await.as_deref(), Some(&b"newer"[..]));
+        assert!(!newer.agent_stream_ended());
+        assert_eq!(drain(&mut stream_rx), (vec![], false));
+    })
+    .await;
+}
+
+/// A small deterministic generator for the schedules below (no dependency, same run every time).
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Reads up to `n` frames that are there now into `seen` (each frame is a big-endian `u32`).
+fn read_frames(rx: &mut TunnelRx, n: u64, seen: &mut Vec<u32>) {
+    for _ in 0..n {
+        if let Ok(frame) = rx.try_recv() {
+            seen.push(u32::from_be_bytes(
+                frame.try_into().expect("a 4-byte frame"),
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_the_schedule_a_consumer_sees_an_unbroken_prefix_of_its_frames_and_no_duplicate() {
+    // (the 40 schedules advance the paused clock by minutes in all, so the usual 60 s bound of
+    // `bounded` is too short in VIRTUAL time; a huge one still turns a deadlock into a failure)
+    let schedules = async {
+        const FRAMES: u32 = 60;
+        let (mut closed_runs, mut kept_runs) = (0, 0);
+        for seed in 1..=40u64 {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (_generation, _stream_rx) = open_stream(&hub, server).await;
+            let capacity = 1 + (seed % 3) as usize;
+            let (guard, mut rx) = open_tunnel_of(&hub, server, "t", capacity, Some(9)).await;
+            // the stream task of the agent: one frame after the other, in order
+            let stream_task = {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    for n in 0..FRAMES {
+                        hub.deliver_tunnel_data("t", n.to_be_bytes().to_vec(), server)
+                            .await;
+                    }
+                })
+            };
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut seen: Vec<u32> = Vec::new();
+            for _ in 0..300 {
+                settle().await;
+                if stream_task.is_finished() {
+                    break;
+                }
+                match xorshift(&mut rng) % 4 {
+                    0 => read_frames(&mut rx, xorshift(&mut rng) % 4, &mut seen),
+                    1 => read_frames(&mut rx, 1, &mut seen),
+                    2 => {
+                        tokio::time::advance(Duration::from_millis(xorshift(&mut rng) % 2500)).await
+                    }
+                    _ => tokio::time::advance(Duration::from_millis(500)).await,
+                }
+            }
+            // the schedule is over: the consumer now reads everything there is, the clock runs on
+            while !stream_task.is_finished() {
+                settle().await;
+                read_frames(&mut rx, 8, &mut seen);
+                tokio::time::advance(TUNNEL_SEND_TIMEOUT).await;
+            }
+            settle().await;
+            read_frames(&mut rx, u64::from(FRAMES), &mut seen);
+            // what the consumer saw is frames 0, 1, 2, ... k with no gap and no duplicate
+            assert_eq!(
+                seen,
+                (0..seen.len() as u32).collect::<Vec<_>>(),
+                "seed {seed}: the frames came out of order, twice, or with a gap"
+            );
+            if guard.agent_stream_ended() {
+                closed_runs += 1;
+                assert!(
+                    (seen.len() as u32) < FRAMES,
+                    "seed {seed}: a closed tunnel got every frame"
+                );
+                assert!(
+                    is_closed(&mut rx),
+                    "seed {seed}: the closed channel stayed open"
+                );
+            } else {
+                kept_runs += 1;
+                assert_eq!(seen.len() as u32, FRAMES, "seed {seed}: a frame was lost");
+            }
+        }
+        // the schedules are not all of one kind
+        assert!(
+            closed_runs > 0 && kept_runs > 0,
+            "{closed_runs} closed, {kept_runs} kept"
+        );
+    };
+    if tokio::time::timeout(Duration::from_secs(1_000_000), schedules)
+        .await
+        .is_err()
+    {
+        panic!("whatever_the_schedule: the hub is deadlocked or starved");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_during_a_stalled_send_stops_the_session_once_and_the_late_timeout_adds_nothing()
+ {
+    bounded("a_replacement_during_a_stalled_send", async {
+        // (a) the newer stream registers while a send waits: the registration closes the tunnel
+        // and stops the session on the old stream, before the notice; the timeout that follows
+        // finds no entry and sends nothing
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (old_registration, mut old_rx) = open_registered(&hub, server).await;
+        let (guard, _rx, waiting) = stall_with_stop(&hub, server, "s", Some(9)).await;
+        let (new_registration, mut new_rx) = open_registered(&hub, server).await;
+        assert!(new_registration.generation > old_registration.generation);
+        assert!(guard.agent_stream_ended());
+        assert_eq!(hub.tunnel_count().await, 0);
+        assert_eq!(
+            drain(&mut old_rx),
+            (vec!["command 9 s".to_string(), evicted_line()], true)
+        );
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(waiting.is_finished());
+        assert_eq!(drain(&mut old_rx), (vec![], true), "a second stop");
+        assert_eq!(
+            drain(&mut new_rx),
+            (vec![], false),
+            "the newer stream was told"
+        );
+        drop(guard);
+
+        // (b) the timeout comes first, the replacement after it: the session was stopped by the
+        // timeout, the registration finds no tunnel of it and adds no second stop, only the notice
+        let other = Uuid::new_v4();
+        let (_registration, mut old_rx) = open_registered(&hub, other).await;
+        let (guard, _rx, waiting) = stall_with_stop(&hub, other, "s2", Some(9)).await;
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(waiting.is_finished());
+        assert!(guard.agent_stream_ended());
+        assert_eq!(
+            drain(&mut old_rx),
+            (vec!["command 9 s2".to_string()], false)
+        );
+        let (_newer, mut new_rx) = open_registered(&hub, other).await;
+        assert_eq!(
+            drain(&mut old_rx),
+            (vec![evicted_line()], true),
+            "the replacement stopped the session a second time"
+        );
+        assert_eq!(drain(&mut new_rx), (vec![], false));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_agents_close_their_stalled_tunnels_each_at_its_own_bound_and_stop_on_its_own_stream() {
+    bounded("two_agents_close_their_stalled_tunnels", async {
+        let hub = AgentHub::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_ga, mut a_rx) = open_stream(&hub, a).await;
+        let (_gb, mut b_rx) = open_stream(&hub, b).await;
+        // A's consumer stalls at t = 0, B's at t = 3 s
+        let (a_guard, _a_tunnel, a_wait) = stall_with_stop(&hub, a, "sa", Some(9)).await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let (b_guard, _b_tunnel, b_wait) = stall_with_stop(&hub, b, "sb", Some(4)).await;
+        // t = 5.5 s: A's bound has passed, B's has not
+        tokio::time::advance(Duration::from_millis(2500)).await;
+        settle().await;
+        assert!(a_wait.is_finished() && a_guard.agent_stream_ended());
+        assert!(!b_wait.is_finished() && !b_guard.agent_stream_ended());
+        assert_eq!(drain(&mut a_rx), (vec!["command 9 sa".to_string()], false));
+        assert_eq!(drain(&mut b_rx), (vec![], false));
+        // t = 8.5 s: B's has too; each stop went to its own agent's stream only
+        tokio::time::advance(Duration::from_secs(3)).await;
+        settle().await;
+        assert!(b_wait.is_finished() && b_guard.agent_stream_ended());
+        assert_eq!(drain(&mut b_rx), (vec!["command 4 sb".to_string()], false));
+        assert_eq!(drain(&mut a_rx), (vec![], false));
+        assert_eq!(hub.tunnel_count().await, 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_of_another_agent_for_a_stalled_session_neither_waits_nor_closes_it() {
+    bounded("a_frame_of_another_agent", async {
+        let hub = AgentHub::new();
+        let (server, intruder) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_g, mut stream_rx) = open_stream(&hub, server).await;
+        let (_gi, mut intruder_rx) = open_stream(&hub, intruder).await;
+        let (guard, _rx, _waiting) = stall_with_stop(&hub, server, "s", Some(9)).await;
+        // the intruder's frame for the full tunnel is refused at the door: no wait, no close
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            hub.deliver_tunnel_data("s", b"injected".to_vec(), intruder),
+        )
+        .await
+        .expect("a frame of another agent waited for room in the tunnel");
+        assert!(!guard.agent_stream_ended());
+        assert_eq!(hub.tunnel_count().await, 1);
+        assert_eq!(drain(&mut stream_rx), (vec![], false));
+        assert_eq!(drain(&mut intruder_rx), (vec![], false));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_tunnel_is_stopped_with_the_stop_command_of_its_own_kind() {
+    bounded("a_stalled_tunnel_is_stopped_with_the_stop_command", async {
+        // the three kinds of the hub: terminal (stop 9), VNC (stop 4), docker exec (stop 17), all
+        // stalled at once on one agent
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, mut stream_rx) = open_stream(&hub, server).await;
+        let (_g1, _r1, w1) = stall_with_stop(&hub, server, "term", Some(9)).await;
+        let (_g2, _r2, w2) = stall_with_stop(&hub, server, "desk", Some(4)).await;
+        let (_g3, _r3, w3) = stall_with_stop(&hub, server, "exec", Some(17)).await;
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(w1.is_finished() && w2.is_finished() && w3.is_finished());
+        let (mut stops, closed) = drain(&mut stream_rx);
+        stops.sort();
+        assert!(!closed);
+        assert_eq!(
+            stops,
+            vec![
+                "command 17 exec".to_string(),
+                "command 4 desk".to_string(),
+                "command 9 term".to_string()
+            ]
+        );
+        assert_eq!(hub.tunnel_count().await, 0);
+    })
+    .await;
+}
+
+/// A message that is not a stop (a command 10 with no session), to fill an agent's channel.
+fn filler() -> Result<grpc::ServerToAgent, tonic::Status> {
+    Ok(grpc::ServerToAgent {
+        payload: Some(grpc::server_to_agent::Payload::Command(grpc::Command {
+            command_id: "filler".to_string(),
+            command_type: 10,
+            params: HashMap::new(),
+        })),
+    })
+}
+
+/// A stream of `server` whose channel (ONE slot) is full: its agent has stopped reading.
+async fn open_stream_with_a_full_channel(hub: &AgentHub, server: Uuid) -> (StreamGeneration, Rx) {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(filler()).expect("room for the filler");
+    let generation = hub.register(server, tx).await.generation;
+    (generation, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agents_full_channel_does_not_hold_its_stream_task_and_the_stop_follows_when_it_reads() {
+    bounded("an_agents_full_channel_does_not_hold", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (generation, mut stream_rx) = open_stream_with_a_full_channel(&hub, server).await;
+        let (guard, _rx, _waiting) = stall_with_stop(&hub, server, "s", Some(9)).await;
+        // the stream task: the stalled frame, then the telemetry sample behind it
+        let stream_task = {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                hub.deliver_tunnel_data("s", vec![9], server).await;
+                hub.store_telemetry(server, generation, sample(server, 31))
+                    .await
+            })
+        };
+        settle().await;
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        // the tunnel is closed and the stream task went on although the agent's channel is full:
+        // the stop did not make it wait
+        assert!(guard.agent_stream_ended());
+        assert!(
+            stream_task.is_finished(),
+            "the full channel of the agent held the stream task"
+        );
+        assert!(stream_task.await.expect("the stream task panicked"));
+        // the agent reads: first what was queued before, then the stop (handed to a bounded task)
+        match stream_rx.recv().await {
+            Some(Ok(message)) => assert!(matches!(
+                message.payload,
+                Some(grpc::server_to_agent::Payload::Command(ref c)) if c.command_id == "filler"
+            )),
+            other => panic!("expected the filler first, got {other:?}"),
+        }
+        settle().await;
+        assert_eq!(
+            drain(&mut stream_rx),
+            (vec!["command 9 s".to_string()], false)
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_finds_the_agents_channel_full_for_the_whole_bound_is_dropped_not_retried() {
+    bounded("a_stop_that_finds_the_agents_channel_full", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, mut stream_rx) = open_stream_with_a_full_channel(&hub, server).await;
+        let (guard, _rx, waiting) = stall_with_stop(&hub, server, "s", Some(9)).await;
+        tokio::time::advance(TUNNEL_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(waiting.is_finished() && guard.agent_stream_ended());
+        // the agent does not read for the whole of the stop's own bound: the stop is dropped
+        tokio::time::advance(EVICTION_SEND_TIMEOUT + Duration::from_secs(1)).await;
+        settle().await;
+        assert!(stream_rx.recv().await.is_some(), "the filler");
+        settle().await;
+        assert_eq!(
+            drain(&mut stream_rx),
+            (vec![], false),
+            "a stop that had timed out was delivered later"
+        );
+        // and the tunnel stays closed: nothing retries, nothing reopens it
+        assert_eq!(hub.tunnel_count().await, 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn n_stalled_tunnels_of_one_agent_cost_its_stream_task_one_bound_each_and_a_closed_one_nothing()
+ {
+    bounded("n_stalled_tunnels_of_one_agent", async {
+        // MEASURED, NOT DESIRED (VEZHA-241 QA): the bound is per frame and a closed tunnel's later
+        // frames are dropped at the door, so every tunnel that is stalled at once costs the
+        // agent's stream task its own whole bound, one after the other: N tunnels, N bounds.
+        const N: u32 = 3;
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (generation, mut stream_rx) = open_stream(&hub, server).await;
+        let names = ["a", "b", "c"];
+        let mut tunnels = Vec::new();
+        for name in names {
+            let (guard, rx) = open_tunnel_of(&hub, server, name, 1, Some(9)).await;
+            hub.deliver_tunnel_data(name, vec![0], server).await; // the channel is full
+            tunnels.push((guard, rx));
+        }
+        let stream_task = {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                for name in names {
+                    hub.deliver_tunnel_data(name, vec![1], server).await;
+                }
+                hub.store_telemetry(server, generation, sample(server, 51))
+                    .await
+            })
+        };
+        settle().await;
+        let started = tokio::time::Instant::now();
+        let mut closed_after = Vec::new();
+        for round in 1..=N {
+            tokio::time::advance(TUNNEL_SEND_TIMEOUT).await;
+            settle().await;
+            closed_after.push((
+                round,
+                tunnels
+                    .iter()
+                    .filter(|(g, _)| g.agent_stream_ended())
+                    .count(),
+                stream_task.is_finished(),
+            ));
+        }
+        // one more tunnel closed per bound, and the stream task is free only after the last
+        assert_eq!(
+            closed_after,
+            vec![(1, 1, false), (2, 2, false), (3, 3, true)]
+        );
+        assert!(stream_task.await.expect("the stream task panicked"));
+        assert!(started.elapsed() >= TUNNEL_SEND_TIMEOUT * N);
+        let (mut stops, _) = drain(&mut stream_rx);
+        stops.sort();
+        assert_eq!(
+            stops,
+            vec!["command 9 a", "command 9 b", "command 9 c"],
+            "one stop per session, once"
+        );
+        // a closed tunnel costs nothing more: a thousand later frames of each take no time at all
+        let before = tokio::time::Instant::now();
+        for _ in 0..1000 {
+            for name in names {
+                hub.deliver_tunnel_data(name, vec![2], server).await;
+            }
+        }
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
 // VEZHA-199 QA: adversarial cases of the tunnel bookkeeping.
 // ---------------------------------------------------------------------------------------------
 
