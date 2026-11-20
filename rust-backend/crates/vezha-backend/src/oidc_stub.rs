@@ -224,6 +224,10 @@ pub(crate) enum JwksMode {
     Status(u16),
     /// 200 with a body that is not a key set.
     Garbage,
+    /// 200 with exactly this body: a well-formed key set that cannot verify anything
+    /// (`{"keys":[]}`, only non-RSA keys), as a broken proxy or a half-started identity
+    /// provider answers (the TL review of VEZHA-213).
+    Body(&'static str),
 }
 
 /// (VEZHA-44) How the stub's `/token` endpoint behaves. The login, refresh
@@ -435,6 +439,7 @@ async fn serve_jwks(State(state): State<Arc<StubState>>) -> Response {
         JwksMode::Garbage => {
             return fixed_json_response(200, "<html>this is not a key set</html>".to_string());
         }
+        JwksMode::Body(body) => return fixed_json_response(200, body.to_string()),
     }
     if *state.admin_mode.lock().unwrap() == AdminMode::Unreachable {
         // From now on every NEW connection is dropped (see AdminMode).

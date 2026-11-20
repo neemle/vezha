@@ -4675,7 +4675,8 @@ impl AdminVerdict {
 ///
 /// `Unknown` (the token was NOT checked; nothing is written):
 ///   * The JWKS endpoint could not be fetched (transport error, timeout,
-///     non-2xx) or its body could not be parsed. The cache is left as it was.
+///     non-2xx) or its body could not be parsed, or it holds no usable RSA key (an
+///     empty key set cannot verify anything). The cache is left as it was.
 ///
 /// Note on issuer validation: Keycloak token-bound issuers can be
 /// either the internal or external URL depending on deployment, so
@@ -4847,6 +4848,15 @@ async fn refresh_jwks(
         if let Ok(key) = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e) {
             out.insert(kid, key);
         }
+    }
+    // A key set with no usable key (`{"keys":[]}`, only non-RSA keys, ...) cannot verify
+    // any token. A realm always publishes an active RSA signing key, so this is a broken
+    // answer (a proxy, a half-started identity provider), not a statement about the
+    // token: it is "could not verify", the same as a failed fetch (VEZHA-213 TL review).
+    // Accepting it would also overwrite the cached keys with nothing and mark the empty
+    // set fresh, and every stored admin would be demoted on the strength of it.
+    if out.is_empty() {
+        return Err(anyhow!("JWKS has no usable RSA key"));
     }
     Ok(out)
 }

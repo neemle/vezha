@@ -43,6 +43,25 @@ const JWKS_FAILURES: [(&str, JwksMode); 4] = [
     ("200 with a body that is not a key set", JwksMode::Garbage),
 ];
 
+/// Key sets that answer (200) but cannot verify any token (the TL review of VEZHA-213): what
+/// a broken proxy or a half-started identity provider serves. All are "could not verify".
+const UNUSABLE_KEY_SETS: [(&str, &str); 5] = [
+    ("an empty key set", r#"{"keys":[]}"#),
+    ("no keys member at all", r#"{}"#),
+    (
+        "only a non-RSA key",
+        r#"{"keys":[{"kid":"ec-1","kty":"EC","crv":"P-256","x":"AA","y":"AA"}]}"#,
+    ),
+    (
+        "an RSA key without a kid",
+        r#"{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB"}]}"#,
+    ),
+    (
+        "an RSA key whose modulus does not decode",
+        r#"{"keys":[{"kid":"bad-n","kty":"RSA","n":"!!!","e":"AQAB"}]}"#,
+    ),
+];
+
 /// Forgets the JWKS the app has cached, so the next verification fetches again (the
 /// state of a backend whose hourly cache has just expired).
 async fn expire_jwks_cache(app: &TestApp) {
@@ -573,10 +592,9 @@ async fn a_stale_cache_is_not_trusted_when_its_refresh_fails() {
 
 /// A key set that ANSWERS (200, parsed) but does not publish the token's `kid` is a
 /// decision, `NotAdmin`, after exactly one refresh attempt per call (a key rotation is
-/// looked for, not assumed); only a fetch or parse FAILURE is `Unknown`. An empty key set
-/// is the same decision (documents current behaviour, not an endorsement: a realm always
-/// has an active signing key, so an empty answer is more likely a broken proxy than an
-/// answer about this token; it demotes for one request and the next request refetches).
+/// looked for, not assumed); only a fetch or parse FAILURE, or a key set with no usable
+/// key at all (see `a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone`),
+/// is `Unknown`.
 #[tokio::test]
 async fn a_key_set_that_answers_without_the_kid_is_a_decision_not_unknown() {
     let stub = OidcStub::start().await;
@@ -603,21 +621,89 @@ async fn a_key_set_that_answers_without_the_kid_is_a_decision_not_unknown() {
         "a fresh cache without the kid looks again"
     );
 
-    stub.publish_only(vec![]);
-    assert_eq!(
-        verify_admin_role(&oidc, &admin).await,
-        AdminVerdict::NotAdmin,
-        "an empty key set"
-    );
-    assert_eq!(stub.jwks_hits(), 3);
-
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
     assert_eq!(
         verify_admin_role(&oidc, &admin).await,
         AdminVerdict::Admin,
         "the very next call repairs it"
     );
-    assert_eq!(stub.jwks_hits(), 4);
+    assert_eq!(stub.jwks_hits(), 3);
+}
+
+/// Key sets that ANSWER but hold no usable RSA key (VEZHA-213 TL review): `{"keys":[]}`
+/// (what a broken proxy serves), only non-RSA keys, keys without a `kid`, a key whose
+/// modulus does not decode. Nothing in them can verify any token, so they are `Unknown`
+/// ("could not verify"), not `NotAdmin` (which would demote a stored admin): the cache keeps
+/// the keys it had and its fetch time (an empty set must not wipe it nor mark itself
+/// fresh), and the very next call after the endpoint is repaired verifies again. A
+/// NON-empty set that merely lacks the token's kid stays a decision (the test above).
+#[tokio::test]
+async fn a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone() {
+    let stub = OidcStub::start().await;
+    let admin = stub.mint(&TokenSpec::user("a@vezha.test").admin());
+    let rotated = stub.mint(
+        &TokenSpec::user("a@vezha.test")
+            .admin()
+            .rogue_key_with_its_own_kid(),
+    );
+
+    // cold cache: Unknown, nothing cached, the next healthy answer verifies at once
+    for (label, body) in UNUSABLE_KEY_SETS {
+        let oidc = stub.oidc_config();
+        stub.set_jwks_mode(JwksMode::Body(body));
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Unknown,
+            "{label}"
+        );
+        {
+            let cache = oidc.jwks_cache.read().await;
+            assert!(cache.fetched_at.is_none(), "{label}: not a fetch");
+            assert!(cache.keys.is_empty(), "{label}");
+        }
+        stub.set_jwks_mode(JwksMode::Serve);
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Admin,
+            "{label}: repaired"
+        );
+    }
+
+    // warm cache, a kid it lacks forces a refresh that comes back unusable: Unknown, and the
+    // keys it holds (and their fetch time) are what they were: they keep verifying
+    let oidc = stub.oidc_config();
+    assert_eq!(verify_admin_role(&oidc, &admin).await, AdminVerdict::Admin);
+    let warmed = oidc.jwks_cache.read().await.fetched_at;
+    for (label, body) in UNUSABLE_KEY_SETS {
+        stub.set_jwks_mode(JwksMode::Body(body));
+        assert_eq!(
+            verify_admin_role(&oidc, &rotated).await,
+            AdminVerdict::Unknown,
+            "{label}: the unknown kid cannot be looked up"
+        );
+        {
+            let cache = oidc.jwks_cache.read().await;
+            assert_eq!(cache.fetched_at, warmed, "{label}: the fetch time");
+            assert!(cache.keys.contains_key(PRIMARY_KID), "{label}: the keys");
+        }
+        assert_eq!(
+            verify_admin_role(&oidc, &admin).await,
+            AdminVerdict::Admin,
+            "{label}: the cached key still verifies"
+        );
+    }
+
+    // a stale cache is not trusted either when the refresh yields nothing usable
+    let stale = Instant::now()
+        .checked_sub(JWKS_CACHE_TTL + StdDuration::from_secs(1))
+        .expect("the monotonic clock is older than the cache lifetime");
+    oidc.jwks_cache.write().await.fetched_at = Some(stale);
+    stub.set_jwks_mode(JwksMode::Body(r#"{"keys":[]}"#));
+    assert_eq!(
+        verify_admin_role(&oidc, &admin).await,
+        AdminVerdict::Unknown
+    );
+    assert_eq!(oidc.jwks_cache.read().await.fetched_at, Some(stale));
 }
 
 /// Many requests meeting a dead key-set endpoint at once (a cold cache, every
@@ -963,6 +1049,78 @@ async fn db_a_jwks_failure_leaves_the_flag_whatever_the_token_claims() {
             user.email
         );
     }
+}
+
+/// A key set that answers but holds no usable key (`{"keys":[]}` from a broken proxy, only
+/// non-RSA keys, ...) is "could not verify" (the TL review of VEZHA-213), so it never
+/// demotes a stored admin (the request is not elevated, the flag stays, nobody is
+/// promoted), and it does not leave an empty key set cached: the next request after the
+/// endpoint is repaired is admin again with no cache expiry in between.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin() {
+    let (app, fx) = seeded_app().await;
+    let (admin, outsider) = (&fx.platform_admin, &fx.outsider);
+    let admin_token = app.stub.mint(&admin.token_spec().admin());
+    let outsider_token = app.stub.mint(&outsider.token_spec().admin());
+    for (label, body) in UNUSABLE_KEY_SETS {
+        app.stub.set_jwks_mode(JwksMode::Body(body));
+        expire_jwks_cache(&app).await;
+        let (status, answer) = app.request("GET", ADMIN_ROUTE, Some(&admin_token)).await;
+        assert_not_admin_but_authenticated(status, &answer, label);
+        assert!(
+            stored_admin_flag(&app, admin.id).await,
+            "{label}: a key set that cannot verify anything must not demote"
+        );
+        let (status, answer) = app.request("GET", ADMIN_ROUTE, Some(&outsider_token)).await;
+        assert_not_admin_but_authenticated(status, &answer, label);
+        assert!(
+            !stored_admin_flag(&app, outsider.id).await,
+            "{label}: and nobody is promoted on a claim that was not checked"
+        );
+        assert!(
+            app.state.oidc.jwks_cache.read().await.keys.is_empty(),
+            "{label}: nothing was cached"
+        );
+    }
+    app.stub.set_jwks_mode(JwksMode::Serve);
+    // no cache expiry: the failures above left the cache cold, not "fresh and empty"
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&admin_token)).await.0,
+        StatusCode::OK
+    );
+    assert!(stored_admin_flag(&app, admin.id).await);
+}
+
+/// The other side of it: a key set that is NOT empty but does not publish the token's `kid`
+/// is the identity provider's answer about this token, a failed authentication, and the
+/// old demotion write stays (a stored admin whose token cannot be matched to a published
+/// key is demoted until a verified request promotes it again). Pins the boundary of
+/// `db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin`. A real identity
+/// provider's userinfo endpoint verifies the token against ITS keys, so a token whose `kid`
+/// the key set lacks only gets this far when the two answers disagree (a lagging node or
+/// proxy in front of the key set): the stub's lenient userinfo stands for that.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_key_set_that_lacks_the_kid_is_a_decision_and_still_demotes() {
+    let (app, fx) = seeded_app().await;
+    let admin = &fx.platform_admin;
+    let token = app.stub.mint(&admin.token_spec().admin());
+    app.stub.set_userinfo_mode(UserinfoMode::Lenient);
+    app.stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
+    let (status, answer) = app.request("GET", ADMIN_ROUTE, Some(&token)).await;
+    assert_not_admin_but_authenticated(status, &answer, "unpublished kid");
+    assert!(
+        !stored_admin_flag(&app, admin.id).await,
+        "a non-empty key set without the kid is a decision against the token"
+    );
+    app.stub.publish_only(vec![(PRIMARY_KID, &PRIMARY)]);
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&token)).await.0,
+        StatusCode::OK,
+        "the next verified request promotes again"
+    );
+    assert!(stored_admin_flag(&app, admin.id).await);
 }
 
 /// The whole life of one flag: only a verified answer writes. An outage in between
