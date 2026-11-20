@@ -234,13 +234,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 82 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (305 tests since the licence-label test of the VEZHA-180 TL review: `the_licence_labels_of_the_web_api_follow_the_database_date_in_every_zone`, and the default-start test of `datetime_tests.rs` now runs in four zones; 304 since the atomicity test of the VEZHA-180 QA: `the_trial_licence_and_its_assignment_are_written_together_or_not_at_all`; 303 since the licence-clock tests of VEZHA-180: 3 more in `grpc_ingress_tests.rs` (a fresh enrolment and the day boundary in four database time zones, the policy refresh in two) and 1 in `alert_eval/tests.rs`; 299 tests since the call-cancelled test of the VEZHA-175 TL review; 298 since its refused-streams test (the refused streams are told to reconnect when the owner ends); 297 since the eviction tests of VEZHA-175: 2 more in `http_characterization_streaming_tests.rs` (the new stream untouched while the old one is evicted; the old sessions stopped before the notice, sockets closed), 4 in `grpc_ingress_tests.rs` (two live processes and the flap breaker, an unevicted older stream cannot publish, an evicted stream stuck on a stalled consumer, concurrent duplicates); 291 since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (311 tests since the enrolment-retry tests of VEZHA-231: 6 in `grpc_ingress_tests.rs` (a statement error and a constraint error after the server record are one error and one server, a connection lost after it is not retried and the pool recovers, a statement error in the code check is not retried, a connection that dies again on the retry is retried once only, the reconnect redeem takes one attempt); 305 since the licence-label test of the VEZHA-180 TL review: `the_licence_labels_of_the_web_api_follow_the_database_date_in_every_zone`, and the default-start test of `datetime_tests.rs` now runs in four zones; 304 since the atomicity test of the VEZHA-180 QA: `the_trial_licence_and_its_assignment_are_written_together_or_not_at_all`; 303 since the licence-clock tests of VEZHA-180: 3 more in `grpc_ingress_tests.rs` (a fresh enrolment and the day boundary in four database time zones, the policy refresh in two) and 1 in `alert_eval/tests.rs`; 299 tests since the call-cancelled test of the VEZHA-175 TL review; 298 since its refused-streams test (the refused streams are told to reconnect when the owner ends); 297 since the eviction tests of VEZHA-175: 2 more in `http_characterization_streaming_tests.rs` (the new stream untouched while the old one is evicted; the old sessions stopped before the notice, sockets closed), 4 in `grpc_ingress_tests.rs` (two live processes and the flap breaker, an unevicted older stream cannot publish, an evicted stream stuck on a stalled consumer, concurrent duplicates); 291 since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 50 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (359 tests since the scanner test of the VEZHA-180 QA (`the_pin_of_the_licence_paths_sees_code_and_only_code`: the source pin now blanks comments and literals, cuts the inline test module and looks for the identifiers `today`, `tomorrow`, `now_utc`, `unix_now`); 358 since the source pin of the licence paths of VEZHA-180; 357 tests since the TL review of VEZHA-182 (one more in `grpc_modes/db_outage_tests.rs`: the reconnect failure logs the connection error chain and never the connection string); 356 since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 354 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 346 since the 7 tests of the VEZHA-175 TL review in `agent_hub_tests.rs`; 339 since the 6 QA tests of VEZHA-175 in `agent_hub_tests.rs`; 333 since the 24 tests of VEZHA-175 in `agent_hub_tests.rs` (the eviction, the stops before the notice, a full channel and a stalled agent that reads again within the bound, the telemetry guard with its race run one step at a time, the flap breaker, two stress tests, a source pin); 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
+  the plain `cargo test` suite (366 tests since the 7 tests of VEZHA-231 in `grpc_modes/enrolment_retry_tests.rs` (the classifier against real driver errors, the retry policy with a counting step, a pin on where the retry sits); 359 since the scanner test of the VEZHA-180 QA (`the_pin_of_the_licence_paths_sees_code_and_only_code`: the source pin now blanks comments and literals, cuts the inline test module and looks for the identifiers `today`, `tomorrow`, `now_utc`, `unix_now`); 358 since the source pin of the licence paths of VEZHA-180; 357 tests since the TL review of VEZHA-182 (one more in `grpc_modes/db_outage_tests.rs`: the reconnect failure logs the connection error chain and never the connection string); 356 since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 354 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 346 since the 7 tests of the VEZHA-175 TL review in `agent_hub_tests.rs`; 339 since the 6 QA tests of VEZHA-175 in `agent_hub_tests.rs`; 333 since the 24 tests of VEZHA-175 in `agent_hub_tests.rs` (the eviction, the stops before the notice, a full channel and a stalled agent that reads again within the bound, the telemetry guard with its race run one step at a time, the flap breaker, two stress tests, a source pin); 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
 - Under CPU load the in-memory tier used to fail on its `/metrics` cases (`health_auth/metrics_with_admin_token`,
   `_with_user_token`, and `_with_garbage_token` with `0x0001001D` in place of `0x0001001E`): 3 runs of 5 of the
   whole plain tier under 48 busy loops, on the base too (VEZHA-182 TL review). The cause is not the cases: the suite
@@ -661,12 +661,13 @@ an agent that is really connected to the hub.
   nothing. The column comes from the schema script that every mode runs at start
   (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`; there is no migration
   framework); the in-memory hydration of the legacy tables at start still reads three columns and
-  nothing in enrolment reads the in-memory copy. A request retried after a closed connection
-  (`is_transient_closed`, which matches ANY database error of the request, not only a closed
-  connection) takes one attempt when the statement that died was the attempt statement: that statement
-  took none. A later statement of the same request that fails after a RIGHT code was compared (the redeem
-  deletes the row only at its end) makes the retry take a second attempt: it costs the legitimate caller
-  only, a wrong code never reaches a later statement. Rolling deploy: an OLD business-api replica that
+  nothing in enrolment reads the in-memory copy. A closed or reset database connection is retried ONCE
+  and only in the code check (`retry_once_if_closed` around the attempt statement, VEZHA-231): the
+  statement that died took no attempt, so the retry counts the request once. Nothing after a counted
+  right code is run again, whatever the error (a retry of the whole request used to take a second
+  attempt and, after `create_server_record`, made a SECOND server). A connection that dies after the
+  database applied the attempt statement but before the answer arrived cannot be told from one that died
+  before it: its retry takes a second attempt (a known, accepted cost). Rolling deploy: an OLD business-api replica that
   mints over a locked row does not reset the count, so a code it mints stays locked until every replica
   runs the new build (a re-mint then fixes it); an OLD enrollment replica beside a new one takes any
   number of uncounted guesses and accepts the right code on a locked row, so the lock is only as strong
@@ -890,8 +891,8 @@ tracker item feared; the pool never passes those on). Now the answer is the fixe
 `[0x000C0001] database unavailable` (code and meaning kept, gRPC code still `Internal`) and the
 error is logged by `db()` itself (`error!`, "grpc: business database unavailable"), the pattern
 `db_status` already used for a failing statement (`[0x000C000D] database operation failed`).
-`is_transient_closed` matches the text of `db_status` only, so a database that is down is not
-retried.
+A database that is down is not retried (`is_transient_closed` reads the marker `db_status` puts on
+a status, not its text; VEZHA-231, section "Enrolment retry" below).
 
 The tests are in `src/grpc_modes/db_outage_tests.rs` (plain tier, no database): the pool is
 dead (`FaultyPostgres::cut`, then the reconnect is refused) and the REAL Enrollment and ingress
@@ -936,6 +937,55 @@ password and the host. The connection-string NORMALISER is the one place whose e
 a piece of the string (`invalid connection string segment: <segment>`); it is deterministic, so it
 can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
 name the position of the segment, not its text).
+
+### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
+
+`JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed
+with `is_transient_closed`, which compared the text of `db_status`: one fixed text for EVERY database
+failure (VEZHA-182), so it matched any of them. A join whose DELETE of the code failed after
+`create_server_record` (a constraint, a statement error, a dying connection) therefore validated the
+same code again and created a SECOND server (reproduced on `e41b61e` with a trigger on the redeem's
+table: 2 servers, the DELETE ran twice, 2 attempts on a reconnect code); a retry after a counted right
+code always took a second attempt.
+
+The rule now: (1) the class is decided where the error is typed. `db_status` marks the status it builds
+with `LostConnection` (in the status's in-process `source`, which tonic never serialises: the text, the
+code, the metadata and the details are exactly those of VEZHA-182, and a test compares the wire headers
+of a marked and an unmarked status) when the driver's error is `is_closed()`, an I/O error of kind
+`ConnectionReset`, `ConnectionAborted`, `BrokenPipe` or `UnexpectedEof` is anywhere in its source chain, or
+the server itself ends the session (SQLSTATE `57P01` admin_shutdown, `57P02` crash_shutdown, `08003`,
+`08006`; NOT `57014` query_canceled or `08P01`). `is_transient_closed` reads that marker and the gRPC
+code, never the text. (2) `retry_once_if_closed` runs a step again once, after one `force_reconnect`, and
+only after such a failure. The pool's own refusal (the database is down: `0x000C0001`), a refused
+connect, a constraint, a statement error and the second failure of a closed connection are answered
+as they are. (3) Only the code check is wrapped (one statement that takes the attempt, so a statement
+that never ran took none): nothing after a counted right code, `create_server_record` included, is ever
+run again, whatever the error was. That makes "one error and one server" true by construction and keeps
+the atomic per-code counters of VEZHA-165/201 exact: a retry takes at most the attempt the killed
+statement did not.
+
+Tests: plain tier `grpc_modes/enrolment_retry_tests.rs` (the marker is set on a real closed connection,
+on a connect that is dropped by the peer, and not on a statement error, the bare text, a refused connect or
+the pool's refusal; the source-chain walk and the SQLSTATE list are unit-tested; a counting step proves
+one retry, one reconnect, no third run and no retry for any other failure; a source pin keeps the retry
+before everything that writes and `force_reconnect` in one place). DB tier `grpc_ingress_tests.rs`, faults
+planted in the real database with a trigger on the redeem's table that counts its firings in a
+sequence (a sequence is not rolled back, so the count is how often the statement ran) and raises, or
+terminates its own backend: a statement error and a foreign-key violation on the DELETE after
+`create_server_record` give one error and one server; a backend terminated in the DELETE gives one
+server and the pool recovers for the next request; a statement error in the check runs it once; a check
+whose connection dies twice runs twice, not three times; a failing reconnect redeem takes one attempt.
+The two killed-connection tests of VEZHA-165 are unchanged and stay green (the retry of the check). A
+backend killed with `pg_terminate_backend` reaches the driver as a server error with SQLSTATE `57P01`,
+NOT as `Closed`, so the SQLSTATE list is what keeps that retry (without it both killed-connection tests
+fail). Proved once by hand on the real binary (`MODE=enrollment` over a disposable pg.lite, a hand-framed
+gRPC call with `curl --http2-prior-knowledge`, the same triggers): on `e41b61e` a refused DELETE of the code
+after the server record left 2 servers (the DELETE ran twice, 2 attempts), and a terminated backend in the
+DELETE left 2; with this change 1 and 1, the next request reconnects and succeeds, and the caller's answer
+(`grpc-status: 13`, `[0x000C000D] database operation failed`) is identical on both builds.
+Not exact, and not testable in process: a connection that died after the database applied the attempt
+statement but before the answer arrived cannot be told from one that died before it, so its retry takes a
+second attempt (as before this change).
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 

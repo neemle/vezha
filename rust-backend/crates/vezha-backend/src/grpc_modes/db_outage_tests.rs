@@ -301,8 +301,8 @@ async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() 
 }
 
 /// A sibling site: a live connection whose statements fail. `db_status` already answers a fixed
-/// text and logs the database error; this pins both (the text also feeds `is_transient_closed`,
-/// which decides the one retry of the join).
+/// text and logs the database error; this pins both. A failing statement is not a lost connection,
+/// so it is never retried (VEZHA-231; the retry decision no longer reads the text).
 #[tokio::test]
 async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() {
     let log = crate::enrolment_otp_tests::capture_warnings();
@@ -324,8 +324,8 @@ async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() 
     assert_eq!(status.code(), Code::Internal);
     assert_eq!(status.message(), "[0x000C000D] database operation failed");
     assert!(
-        is_transient_closed(&status),
-        "the join retries on this text"
+        !is_transient_closed(&status),
+        "a failing statement is not a closed connection: the join does not retry it"
     );
     assert!(!status.message().contains("fault-endpoint-secret"));
     let mine: Vec<String> = log
@@ -339,7 +339,7 @@ async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() 
         "the database error is in the log, once: {mine:?}"
     );
 
-    // and over the real server: the retry ends in the same fixed text
+    // and over the real server: the same fixed text
     let app = TestApp::in_memory().await;
     let enrollment = Enrollment::start_with_pool(&app.state, pool).await;
     let status = enrollment

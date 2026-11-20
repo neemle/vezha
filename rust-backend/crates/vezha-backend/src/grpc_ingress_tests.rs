@@ -8047,9 +8047,9 @@ async fn a_wrong_guess_whose_connection_dies_is_retried_and_counted_once() {
     // (VEZHA-165) Both Enrollment methods retry once when the database connection dies
     // (`is_transient_closed`). The attempt is taken by ONE statement, so a retry after a
     // statement that never ran counts the request once: the killed statement took no
-    // attempt, the retried one takes one. (A retry after the code was already counted can
-    // only follow a RIGHT code whose redeem failed at a later statement: the row is deleted
-    // only at the end, so that retry takes a second attempt, at the legitimate caller's cost.)
+    // attempt, the retried one takes one. Since VEZHA-231 that is the ONLY retry: it wraps the
+    // code check, and nothing after a counted right code is run again (the tests of VEZHA-231
+    // below), so a retry never takes a second attempt of a right code.
     let world = World::create().await;
     let url = world.app.db.as_ref().unwrap().url().to_string();
     let pool = crate::PgPool::new(&url, "retry-pool")
@@ -8097,6 +8097,268 @@ async fn a_wrong_guess_whose_connection_dies_is_retried_and_counted_once() {
         RECONNECT_REFUSAL
     );
     assert_eq!(world.reconnect_attempts("s_total").await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-231: the retry after a closed connection, and nothing else
+//
+// The enrolment retry used to match ANY database error of the request and run the WHOLE request
+// again. A failure after `create_server_record` (the redeem's DELETE refused by a constraint, a
+// statement that errors, a connection that dies) therefore validated the same code again and made
+// a SECOND server. Now only the code check is run again, and only after a closed or reset
+// connection. The faults are planted in the real database: a trigger on the redeem's table that
+// counts its firings in a sequence (a sequence is not rolled back with the failed statement, so
+// the count is how often the statement ran) and then raises an error or terminates its own
+// backend.
+// ---------------------------------------------------------------------------
+
+/// What an enrolment call answers when the database fails under it (the fixed text of `db_status`).
+const DB_FAILURE: &str = "Internal [0x000C000D] database operation failed";
+
+/// The enrolment server over a pool of its own (the one whose connection a fault may kill).
+async fn enrollment_on_its_own_pool(world: &World) -> Enrollment {
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let pool = crate::PgPool::new(&url, "retry-pool")
+        .await
+        .expect("a pool of its own");
+    Enrollment::start_with_pool(&world.app.state, pool).await
+}
+
+/// A `BEFORE <event>` trigger named `fault` on `table` that counts its firings in the sequence
+/// `fault_fired` and then runs `action` (plpgsql).
+async fn plant_fault(world: &World, table: &str, event: &str, action: &str) {
+    let returns = if event == "DELETE" { "OLD" } else { "NEW" };
+    world
+        .exec(&format!(
+            "CREATE SEQUENCE IF NOT EXISTS fault_fired; \
+             CREATE OR REPLACE FUNCTION fault_trigger() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+             BEGIN PERFORM nextval('fault_fired'); {action} RETURN {returns}; END $f$; \
+             CREATE TRIGGER fault BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION fault_trigger();"
+        ))
+        .await;
+}
+
+async fn remove_fault(world: &World, table: &str) {
+    world.exec(&format!("DROP TRIGGER fault ON {table}")).await;
+}
+
+/// How often the planted trigger fired, i.e. how often the statement it sits on ran.
+async fn fault_firings(world: &World) -> i64 {
+    world
+        .count("SELECT (CASE WHEN is_called THEN last_value ELSE 0 END)::bigint FROM fault_fired")
+        .await
+}
+
+const STATEMENT_ERROR: &str = "RAISE EXCEPTION 'planted statement error';";
+/// The backend ends its own session in the middle of the statement (what a database restart or an
+/// administrator's `pg_terminate_backend` does); the sleep is interrupted by the termination.
+const KILL_THE_CONNECTION: &str =
+    "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(30);";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_statement_error_after_the_server_record_is_one_error_and_one_server() {
+    // the redeem is `create_server_record`, then the DELETE of the code; the DELETE fails with a
+    // statement error: the join must answer ONE error and leave ONE server (VEZHA-231: it used to
+    // validate the same code again and create a second server)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "DELETE", STATEMENT_ERROR).await;
+    let before = probe(&world, main, owner).await;
+
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the redeem fails");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(
+        fault_firings(&world).await,
+        1,
+        "the DELETE ran once: a statement error is not retried"
+    );
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        1,
+        "the right code was counted once"
+    );
+    assert_eq!(after.join_otps, 1, "the code is still stored");
+    assert_eq!(after.licences, before.licences, "no trial was issued");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_constraint_error_on_the_redeem_is_not_retried_either() {
+    // the same, with a real constraint: a row that references the stored code refuses its DELETE
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    world
+        .exec(&format!(
+            "CREATE TABLE join_otp_hold (cluster_id uuid REFERENCES cluster_join_otps(cluster_id)); \
+             INSERT INTO join_otp_hold VALUES ('{main}')"
+        ))
+        .await;
+    // premise: the fault is a constraint error (SQLSTATE 23503), not a lost connection
+    let refused = world
+        .db
+        .execute(
+            "DELETE FROM cluster_join_otps WHERE cluster_id = $1",
+            &[&main],
+        )
+        .await
+        .expect_err("the foreign key refuses the DELETE");
+    assert_eq!(
+        refused.code(),
+        Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
+    );
+    let before = probe(&world, main, owner).await;
+
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the redeem fails");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(world.join_attempts("c_main").await, 1);
+    assert_eq!(after.join_otps, 1, "the code is still stored");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers() {
+    // even a genuinely lost connection is not retried once the server record exists: the first
+    // run may have created it, and creating it again is the defect. The pool still reconnects
+    // for the NEXT request.
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "DELETE", KILL_THE_CONNECTION).await;
+    let before = probe(&world, main, owner).await;
+
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the connection dies in the redeem");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(fault_firings(&world).await, 1, "the DELETE ran once");
+
+    // the next request (the agent's own retry) gets a new connection and redeems the code
+    remove_fault(&world, "cluster_join_otps").await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool reconnected");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(
+        last.servers - before.servers,
+        2,
+        "the agent's retry is its own request"
+    );
+    assert_eq!(last.join_otps, 0, "the code is consumed now");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_statement_error_in_the_code_check_is_not_retried() {
+    // the check is the one step that may run again, and only after a closed connection: a
+    // statement error there would fail the same way, so the attempt statement runs ONCE
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "UPDATE", STATEMENT_ERROR).await;
+    let before = probe(&world, main, owner).await;
+
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the check fails");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(fault_firings(&world).await, 1, "the check ran once");
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        0,
+        "the statement that failed took no attempt"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_that_dies_again_on_the_retry_is_not_retried_a_second_time() {
+    // a closed connection in the check IS retried (the killed-connection tests above), and
+    // once: the retry's own failure is the answer
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "UPDATE", KILL_THE_CONNECTION).await;
+    let before = probe(&world, main, owner).await;
+
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("both runs of the check die");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(
+        fault_firings(&world).await,
+        2,
+        "the check ran twice: the request and its one retry"
+    );
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+
+    // and the pool is usable afterwards
+    remove_fault(&world, "cluster_join_otps").await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool reconnected");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_reconnect_redeem_is_not_retried_and_takes_one_attempt() {
+    // the reconnect's redeem is the DELETE of the code, after the right code was counted; its
+    // failure is one error and ONE attempt (a retry validated again and took a second one)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    plant_fault(&world, "server_reconnect_otps", "DELETE", STATEMENT_ERROR).await;
+
+    let status = client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("the redeem fails");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(fault_firings(&world).await, 1, "the DELETE ran once");
+    assert_eq!(
+        world.reconnect_attempts("s_total").await,
+        1,
+        "one request, one attempt"
+    );
 }
 
 #[tokio::test]
@@ -8257,6 +8519,11 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one",
             "one_codes_lock_does_not_touch_another_clusters_or_servers_code",
             "a_wrong_guess_whose_connection_dies_is_retried_and_counted_once",
+            "a_statement_error_after_the_server_record_is_one_error_and_one_server",
+            "a_constraint_error_on_the_redeem_is_not_retried_either",
+            "a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers",
+            "a_statement_error_in_the_code_check_is_not_retried",
+            "a_connection_that_dies_again_on_the_retry_is_not_retried_a_second_time",
             "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
             "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
             "concurrent_joins_on_one_connection_keep_the_database_consistent",
@@ -8270,6 +8537,7 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "enrollment_reconnect_matrix",
             "the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed",
             "an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect",
+            "a_failing_reconnect_redeem_is_not_retried_and_takes_one_attempt",
         ],
     ),
     (
