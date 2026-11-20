@@ -36,6 +36,9 @@ use crate::http_characterization_alerts_tests::SUITE;
 use crate::http_harness::{HttpResponse, TestApp, next_client_ip};
 use crate::{AppConfig, build_router};
 
+/// The independent QA of VEZHA-209: raw bytes over real sockets, the limits, the wire.
+mod qa;
+
 const EMPTY_LOGIN: &str = r#"{"email":"","password":""}"#;
 
 fn ip(text: &str) -> IpAddr {

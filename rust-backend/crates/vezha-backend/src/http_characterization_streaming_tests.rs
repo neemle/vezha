@@ -4434,6 +4434,200 @@ async fn tunnel_terminal_audit_rows_ignore_a_forged_first_forwarded_entry_and_an
     }
 }
 
+/// A WebSocket handshake written byte by byte (so a header can hold bytes `ws_connect` cannot
+/// send): returns the stream once the server answered `101`.
+async fn raw_terminal_handshake(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer: &str,
+    extra: &[&[u8]],
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut bytes = format!(
+        "GET {path} HTTP/1.1\r\nHost: wire\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Authorization: {bearer}\r\n"
+    )
+    .into_bytes();
+    for line in extra {
+        bytes.extend_from_slice(line);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes.extend_from_slice(b"\r\n");
+    let mut stream = within("connect", STEP, tokio::net::TcpStream::connect(addr))
+        .await
+        .expect("connect");
+    stream.write_all(&bytes).await.expect("write the handshake");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = within("the handshake answer", STEP, stream.read(&mut byte))
+            .await
+            .expect("read the handshake answer");
+        assert_eq!(n, 1, "the server closed during the handshake: {head:?}");
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "not upgraded: {}",
+        String::from_utf8_lossy(&head)
+    );
+    stream
+}
+
+/// VEZHA-209 QA: the rows of a terminal session carry the proxy's entry when the caller writes a
+/// byte outside plain ASCII left of it and plants the internal header (twice, in two spellings)
+/// in the handshake. A byte like that used to fail the whole header line: the proxy's entry was
+/// lost and the rows held the proxy's own address.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_rows_keep_the_proxy_entry_whatever_bytes_and_internal_headers_the_handshake_carries()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let bearer = auth(&built, Who::Owner)
+        .into_iter()
+        .find(|(name, _)| name == "authorization")
+        .expect("a bearer")
+        .1;
+    let path = resolve(&built, TERMINAL_PATH);
+    let mut stored = Vec::new();
+    for round in 0..3 {
+        let proxy_entry = next_client_ip();
+        let forwarded = [
+            b"X-Forwarded-For: 6.6.6.6, caf\xe9, ".as_slice(),
+            proxy_entry.as_bytes(),
+        ]
+        .concat();
+        let extra: [&[u8]; 3] = [
+            &forwarded,
+            b"x-vezha-client-ip: 9.9.9.9",
+            b"X-Vezha-Client-Ip: 9.9.9.8",
+        ];
+        let stream = raw_terminal_handshake(addr, &path, &bearer, &extra).await;
+        stored.push(proxy_entry);
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+            &stored.len().to_string(),
+        )
+        .await;
+        // the socket is dropped: the server ends the session and writes the close row
+        drop(stream);
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+            &(round + 1).to_string(),
+        )
+        .await;
+    }
+    for action in ["TerminalOpen", "TerminalClose"] {
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT string_agg(COALESCE(ip, '-'), '|' ORDER BY created_at, id) FROM audit_log WHERE action = '{action}'"
+            ),
+        )
+        .await;
+        assert_eq!(rows, stored.join("|"), "{action}");
+    }
+}
+
+/// VEZHA-209 QA: the typed-line rows (`TerminalCommand`, the ones that hold what the user typed)
+/// carry the same trusted address as the open and close rows, not the first forwarded entry.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_command_rows_carry_the_trusted_address() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let agent = built.agent.as_ref().unwrap();
+    let proxy_entry = next_client_ip();
+    let mut headers = auth(&built, Who::Owner);
+    headers.retain(|(name, _)| name != "x-forwarded-for");
+    headers.push((
+        "x-forwarded-for".to_string(),
+        format!("6.6.6.6, {proxy_entry}"),
+    ));
+    let mark = agent.mark();
+    let WsOutcome::Open(mut ws, _) =
+        ws_connect(addr, &resolve(&built, TERMINAL_PATH), &headers).await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    agent.session_of(8, mark).await;
+    for line in ["ls -l\r", "whoami\r"] {
+        ws.send_binary(line.as_bytes()).await;
+    }
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        "2",
+    )
+    .await;
+    let rows = scalar(
+        &built,
+        "SELECT string_agg(COALESCE(ip, '-'), '|' ORDER BY created_at, id) FROM audit_log WHERE action = 'TerminalCommand'",
+    )
+    .await;
+    assert_eq!(rows, format!("{proxy_entry}|{proxy_entry}"));
+}
+
+/// VEZHA-209 QA: with no trusted hop (the production default) a terminal over a real socket
+/// leaves the TCP peer in every row, whatever the handshake forges.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_rows_carry_the_socket_peer_when_no_proxy_is_trusted() {
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let mut state = (*built.app.state).clone();
+    state.client_ip = std::sync::Arc::new(crate::client_ip::ClientIpPolicy::new(0));
+    let state = std::sync::Arc::new(state);
+    built.app = crate::http_harness::TestApp {
+        router: crate::build_router(state.clone(), false),
+        state,
+        ..built.app
+    };
+    let addr = built.socket().await.addr();
+    let agent = built.agent.as_ref().unwrap();
+    let mut headers = auth(&built, Who::Owner);
+    headers.retain(|(name, _)| name != "x-forwarded-for");
+    headers.push((
+        "x-forwarded-for".to_string(),
+        "6.6.6.6, 7.7.7.7".to_string(),
+    ));
+    headers.push(("x-real-ip".to_string(), "8.8.8.8".to_string()));
+    let mark = agent.mark();
+    let WsOutcome::Open(mut ws, _) =
+        ws_connect(addr, &resolve(&built, TERMINAL_PATH), &headers).await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    agent.session_of(8, mark).await;
+    ws.send_binary(b"id\r").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalCommand'",
+        "1",
+    )
+    .await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    for action in ["TerminalOpen", "TerminalCommand", "TerminalClose"] {
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT string_agg(COALESCE(ip, '-'), '|' ORDER BY created_at, id) FROM audit_log WHERE action = '{action}'"
+            ),
+        )
+        .await;
+        assert_eq!(rows, "127.0.0.1", "{action}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {

@@ -189,18 +189,18 @@ fn forwarded_for_hop(headers: &HeaderMap, from_right: usize) -> Option<IpAddr> {
     }
     let mut seen = 0;
     for line in headers.get_all(FORWARDED_FOR).iter().rev() {
-        // A line that is not plain text is one entry that is not an address.
-        let Ok(line) = line.to_str() else {
+        // The line is split on its BYTES, not through `to_str`: a byte outside plain ASCII
+        // anywhere in the line (the caller may write one in an entry LEFT of the proxy's own)
+        // makes `to_str` fail for the whole line, which would throw away the entry the proxy
+        // appended and hand the request the proxy's own address (VEZHA-209 QA). Only the
+        // entry that is counted has to be text.
+        for entry in line.as_bytes().rsplit(|byte| *byte == b',') {
             seen += 1;
             if seen == from_right {
-                return None;
-            }
-            continue;
-        };
-        for entry in line.rsplit(',') {
-            seen += 1;
-            if seen == from_right {
-                return parse_address(entry);
+                if entry.len() > MAX_ENTRY_LEN {
+                    return None;
+                }
+                return std::str::from_utf8(entry).ok().and_then(parse_address);
             }
         }
     }
