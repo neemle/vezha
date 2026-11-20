@@ -5924,7 +5924,12 @@ async fn command_round_trip() {
         r = &mut call => panic!("answered before the agent got the command: {r:?}"),
         _ = silent.wait_for("the command at the silent agent", mark, STEP, |r| matches!(r, Received::Command { .. }).then_some(())) => {}
     }
-    let first_id = match &silent.received_since(mark)[0] {
+    let first_id = match silent
+        .received_since(mark)
+        .iter()
+        .find(|r| matches!(r, Received::Command { .. }))
+        .expect("the command reached the silent agent")
+    {
         Received::Command { command_id, .. } => command_id.clone(),
         other => panic!("{other:?}"),
     };
@@ -5976,7 +5981,12 @@ async fn command_round_trip() {
         r = &mut second => panic!("answered early: {r:?}"),
         _ = silent.wait_for("the second command", mark, STEP, |r| matches!(r, Received::Command { command_type: 2, .. }).then_some(())) => {}
     }
-    let second_id = match &silent.received_since(mark)[0] {
+    let second_id = match silent
+        .received_since(mark)
+        .iter()
+        .find(|r| matches!(r, Received::Command { .. }))
+        .expect("the command reached the silent agent")
+    {
         Received::Command { command_id, .. } => command_id.clone(),
         other => panic!("{other:?}"),
     };
