@@ -615,6 +615,47 @@ impl AgentHub {
         self.send_payload(server_id, payload).await
     }
 
+    /// Sends the start (or stop) command of a tunnel to the agent that runs it (VEZHA-199 TL).
+    ///
+    /// A start command sent with [`AgentHub::fire_command`] goes to whichever stream is
+    /// registered when it is sent, and the tunnel is recorded with the generation of the stream
+    /// registered when it was opened. When a newer stream registered in between, the command
+    /// started a shell on the NEW stream, for a tunnel that is closed (or about to be): an
+    /// orphaned shell until that stream ends. This sends to the registered generation of the
+    /// tunnel or to nobody: the generation is compared with the registration's under the same
+    /// `connections` read lock that the sender is taken from, so it does not depend on the
+    /// tunnel's flag having been set already (the sweep that sets it runs after the newer
+    /// registration is visible).
+    pub async fn fire_command_on_tunnel(
+        &self,
+        tunnel: &TunnelGuard,
+        cmd_type: i32,
+        params: HashMap<String, String>,
+    ) -> Result<(), String> {
+        let Some(generation) = tunnel.generation else {
+            return Err("Agent not connected".to_string());
+        };
+        let tx = self
+            .connections
+            .read()
+            .await
+            .get(&tunnel.server_id)
+            .filter(|registration| registration.generation == generation)
+            .map(|registration| registration.tx.clone())
+            .ok_or_else(|| "The agent stream that owns the tunnel has ended".to_string())?;
+        let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
+            command_id: Uuid::new_v4().to_string(),
+            command_type: cmd_type,
+            params,
+        });
+        // the `connections` lock is not held here (see `sender_of`)
+        tx.send(Ok(grpc::ServerToAgent {
+            payload: Some(payload),
+        }))
+        .await
+        .map_err(|_| "Send to agent failed".to_string())
+    }
+
     pub async fn send_terminal_data(
         &self,
         server_id: Uuid,
@@ -717,6 +758,7 @@ impl AgentHub {
             senders: self.tunnel_senders.clone(),
             session_id,
             stream_ended,
+            server_id,
             generation: recorded,
         }
     }
@@ -851,6 +893,8 @@ pub struct TunnelGuard {
     senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     session_id: String,
     stream_ended: Arc<AtomicBool>,
+    /// The server the tunnel was opened for.
+    server_id: Uuid,
     /// The generation of the stream the tunnel was recorded on (`None`: no stream was
     /// registered, nothing was recorded).
     generation: Option<StreamGeneration>,

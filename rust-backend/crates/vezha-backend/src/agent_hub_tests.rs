@@ -1725,3 +1725,142 @@ async fn replaced_tunnels_body() {
         drop(keep);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-199 TL review: the start command of a tunnel goes to the stream the tunnel was recorded on.
+//
+// `register_tunnel_guarded` records the tunnel with generation G, the start command used to go to
+// whichever stream was registered when it was sent. If a newer stream registered in between, the
+// command started a shell on the NEW stream (the real agent runs it) for a tunnel that is then
+// closed: an orphaned shell until that stream ends. `fire_command_on_tunnel` sends to the
+// registered generation or to nobody.
+// ---------------------------------------------------------------------------------------------
+
+/// The (command type, session id) of the first command waiting in the channel of a stream.
+fn first_command(rx: &mut Rx) -> Option<(i32, String)> {
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload {
+            let session = command
+                .params
+                .get("session_id")
+                .cloned()
+                .unwrap_or_default();
+            return Some((command.command_type, session));
+        }
+    }
+    None
+}
+
+fn session_params(session: &str) -> HashMap<String, String> {
+    HashMap::from([("session_id".to_string(), session.to_string())])
+}
+
+#[tokio::test]
+async fn a_command_for_a_tunnel_goes_to_the_stream_the_tunnel_was_recorded_on() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (generation, mut rx) = open_stream(&hub, server).await;
+    let (guard, _tunnel_rx) = open_tunnel(&hub, server, "term").await;
+    assert_eq!(guard.generation(), Some(generation));
+    hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+        .await
+        .expect("the stream the tunnel runs on is registered");
+    assert_eq!(first_command(&mut rx), Some((8, "term".to_string())));
+}
+
+#[tokio::test]
+async fn a_command_for_a_tunnel_of_a_replaced_or_ended_stream_reaches_nobody() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open_stream(&hub, server).await;
+    let (guard, _tunnel_rx) = open_tunnel(&hub, server, "term").await;
+    // replaced: the command must not start a shell on the newer stream
+    let (new, mut new_rx) = open_stream(&hub, server).await;
+    assert!(
+        hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        commands_in(&mut new_rx),
+        0,
+        "a shell started on the NEW stream"
+    );
+    assert_eq!(commands_in(&mut old_rx), 0);
+    // ended: the same
+    assert!(hub.deregister_if_current(server, new).await);
+    assert!(
+        hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+            .await
+            .is_err()
+    );
+    // and a stale cleanup of the first stream changes none of it
+    assert!(!hub.deregister_if_current(server, old).await);
+    assert_eq!(commands_in(&mut new_rx), 0);
+}
+
+#[tokio::test]
+async fn a_command_for_a_tunnel_that_was_never_recorded_reaches_nobody() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (guard, _rx) = open_tunnel(&hub, server, "nobody").await; // no stream: not recorded
+    assert_eq!(guard.generation(), None);
+    // a stream registers afterwards: it must not receive the command of a tunnel it never owned
+    let (_generation, mut stream_rx) = open_stream(&hub, server).await;
+    assert!(
+        hub.fire_command_on_tunnel(&guard, 8, session_params("nobody"))
+            .await
+            .is_err()
+    );
+    assert_eq!(commands_in(&mut stream_rx), 0);
+}
+
+/// The window of the race, held open: a newer stream has registered (it is the one commands
+/// route to) but the sweep of that registration, which sets the flag of the old tunnel, has not
+/// run yet (the registry is held). A start command sent for the old tunnel now must still not
+/// reach the newer stream: it cannot rely on the flag, only on the generation.
+#[tokio::test]
+async fn a_command_for_a_tunnel_does_not_reach_a_newer_stream_before_the_sweep_has_run() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (first, _first_rx) = open_stream(&hub, server).await;
+    let (guard, mut tunnel_rx) = open_tunnel(&hub, server, "term").await;
+    let held = hub.hold_tunnel_registry().await;
+    let registering = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let (tx, rx) = mpsc::channel(16);
+            let generation = hub.register(server, tx).await;
+            (generation, rx)
+        })
+    };
+    let mut waited = 0;
+    while hub.current_generation(server).await != Some(first + 1) {
+        waited += 1;
+        assert!(waited < 2000, "the registration never inserted itself");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !registering.is_finished() && !guard.agent_stream_ended(),
+        "the sweep ran although the registry is held"
+    );
+
+    let result = hub
+        .fire_command_on_tunnel(&guard, 8, session_params("term"))
+        .await;
+
+    drop(held);
+    let (second, mut second_rx) = registering.await.expect("registering");
+    assert_eq!(second, first + 1);
+    assert!(
+        result.is_err(),
+        "the command was accepted for a replaced stream"
+    );
+    assert_eq!(
+        commands_in(&mut second_rx),
+        0,
+        "a shell was started on the newer stream for a tunnel that is closed"
+    );
+    assert!(guard.agent_stream_ended() && is_closed(&mut tunnel_rx));
+}

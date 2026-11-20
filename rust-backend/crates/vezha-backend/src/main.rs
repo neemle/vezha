@@ -15745,13 +15745,10 @@ async fn run_terminal_local_with_audit(
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 9, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    // no stream registered any more (it ended after the caller's `is_online`): nothing is
-    // started, so nothing is stopped below
-    let fire_result = if tunnel_guard.agent_stream_ended() {
-        Err("no agent stream is registered".to_string())
-    } else {
-        hub.fire_command(server_id, 8, params).await
-    };
+    // sent to the stream the tunnel was recorded on, or to nobody: when that stream ended or
+    // was replaced since (or no stream was registered at all) nothing is started, so
+    // nothing is stopped below
+    let fire_result = hub.fire_command_on_tunnel(&tunnel_guard, 8, params).await;
     if let Err(ref err) = fire_result {
         tracing::warn!(
             %server_id, %session_id, error = %err,
@@ -16089,12 +16086,11 @@ async fn run_tunnel_local(
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, stop_cmd, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    // (no stream registered any more: nothing is started, see run_terminal_local_with_audit)
-    if tunnel_guard.agent_stream_ended()
-        || hub
-            .fire_command(server_id, start_cmd, params)
-            .await
-            .is_err()
+    // (to the stream the tunnel was recorded on, or to nobody: see run_terminal_local_with_audit)
+    if hub
+        .fire_command_on_tunnel(&tunnel_guard, start_cmd, params)
+        .await
+        .is_err()
     {
         let _ = socket.close().await;
     } else {
@@ -16421,7 +16417,11 @@ async fn run_docker_exec_local(
         ("session_id".to_string(), session_id.clone()),
         ("container_id".to_string(), container_id),
     ]);
-    if tunnel_guard.agent_stream_ended() || hub.fire_command(server_id, 16, params).await.is_err() {
+    if hub
+        .fire_command_on_tunnel(&tunnel_guard, 16, params)
+        .await
+        .is_err()
+    {
         let _ = socket.close().await;
     } else {
         relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, "terminal").await;
