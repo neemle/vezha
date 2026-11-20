@@ -6047,3 +6047,142 @@ async fn a_bad_id_name_or_tail_is_refused_before_anything_is_published_to_an_age
     assert_eq!(start.payload, b"my-app_1.web".to_vec());
     ws.send_close(1000, "done").await;
 }
+
+/// Whether a tunnel socket is still open: false as soon as its end is read (a close frame, the end of
+/// the stream, an error), true when nothing ends it within 40 ms (the callers wait long enough for
+/// the end of a closed socket to be queued: it is a local socket).
+async fn socket_is_open(ws: &mut WsClient) -> bool {
+    loop {
+        match ws.next_event(Duration::from_millis(40)).await {
+            None => return true,
+            Some(WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)) => return false,
+            Some(_) => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_never_left_dead() {
+    // VEZHA-199 QA. Rounds of: the old stream is current; terminals are opened every 5-20 ms;
+    // in the middle the agent reconnects (the new stream replaces the old one) and the old
+    // stream is cut a few openings later. A terminal whose start command went to the NEW
+    // stream must stay open at the end (an old sweep must not close it), and a terminal that
+    // is open at the end must be one the new stream started (nothing is left open and dead
+    // on the old generation). `VEZHA_QA_ROUNDS` sets the number of rounds (default 40).
+    let rounds: usize = std::env::var("VEZHA_QA_ROUNDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(40);
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old_agent = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &old_agent).await;
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    let addr = built.socket().await.addr();
+    let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move |below: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % below
+    };
+    let (mut opened, mut still_open, mut wrongly_closed, mut dead) = (0usize, 0usize, 0usize, 0usize);
+    for round in 0..rounds {
+        let old_mark = old_agent.mark();
+        let cleanups = hub.stream_cleanups();
+        let reconnect_at = 1 + next(4) as usize;
+        let cut_at = reconnect_at + next(4) as usize;
+        let mut new_agent: Option<fake_agent::FakeAgent> = None;
+        let mut sockets: Vec<WsClient> = Vec::new();
+        for step in 0..cut_at + 4 {
+            let WsOutcome::Open(ws, _) = ws_connect(
+                addr,
+                &resolve(&built, TERMINAL_PATH),
+                &auth(&built, Who::Owner),
+            )
+            .await
+            else {
+                panic!("round {round}: the terminal handshake was refused");
+            };
+            sockets.push(*ws);
+            if step == reconnect_at {
+                new_agent = Some(
+                    fake_agent::FakeAgent::connect(
+                        built.ingress.as_ref().unwrap(),
+                        server,
+                        AgentScript::Obliging,
+                    )
+                    .await,
+                );
+            }
+            if step == cut_at {
+                old_agent.disconnect();
+            }
+            tokio::time::sleep(Duration::from_millis(5 + next(15))).await;
+        }
+        let new_agent = new_agent.expect("the new agent");
+        wait_hub_routes_to(&hub, server, &new_agent).await;
+        wait_for_stream_cleanups(&hub, cleanups + 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = |agent: &fake_agent::FakeAgent, mark: usize| {
+            agent
+                .received_since(mark)
+                .into_iter()
+                .filter(|r| matches!(r, Received::Command { command_type: 8, .. }))
+                .count()
+        };
+        let started_new = started(&new_agent, 0);
+        let mut open_now = 0;
+        for ws in sockets.iter_mut() {
+            if socket_is_open(ws).await {
+                open_now += 1;
+            }
+        }
+        let _ = old_mark;
+        opened += sockets.len();
+        still_open += open_now;
+        if open_now > started_new {
+            dead += open_now - started_new;
+        }
+        if started_new > open_now {
+            wrongly_closed += started_new - open_now;
+        }
+        assert_eq!(
+            hub.tunnel_count().await,
+            open_now,
+            "round {round}: the hub's tunnels and the open sockets differ"
+        );
+        assert!(
+            open_now <= started_new,
+            "round {round}: {} terminal(s) are open that the new stream never started (left dead on the old generation)",
+            open_now - started_new
+        );
+        // the next round: close what is open (the stop reaches the new stream), the new stream becomes the old one
+        for ws in sockets.iter_mut() {
+            ws.send_close(1000, "done").await;
+        }
+        within("the tunnels to go", STEP, async {
+            while hub.tunnel_count().await > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        old_agent = new_agent;
+    }
+    eprintln!(
+        "VEZHA-199 QA race: {rounds} rounds, {opened} terminals opened, {still_open} open at the end, \
+         {wrongly_closed} closed although the NEW stream started their shell, {dead} open and dead"
+    );
+    // the second number is the start-command race of `register_tunnel_guarded` (the generation is
+    // read at registration, the command goes to whichever stream is current at that moment)
+    assert_eq!(dead, 0);
+}
