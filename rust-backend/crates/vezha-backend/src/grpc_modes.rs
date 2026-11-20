@@ -70,6 +70,11 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
+/// The `reason` of the notice sent to a stream the flap breaker did not evict when the stream that
+/// owns its server ends (VEZHA-175 TL review: the stream would otherwise stay connected, refused
+/// and unroutable, with nobody registered). Static, no ids.
+pub(crate) const SESSION_EVICTED_OWNER_ENDED_REASON: &str =
+    "the connection that held this server identity ended: reconnect to take it over";
 
 /// The live registration of a server: the stream that owns it and its outbound channel.
 struct Registration {
@@ -111,7 +116,26 @@ struct EvictionLog {
     /// How many evictions of one server fit in a window (`usize::MAX`: the breaker is off, TEST).
     max: usize,
     by_server: HashMap<Uuid, VecDeque<tokio::time::Instant>>,
+    /// The live streams the breaker did NOT evict, per server (VEZHA-175 TL review): told when
+    /// the stream that owns the server ends. Held weakly (the stream's own sender clones keep it
+    /// reachable while it runs and are all that is needed), removed by the stream's own cleanup,
+    /// and pruned of dead streams on every refusal and sweep: at most one entry per open stream.
+    refused: HashMap<Uuid, Vec<RefusedStream>>,
     last_sweep: tokio::time::Instant,
+}
+
+/// A replaced stream that is still open because the flap breaker refused to evict it.
+struct RefusedStream {
+    generation: StreamGeneration,
+    tx: mpsc::WeakSender<Result<grpc::ServerToAgent, Status>>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl RefusedStream {
+    /// False once every sender of the stream is gone: its loop and its policy task have ended.
+    fn is_open(&self) -> bool {
+        self.tx.upgrade().is_some()
+    }
 }
 
 impl EvictionLog {
@@ -119,6 +143,7 @@ impl EvictionLog {
         Self {
             max,
             by_server: HashMap::new(),
+            refused: HashMap::new(),
             last_sweep: tokio::time::Instant::now(),
         }
     }
@@ -143,6 +168,36 @@ impl EvictionLog {
             Self::prune(times, now);
             !times.is_empty()
         });
+        self.refused.retain(|_, streams| {
+            streams.retain(RefusedStream::is_open);
+            !streams.is_empty()
+        });
+    }
+
+    /// Remembers that `stream` of `server_id` was replaced and not evicted (it is still open).
+    fn remember_refused(&mut self, server_id: Uuid, stream: RefusedStream) {
+        let streams = self.refused.entry(server_id).or_default();
+        streams.retain(RefusedStream::is_open);
+        streams.push(stream);
+    }
+
+    /// The stream `generation` of `server_id` has ended: forget it. When it was the OWNER of the
+    /// server (`owner_ended`), hands back every stream that was refused for this server, to be
+    /// told; otherwise nothing.
+    fn settle_refused(
+        &mut self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        owner_ended: bool,
+    ) -> Vec<RefusedStream> {
+        let Some(streams) = self.refused.get_mut(&server_id) else {
+            return Vec::new();
+        };
+        streams.retain(|stream| stream.generation != generation);
+        if owner_ended || streams.is_empty() {
+            return self.refused.remove(&server_id).unwrap_or_default();
+        }
+        Vec::new()
     }
 
     /// Asks to evict a stream of `server_id` now. `Ok(())`: allowed, and recorded. `Err(n)`: the
@@ -175,6 +230,17 @@ enum FlapVerdict {
     /// A live stream was replaced, but the server already had `evictions` evictions inside the
     /// window: it is not evicted.
     Refuse { evictions: usize },
+}
+
+/// The `SessionEvicted` message (BR-022) with `reason`.
+fn session_evicted_message(reason: &str) -> grpc::ServerToAgent {
+    grpc::ServerToAgent {
+        payload: Some(grpc::server_to_agent::Payload::SessionEvicted(
+            grpc::SessionEvicted {
+                reason: reason.to_string(),
+            },
+        )),
+    }
 }
 
 /// The command that stops one agent-side session (`stop_cmd` is the stop command of its kind:
@@ -564,7 +630,9 @@ impl AgentHub {
     /// replacement then behaves as before VEZHA-175: the newer registration owns the entry, the
     /// older stream is neither told nor cancelled (its sessions are still stopped, because their
     /// tunnels are closed), its sender is dropped, and its telemetry is refused by the
-    /// generation guard. A warning names the server and the counts.
+    /// generation guard. A warning names the server and the counts. The refused stream is
+    /// remembered (weakly) and told to reconnect when the stream that owns the server ends
+    /// ([`AgentHub::deregister_if_current`]), so the server is not left offline with a live agent.
     ///
     /// The tunnels of the streams this registration replaces are closed here, not when those
     /// streams are noticed to be dead (VEZHA-199, see [`AgentHub::close_tunnels_where`]): a
@@ -628,18 +696,26 @@ impl AgentHub {
                 })
                 .collect();
             if evict {
-                messages.push(Ok(grpc::ServerToAgent {
-                    payload: Some(grpc::server_to_agent::Payload::SessionEvicted(
-                        grpc::SessionEvicted {
-                            reason: SESSION_EVICTED_REASON.to_string(),
-                        },
-                    )),
-                }));
+                messages.push(Ok(session_evicted_message(SESSION_EVICTED_REASON)));
             }
             Self::notify_replaced_stream(server_id, old.generation, old.tx.clone(), messages);
             if evict {
                 // the notice is queued (or being delivered by the bounded task): now the loop
                 old.cancel.cancel();
+            } else {
+                // still open and routable to nobody: told when the stream that owns the server
+                // ends (`deregister_if_current`), so the server is not left half-down
+                self.eviction_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remember_refused(
+                        server_id,
+                        RefusedStream {
+                            generation: old.generation,
+                            tx: old.tx.downgrade(),
+                            cancel: old.cancel.clone(),
+                        },
+                    );
             }
             // `old` (and the hub's sender of the replaced stream) is dropped here
         }
@@ -757,6 +833,38 @@ impl AgentHub {
         // is sent for the sessions of these tunnels: the stream that ran them has ended (and a
         // replaced stream's were stopped by the registration that replaced it).
         let closed_tunnels = self.close_tunnels_of(server_id, generation).await.len();
+        // The streams the flap breaker refused to evict are still open and routable to nobody.
+        // When the stream that OWNED the server ends there is nobody left to own it: tell them,
+        // so each reconnects as a first registration (the real agent: after its fixed 5 s) and
+        // the server is not left offline until a process restarts. Nothing is held while sending
+        // (VEZHA-175 TL review). The ended stream itself is forgotten whatever it was.
+        let orphans = self
+            .eviction_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .settle_refused(server_id, generation, removed);
+        if !orphans.is_empty() {
+            info!(
+                %server_id, generation, streams = orphans.len(),
+                "the stream that owned the server ended: telling the streams the flap breaker \
+                 refused to evict to reconnect",
+            );
+        }
+        for orphan in orphans {
+            // a stream with no sender left has ended already: nothing to tell, nothing to cancel
+            // (the notice and the cancel go together, as for an eviction)
+            if let Some(tx) = orphan.tx.upgrade() {
+                Self::notify_replaced_stream(
+                    server_id,
+                    orphan.generation,
+                    tx,
+                    vec![Ok(session_evicted_message(
+                        SESSION_EVICTED_OWNER_ENDED_REASON,
+                    ))],
+                );
+                orphan.cancel.cancel();
+            }
+        }
         if removed {
             info!(%server_id, generation, closed_tunnels, "agent deregistered from hub");
         } else {
@@ -836,6 +944,19 @@ impl AgentHub {
             .by_server
             .values()
             .map(VecDeque::len)
+            .sum()
+    }
+
+    /// TEST ONLY (VEZHA-175 TL review): how many refused streams (open, not evicted) the hub
+    /// remembers in all.
+    #[cfg(test)]
+    pub(crate) fn refused_streams_len(&self) -> usize {
+        self.eviction_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused
+            .values()
+            .map(Vec::len)
             .sum()
     }
 

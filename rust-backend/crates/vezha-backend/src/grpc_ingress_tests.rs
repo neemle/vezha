@@ -218,7 +218,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "a_second_stream_for_one_server_evicts_the_first / two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions",
-        "SEVERITY LOW (the spec rule BR-022 is implemented; what is left). A second stream for a server evicts the first: the old stream gets SessionEvicted and its read loop is cancelled. (1) Two LIVE processes with one server id (a cloned machine, a server without an identity secret) ping-pong because the real agent reconnects 5 s after an eviction and fielded agents cannot be changed, so the hub evicts at most 3 times per 60 s per server (flap breaker) and then keeps today's behaviour: the newer registration owns the entry, the older stream stays connected, is not told, and its telemetry is refused; if the newer process ends first the server shows OFFLINE although the older one is alive and stays so until that process reconnects (it never does while its stream is up; no stack of registrations by design). (2) Eviction is per ingress node: the same server id on two ingress nodes keeps both streams and both publish to Redis and NATS (last write wins). Proof: test (VEZHA-175)",
+        "SEVERITY LOW (the spec rule BR-022 is implemented; what is left). A second stream for a server evicts the first: the old stream gets SessionEvicted and its read loop is cancelled. (1) Two LIVE processes with one server id (a cloned machine, a server without an identity secret) ping-pong because the real agent reconnects 5 s after an eviction and fielded agents cannot be changed, so the hub evicts at most 3 times per 60 s per server (flap breaker) and then keeps today's behaviour: the newer registration owns the entry, the older stream stays connected, is not told, and its telemetry is refused; when the stream that owns the server ends, the hub tells the refused streams to reconnect (SessionEvicted with its own reason, they come back as first registrations: before the VEZHA-175 TL review the server stayed OFFLINE until the survivor's process restarted); no stack of registrations, by design. (2) Eviction is per ingress node: the same server id on two ingress nodes keeps both streams and both publish to Redis and NATS (last write wins). Proof: test (VEZHA-175)",
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
@@ -5165,6 +5165,82 @@ async fn two_live_processes_with_one_server_id_stop_evicting_each_other_after_th
     assert_eq!(notices_of(&fifth), 0);
     assert!(hub.is_online(server).await);
     drop((evicted_streams, current, fifth));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_streams_the_breaker_refused_are_told_to_reconnect_when_the_owning_stream_ends() {
+    // VEZHA-175 TL review. The flap breaker leaves two live duplicates connected and refused (never
+    // told). When the stream that owns the server ends, nobody is registered and the survivors would
+    // stay unroutable until their process restarts (measured: a terminal never worked again). The
+    // hub now tells them: they reconnect (the real agent after 5 s) as FIRST registrations, which
+    // cost the breaker nothing, and the server is routable again.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let mut current = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let mut generation = hub.current_generation(server).await.expect("registered");
+    let mut evicted_streams = Vec::new();
+    for n in 1..=3 {
+        let next = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+        generation = wait_generation_after(&hub, server, generation).await;
+        wait_stream_ended(&format!("eviction {n}"), &current).await;
+        evicted_streams.push(std::mem::replace(&mut current, next));
+    }
+    // two more live duplicates: each replacement is refused, the streams stay open and untold
+    let survivor_a = current;
+    let survivor_b = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    generation = wait_generation_after(&hub, server, generation).await;
+    let mut owner = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_generation_after(&hub, server, generation).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert!(
+        !survivor_a.stream_ended() && !survivor_b.stream_ended(),
+        "the breaker did not hold"
+    );
+    assert_eq!((notices_of(&survivor_a), notices_of(&survivor_b)), (0, 0));
+
+    // the owner's process dies
+    owner.disconnect();
+    for (name, survivor) in [("A", &survivor_a), ("B", &survivor_b)] {
+        wait_stream_ended(
+            &format!("survivor {name} to be told to reconnect"),
+            survivor,
+        )
+        .await;
+        assert_eq!(notices_of(survivor), 1, "survivor {name}");
+        assert!(
+            survivor.received().iter().any(|r| matches!(
+                r,
+                Received::SessionEvicted(reason)
+                    if reason == crate::grpc_modes::SESSION_EVICTED_OWNER_ENDED_REASON
+            )),
+            "survivor {name}: the reason"
+        );
+    }
+    within("the hub to hold no registration", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // one survivor reconnects as the real agent does: a FIRST registration, nobody evicted, the
+    // breaker's allowance untouched (still the three evictions of the start)
+    let entries = hub.eviction_log_entries();
+    let back = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    assert_eq!(notices_of(&back), 0);
+    assert_eq!(hub.eviction_log_entries(), entries);
+    let answer = hub
+        .send_command(server, 10, Default::default())
+        .await
+        .expect("a command reaches the reconnected agent");
+    assert!(answer.success, "{answer:?}");
+    assert_eq!(hub.refused_streams_len(), 0);
+    drop((evicted_streams, survivor_a, survivor_b, owner, back));
 }
 
 #[tokio::test]

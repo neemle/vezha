@@ -2014,8 +2014,8 @@ fn the_three_tunnel_kinds_start_their_session_through_fire_command_on_tunnel() {
 // ---------------------------------------------------------------------------------------------
 
 use crate::grpc_modes::{
-    EVICTION_FLAP_MAX, EVICTION_FLAP_WINDOW, EVICTION_SEND_TIMEOUT, SESSION_EVICTED_REASON,
-    StreamRegistration,
+    EVICTION_FLAP_MAX, EVICTION_FLAP_WINDOW, EVICTION_SEND_TIMEOUT,
+    SESSION_EVICTED_OWNER_ENDED_REASON, SESSION_EVICTED_REASON, StreamRegistration,
 };
 
 /// A new stream of `server` with its whole registration (generation and cancel token).
@@ -3208,4 +3208,268 @@ async fn the_breaker_memory_for_a_hundred_thousand_servers_is_swept_after_a_quie
     eprintln!(
         "breaker memory: {SERVERS} servers: VmRSS before {before:?} kB, with the entries {during:?} kB"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-175 TL review: the breaker's fallback must not leave the server half-down. When the stream
+// that owns a server ends while streams the breaker did not evict are still open (live, never
+// told), the hub tells them `SessionEvicted` and cancels them: the real agent then reconnects after
+// its fixed 5 s as a FIRST registration (nobody is registered), which costs the breaker nothing.
+// ---------------------------------------------------------------------------------------------
+
+/// The sender every real stream keeps while it runs (`run_agent_loop` holds one for the whole life of
+/// the loop): a stream the hub only knows by a weak reference stays reachable through it.
+type Held = mpsc::Sender<Result<grpc::ServerToAgent, tonic::Status>>;
+
+/// A new stream of `server` that, like a real one, keeps its own sender while it is open.
+async fn open_held(hub: &AgentHub, server: Uuid) -> (StreamRegistration, Rx, Held) {
+    let (tx, rx) = mpsc::channel(16);
+    let held = tx.clone();
+    (hub.register(server, tx).await, rx, held)
+}
+
+/// How many `evicted ...` notices `rx` was sent (drains it).
+fn notices_in(rx: &mut Rx) -> usize {
+    drain(rx)
+        .0
+        .iter()
+        .filter(|line| line.starts_with("evicted"))
+        .count()
+}
+
+/// Brings `server` to the state the breaker leaves: the first stream, then the replacements that
+/// spend the three evictions, then `refused` replacements that are not evictions. Returns every
+/// stream in registration order: the first `EVICTION_FLAP_MAX` were evicted, the rest are live,
+/// the last one owning the server.
+async fn trip_the_breaker(
+    hub: &AgentHub,
+    server: Uuid,
+    refused: usize,
+) -> Vec<(StreamRegistration, Rx, Held)> {
+    let mut streams = vec![open_held(hub, server).await];
+    for _ in 0..(EVICTION_FLAP_MAX + refused) {
+        streams.push(open_held(hub, server).await);
+    }
+    streams
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_owning_stream_ends_the_streams_the_breaker_refused_are_told_and_cancelled() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    // s0..s3 (three evictions: s0, s1, s2), s4 and s5 each replace a live stream without evicting it
+    let mut streams = trip_the_breaker(&hub, server, 2).await;
+    for (n, (registration, rx, _held)) in streams.iter_mut().enumerate() {
+        assert_eq!(
+            notices_in(rx),
+            usize::from(n < 3),
+            "stream {n}: only the three evictions were told"
+        );
+        assert_eq!(registration.cancel.is_cancelled(), n < 3, "stream {n}");
+    }
+    // s3 and s4 are live and refused; s5 owns the server
+    let owner = streams[5].0.generation;
+    assert_eq!(hub.current_generation(server).await, Some(owner));
+
+    // the owner's stream ends: the hub drops the registration ...
+    assert!(hub.deregister_if_current(server, owner).await);
+    assert!(!hub.is_online(server).await);
+    // ... and tells the two live streams it never told: each exactly once, and cancels their loops
+    for n in [3, 4] {
+        assert_eq!(
+            drain(&mut streams[n].1).0,
+            vec![format!("evicted {SESSION_EVICTED_OWNER_ENDED_REASON}")],
+            "stream {n}: exactly one notice, with its own reason"
+        );
+        assert!(streams[n].0.cancel.is_cancelled(), "stream {n}");
+    }
+    // the owner's own stream and the evicted ones are told nothing more
+    for n in [0, 1, 2, 5] {
+        assert_eq!(notices_in(&mut streams[n].1), 0, "stream {n}");
+    }
+    assert_eq!(hub.refused_streams_len(), 0, "the hub forgot them");
+    // each reconnects as a first registration: nobody is evicted, the breaker is not used up
+    let entries = hub.eviction_log_entries();
+    let (again, mut again_rx, _keep) = open_held(&hub, server).await;
+    assert_eq!(notices_in(&mut again_rx), 0);
+    assert!(!again.cancel.is_cancelled());
+    assert_eq!(hub.eviction_log_entries(), entries);
+    assert!(hub.is_online(server).await && routed(&hub, server).await);
+}
+
+#[test]
+fn the_owner_ended_reason_is_static_and_names_no_id() {
+    assert_eq!(
+        SESSION_EVICTED_OWNER_ENDED_REASON,
+        "the connection that held this server identity ended: reconnect to take it over"
+    );
+    assert!(
+        !SESSION_EVICTED_OWNER_ENDED_REASON
+            .chars()
+            .any(|c| c.is_ascii_digit())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_stream_that_does_not_own_the_server_tells_nobody() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    // s0, s1, s2 evicted; s3 refused (live); s4 owns the server
+    let mut streams = trip_the_breaker(&hub, server, 1).await;
+    for (_, rx, _) in streams.iter_mut() {
+        drain(rx);
+    }
+    assert_eq!(hub.refused_streams_len(), 1);
+    // an evicted stream's cleanup (its loop ended because it was cancelled): not the owner
+    assert!(
+        !hub.deregister_if_current(server, streams[2].0.generation)
+            .await
+    );
+    // a cleanup that matches nothing at all
+    assert!(!hub.deregister_if_current(server, 9_999).await);
+    assert_eq!(hub.refused_streams_len(), 1);
+    assert_eq!(notices_in(&mut streams[3].1), 0);
+    assert!(!streams[3].0.cancel.is_cancelled());
+    assert!(hub.is_online(server).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_stream_that_ended_first_is_forgotten_and_never_told() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let mut streams = trip_the_breaker(&hub, server, 2).await;
+    for (_, rx, _) in streams.iter_mut() {
+        drain(rx);
+    }
+    assert_eq!(hub.refused_streams_len(), 2);
+    // s3 ends by itself: its cleanup forgets it
+    let (ended, mut ended_rx, _ended_held) = streams.remove(3);
+    assert!(!hub.deregister_if_current(server, ended.generation).await);
+    assert_eq!(hub.refused_streams_len(), 1);
+    // s4 vanishes without a cleanup (all its senders are gone)
+    drop(streams.remove(3));
+    let owner = streams[3].0.generation;
+    assert!(hub.deregister_if_current(server, owner).await);
+    // the owner's end forgets the dead entry; the stream that ended first was never told
+    assert_eq!(hub.refused_streams_len(), 0);
+    assert!(!ended.cancel.is_cancelled());
+    assert_eq!(drain(&mut ended_rx).0, Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refused_list_holds_only_open_streams_and_is_swept() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    // 500 live streams that each replace the one before without being evicted and then vanish
+    // WITHOUT a cleanup: at most the newest one is remembered (every refusal prunes the dead)
+    let mut incumbent = open_held(&hub, server).await;
+    for _ in 0..EVICTION_FLAP_MAX {
+        incumbent = open_held(&hub, server).await;
+    }
+    for _ in 0..500 {
+        let next = open_held(&hub, server).await;
+        drop(incumbent);
+        incumbent = next;
+        assert!(hub.refused_streams_len() <= 2, "the refused list grows");
+    }
+    // a quiet window and any registration sweep the rest
+    drop(incumbent);
+    tokio::time::advance(EVICTION_FLAP_WINDOW + Duration::from_secs(1)).await;
+    let _fresh = open_held(&hub, Uuid::new_v4()).await;
+    assert_eq!(hub.refused_streams_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_stream_with_a_full_channel_does_not_hold_up_the_end_of_the_owner() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    // s0..s2 evicted, then s3 (to be refused) with a channel of one slot that is already full
+    let mut streams = trip_the_breaker(&hub, server, 0).await;
+    let (full_tx, mut full_rx) = mpsc::channel(1);
+    let held = full_tx.clone();
+    let full = hub.register(server, full_tx).await;
+    held.try_send(Ok(grpc::ServerToAgent { payload: None }))
+        .expect("one slot");
+    let (owner, _owner_rx, _owner_held) = open_held(&hub, server).await;
+    for (_, rx, _) in streams.iter_mut() {
+        drain(rx);
+    }
+    assert!(!full.cancel.is_cancelled(), "refused, not evicted");
+
+    // the owner ends: the registration is released at once, the notice waits for room in the
+    // background and the stream's loop is cancelled right away
+    bounded(
+        "a_refused_stream_with_a_full_channel_does_not_hold_up_the_end_of_the_owner",
+        async {
+            assert!(hub.deregister_if_current(server, owner.generation).await);
+        },
+    )
+    .await;
+    assert!(full.cancel.is_cancelled());
+    assert!(!hub.is_online(server).await);
+    // the agent reads again within the bound: it gets the queued message, then the notice
+    assert!(full_rx.recv().await.is_some());
+    let notice = full_rx
+        .recv()
+        .await
+        .expect("the notice")
+        .expect("not a status");
+    assert!(matches!(
+        notice.payload,
+        Some(grpc::server_to_agent::Payload::SessionEvicted(_))
+    ));
+}
+
+/// Registrations and ends of streams of one server race: nothing deadlocks, every stream that
+/// ended is forgotten (after a quiet window's sweep) and a stream is told at most once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_streams_and_owner_ends_under_concurrency_neither_deadlock_nor_leak() {
+    bounded(
+        "refused_streams_and_owner_ends_under_concurrency_neither_deadlock_nor_leak",
+        async {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let mut tasks = Vec::new();
+            for _ in 0..6 {
+                let hub = hub.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut told = Vec::new();
+                    for round in 0..150 {
+                        let (registration, rx, held) = open_held(&hub, server).await;
+                        tokio::task::yield_now().await;
+                        if round % 3 == 0 {
+                            hub.deregister_if_current(server, registration.generation)
+                                .await;
+                        }
+                        // some streams end without telling the hub (their senders go)
+                        if round % 7 == 0 {
+                            drop((held, rx));
+                            continue;
+                        }
+                        told.push((registration.cancel, rx, held));
+                    }
+                    told
+                }));
+            }
+            for task in tasks {
+                for (cancel, mut rx, _held) in task.await.expect("task") {
+                    let notices = drain(&mut rx)
+                        .0
+                        .iter()
+                        .filter(|line| line.starts_with("evicted"))
+                        .count();
+                    assert!(notices <= 1, "a stream was told twice");
+                    assert_eq!(cancel.is_cancelled(), notices == 1);
+                }
+            }
+            // every stream is gone now (the vector above was dropped with its senders): one more
+            // stream registers and ends as the owner, which forgets every refused entry left
+            let (last, _rx, _held) = open_held(&hub, server).await;
+            assert!(hub.deregister_if_current(server, last.generation).await);
+            assert_eq!(hub.refused_streams_len(), 0, "refused streams leaked");
+            assert_eq!(hub.connected_count().await, 0);
+            assert_eq!(hub.tunnel_count().await, 0);
+        },
+    )
+    .await;
 }
