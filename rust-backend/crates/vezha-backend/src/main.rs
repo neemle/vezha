@@ -8671,6 +8671,29 @@ async fn admin_set_ip_stick_mode(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The `is_active` / `is_pending` labels of the licence routes are decided by the DATABASE, from
+// its own `CURRENT_DATE`: the date the ingress's licence checks (`resolve_license`) compare
+// with. Computing them from the application's UTC date (`datetime::today()`) showed a licence
+// the agent is admitted under as inactive or pending, and one that is over as active, for
+// hours every day whenever the database's time zone is not UTC (VEZHA-180). These are macros
+// so that a query can `concat!` them in. Use them in every query that feeds
+// `license_response_from_row` / `assignment_response_from_row`.
+
+/// A `licenses` row's label: not paused, cancelled or deleted, and today within its dates.
+macro_rules! license_is_active_today {
+    () => {
+        "(paused_at IS NULL AND cancelled_at IS NULL AND deleted_at IS NULL \
+          AND start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE) AS is_active_today"
+    };
+}
+
+/// A `server_license_assignments sla` row's label: not deactivated and not yet activated.
+macro_rules! assignment_is_pending_today {
+    () => {
+        "(sla.deactivated_at IS NULL AND sla.activates_at > CURRENT_DATE) AS is_pending_today"
+    };
+}
+
 async fn admin_list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -8687,39 +8710,24 @@ async fn admin_list_server_license_assignments(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
-            "SELECT sla.id, sla.server_id, sla.license_id, \
-                    sla.activates_at, sla.deactivated_at, \
-                    l.level, l.duration_months, l.end_date \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             ORDER BY sla.activates_at DESC",
+            concat!(
+                "SELECT sla.id, sla.server_id, sla.license_id, \
+                        sla.activates_at, sla.deactivated_at, ",
+                assignment_is_pending_today!(),
+                ", l.level, l.duration_months, l.end_date \
+                 FROM server_license_assignments sla \
+                 JOIN licenses l ON l.id = sla.license_id \
+                 WHERE sla.server_id = $1 \
+                 ORDER BY sla.activates_at DESC"
+            ),
             &[&server_id],
         )
         .await
         .map_err(|e| db_error("failed to list license assignments", e))?;
 
-    let today = datetime::today();
-    let results = rows
-        .iter()
-        .map(|row| {
-            let activates_at = row.get::<_, Day>("activates_at");
-            let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
-            let is_pending = deactivated_at.is_none() && activates_at > today;
-            ServerLicenseAssignmentResponse {
-                id: row.get::<_, Uuid>("id").to_string(),
-                server_id: row.get::<_, Uuid>("server_id").to_string(),
-                license_id: row.get::<_, Uuid>("license_id").to_string(),
-                activates_at: datetime::day_to_string(activates_at),
-                deactivated_at: deactivated_at.map(datetime::day_to_string),
-                is_pending,
-                level: row.get("level"),
-                duration_months: row.get("duration_months"),
-                end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
-            }
-        })
-        .collect();
-    Ok(Json(results))
+    Ok(Json(
+        rows.iter().map(assignment_response_from_row).collect(),
+    ))
 }
 
 async fn cancel_license(
@@ -8762,13 +8770,16 @@ async fn cancel_license(
 
     let row = client
         .query_one(
-            "UPDATE licenses \
-             SET cancelled_at = NOW(), \
-                 cancel_reason = $2, \
-                 cancel_comment = $3, \
-                 is_active = false \
-             WHERE id = $1 \
-             RETURNING *",
+            concat!(
+                "UPDATE licenses \
+                 SET cancelled_at = NOW(), \
+                     cancel_reason = $2, \
+                     cancel_comment = $3, \
+                     is_active = false \
+                 WHERE id = $1 \
+                 RETURNING *, ",
+                license_is_active_today!()
+            ),
             &[&license_id, &reason, &comment],
         )
         .await
@@ -8785,8 +8796,7 @@ async fn cancel_license(
         .await
         .map_err(|e| db_error("failed to deactivate assignments", e))?;
 
-    let today = datetime::today();
-    Ok(Json(license_response_from_row(&row, today)))
+    Ok(Json(license_response_from_row(&row)))
 }
 
 fn validate_customer_sort_col(field: &str) -> &'static str {
@@ -9071,22 +9081,21 @@ async fn list_customer_licenses(
 
         let rows = client
             .query(
-                "SELECT id, customer_id, level, start_date, duration_months, end_date, \
-                 paused_at, pause_reason, created_by_user_id, created_at, \
-                 cancelled_at, cancel_reason, cancel_comment, deleted_at \
-                 FROM licenses \
-                 WHERE customer_id = $1 AND deleted_at IS NULL \
-                 ORDER BY created_at DESC",
+                concat!(
+                    "SELECT id, customer_id, level, start_date, duration_months, end_date, \
+                     paused_at, pause_reason, created_by_user_id, created_at, \
+                     cancelled_at, cancel_reason, cancel_comment, deleted_at, ",
+                    license_is_active_today!(),
+                    " FROM licenses \
+                     WHERE customer_id = $1 AND deleted_at IS NULL \
+                     ORDER BY created_at DESC"
+                ),
                 &[&customer_id],
             )
             .await
             .map_err(|err| db_error("failed to list customer licenses", err))?;
 
-        let today = datetime::today();
-        let mut licenses = Vec::with_capacity(rows.len());
-        for row in &rows {
-            licenses.push(license_response_from_row(row, today));
-        }
+        let licenses = rows.iter().map(license_response_from_row).collect();
         return Ok(Json(licenses));
     }
 
@@ -11492,7 +11501,12 @@ async fn create_license(
         datetime::parse_day(sd)
             .ok_or_else(|| ApiError::bad_request(0x0008002C, "invalid start_date"))?
     } else {
-        datetime::tomorrow()
+        // the day after the DATABASE's today, the date every licence check uses (VEZHA-180)
+        client
+            .query_one("SELECT CURRENT_DATE + 1", &[])
+            .await
+            .map_err(|e| db_error("failed to read the database date", e))?
+            .get::<_, Day>(0)
     };
     let end_date = datetime::add_months(start_date, payload.duration_months as u32);
 
@@ -11518,21 +11532,20 @@ async fn create_license(
 
     let row = client
         .query_one(
-            "SELECT id, customer_id, level, start_date, duration_months, \
-                    end_date, paused_at, pause_reason, created_by_user_id, \
-                    created_at, is_active, cancelled_at, cancel_reason, \
-                    cancel_comment, deleted_at \
-             FROM licenses WHERE id = $1",
+            concat!(
+                "SELECT id, customer_id, level, start_date, duration_months, \
+                        end_date, paused_at, pause_reason, created_by_user_id, \
+                        created_at, is_active, cancelled_at, cancel_reason, \
+                        cancel_comment, deleted_at, ",
+                license_is_active_today!(),
+                " FROM licenses WHERE id = $1"
+            ),
             &[&id],
         )
         .await
         .map_err(|e| db_error("failed to load license", e))?;
 
-    let today = datetime::today();
-    Ok((
-        StatusCode::CREATED,
-        Json(license_response_from_row(&row, today)),
-    ))
+    Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
 
 async fn pause_license(
@@ -11552,20 +11565,22 @@ async fn pause_license(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
-            "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
-             WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
-             RETURNING id, customer_id, level, start_date, duration_months, \
-                       end_date, paused_at, pause_reason, created_by_user_id, \
-                       created_at, is_active, cancelled_at, cancel_reason, \
-                       cancel_comment, deleted_at",
+            concat!(
+                "UPDATE licenses SET paused_at = NOW(), pause_reason = $2 \
+                 WHERE id = $1 AND paused_at IS NULL AND deleted_at IS NULL \
+                 RETURNING id, customer_id, level, start_date, duration_months, \
+                           end_date, paused_at, pause_reason, created_by_user_id, \
+                           created_at, is_active, cancelled_at, cancel_reason, \
+                           cancel_comment, deleted_at, ",
+                license_is_active_today!()
+            ),
             &[&license_id, &payload.reason],
         )
         .await
         .map_err(|e| db_error("failed to pause license", e))?
         .ok_or_else(|| ApiError::not_found(0x0008002E, "license not found or already paused"))?;
 
-    let today = datetime::today();
-    Ok(Json(license_response_from_row(&row, today)))
+    Ok(Json(license_response_from_row(&row)))
 }
 
 async fn unpause_license(
@@ -11584,20 +11599,22 @@ async fn unpause_license(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
-            "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
-             WHERE id = $1 AND paused_at IS NOT NULL AND deleted_at IS NULL \
-             RETURNING id, customer_id, level, start_date, duration_months, \
-                       end_date, paused_at, pause_reason, created_by_user_id, \
-                       created_at, is_active, cancelled_at, cancel_reason, \
-                       cancel_comment, deleted_at",
+            concat!(
+                "UPDATE licenses SET paused_at = NULL, pause_reason = NULL \
+                 WHERE id = $1 AND paused_at IS NOT NULL AND deleted_at IS NULL \
+                 RETURNING id, customer_id, level, start_date, duration_months, \
+                           end_date, paused_at, pause_reason, created_by_user_id, \
+                           created_at, is_active, cancelled_at, cancel_reason, \
+                           cancel_comment, deleted_at, ",
+                license_is_active_today!()
+            ),
             &[&license_id],
         )
         .await
         .map_err(|e| db_error("failed to unpause license", e))?
         .ok_or_else(|| ApiError::not_found(0x00080030, "license not found or not paused"))?;
 
-    let today = datetime::today();
-    Ok(Json(license_response_from_row(&row, today)))
+    Ok(Json(license_response_from_row(&row)))
 }
 
 async fn delete_license(
@@ -11705,21 +11722,20 @@ async fn issue_license_to_server(
 
     let row = client
         .query_one(
-            "SELECT id, customer_id, level, start_date, duration_months, \
-                    end_date, paused_at, pause_reason, created_by_user_id, \
-                    created_at, is_active, cancelled_at, cancel_reason, \
-                    cancel_comment, deleted_at \
-             FROM licenses WHERE id = $1",
+            concat!(
+                "SELECT id, customer_id, level, start_date, duration_months, \
+                        end_date, paused_at, pause_reason, created_by_user_id, \
+                        created_at, is_active, cancelled_at, cancel_reason, \
+                        cancel_comment, deleted_at, ",
+                license_is_active_today!(),
+                " FROM licenses WHERE id = $1"
+            ),
             &[&license_id],
         )
         .await
         .map_err(|e| db_error("failed to load license", e))?;
 
-    let today = datetime::today();
-    Ok((
-        StatusCode::CREATED,
-        Json(license_response_from_row(&row, today)),
-    ))
+    Ok((StatusCode::CREATED, Json(license_response_from_row(&row))))
 }
 
 // ── TASK-029-C: Server license assignments + log ────────────────
@@ -11742,39 +11758,24 @@ async fn list_server_license_assignments(
 
     let rows = client
         .query(
-            "SELECT sla.id, sla.server_id, sla.license_id, \
-                    sla.activates_at, sla.deactivated_at, \
-                    l.level, l.duration_months, l.end_date \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             ORDER BY sla.activates_at DESC",
+            concat!(
+                "SELECT sla.id, sla.server_id, sla.license_id, \
+                        sla.activates_at, sla.deactivated_at, ",
+                assignment_is_pending_today!(),
+                ", l.level, l.duration_months, l.end_date \
+                 FROM server_license_assignments sla \
+                 JOIN licenses l ON l.id = sla.license_id \
+                 WHERE sla.server_id = $1 \
+                 ORDER BY sla.activates_at DESC"
+            ),
             &[&server_id],
         )
         .await
         .map_err(|e| db_error("failed to list license assignments", e))?;
 
-    let today = datetime::today();
-    let results = rows
-        .iter()
-        .map(|row| {
-            let activates_at = row.get::<_, Day>("activates_at");
-            let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
-            let is_pending = deactivated_at.is_none() && activates_at > today;
-            ServerLicenseAssignmentResponse {
-                id: row.get::<_, Uuid>("id").to_string(),
-                server_id: row.get::<_, Uuid>("server_id").to_string(),
-                license_id: row.get::<_, Uuid>("license_id").to_string(),
-                activates_at: datetime::day_to_string(activates_at),
-                deactivated_at: deactivated_at.map(datetime::day_to_string),
-                is_pending,
-                level: row.get("level"),
-                duration_months: row.get("duration_months"),
-                end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
-            }
-        })
-        .collect();
-    Ok(Json(results))
+    Ok(Json(
+        rows.iter().map(assignment_response_from_row).collect(),
+    ))
 }
 
 async fn assign_license_to_server(
@@ -11801,7 +11802,6 @@ async fn assign_license_to_server(
     require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
     // Deactivate existing pending assignments
-    let tomorrow = datetime::tomorrow();
     client
         .execute(
             "UPDATE server_license_assignments \
@@ -11812,48 +11812,38 @@ async fn assign_license_to_server(
         .await
         .map_err(|e| db_error("failed to deactivate pending assignments", e))?;
 
-    // Create new assignment
+    // Create new assignment: it activates on the day after the DATABASE's today, the date the
+    // licence checks use (VEZHA-180)
     let assignment_id = Uuid::new_v4();
     client
         .execute(
             "INSERT INTO server_license_assignments \
              (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, $4)",
-            &[&assignment_id, &server_id, &license_id, &tomorrow],
+             VALUES ($1, $2, $3, CURRENT_DATE + 1)",
+            &[&assignment_id, &server_id, &license_id],
         )
         .await
         .map_err(|e| db_error("failed to create license assignment", e))?;
 
     let row = client
         .query_one(
-            "SELECT sla.id, sla.server_id, sla.license_id, \
-                    sla.activates_at, sla.deactivated_at, \
-                    l.level, l.duration_months, l.end_date \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.id = $1",
+            concat!(
+                "SELECT sla.id, sla.server_id, sla.license_id, \
+                        sla.activates_at, sla.deactivated_at, ",
+                assignment_is_pending_today!(),
+                ", l.level, l.duration_months, l.end_date \
+                 FROM server_license_assignments sla \
+                 JOIN licenses l ON l.id = sla.license_id \
+                 WHERE sla.id = $1"
+            ),
             &[&assignment_id],
         )
         .await
         .map_err(|e| db_error("failed to load new assignment", e))?;
 
-    let today = datetime::today();
-    let activates_at = row.get::<_, Day>("activates_at");
-    let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
-    let is_pending = deactivated_at.is_none() && activates_at > today;
     Ok((
         StatusCode::CREATED,
-        Json(ServerLicenseAssignmentResponse {
-            id: row.get::<_, Uuid>("id").to_string(),
-            server_id: row.get::<_, Uuid>("server_id").to_string(),
-            license_id: row.get::<_, Uuid>("license_id").to_string(),
-            activates_at: datetime::day_to_string(activates_at),
-            deactivated_at: deactivated_at.map(datetime::day_to_string),
-            is_pending,
-            level: row.get("level"),
-            duration_months: row.get("duration_months"),
-            end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
-        }),
+        Json(assignment_response_from_row(&row)),
     ))
 }
 
@@ -12653,17 +12643,15 @@ fn geo_block_from_row(row: &tokio_postgres::Row) -> GeoBlock {
     }
 }
 
-fn license_response_from_row(row: &tokio_postgres::Row, today: Day) -> LicenseResponse {
+/// The licence response of a `licenses` row selected with `license_is_active_today!()`: the
+/// `is_active` label is the database's (its `CURRENT_DATE`), not the application's UTC date.
+fn license_response_from_row(row: &tokio_postgres::Row) -> LicenseResponse {
     let start_date: Day = row.get("start_date");
     let end_date: Day = row.get("end_date");
     let paused_at: Option<Timestamp> = row.get("paused_at");
     let cancelled_at: Option<Timestamp> = row.get("cancelled_at");
     let deleted_at: Option<Timestamp> = row.get("deleted_at");
-    let is_active = paused_at.is_none()
-        && cancelled_at.is_none()
-        && deleted_at.is_none()
-        && start_date <= today
-        && end_date >= today;
+    let is_active: bool = row.get("is_active_today");
 
     LicenseResponse {
         id: row.get::<_, Uuid>("id").to_string(),
@@ -12681,6 +12669,23 @@ fn license_response_from_row(row: &tokio_postgres::Row, today: Day) -> LicenseRe
         cancel_reason: row.get("cancel_reason"),
         cancel_comment: row.get("cancel_comment"),
         deleted_at: deleted_at.map(to_rfc3339),
+    }
+}
+
+/// The assignment response of a row selected with `assignment_is_pending_today!()`: the
+/// `is_pending` label is the database's (its `CURRENT_DATE`), not the application's UTC date.
+fn assignment_response_from_row(row: &tokio_postgres::Row) -> ServerLicenseAssignmentResponse {
+    let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
+    ServerLicenseAssignmentResponse {
+        id: row.get::<_, Uuid>("id").to_string(),
+        server_id: row.get::<_, Uuid>("server_id").to_string(),
+        license_id: row.get::<_, Uuid>("license_id").to_string(),
+        activates_at: datetime::day_to_string(row.get::<_, Day>("activates_at")),
+        deactivated_at: deactivated_at.map(datetime::day_to_string),
+        is_pending: row.get("is_pending_today"),
+        level: row.get("level"),
+        duration_months: row.get("duration_months"),
+        end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
     }
 }
 

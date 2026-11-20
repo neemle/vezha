@@ -134,16 +134,19 @@ pub(crate) fn unix_now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// The current date in UTC (NOT the database's `CURRENT_DATE`). Do not use it to WRITE or CHECK
-/// a licence date against the database: every licence check compares with `CURRENT_DATE`, which
-/// follows the database's time zone, so a licence date made from this one is off by a day for
-/// hours every day when that zone is not UTC (VEZHA-180: the trial licence and the day counts
-/// now come from `CURRENT_DATE` in SQL). It is for application-side labels only.
+/// The current date in UTC (NOT the database's `CURRENT_DATE`). Test-only since VEZHA-180: no
+/// production code takes a licence date, a day count or a label from the application's date,
+/// because every licence check compares with `CURRENT_DATE`, which follows the database's time
+/// zone, so anything made from this date is off by a day for hours every day when that zone is
+/// not UTC. The database makes those dates in SQL (`CURRENT_DATE`); the tests use this to
+/// know whether a zone shows another day than UTC right now.
+#[cfg(test)]
 pub(crate) fn today() -> Day {
     Day(OffsetDateTime::now_utc().date())
 }
 
-/// The UTC date one day from now (the default licence start).
+/// The UTC date one day from now (test-only, see `today`).
+#[cfg(test)]
 pub(crate) fn tomorrow() -> Day {
     plus_days(today(), 1)
 }
@@ -261,7 +264,9 @@ pub(crate) fn end_of_day(day: Day) -> Timestamp {
 
 // -- dates ------------------------------------------------------------------
 
-/// `day` plus `days` (negative moves back). Panics on overflow.
+/// `day` plus `days` (negative moves back). Panics on overflow. Test-only since VEZHA-180 (its
+/// last production callers made licence dates from the application's clock).
+#[cfg(test)]
 pub(crate) fn plus_days(day: Day, days: i64) -> Day {
     let by = delta_of(days, 86_400);
     day.0
