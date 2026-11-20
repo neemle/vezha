@@ -102,7 +102,8 @@ no test, indented and mid-line `test result:` text (not counted), a result line 
 after a normal run, a failed run and a SIGTERM. It also checks that `cargo` is called as `cargo test --locked` in
 `agent/` (and is not started at all on a bad floor or a refused variable), and that `test-floor.txt` has exactly one
 `plain`, `db` and `agent` line as read by the real `floor_of` cut out of `backend-tests.sh`. It takes about 25 s
-(one case waits for the 15 s `--kill-after`).
+(one case waits for the 15 s `--kill-after`). It needs GNU `timeout` and refuses to start without it (on macOS:
+`brew install coreutils`, gnubin first in `PATH`), because a `cargo` that ignores SIGTERM would otherwise hang it.
 
 Locally (Linux, or a Linux container with `protoc`; see "Running the scripts locally" for the container form):
 

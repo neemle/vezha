@@ -13,6 +13,13 @@
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
+# The hanging-cargo cases need a real GNU `timeout`: without it agent-tests.sh runs unbounded (a local
+# convenience) and a cargo that ignores SIGTERM would hang this self-test forever. Fail at once instead.
+command -v timeout >/dev/null 2>&1 || {
+  echo "test-agent-tests: GNU timeout not found (coreutils; on macOS: brew install coreutils, and put its gnubin directory first in PATH)." >&2
+  exit 2
+}
+
 root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
