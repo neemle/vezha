@@ -249,7 +249,9 @@ async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() 
         };
         let marker = Uuid::new_v4();
         let error = async {
-            let error = pool.get().await.err().expect("the reconnect is refused");
+            let Err(error) = pool.get().await else {
+                panic!("the reconnect is refused");
+            };
             pool.force_reconnect().await;
             error
         }
@@ -286,7 +288,10 @@ async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() 
             );
         }
         for line in &mine {
-            assert!(!line.contains(PASSWORD), "the password is in the log: {line}");
+            assert!(
+                !line.contains(PASSWORD),
+                "the password is in the log: {line}"
+            );
             assert!(
                 !line.contains(&conn_str) && !line.contains("postgres://"),
                 "the connection string is in the log: {line}"
