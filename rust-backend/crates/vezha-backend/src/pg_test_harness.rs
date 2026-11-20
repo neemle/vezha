@@ -117,49 +117,75 @@ pub(crate) fn url_for_database(admin_url: &str, database: &str) -> Result<String
 /// is enough. The text is the whole story in one place: what was found, what the tier needs and why,
 /// and how to fix it. No URL in it (an admin URL can carry a password).
 pub(crate) fn max_connections_problem(max_connections: i64) -> Option<String> {
-    if max_connections >= REQUIRED_MAX_CONNECTIONS {
+    max_connections_problem_for(max_connections, REQUIRED_MAX_CONNECTIONS)
+}
+
+/// `max_connections_problem` with the need as a parameter (the tests ask a real server for more than it
+/// has, to see the refusal without a second server).
+fn max_connections_problem_for(max_connections: i64, required: i64) -> Option<String> {
+    if max_connections >= required {
         return None;
     }
     Some(format!(
         "the disposable Postgres allows only max_connections={max_connections}, but the database test tier needs at \
-         least {REQUIRED_MAX_CONNECTIONS} (it peaks at about {DB_TIER_PEAK_CONNECTIONS} open connections with 8 test threads; \
+         least {required} (it peaks at about {DB_TIER_PEAK_CONNECTIONS} open connections with 8 test threads; \
          one test alone opens 40). With less, tests fail with \"sorry, too many clients already\" at random and a \
          failed cleanup leaves a database behind, so no test database is created. Restart the server with \
-         max_connections of {REQUIRED_MAX_CONNECTIONS} or more: scripts/ci/start-postgres.sh, scripts/test-db.sh and \
-         scripts/test-db.ps1 start it with `-c max_connections={REQUIRED_MAX_CONNECTIONS}`; on another server set it in \
-         postgresql.conf or run `postgres -c max_connections={REQUIRED_MAX_CONNECTIONS}` (a restart is needed). \
+         max_connections of {required} or more: scripts/ci/start-postgres.sh, scripts/test-db.sh and \
+         scripts/test-db.ps1 start it with `-c max_connections={required}`; on another server set it in \
+         postgresql.conf or run `postgres -c max_connections={required}` (a restart is needed). \
          See rust-backend/TESTING.md, section 2."
     ))
 }
 
-/// Checks `SHOW max_connections` once per process, on the first admin connection of the first test
-/// database, and returns the same refusal (`max_connections_problem`) to every test after it: the
-/// whole tier fails fast and alike instead of failing one random test at a time. A failure to READ the
-/// setting is returned to its caller and not remembered.
-async fn ensure_server_capacity(admin: &tokio_postgres::Client) -> Result<()> {
-    static VERDICT: tokio::sync::OnceCell<std::result::Result<(), String>> =
-        tokio::sync::OnceCell::const_new();
-    let verdict = VERDICT
-        .get_or_try_init(|| async {
-            let shown: String = admin
-                .query_one("SHOW max_connections", &[])
-                .await
-                .context("failed to read max_connections of the test server")?
-                .get(0);
-            let max_connections: i64 = shown
-                .trim()
-                .parse()
-                .with_context(|| format!("max_connections is not a number: {shown:?}"))?;
-            Ok::<_, anyhow::Error>(match max_connections_problem(max_connections) {
-                Some(problem) => Err(problem),
-                None => Ok(()),
-            })
-        })
-        .await?;
-    match verdict {
-        Ok(()) => Ok(()),
-        Err(problem) => Err(anyhow!("{problem}")),
+/// The verdict on the server's `max_connections`, decided once by the first caller and handed to every
+/// caller after it (the process-wide one is `SERVER_CAPACITY`; the tests make their own).
+struct CapacityVerdict(tokio::sync::OnceCell<std::result::Result<(), String>>);
+
+impl CapacityVerdict {
+    const fn new() -> Self {
+        Self(tokio::sync::OnceCell::const_new())
     }
+
+    /// Reads `SHOW max_connections` on the first call and returns the same refusal
+    /// (`max_connections_problem_for`) to every call after it: the whole tier fails fast and alike
+    /// instead of failing one random test at a time. A failure to READ the setting is returned to its
+    /// caller as an error of its own (never as a capacity message) and is not remembered.
+    async fn check(&self, admin: &tokio_postgres::Client, required: i64) -> Result<()> {
+        let verdict = self
+            .0
+            .get_or_try_init(|| async {
+                let shown: String = admin
+                    .query_one("SHOW max_connections", &[])
+                    .await
+                    .context("failed to read max_connections of the test server")?
+                    .get(0);
+                let max_connections: i64 = shown
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("max_connections is not a number: {shown:?}"))?;
+                Ok::<_, anyhow::Error>(
+                    match max_connections_problem_for(max_connections, required) {
+                        Some(problem) => Err(problem),
+                        None => Ok(()),
+                    },
+                )
+            })
+            .await?;
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(problem) => Err(anyhow!("{problem}")),
+        }
+    }
+}
+
+/// The process-wide verdict: one `SHOW max_connections` per test process.
+static SERVER_CAPACITY: CapacityVerdict = CapacityVerdict::new();
+
+/// Checks the server's `max_connections` against `REQUIRED_MAX_CONNECTIONS` once per process, on the
+/// first admin connection of the first test database (see `CapacityVerdict::check`).
+async fn ensure_server_capacity(admin: &tokio_postgres::Client) -> Result<()> {
+    SERVER_CAPACITY.check(admin, REQUIRED_MAX_CONNECTIONS).await
 }
 
 /// Removes a database when dropped, including during a panic. The removal runs
@@ -1074,6 +1100,299 @@ mod tests {
             0
         );
         drop(db);
+    }
+
+    // ---- QA of VEZHA-238: the capacity verdict against a real server, the connection error that
+    // is not a capacity message, the leak line on the raw stderr of a passing test, the CI gate's
+    // reaction to the two marker lines ----
+
+    /// A server that cannot be reached is a CONNECTION error (it names the connection), never a
+    /// capacity message, and nothing is created for it (no guard, so no cleanup thread either).
+    #[tokio::test]
+    async fn an_unreachable_server_is_a_connection_error_and_not_a_capacity_refusal() {
+        let nowhere = "postgres://postgres@127.0.0.1:1/postgres";
+        let err = TestDb::create_from_template(nowhere, "vezha_tpl_unreachable", "SELECT 1")
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a database cannot be made on a server that is not there"));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("failed to connect to test-admin database"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("max_connections") && !text.contains("allows only"),
+            "a refused connection is not a capacity verdict: {text}"
+        );
+    }
+
+    /// Environment switch of the child run of the next test.
+    const LEAK_CHILD_ENV: &str = "VEZHA_QA_LEAK_CHILD";
+
+    /// Run by `the_leak_line_of_a_failed_cleanup_survives_the_capture_of_a_passing_test` in a child
+    /// process and a no-op everywhere else: a test that PASSES while the cleanup of its database cannot
+    /// connect (nothing listens on port 1).
+    #[test]
+    fn leak_child_a_passing_test_whose_cleanup_cannot_connect() {
+        if std::env::var_os(LEAK_CHILD_ENV).is_none() {
+            return;
+        }
+        drop(DatabaseGuard::new(
+            "postgres://postgres@127.0.0.1:1/postgres",
+            "vezha_t_leakchild",
+            false,
+        ));
+    }
+
+    /// The leak line is on the RAW stderr of the test process: libtest's capture throws away what a
+    /// passing test prints with `eprintln!`, and a leak matters exactly when the test is green.
+    /// Runs the child above in a real libtest process (default capture, the test passes) and reads its
+    /// stderr. Also bounds the cleanup: five attempts against a refused port take seconds, not minutes.
+    #[test]
+    fn the_leak_line_of_a_failed_cleanup_survives_the_capture_of_a_passing_test() {
+        let started = Instant::now();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["leak_child_a_passing", "--test-threads", "1"])
+            .env(LEAK_CHILD_ENV, "1")
+            .env_remove(ADMIN_URL_ENV)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the child test must PASS (that is the point): {stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{LEAK_MARKER} vezha_t_leakchild: ")),
+            "the leak line must be on the raw stderr of a passing test: {stderr}"
+        );
+        assert!(
+            stderr.contains("DROP DATABASE vezha_t_leakchild WITH (FORCE)"),
+            "the line says how to remove it by hand: {stderr}"
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_secs(30),
+            "a cleanup that cannot connect must give up in seconds: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Runs `scripts/ci/backend-tests.sh db` with a fake `cargo` that prints `cargo_output` and exits
+    /// with `cargo_rc`; returns (exit code, stdout, stderr). The real script, a canned log.
+    #[cfg(unix)]
+    fn run_the_db_gate_on_a_canned_log(cargo_output: &str, cargo_rc: i32) -> (i32, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let work = std::env::temp_dir().join(format!(
+            "vezha-gate-test-{}-{}",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(work.join("bin")).unwrap();
+        let fake = work.join("bin").join("cargo");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncat \"$FAKE_CARGO_OUTPUT\"\nexit \"$FAKE_CARGO_RC\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(work.join("output.txt"), cargo_output).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(root.join("scripts/ci/backend-tests.sh"))
+            .arg("db")
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/local/bin:/usr/bin:/bin",
+                    work.join("bin").display()
+                ),
+            )
+            .env("HOME", &work)
+            .env("TMPDIR", &work)
+            .env(
+                "VEZHA_TEST_DATABASE_URL",
+                "postgres://postgres@127.0.0.1:1/postgres",
+            )
+            .env("FAKE_CARGO_OUTPUT", work.join("output.txt"))
+            .env("FAKE_CARGO_RC", cargo_rc.to_string())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&work);
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// The CI gate of the database tier (VEZHA-238) reacts to the two marker lines of the harness: a leak
+    /// line fails the tier even when every test passed, the refusal fails it with ONE closing message,
+    /// and a clean log is not flagged. A canned log through the real `scripts/ci/backend-tests.sh`.
+    #[test]
+    fn the_db_gate_fails_on_a_leak_line_and_on_the_refusal_and_does_not_flag_a_clean_log() {
+        if !cfg!(unix) {
+            eprintln!("skipped: the gate script needs a Unix shell");
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let passed = "test result: ok. 99999 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s\n";
+
+            // Every test passed, one database was leaked; the line sits in the middle of a libtest line,
+            // as a line of another thread does.
+            let leaked = format!(
+                "running 99999 tests\ntest some::test ... {LEAK_MARKER} vezha_t_0123456789abcdef0123456789abcdef: the cleanup failed: gave up after 5 attempt(s). Remove it by hand: DROP DATABASE vezha_t_0123456789abcdef0123456789abcdef WITH (FORCE);\nok\n{passed}"
+            );
+            let (code, _stdout, stderr) = run_the_db_gate_on_a_canned_log(&leaked, 0);
+            assert_ne!(code, 0, "a leak fails the tier: {stderr}");
+            assert!(
+                stderr.contains("could not remove test database"),
+                "the gate names the failure: {stderr}"
+            );
+            assert!(
+                stderr.contains("vezha_t_0123456789abcdef0123456789abcdef"),
+                "and repeats the leaked name: {stderr}"
+            );
+
+            // The server has too few connections: 307 tests, one panic each, all alike.
+            let one_refusal = max_connections_problem(48).unwrap();
+            let refused: String = (0..307)
+                .map(|n| format!("test t{n} ... FAILED\n\nthread 't{n}' panicked at x.rs:1:1:\ncalled `Result::unwrap()` on an `Err` value: {one_refusal}\n"))
+                .collect();
+            let refused = format!(
+                "{refused}test result: FAILED. 0 passed; 307 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s\n"
+            );
+            let (code, _stdout, stderr) = run_the_db_gate_on_a_canned_log(&refused, 101);
+            assert_ne!(code, 0, "{stderr}");
+            assert!(stderr.contains("too few connections"), "{stderr}");
+            assert_eq!(
+                stderr.matches("allows only max_connections=48").count(),
+                1,
+                "the closing message is said once: {stderr}"
+            );
+
+            // A clean log: neither marker is reported (the exit code is not asserted: the drift
+            // check after the tiers needs a git work tree, which a source archive may not be).
+            let (_code, stdout, stderr) = run_the_db_gate_on_a_canned_log(passed, 0);
+            assert!(
+                stdout.contains("backend-tests: db: 99999 passed"),
+                "{stdout}\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("could not remove") && !stderr.contains("too few connections"),
+                "a clean log is not flagged: {stderr}"
+            );
+        }
+    }
+
+    /// The capacity verdict against a REAL server: a server that has fewer connections than the tier asks
+    /// for is refused with the same single message by every caller that asks at once (the value in
+    /// it is the one the server reports), and a server that has enough is let through. The second server
+    /// is not needed: the need is a parameter here, and the real one is above what the server allows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_real_server_with_fewer_connections_than_asked_is_refused_alike_to_every_caller() {
+        let admin_url = admin_url_from_env().unwrap();
+        let probe = connect_postgres(&admin_url, "test-probe").await.unwrap();
+        let shown: String = probe
+            .query_one("SHOW max_connections", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let allowed: i64 = shown.trim().parse().unwrap();
+        assert!(
+            allowed >= REQUIRED_MAX_CONNECTIONS,
+            "the harness lets no other server through"
+        );
+
+        let asked = allowed + 1;
+        let expected = max_connections_problem_for(allowed, asked).unwrap();
+        let verdict = Arc::new(CapacityVerdict::new());
+        let callers: Vec<_> = (0..12)
+            .map(|_| {
+                let (admin_url, verdict) = (admin_url.clone(), verdict.clone());
+                tokio::spawn(async move {
+                    let admin = connect_postgres(&admin_url, "test-capacity").await?;
+                    verdict.check(&admin, asked).await
+                })
+            })
+            .collect();
+        for caller in callers {
+            let err = caller
+                .await
+                .unwrap()
+                .expect_err("a server with fewer connections than asked is refused");
+            assert_eq!(format!("{err:#}"), expected, "every caller: the same text");
+        }
+        assert!(
+            expected.contains(&format!("max_connections={allowed}"))
+                && expected.contains(&format!("at least {asked}"))
+                && !expected.contains("postgres://"),
+            "{expected}"
+        );
+        // Asked for exactly what the server has, it is let through (>=, not >), and so is less.
+        for enough in [allowed, allowed - 1] {
+            CapacityVerdict::new()
+                .check(&probe, enough)
+                .await
+                .unwrap_or_else(|err| panic!("{allowed} allowed, {enough} asked: {err:#}"));
+        }
+    }
+
+    /// A failure to READ the setting is an error of its own (it says so, and it is not a capacity
+    /// message), and it is not remembered: the next caller with a working connection gets a real verdict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_failed_read_of_max_connections_is_an_error_of_its_own_and_is_not_remembered() {
+        let admin_url = admin_url_from_env().unwrap();
+        let doomed = connect_postgres(&admin_url, "test-doomed").await.unwrap();
+        let pid: i32 = doomed
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let killer = connect_postgres(&admin_url, "test-killer").await.unwrap();
+        killer
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        let waited = Instant::now();
+        while !doomed.is_closed() {
+            assert!(waited.elapsed() < StdDuration::from_secs(10), "not closed");
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+
+        let verdict = CapacityVerdict::new();
+        let err = verdict
+            .check(&doomed, REQUIRED_MAX_CONNECTIONS)
+            .await
+            .expect_err("a dead connection cannot read the setting");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("failed to read max_connections of the test server"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("allows only"),
+            "a failed read is not a capacity verdict: {text}"
+        );
+
+        // Not remembered: a working connection now gets the real verdict, in both directions.
+        let alive = connect_postgres(&admin_url, "test-alive").await.unwrap();
+        verdict
+            .check(&alive, REQUIRED_MAX_CONNECTIONS)
+            .await
+            .unwrap();
+        let refused = CapacityVerdict::new();
+        assert!(refused.check(&doomed, 1).await.is_err());
+        let err = refused
+            .check(&alive, i64::from(i32::MAX))
+            .await
+            .expect_err("the verdict follows the working connection");
+        assert!(format!("{err:#}").contains("allows only max_connections="));
     }
 
     /// The production template: exactly one of it on the server, complete and
