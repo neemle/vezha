@@ -291,6 +291,12 @@ impl Enrollment {
         self.addr
     }
 
+    /// The runtime the server answers from (VEZHA-182: a test needs a bootstrap token this
+    /// process issued to reach the database in `MintCert`).
+    pub(crate) fn runtime(&self) -> &Arc<crate::grpc_modes::GrpcRuntimeState> {
+        &self.runtime
+    }
+
     /// Moves every bootstrap token this process issued `by` closer to its
     /// 30-minute expiry (the lifetime is wall-clock; see the test seam in
     /// `grpc_modes`).
