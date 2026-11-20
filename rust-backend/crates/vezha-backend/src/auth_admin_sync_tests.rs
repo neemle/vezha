@@ -1095,6 +1095,27 @@ async fn db_a_userinfo_failure_refuses_the_request_and_touches_nothing() {
     assert_eq!(app.stub.jwks_hits(), 0, "the verifier never ran");
 }
 
+/// Opens an event stream that must be REFUSED and returns the refusal. A stream that opens
+/// is an elevation, and it never ends: fail on the head instead of reading a body that
+/// keeps coming (a hang would only be stopped by the tier's time bound).
+async fn refused_event_stream(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &[(String, String)],
+) -> super::http_harness::HttpResponse {
+    let stream = sse_open(addr, path, headers).await;
+    let opened = stream
+        .head
+        .header("content-type")
+        .is_some_and(|c| c.starts_with("text/event-stream"));
+    assert!(
+        !opened,
+        "{path}: an event stream was opened where the request must be refused ({})",
+        stream.head.status
+    );
+    stream.read_body().await
+}
+
 /// The stored flag is `true` and the request is not verified: every place a platform admin
 /// is let past the cluster / server membership checks (`has_cluster_access_db`,
 /// `verify_server_access`, `get_cluster_my_role`, the live-telemetry stream, the terminal
@@ -1133,10 +1154,8 @@ async fn db_an_unverified_stored_admin_gets_no_shortcut_past_cluster_and_server_
         outsider_answers.push(app.request("GET", path, Some(&outsider_token)).await);
     }
     expire_jwks_cache(&app).await;
-    let outsider_live = sse_open(socket.addr(), &live, &bearer_header(&outsider_token))
-        .await
-        .read_body()
-        .await;
+    let outsider_live =
+        refused_event_stream(socket.addr(), &live, &bearer_header(&outsider_token)).await;
     assert_eq!(
         (outsider_live.status, outsider_live.json()["code"].as_str()),
         (StatusCode::FORBIDDEN, Some(ERR_NO_SERVER_ACCESS)),
@@ -1174,10 +1193,8 @@ async fn db_an_unverified_stored_admin_gets_no_shortcut_past_cluster_and_server_
             assert_eq!(answer, *outsider_answer, "{label}: {path}");
         }
         expire_jwks_cache(&app).await;
-        let live_answer = sse_open(socket.addr(), &live, &bearer_header(&admin_token))
-            .await
-            .read_body()
-            .await;
+        let live_answer =
+            refused_event_stream(socket.addr(), &live, &bearer_header(&admin_token)).await;
         assert_eq!(
             (live_answer.status, live_answer.json()["code"].as_str()),
             (StatusCode::FORBIDDEN, Some(ERR_NO_SERVER_ACCESS)),
