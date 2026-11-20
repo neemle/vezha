@@ -46,6 +46,9 @@ enum Role {
     ErrorOnEveryQuery,
     /// Speak the protocol just far enough to connect, then swallow every statement.
     SilentOnEveryQuery,
+    /// Like `SilentOnEveryQuery`, but every statement is answered (with the error) once the
+    /// test calls `release` (VEZHA-218 QA: an answer that is slow, not absent).
+    HeldUntilReleased,
 }
 
 /// What the endpoint does with a NEW connection (`Shared::mode`).
@@ -65,6 +68,8 @@ struct Shared {
     /// blackhole, or by a fake server that never answers. A test reads it to know that a
     /// statement really reached the dead end.
     swallowed: AtomicUsize,
+    /// `true` once `release` was called (`Role::HeldUntilReleased`).
+    release: tokio::sync::watch::Sender<bool>,
     /// One entry per accepted connection: its task (aborted by `cut`) and the switch a
     /// blackhole flips to make a relayed connection stop relaying.
     connections: Mutex<Vec<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
@@ -126,12 +131,27 @@ impl FaultyPostgres {
         Self::serve(listener, addr, Role::SilentOnEveryQuery, url)
     }
 
+    /// An endpoint that lets a client connect, holds every statement and answers the held and
+    /// the later ones (with an error) once [`release`](Self::release) is called: a database
+    /// that is slow, as opposed to one that never answers.
+    pub(crate) async fn answering_after_release() -> FaultyPostgres {
+        let (listener, addr) = bind().await;
+        let url = format!("postgres://postgres@{addr}/held");
+        Self::serve(listener, addr, Role::HeldUntilReleased, url)
+    }
+
+    /// Lets a [`answering_after_release`](Self::answering_after_release) endpoint answer.
+    pub(crate) fn release(&self) {
+        self.shared.release.send_replace(true);
+    }
+
     fn serve(listener: TcpListener, addr: SocketAddr, role: Role, url: String) -> FaultyPostgres {
         let shared = Arc::new(Shared {
             role,
             mode: AtomicU8::new(MODE_UP),
             accepted: AtomicUsize::new(0),
             swallowed: AtomicUsize::new(0),
+            release: tokio::sync::watch::channel(false).0,
             connections: Mutex::new(Vec::new()),
         });
         let acceptor = tokio::spawn(accept_loop(listener, shared.clone()));
@@ -170,6 +190,15 @@ impl FaultyPostgres {
         for (handle, _) in connections.drain(..) {
             handle.abort();
         }
+    }
+
+    /// New connections are accepted and closed at once (a server at its connection limit, a
+    /// listener that is going away) while the live ones are left alone, until
+    /// [`restore`](Self::restore). Unlike [`cut`](Self::cut) nothing that is open is closed.
+    pub(crate) fn refuse_new_connections(&self) {
+        let _connections = self.shared.connections.lock().unwrap();
+        // under the lock, like `cut`
+        self.shared.mode.store(MODE_CUT, Ordering::SeqCst);
     }
 
     /// The network drops every packet (VEZHA-218): no connection is closed and none is
@@ -234,9 +263,12 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                     frozen.clone(),
                     shared.clone(),
                 )),
-                Role::ErrorOnEveryQuery => tokio::spawn(answer_with_errors(socket, None)),
+                Role::ErrorOnEveryQuery => tokio::spawn(answer_with_errors(socket, None, false)),
                 Role::SilentOnEveryQuery => {
-                    tokio::spawn(answer_with_errors(socket, Some(shared.clone())))
+                    tokio::spawn(answer_with_errors(socket, Some(shared.clone()), false))
+                }
+                Role::HeldUntilReleased => {
+                    tokio::spawn(answer_with_errors(socket, Some(shared.clone()), true))
                 }
             },
         };
@@ -329,8 +361,13 @@ fn error_then_ready() -> Vec<u8> {
 /// client (`tokio_postgres`, `NoTls`) sends no SSL request; after the startup
 /// message every frontend message is `tag, length, body`, and a statement ends
 /// with `Sync` (`S`), which is where the error is answered. With `silent` the statement is
-/// swallowed instead (counted in `Shared::swallowed`) and nothing is ever answered.
-async fn answer_with_errors(mut socket: tokio::net::TcpStream, silent: Option<Arc<Shared>>) {
+/// swallowed instead (counted in `Shared::swallowed`) and nothing is ever answered, unless
+/// `held`: then the statement is answered (with the error) once `Shared::release` is true.
+async fn answer_with_errors(
+    mut socket: tokio::net::TcpStream,
+    silent: Option<Arc<Shared>>,
+    held: bool,
+) {
     let mut len = [0_u8; 4];
     if socket.read_exact(&mut len).await.is_err() {
         return;
@@ -365,7 +402,14 @@ async fn answer_with_errors(mut socket: tokio::net::TcpStream, silent: Option<Ar
             && let Some(shared) = &silent
         {
             shared.swallowed.fetch_add(1, Ordering::SeqCst);
-            continue;
+            if !held {
+                continue;
+            }
+            // a slow database: the statement is answered once the test lets it
+            let mut released = shared.release.subscribe();
+            if released.wait_for(|open| *open).await.is_err() {
+                return;
+            }
         }
         // Terminate, or Sync (the end of a statement) whose answer cannot be sent
         if tag[0] == b'X'

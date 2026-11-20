@@ -213,6 +213,13 @@ impl std::ops::Deref for PgConn {
     }
 }
 
+tokio::task_local! {
+    /// Set by the session tick (VEZHA-218): the generation of the last connection `PgPool::get`
+    /// handed out inside the tick (0 = none yet). When the tick runs out of time, THAT
+    /// connection is the one that did not answer, not whichever one the pool holds by then.
+    static TICK_CONNECTION: Arc<std::sync::atomic::AtomicU64>;
+}
+
 impl PgPool {
     async fn new(conn_str: &str, label: &str) -> Result<Self> {
         let client = connect_postgres(conn_str, label).await?;
@@ -244,19 +251,32 @@ impl PgPool {
     /// database or a network that drops packets: the socket stays open, so `is_closed()` stays
     /// false), and gave the statement up by dropping its future. That is safe for the protocol
     /// (the driver discards the late answer) but leaves the connection behind a request that
-    /// may never be answered: every later statement on it queues there too. So the connection
-    /// the pool holds now is not handed out again: the next `get()` replaces it, for all
-    /// callers. The connection a waiting statement is on is the current one unless something
-    /// replaced it meanwhile (`force_reconnect`, rare): then the new one is condemned by
-    /// mistake and replaced once more, which costs a reconnect and nothing else. Returns
-    /// whether this is the FIRST report about that connection, so that an outage is logged
-    /// once, not once per caller.
-    fn mark_stalled(&self) -> bool {
-        let current = self.generation();
+    /// may never be answered: every later statement on it queues there too. So that connection
+    /// is not handed out again: the next `get()` replaces it, for all callers.
+    ///
+    /// `asked` is the generation of the connection the statement was on (`TICK_CONNECTION`);
+    /// 0 = unknown, then the connection the pool holds now. A connection that has been replaced
+    /// since is gone already, and the one that replaced it is NOT condemned for it: the report
+    /// of a tick that began on the old connection (it gives up up to a bound later than the
+    /// tick that got the pool to replace it) must not throw a working connection away, nor undo
+    /// the condemnation of a newer one (`fetch_max`). Returns whether this is the FIRST report
+    /// about that connection, so that an outage is logged once, not once per caller.
+    fn mark_stalled(&self, asked: u64) -> bool {
+        let generation = if asked == 0 { self.generation() } else { asked };
         self.health
             .stalled
-            .swap(current, std::sync::atomic::Ordering::SeqCst)
-            != current
+            .fetch_max(generation, std::sync::atomic::Ordering::SeqCst)
+            < generation
+    }
+
+    /// The connection the pool holds now, as handed to a caller. `generation` is read by the
+    /// caller under the pool's lock (a replacement needs the write lock), so it is the one of
+    /// `client`. Inside a session tick the generation is remembered (`TICK_CONNECTION`).
+    fn handed_out(client: &Arc<tokio_postgres::Client>, generation: u64) -> PgConn {
+        let _ = TICK_CONNECTION.try_with(|asked| {
+            asked.store(generation, std::sync::atomic::Ordering::SeqCst);
+        });
+        PgConn(client.clone())
     }
 
     /// Is the connection the pool holds one that must not be used again? Read under the
@@ -273,7 +293,7 @@ impl PgPool {
         {
             let current = self.client.read().await;
             if !self.is_unusable(&current) {
-                return Ok(PgConn(current.clone()));
+                return Ok(Self::handed_out(&current, self.generation()));
             }
         }
         // Slow path: reconnect, one caller at a time
@@ -282,7 +302,7 @@ impl PgPool {
             // somebody else may have replaced it while this caller waited its turn
             let current = self.client.read().await;
             if !self.is_unusable(&current) {
-                return Ok(PgConn(current.clone()));
+                return Ok(Self::handed_out(&current, self.generation()));
             }
         }
         info!("reconnecting to database");
@@ -303,7 +323,8 @@ impl PgPool {
                 ));
             }
         }
-        Ok(PgConn(self.client.read().await.clone()))
+        let current = self.client.read().await;
+        Ok(Self::handed_out(&current, self.generation()))
     }
 
     /// Get raw client reference (for code that holds its own lock).
@@ -16675,11 +16696,21 @@ async fn session_tick_within(
     recheck: &SessionRecheck,
     limit: StdDuration,
 ) -> SessionVerdict {
-    match tokio::time::timeout(limit, ask_the_session_gates(state, user_id, recheck)).await {
+    // the connection the tick asked last is the one to condemn (see `TICK_CONNECTION`)
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let tick = TICK_CONNECTION.scope(
+        asked.clone(),
+        ask_the_session_gates(state, user_id, recheck),
+    );
+    match tokio::time::timeout(limit, tick).await {
         Ok(verdict) => verdict,
         Err(_elapsed) => {
             // (the tick future is gone, its share of the connection with it)
-            let first_report = state.business_db.as_ref().is_none_or(PgPool::mark_stalled);
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            let first_report = state
+                .business_db
+                .as_ref()
+                .is_none_or(|pool| pool.mark_stalled(asked));
             if first_report {
                 tracing::warn!(
                     user_id = %user_id,
