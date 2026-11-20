@@ -6095,9 +6095,9 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         rng ^= rng << 17;
         rng % below
     };
-    let (mut opened, mut still_open, mut wrongly_closed, mut dead) = (0usize, 0usize, 0usize, 0usize);
+    let (mut opened, mut still_open, mut wrongly_closed, mut dead) =
+        (0usize, 0usize, 0usize, 0usize);
     for round in 0..rounds {
-        let old_mark = old_agent.mark();
         let cleanups = hub.stream_cleanups();
         let reconnect_at = 1 + next(4) as usize;
         let cut_at = reconnect_at + next(4) as usize;
@@ -6133,21 +6133,26 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         wait_hub_routes_to(&hub, server, &new_agent).await;
         wait_for_stream_cleanups(&hub, cleanups + 1).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let started = |agent: &fake_agent::FakeAgent, mark: usize| {
-            agent
-                .received_since(mark)
-                .into_iter()
-                .filter(|r| matches!(r, Received::Command { command_type: 8, .. }))
-                .count()
-        };
-        let started_new = started(&new_agent, 0);
+        // the terminals whose shell the NEW stream was told to start
+        let started_new = new_agent
+            .received_since(0)
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Received::Command {
+                        command_type: 8,
+                        ..
+                    }
+                )
+            })
+            .count();
         let mut open_now = 0;
         for ws in sockets.iter_mut() {
             if socket_is_open(ws).await {
                 open_now += 1;
             }
         }
-        let _ = old_mark;
         opened += sockets.len();
         still_open += open_now;
         if open_now > started_new {
