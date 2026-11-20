@@ -246,6 +246,7 @@ async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() 
         let pool = PgPool {
             conn_str: conn_str.clone(),
             client: dead.client.clone(),
+            health: dead.health.clone(),
         };
         let marker = Uuid::new_v4();
         let error = async {

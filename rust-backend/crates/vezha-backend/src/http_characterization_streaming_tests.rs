@@ -6383,3 +6383,270 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
     // read at registration, the command goes to whichever stream is current at that moment)
     assert_eq!(dead, 0);
 }
+
+// ---- VEZHA-218 QA: the real router behind a database that drops packets -----
+
+/// Waits (real time) until `condition` holds.
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    within(what, STEP, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// Nothing ended the socket within a short real wait: only data frames (the dashboard pushes
+/// a snapshot every 3 s of stream time) or silence.
+async fn ws_is_still_open(ws: &mut WsClient) -> bool {
+    while let Some(event) = ws.next_event(Duration::from_millis(100)).await {
+        if matches!(
+            event,
+            WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A GET whose answer is waited for WITHOUT a deadline (`http_request` panics after 10 s of real
+/// time, which is what a request that is meant to stay stuck would hit): the status line.
+async fn get_status_line(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &[(String, String)],
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    socket.write_all(request.as_bytes()).await.expect("send");
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).await.expect("read");
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The clock jumps by `by` without waiting (paused for the jump only; the I/O is real).
+async fn jump(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+/// The session tick of every kind of long-lived browser session, through the REAL router and
+/// real sockets, with the business pool behind a network that drops every packet (VEZHA-218):
+/// a removed cluster Admin's terminal WebSocket, a blocked member's live-telemetry SSE stream
+/// and a blocked platform admin's dashboard WebSocket (the dashboard loop itself is stuck on
+/// the dead connection, which is the holder that must not keep the replacement waiting).
+/// Production bounds on a paused clock: the first tick after the drop gives up at its bound
+/// and keeps all three; the first tick after the network is back asks on a new connection and
+/// ends all three; an ordinary request that was stuck on the dead connection stays stuck (the
+/// socket is dead for good) and one made after the heal is answered by the replacement.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_first_tick_that_can_ask()
+ {
+    let dirs = TestDirs::create();
+    let (built, endpoint) = super::characterization::build_database_app_behind_faults(
+        &SUITE,
+        Env::Agent(AgentScript::Obliging),
+        &dirs,
+    )
+    .await;
+    let (mut terminal, _session) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
+    let mut stream = open_sse(&built, Who::Viewer, LIVE).await;
+    assert_eq!(
+        data_json(&stream.expect_event("the first event", STEP).await)["seq"],
+        7
+    );
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut dashboard, _) =
+        ws_connect(addr, DASHBOARD, &auth(&built, Who::Admin)).await
+    else {
+        panic!("the dashboard refused a platform admin");
+    };
+    dashboard.expect_data("the first snapshot", STEP).await;
+
+    // all three are revoked, and then the network drops every packet to the database
+    let fixture = built.fixture.as_ref().unwrap();
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "blackhole-revoke")
+        .await
+        .expect("connect");
+    client
+        .execute(
+            "DELETE FROM cluster_members WHERE user_id = $1",
+            &[&fixture.id("admin_user_id")],
+        )
+        .await
+        .expect("remove the cluster admin");
+    client
+        .execute(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = ANY($1)",
+            &[&vec![
+                fixture.id("user_id"),
+                fixture.id("platform_admin_user_id"),
+            ]],
+        )
+        .await
+        .expect("block the member and the platform admin");
+    endpoint.blackhole();
+    let stuck_before = tokio::spawn({
+        let headers = auth(&built, Who::Owner);
+        async move { get_status_line(addr, "/api/notifications/channels", &headers).await }
+    });
+
+    // tick 1: its statements go into the hole and wait ... then the bound runs out
+    let_the_watchdog_run().await;
+    eventually("a tick's statement to be swallowed", || {
+        endpoint.swallowed() >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        ws_is_still_open(&mut terminal).await,
+        "a tick that waits ends nothing"
+    );
+    jump(Duration::from_secs(11)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        ws_is_still_open(&mut terminal).await
+            && ws_is_still_open(&mut dashboard).await
+            && sse_is_still_open(&mut stream).await,
+        "a tick nobody answers keeps every session"
+    );
+
+    // the network is back: the next tick asks on a new connection and ends all three
+    endpoint.restore();
+    let_the_watchdog_run().await;
+    let end = terminal
+        .expect_end(
+            "the removed admin's terminal to end at the first tick that can ask",
+            STEP,
+        )
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    let end = dashboard
+        .expect_end("the blocked platform admin's dashboard to end", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    stream.read_to_end(STEP, 8).await;
+    assert!(stream.ended(), "the blocked member's stream must end");
+
+    // an ordinary request made now is answered on the replacement connection; the one that
+    // was stuck on the dead connection is still stuck (nothing can answer it)
+    let answered = http_request(
+        addr,
+        "GET",
+        "/api/notifications/channels",
+        &auth(&built, Who::Owner),
+        &[],
+    )
+    .await;
+    assert_eq!(answered.status, StatusCode::OK);
+    assert!(
+        !stuck_before.is_finished(),
+        "the request stuck on the dead connection cannot be answered"
+    );
+    stuck_before.abort();
+}
+
+/// A statement that is IN FLIGHT on the shared connection when the tick gives up (a long
+/// statement of an ordinary request: here a lock held by another session on a table that request
+/// reads, so the connection is alive and healthy, only busy): every statement behind it on the
+/// pipelined connection waits too, the tick's included. The tick gives up at its bound and keeps
+/// the session, the connection is condemned and replaced, the NEXT tick ends the revoked session
+/// on the new connection while the lock is still held, and the request that was in flight is NOT
+/// cancelled by the replacement: it completes on its own connection once the lock is released.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_second_tick_and_is_not_cancelled()
+ {
+    let dirs = TestDirs::create();
+    let (built, _endpoint) = super::characterization::build_database_app_behind_faults(
+        &SUITE,
+        Env::Agent(AgentScript::Obliging),
+        &dirs,
+    )
+    .await;
+    let (mut terminal, _session) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
+    let addr = built.socket().await.addr();
+    let fixture = built.fixture.as_ref().unwrap();
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "in-flight")
+        .await
+        .expect("connect");
+    client
+        .execute(
+            "DELETE FROM cluster_members WHERE user_id = $1",
+            &[&fixture.id("admin_user_id")],
+        )
+        .await
+        .expect("remove the cluster admin");
+
+    // another session holds a lock; an ordinary request is blocked on it, in flight on the
+    // pool's one connection
+    client
+        .batch_execute("BEGIN; LOCK TABLE notification_channels IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("take the lock");
+    let request = tokio::spawn({
+        let headers = auth(&built, Who::Owner);
+        async move { get_status_line(addr, "/api/notifications/channels", &headers).await }
+    });
+    let observer = connect_postgres(built.app.db.as_ref().unwrap().url(), "in-flight-observer")
+        .await
+        .expect("connect");
+    within("the request to wait for the lock", STEP, async {
+        loop {
+            let waiting = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE '%notification_channels%'",
+                    &[],
+                )
+                .await
+                .expect("pg_stat_activity");
+            if waiting.get::<_, i64>(0) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    // tick 1 waits behind the blocked statement; at its bound it gives up and keeps the session
+    let_the_watchdog_run().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(ws_is_still_open(&mut terminal).await);
+    jump(Duration::from_secs(11)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        ws_is_still_open(&mut terminal).await,
+        "the tick that got no answer keeps the session"
+    );
+
+    // tick 2: a new connection, the lock does not concern it: the revoked session ends
+    let_the_watchdog_run().await;
+    let end = terminal
+        .expect_end("the removed admin's terminal to end at the next tick", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    assert!(
+        !request.is_finished(),
+        "the request in flight is still waiting for its lock"
+    );
+
+    // the lock is released: the request completes on the connection it was on
+    client.batch_execute("ROLLBACK").await.expect("release");
+    let status = within("the request to complete", STEP, request)
+        .await
+        .expect("the request task");
+    assert!(status.contains(" 200 "), "{status}");
+}
