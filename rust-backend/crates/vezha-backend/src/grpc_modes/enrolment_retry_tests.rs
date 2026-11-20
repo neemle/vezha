@@ -441,3 +441,183 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
         "the text is built in `db_status` alone"
     );
 }
+
+// ---------------------------------------------------------------------------
+// QA additions (VEZHA-231 QA): the pool's refusal, a reconnect that fails, the SQLSTATEs of the
+// connection phase, and what a caller can see of the class
+// ---------------------------------------------------------------------------
+
+/// Waits until the pool's connection is seen closed (the fake was cut).
+async fn wait_until_closed(pool: &PgPool) {
+    for _ in 0..500 {
+        if pool.client.read().await.is_closed() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("the pool's connection never closed");
+}
+
+/// A pool whose database is gone (every connect is accepted and closed at once) behind the
+/// enrolment service, and the fake that counts the connects.
+async fn enrolment_service_over_a_dead_database() -> (FaultyPostgres, EnrollmentGrpcService) {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "vezha231-dead").await.unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    let app = crate::http_harness::TestApp::in_memory().await;
+    let state = Arc::new(GrpcRuntimeState::new(
+        pool,
+        app.state.agent_hub.clone(),
+        None,
+        None,
+        None,
+    ));
+    (fake, EnrollmentGrpcService { state })
+}
+
+/// The pool that cannot get a connection (the database is down or restarting) is the FIRST failure
+/// of the code check: that is `db()`'s own refusal, never a closed connection. It is answered at
+/// once with its own fixed text, the one reconnect is the pool's own (the retry helper must not
+/// add a second one, nor run the step again), and nothing is counted. Both methods.
+#[tokio::test]
+async fn a_pool_that_cannot_reconnect_is_answered_at_once_and_the_enrolment_runs_nothing_again() {
+    let (fake, service) = enrolment_service_over_a_dead_database().await;
+    let before = fake.accepted();
+    let refused = service
+        .do_join_with_otp(&grpc::JoinWithOtpRequest {
+            otp: "222222".to_string(),
+            cluster_id: Uuid::new_v4().to_string(),
+            hostname: "h".to_string(),
+            os: "linux".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("the database is gone");
+    assert_eq!(refused.code(), Code::Internal);
+    assert_eq!(refused.message(), "[0x000C0001] database unavailable");
+    assert!(
+        !is_transient_closed(&refused),
+        "a pool refusal is not a closed connection"
+    );
+    assert_eq!(
+        fake.accepted(),
+        before + 1,
+        "join: the pool's one reconnect attempt, no retry of the step"
+    );
+
+    let before = fake.accepted();
+    let refused = service
+        .do_reconnect_with_otp(&grpc::ReconnectWithOtpRequest {
+            server_id: Uuid::new_v4().to_string(),
+            reconnect_otp: "111111".to_string(),
+        })
+        .await
+        .expect_err("the database is gone");
+    assert_eq!(refused.message(), "[0x000C0001] database unavailable");
+    assert!(!is_transient_closed(&refused));
+    assert_eq!(
+        fake.accepted(),
+        before + 1,
+        "reconnect: the pool's one reconnect attempt, no retry of the step"
+    );
+}
+
+/// A closed connection IS retried; when the reconnect between the two runs fails (the database is
+/// down for good), the second run's answer is the pool's refusal and it is the answer: two runs,
+/// no third, no panic, and the one forced reconnect was tried.
+#[tokio::test]
+async fn a_closed_connection_whose_reconnect_fails_ends_with_the_refusal_of_the_second_run() {
+    let (fake, pool, closed) = closed_connection().await;
+    let closed = db_status(closed);
+    // the database is down: the forced reconnect (and any other) is accepted and closed at once
+    assert!(is_transient_closed(&closed));
+    let calls = AtomicUsize::new(0);
+    let before = fake.accepted();
+    let answer: Result<u32, Status> = retry_once_if_closed(&pool, "test", || {
+        let at = calls.fetch_add(1, Ordering::SeqCst);
+        let outcome = match at {
+            0 => Err(closed.clone()),
+            1 => Err(Status::internal("[0x000C0001] database unavailable")),
+            _ => panic!("run {at} of the step was not expected"),
+        };
+        async move { outcome }
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let refused = answer.expect_err("the second run is refused");
+    assert_eq!(refused.message(), "[0x000C0001] database unavailable");
+    assert!(!is_transient_closed(&refused), "the refusal is final");
+    assert_eq!(
+        fake.accepted(),
+        before + 1,
+        "the one forced reconnect was tried (and refused); nothing else connected"
+    );
+}
+
+/// The SQLSTATEs that belong to connecting (a refused or unknown login, no free slot, a server
+/// that is starting up) or to the protocol, and the connection exceptions the driver itself
+/// raises on the client side, are not "the server ended the session": no retry. 53300 (too many
+/// clients) in particular: a retry would only add to the load that caused it.
+#[test]
+fn the_sqlstates_of_connecting_and_of_the_protocol_are_not_a_lost_connection() {
+    use tokio_postgres::error::SqlState;
+    for code in [
+        SqlState::CONNECTION_EXCEPTION,                              // 08000
+        SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,       // 08001
+        SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION, // 08004
+        SqlState::TRANSACTION_RESOLUTION_UNKNOWN,                    // 08007
+        SqlState::PROTOCOL_VIOLATION,                                // 08P01
+        SqlState::TOO_MANY_CONNECTIONS,                              // 53300
+        SqlState::CANNOT_CONNECT_NOW,                                // 57P03
+        SqlState::INVALID_PASSWORD,                                  // 28P01
+        SqlState::INVALID_AUTHORIZATION_SPECIFICATION,               // 28000
+        SqlState::OUT_OF_MEMORY,                                     // 53200
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,               // 25P03
+        SqlState::IN_FAILED_SQL_TRANSACTION,                         // 25P02
+        SqlState::T_R_SERIALIZATION_FAILURE,                         // 40001
+    ] {
+        assert!(
+            !is_connection_loss_sqlstate(&code),
+            "{} is not a session end announced by the server",
+            code.code()
+        );
+    }
+}
+
+/// What a caller can see of the class: the Display of the status and its wire form carry nothing
+/// of it, and the status a gRPC client builds from those headers has no source at all.
+#[tokio::test]
+async fn nothing_of_the_class_is_in_the_display_or_the_wire_form_of_a_closed_connection_status() {
+    let (_fake, _pool, closed) = closed_connection().await;
+    let closed = db_status(closed);
+    let other = db_status(statement_error().await);
+    assert!(is_transient_closed(&closed) && !is_transient_closed(&other));
+    assert_eq!(
+        format!("{closed}"),
+        format!("{other}"),
+        "the Display is the same for both"
+    );
+    for word in ["LostConnection", "closed or reset", "lost", "marker"] {
+        assert!(
+            !format!("{closed}").contains(word),
+            "`{word}` in the Display: {closed}"
+        );
+        for line in wire_headers(closed.clone()) {
+            assert!(!line.contains(word), "`{word}` in a header: {line}");
+        }
+    }
+    // the client side: the status built from the response headers
+    let response = closed.clone().into_http();
+    let seen = Status::from_header_map(response.headers()).expect("a gRPC status in the headers");
+    assert_eq!(seen.code(), Code::Internal);
+    assert_eq!(seen.message(), FIXED);
+    assert!(
+        std::error::Error::source(&seen).is_none(),
+        "the client gets no source: the marker never crossed the wire"
+    );
+    assert!(
+        !is_transient_closed(&seen),
+        "the client cannot even ask the question"
+    );
+}

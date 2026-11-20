@@ -76,7 +76,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 366`, `db 311`; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 370`, `db 319`; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;

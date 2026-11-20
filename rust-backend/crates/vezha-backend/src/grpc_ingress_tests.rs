@@ -8361,6 +8361,610 @@ async fn a_failing_reconnect_redeem_is_not_retried_and_takes_one_attempt() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// VEZHA-231 QA: the same seam, more faults (the attempt counter after a retry, the other writes of
+// a join, parallel requests, a lost answer, what the caller can tell)
+// ---------------------------------------------------------------------------
+
+/// `KILL_THE_CONNECTION` on the FIRST firing of the trigger only: the run that follows (the
+/// retry, on a new connection) goes through.
+const KILL_THE_CONNECTION_ONCE: &str = "IF currval('fault_fired') = 1 THEN \
+     PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(30); END IF;";
+
+/// Removes the planted fault AND its counter, so that the next fault starts from zero.
+async fn clear_fault(world: &World, table: &str) {
+    world
+        .exec(&format!(
+            "DROP TRIGGER fault ON {table}; DROP SEQUENCE fault_fired CASCADE"
+        ))
+        .await;
+}
+
+/// Records the `attempts` a stored code had when it was redeemed (its DELETE), in `redeem_log`:
+/// the row is gone afterwards, and this is how a test sees how many attempts one request took.
+async fn log_redeemed_attempts(world: &World, table: &str) {
+    world
+        .exec(&format!(
+            "CREATE TABLE IF NOT EXISTS redeem_log (attempts int NOT NULL); TRUNCATE redeem_log; \
+             CREATE OR REPLACE FUNCTION redeem_log_trigger() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+             BEGIN INSERT INTO redeem_log VALUES (OLD.attempts); RETURN OLD; END $f$; \
+             DROP TRIGGER IF EXISTS redeem_log ON {table}; \
+             CREATE TRIGGER redeem_log BEFORE DELETE ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION redeem_log_trigger();"
+        ))
+        .await;
+}
+
+async fn redeemed_attempts(world: &World) -> Vec<i32> {
+    world
+        .db
+        .query("SELECT attempts FROM redeem_log", &[])
+        .await
+        .expect("the redeem log")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// A join request with a hostname of its own (to tell the servers of parallel requests apart).
+fn join_request_from(cluster: Uuid, otp: &str, hostname: &str) -> grpc::JoinWithOtpRequest {
+    grpc::JoinWithOtpRequest {
+        hostname: hostname.to_string(),
+        ..join_request(cluster, otp)
+    }
+}
+
+/// How many hostnames of `cluster` that start with `prefix` have more than one server.
+async fn duplicated_hosts(world: &World, cluster: Uuid, prefix: &str) -> i64 {
+    world
+        .count(&format!(
+            "SELECT count(*) FROM (SELECT hostname FROM servers WHERE cluster_id = '{cluster}' \
+             AND hostname LIKE '{prefix}%' GROUP BY hostname HAVING count(*) > 1) d"
+        ))
+        .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_right_code_whose_check_lost_its_connection_is_counted_once_for_a_join_and_a_reconnect() {
+    // the killed statement took no attempt (it died before it committed), the retry takes one:
+    // the code is redeemed with `attempts = 1`, and the check ran exactly twice
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    log_redeemed_attempts(&world, "cluster_join_otps").await;
+    plant_fault(
+        &world,
+        "cluster_join_otps",
+        "UPDATE",
+        KILL_THE_CONNECTION_ONCE,
+    )
+    .await;
+    let before = probe(&world, main, owner).await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the check is run again on a new connection");
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 1, "exactly one server");
+    assert_eq!(after.join_otps, 0, "the code is consumed");
+    assert_eq!(
+        fault_firings(&world).await,
+        2,
+        "the killed run and its one retry"
+    );
+    assert_eq!(
+        redeemed_attempts(&world).await,
+        vec![1],
+        "one request, one attempt of the right code"
+    );
+    clear_fault(&world, "cluster_join_otps").await;
+
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    log_redeemed_attempts(&world, "server_reconnect_otps").await;
+    plant_fault(
+        &world,
+        "server_reconnect_otps",
+        "UPDATE",
+        KILL_THE_CONNECTION_ONCE,
+    )
+    .await;
+    client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect("the reconnect's check is run again on a new connection");
+    assert_eq!(
+        fault_firings(&world).await,
+        2,
+        "the killed run and its retry"
+    );
+    assert_eq!(
+        redeemed_attempts(&world).await,
+        vec![1],
+        "one request, one attempt of the right code"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_insert_that_fails_is_one_error_no_server_and_is_never_run_again() {
+    // the write of the server record itself: neither a statement error nor a lost connection
+    // runs it a second time (a retry would be the second server, or the first one twice)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, owner).await;
+
+    plant_fault(&world, "servers", "INSERT", STATEMENT_ERROR).await;
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the insert fails");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(fault_firings(&world).await, 1, "the insert ran once");
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(after.licences, before.licences, "no trial licence");
+    assert_eq!(after.join_otps, 1, "the code is still stored");
+    assert_eq!(world.join_attempts("c_main").await, 1, "counted once");
+    clear_fault(&world, "servers").await;
+
+    plant_fault(&world, "servers", "INSERT", KILL_THE_CONNECTION).await;
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the connection dies in the insert");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(fault_firings(&world).await, 1, "the insert ran once");
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        2,
+        "one attempt per request"
+    );
+    clear_fault(&world, "servers").await;
+
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool recovered and the agent's own retry joins");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(
+        last.servers - before.servers,
+        1,
+        "one server for the whole story"
+    );
+    assert_eq!(last.join_otps, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_join_still_succeeds()
+{
+    // the trial is issued after the code is consumed and its failure is only logged: the join
+    // answers, the server exists once, and the licence write is not retried (statement error
+    // and lost connection alike)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    let before = probe(&world, main, owner).await;
+    for (what, action) in [
+        ("a statement error", STATEMENT_ERROR),
+        ("a lost connection", KILL_THE_CONNECTION),
+    ] {
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        plant_fault(&world, "licenses", "INSERT", action).await;
+        client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .unwrap_or_else(|status| panic!("{what}: the join still answers: {status:?}"));
+        assert_eq!(
+            fault_firings(&world).await,
+            1,
+            "{what}: the licence insert ran once"
+        );
+        clear_fault(&world, "licenses").await;
+    }
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 2, "one server per join");
+    assert_eq!(after.licences, before.licences, "no trial was issued");
+    assert_eq!(after.join_otps, 0, "the code is consumed");
+
+    // and the pool is fine afterwards: the next join gets its trial
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool recovered");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(last.servers - before.servers, 3);
+    assert_eq!(last.licences - before.licences, 1, "this one has its trial");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_reconnect_whose_connection_dies_in_the_redeem_is_not_retried_and_the_pool_recovers() {
+    // the lost connection after the counted right code, on the reconnect path (the join's
+    // twin is `a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers`)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let total = world.id("s_total");
+    world.seed_reconnect_otp("s_total", "111111", FUTURE).await;
+    plant_fault(
+        &world,
+        "server_reconnect_otps",
+        "DELETE",
+        KILL_THE_CONNECTION,
+    )
+    .await;
+
+    let status = client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect_err("the connection dies in the redeem");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(fault_firings(&world).await, 1, "the DELETE ran once");
+    assert_eq!(
+        world.reconnect_attempts("s_total").await,
+        1,
+        "one request, one attempt (the code is still stored)"
+    );
+
+    clear_fault(&world, "server_reconnect_otps").await;
+    client
+        .reconnect_with_otp(reconnect_request(total, "111111"))
+        .await
+        .expect("the pool recovered");
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM server_reconnect_otps WHERE server_id = '{total}'"
+            ))
+            .await,
+        0,
+        "the code is consumed"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_redeems_of_one_code_with_a_failing_redeem_make_one_server_per_request() {
+    // four requests that all hold the right code and share one connection: each creates its
+    // server and fails at the DELETE; none of them is run again (the old retry made it eight)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "DELETE", STATEMENT_ERROR).await;
+    let before = probe(&world, main, owner).await;
+    let racers: Vec<_> = (0..4)
+        .map(|i| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .join_with_otp(join_request_from(main, "222222", &format!("racer-{i}")))
+                    .await
+            })
+        })
+        .collect();
+    for racer in racers {
+        let status = within("a join racer", STEP, racer)
+            .await
+            .expect("joined")
+            .expect_err("the redeem fails");
+        assert_eq!(status_text(&status), DB_FAILURE);
+    }
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers - before.servers, 4, "one server per request");
+    assert_eq!(duplicated_hosts(&world, main, "racer-").await, 0);
+    assert_eq!(fault_firings(&world).await, 4, "each DELETE ran once");
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        4,
+        "one attempt per request"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_server_for_a_request()
+{
+    // every redeem kills the one shared connection, which also fails the statements of the
+    // requests that are in flight on it: some are run again (the code check), none of them
+    // may leave two servers behind
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(&world, "cluster_join_otps", "DELETE", KILL_THE_CONNECTION).await;
+    let before = probe(&world, main, owner).await;
+    let racers: Vec<_> = (0..3)
+        .map(|i| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .join_with_otp(join_request_from(main, "222222", &format!("dying-{i}")))
+                    .await
+            })
+        })
+        .collect();
+    for racer in racers {
+        // either answer is fine here (a request whose check was retried may even join)
+        let _answer = within("a join racer", STEP, racer).await.expect("joined");
+    }
+    let after = probe(&world, main, owner).await;
+    assert!(
+        after.servers > before.servers,
+        "premise: a request got as far as its server record"
+    );
+    assert_eq!(
+        duplicated_hosts(&world, main, "dying-").await,
+        0,
+        "no request made two servers"
+    );
+
+    clear_fault(&world, "cluster_join_otps").await;
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool recovered");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_client_cannot_tell_a_lost_connection_from_a_failing_statement() {
+    // the class (retried or not) is not visible to the caller: the same code, text, details and
+    // metadata whether the database refused a statement or the connection died, in the redeem
+    // and in the check (the check's lost connection is retried, and dies again)
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let mut answers = Vec::new();
+    for (table, event, action) in [
+        ("cluster_join_otps", "DELETE", STATEMENT_ERROR),
+        ("cluster_join_otps", "DELETE", KILL_THE_CONNECTION),
+        ("cluster_join_otps", "UPDATE", STATEMENT_ERROR),
+        ("cluster_join_otps", "UPDATE", KILL_THE_CONNECTION),
+    ] {
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        plant_fault(&world, table, event, action).await;
+        let status = client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect_err("the database fails");
+        assert_eq!(status_text(&status), DB_FAILURE, "{event} {action}");
+        clear_fault(&world, table).await;
+        answers.push(status);
+    }
+    for other in &answers[1..] {
+        assert!(
+            same_refusal(&answers[0], other),
+            "{:?} differs from {:?}",
+            answers[0],
+            other
+        );
+    }
+}
+
+/// A TCP relay in front of the test database that can swallow ONE answer: the answer to the
+/// statement whose text contains the armed needle, AFTER the database executed it (the relay
+/// forwards the Bind/Execute of the statement and drops the connection instead of relaying what the
+/// database answers). That is a connection that dies after the database applied the statement and
+/// before the caller heard of it: the case no trigger can plant.
+struct LossyRelay {
+    url: String,
+    armed: Arc<std::sync::Mutex<Option<&'static str>>>,
+    swallowed: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LossyRelay {
+    async fn start(database_url: &str) -> LossyRelay {
+        let (scheme, rest) = database_url.split_once("://").expect("a postgres:// URL");
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], rest[at..].to_string()),
+            None => (rest, String::new()),
+        };
+        let (userinfo, upstream) = match authority.rfind('@') {
+            Some(at) => (&authority[..=at], authority[at + 1..].to_string()),
+            None => ("", authority.to_string()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let url = format!(
+            "{scheme}://{userinfo}{}{path}",
+            listener.local_addr().expect("the relay's address")
+        );
+        let armed = Arc::new(std::sync::Mutex::new(None));
+        let swallowed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let (armed, swallowed) = (armed.clone(), swallowed.clone());
+            async move {
+                while let Ok((client, _)) = listener.accept().await {
+                    tokio::spawn(Self::relay(
+                        client,
+                        upstream.clone(),
+                        armed.clone(),
+                        swallowed.clone(),
+                    ));
+                }
+            }
+        });
+        LossyRelay {
+            url,
+            armed,
+            swallowed,
+            task,
+        }
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The answer to the next statement that contains `needle` is lost.
+    fn lose_the_answer_to(&self, needle: &'static str) {
+        *self.armed.lock().unwrap() = Some(needle);
+    }
+
+    /// How many answers were lost so far.
+    fn lost_answers(&self) -> usize {
+        self.swallowed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn relay(
+        client: tokio::net::TcpStream,
+        upstream: String,
+        armed: Arc<std::sync::Mutex<Option<&'static str>>>,
+        swallowed: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
+            return;
+        };
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        // 0: nothing seen; 1: the text of the armed statement went by (it is being prepared);
+        // 2: its Bind/Execute/Sync went by: the next answer of the database is the one to lose
+        let phase = Arc::new(AtomicU8::new(0));
+        let upstream_task = {
+            let phase = phase.clone();
+            async move {
+                let mut buffer = vec![0_u8; 16384];
+                loop {
+                    let Ok(read) = client_read.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    let chunk = &buffer[..read];
+                    match phase.load(Ordering::SeqCst) {
+                        0 => {
+                            let mut armed = armed.lock().unwrap();
+                            let seen = (*armed).is_some_and(|needle| {
+                                chunk
+                                    .windows(needle.len())
+                                    .any(|window| window == needle.as_bytes())
+                            });
+                            if seen {
+                                *armed = None;
+                                phase.store(1, Ordering::SeqCst);
+                            }
+                        }
+                        1 => phase.store(2, Ordering::SeqCst),
+                        _ => {}
+                    }
+                    if server_write.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let downstream_task = async move {
+            let mut buffer = vec![0_u8; 16384];
+            loop {
+                let Ok(read) = server_read.read(&mut buffer).await else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                if phase.load(Ordering::SeqCst) == 2 {
+                    swallowed.fetch_add(1, Ordering::SeqCst);
+                    return; // both halves are dropped: the connection ends without an answer
+                }
+                if client_write.write_all(&buffer[..read]).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = upstream_task => {}
+            () = downstream_task => {}
+        }
+    }
+}
+
+impl Drop for LossyRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once_and_the_join_makes_one_server()
+ {
+    // the documented limit of the retry: a connection that dies after the database applied the
+    // attempt and before the answer cannot be told from one that died before. The check is run
+    // again once and takes a second attempt (a wrong code: two guesses for one request; a right
+    // code: redeemed at `attempts = 2`), but never makes a second server and never a third attempt
+    let world = World::create().await;
+    let relay = LossyRelay::start(world.app.db.as_ref().unwrap().url()).await;
+    let pool = crate::PgPool::new(relay.url(), "lossy-pool")
+        .await
+        .expect("a pool through the relay");
+    let enrollment = Enrollment::start_with_pool(&world.app.state, pool).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    relay.lose_the_answer_to("UPDATE cluster_join_otps");
+    let status = client
+        .join_with_otp(join_request(main, "000001"))
+        .await
+        .expect_err("a wrong code");
+    assert_eq!(status_text(&status), JOIN_REFUSAL);
+    assert_eq!(relay.lost_answers(), 1, "premise: one answer was lost");
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        2,
+        "the lost answer's attempt was applied, the retry took the second"
+    );
+
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    log_redeemed_attempts(&world, "cluster_join_otps").await;
+    relay.lose_the_answer_to("UPDATE cluster_join_otps");
+    let before = probe(&world, main, owner).await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the check is run again and the join goes through");
+    let after = probe(&world, main, owner).await;
+    assert_eq!(
+        relay.lost_answers(),
+        2,
+        "premise: the answer was lost again"
+    );
+    assert_eq!(after.servers - before.servers, 1, "one server");
+    assert_eq!(
+        redeemed_attempts(&world).await,
+        vec![2],
+        "redeemed at the second attempt: the lost one and the retry, no third"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_rejected_welcome_carries_nothing_but_the_reason() {
@@ -8524,6 +9128,13 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers",
             "a_statement_error_in_the_code_check_is_not_retried",
             "a_connection_that_dies_again_on_the_retry_is_not_retried_a_second_time",
+            "a_right_code_whose_check_lost_its_connection_is_counted_once_for_a_join_and_a_reconnect",
+            "a_server_insert_that_fails_is_one_error_no_server_and_is_never_run_again",
+            "a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_join_still_succeeds",
+            "parallel_redeems_of_one_code_with_a_failing_redeem_make_one_server_per_request",
+            "parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_server_for_a_request",
+            "a_client_cannot_tell_a_lost_connection_from_a_failing_statement",
+            "an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once_and_the_join_makes_one_server",
             "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
             "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
             "concurrent_joins_on_one_connection_keep_the_database_consistent",
@@ -8538,6 +9149,8 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "the_enrollment_error_messages_tell_an_attacker_nothing_about_which_check_failed",
             "an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect",
             "a_failing_reconnect_redeem_is_not_retried_and_takes_one_attempt",
+            "a_reconnect_whose_connection_dies_in_the_redeem_is_not_retried_and_the_pool_recovers",
+            "a_right_code_whose_check_lost_its_connection_is_counted_once_for_a_join_and_a_reconnect",
         ],
     ),
     (
