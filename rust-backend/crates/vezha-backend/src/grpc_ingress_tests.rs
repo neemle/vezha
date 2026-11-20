@@ -6865,7 +6865,8 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
 /// Postgres, DST included), the zone that is a whole day behind UTC for the first 12 hours of
 /// every UTC day and the one that is a day ahead for the last 14, so at any hour of the day
 /// at least one of them shows another calendar day than UTC.
-const LICENCE_ZONES: [&str; 4] = ["UTC", "Europe/Paris", "Etc/GMT+12", "Pacific/Kiritimati"];
+pub(crate) const LICENCE_ZONES: [&str; 4] =
+    ["UTC", "Europe/Paris", "Etc/GMT+12", "Pacific/Kiritimati"];
 
 /// A new server of c_main joined with `JoinWithOtp` (which issues its trial licence).
 async fn join_fresh_server(world: &World, client: &EnrollmentClient, otp: &str) -> Uuid {
@@ -7164,6 +7165,24 @@ fn production_code_only(source: &str) -> String {
                     }
                 }
             }
+        } else if c == 'r'
+            && let Some(hashes) = raw_string_hashes(&chars[i + 1..])
+        {
+            // a raw string `r"..."` / `r#"..."#` (also the tail of `br"..."`): no escapes, ends
+            // at a quote followed by as many `#` as opened it; it may hold quotes and a trailing
+            // backslash that would end or shift a cooked string
+            out.push_str("\"\"");
+            i += 1 + hashes + 1;
+            while i < chars.len() {
+                if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                    i += 1 + hashes;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
         } else if c == '"' {
             out.push_str("\"\"");
             i += 1;
@@ -7196,6 +7215,13 @@ fn production_code_only(source: &str) -> String {
     out
 }
 
+/// After an `r`: the number of `#` of a raw string's opening (`r"` is 0, `r#"` is 1), or `None`
+/// when what follows is not an opening quote (`r#type` is a raw identifier, `rest` a word).
+fn raw_string_hashes(rest: &[char]) -> Option<usize> {
+    let hashes = rest.iter().take_while(|c| **c == '#').count();
+    (rest.get(hashes) == Some(&'"')).then_some(hashes)
+}
+
 /// The identifiers (runs of letters, digits and `_`) of `code`, with their 1-based line.
 fn identifiers_with_lines(code: &str) -> Vec<(usize, &str)> {
     let mut found = Vec::new();
@@ -7218,6 +7244,9 @@ fn the_pin_of_the_licence_paths_sees_code_and_only_code() {
         "/// datetime::today()\n// today()\n/* a /* nested */ today() */\n\
          let s = \"today() \\\" today()\"; let c = '\"'; let d = '\\''; let l: &'static str = \"\";\n\
          let t = crate::datetime::\n    today ();\nlet u = 1; // today()\n\
+         let r1 = r#\"today() \"quoted\" today() \"#;\nlet r2 = r\"C:\\ today()\";\n\
+         let r3 = br##\"today() \"# today()\n today() \"##; let r4 = r#type;\n\
+         let after = today();\n\
          #[cfg(test)]\nmod tests {}\n\n#[cfg(test)]\nmod more { fn f() { today(); } }\n",
     );
     let calls: Vec<usize> = identifiers_with_lines(&code)
@@ -7227,8 +7256,8 @@ fn the_pin_of_the_licence_paths_sees_code_and_only_code() {
         .collect();
     assert_eq!(
         calls,
-        vec![6],
-        "only the spaced-out call, on its own line: {code:?}"
+        vec![6, 12],
+        "only the spaced-out call and the real call after the raw strings: {code:?}"
     );
     assert!(
         code.contains("crate::datetime::\n    today ();"),
