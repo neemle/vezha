@@ -254,6 +254,14 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// The public base URL (`PUBLIC_BASE_URL`, scheme and authority, no path) the agents download
+    /// their upgrade from. The download URL of an upgrade command is built from this and from
+    /// nothing a request carries (VEZHA-225). `None`: upgrades are refused.
+    public_base_url: Option<String>,
+    /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`: with no `public_base_url`, build the URL from the
+    /// request's `X-Forwarded-Host` / `Host` as before. Development only; never set under
+    /// `PRODUCTION` (the configuration drops it there).
+    dev_upgrade_url_from_headers: bool,
 }
 
 #[derive(Clone)]
@@ -3233,10 +3241,52 @@ struct AppConfig {
     smtp: Option<SmtpConfig>,
     geoip_path: Option<String>,
     agent_binary_dir: PathBuf,
+    /// `PUBLIC_BASE_URL`, validated and normalised (see [`parse_public_base_url`]); `None` when
+    /// unset or blank.
+    public_base_url: Option<String>,
+    /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`, already false under `PRODUCTION`.
+    dev_upgrade_url_from_headers: bool,
 }
 
 /// Directory the agent binaries are served from (fixed in the image).
 const AGENT_BINARY_DIR: &str = "/app/downloads";
+
+/// The keys that mean "this is a production deployment" (the spellings `should_expose_swagger`
+/// reads; the stack sets `PRODUCTION`).
+const PRODUCTION_KEYS: &[&str] = &["produnction", "production", "PRODUNCTION", "PRODUCTION"];
+
+/// `PUBLIC_BASE_URL` as the agents will use it: `http(s)://host[:port]`, no user info, no path
+/// (the download route is `/api/downloads/...` at the root of the host), no query, no fragment,
+/// no trailing slash. Anything else is an error that names the rule, so a typo stops the
+/// start-up with a clear line instead of handing every agent a URL that cannot work (VEZHA-225).
+fn parse_public_base_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("it must not contain whitespace or control characters".into());
+    }
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| format!("it is not a URL ({e}); expected e.g. https://app.example.com"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "the scheme must be http or https, not {:?}",
+            url.scheme()
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("it has no host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("it must not carry user info".into());
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "it must be the scheme and host only (no path, query or fragment); \
+             the agent binaries are served from /api/downloads at the root of the host"
+                .into(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
 
 impl AppConfig {
     /// OIDC is read first so that a missing OIDC variable still fails
@@ -3256,6 +3306,20 @@ impl AppConfig {
             }),
             _ => None,
         };
+        let public_base_url = match first_present(lookup, &["PUBLIC_BASE_URL"]) {
+            Some(raw) => Some(
+                parse_public_base_url(&raw)
+                    .map_err(|why| anyhow!("invalid PUBLIC_BASE_URL {raw:?}: {why}"))?,
+            ),
+            None => None,
+        };
+        let production = first_present(lookup, PRODUCTION_KEYS)
+            .as_deref()
+            .is_some_and(is_truthy_env_flag);
+        let dev_upgrade_url_from_headers = !production
+            && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
+                .as_deref()
+                .is_some_and(is_truthy_env_flag);
         Ok(Self {
             oidc,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
@@ -3265,6 +3329,8 @@ impl AppConfig {
             smtp,
             geoip_path: lookup("GEOIP_DB_PATH"),
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
+            public_base_url,
+            dev_upgrade_url_from_headers,
         })
     }
 }
@@ -3290,6 +3356,8 @@ async fn build_app_state_from(
         smtp,
         geoip_path,
         agent_binary_dir,
+        public_base_url,
+        dev_upgrade_url_from_headers,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3356,6 +3424,18 @@ async fn build_app_state_from(
         info!(%name, %sha, %size, "agent binary checksum computed");
     }
 
+    match (&public_base_url, dev_upgrade_url_from_headers) {
+        (Some(base), _) => info!(%base, "agent upgrades download from PUBLIC_BASE_URL"),
+        (None, true) => warn!(
+            "PUBLIC_BASE_URL is not set and INSECURE_DEV_UPGRADE_URL_FROM_HEADERS is on: the agent \
+             download URL follows the request's X-Forwarded-Host / Host header (development only)"
+        ),
+        (None, false) => warn!(
+            "PUBLIC_BASE_URL is not set: agent upgrades are refused until it is (the download URL \
+             is never taken from a request header)"
+        ),
+    }
+
     Ok(Arc::new(AppState {
         web_root,
         oidc,
@@ -3369,6 +3449,8 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        public_base_url,
+        dev_upgrade_url_from_headers,
     }))
 }
 
@@ -15147,13 +15229,16 @@ async fn upgrade_agent(
             )
         })?;
 
-    // Build external download URL from request headers (behind Traefik).
-    let base = external_base_url_from_headers(&headers);
+    // The download URL comes from the server's own configuration, never from a request header
+    // (VEZHA-225): the agent GETs whatever URL it is handed.
+    let base = upgrade_download_base(&state, &headers)?;
     let download_url = format!("{base}/api/downloads/{filename}");
 
     let mut params: HashMap<String, String> = HashMap::new();
     params.insert("download_url".to_string(), download_url.clone());
     params.insert("expected_sha256".to_string(), sha.clone());
+    // The size the agent bounds its download with (an older agent ignores the parameter).
+    params.insert("expected_size".to_string(), size.to_string());
     params.insert(
         "target_version".to_string(),
         LATEST_AGENT_VERSION.to_string(),
@@ -15235,10 +15320,31 @@ fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-/// Derive the public base URL (e.g. `https://app.vezha.io`) from the
-/// incoming request headers so the agent can download from the same place
-/// the UI is hosted. Honors X-Forwarded-Host/Proto when behind a reverse
-/// proxy; falls back to Host and http.
+/// The code of the refusal when no public base URL is configured.
+const ERR_UPGRADE_BASE_URL_UNSET: u64 = 0x000D0016;
+
+/// The base URL (`https://app.vezha.io`) of the download an upgrade command hands the agent:
+/// `PUBLIC_BASE_URL`. Without it the upgrade is refused with a 503 that names the setting; only
+/// with `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS` (development, dropped under `PRODUCTION`) does
+/// the old behaviour stay, the URL built from the request's headers.
+fn upgrade_download_base(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+    if let Some(base) = &state.public_base_url {
+        return Ok(base.clone());
+    }
+    if state.dev_upgrade_url_from_headers {
+        return Ok(external_base_url_from_headers(headers));
+    }
+    Err(ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: ERR_UPGRADE_BASE_URL_UNSET,
+        message: "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
+            .into(),
+    })
+}
+
+/// Derive the base URL from the incoming request headers (X-Forwarded-Host/Proto, then Host).
+/// CLIENT INPUT: only [`upgrade_download_base`] may call it, and only behind the development
+/// flag (VEZHA-225).
 fn external_base_url_from_headers(headers: &HeaderMap) -> String {
     let proto = headers
         .get("x-forwarded-proto")

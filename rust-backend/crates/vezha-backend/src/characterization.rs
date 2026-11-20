@@ -365,6 +365,11 @@ pub(crate) enum Env {
     /// As `AgentOffline`, and the agent of the fixture's `server_id` is
     /// connected to the hub (a channel the test holds).
     AgentOnline,
+    /// (VEZHA-225) As `AgentOnline`, but `PUBLIC_BASE_URL` is not set: the upgrade is refused.
+    AgentOnlineNoPublicBase,
+    /// (VEZHA-225) As `AgentOnline`, but `PUBLIC_BASE_URL` is not set and
+    /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS` is on: the old header-built URL.
+    AgentOnlineDevHeaders,
     /// The metrics pool points at a plain-Postgres stand-in for TimescaleDB,
     /// filled by the suite's `seed_metrics`.
     Metrics,
@@ -844,6 +849,9 @@ pub(crate) fn selected_by_filter(name: &str, filter: Option<&str>) -> bool {
 /// The content of the fake Linux agent binary of `Env::AgentOffline/Online`.
 pub(crate) const FAKE_AGENT_BINARY: &[u8] = b"vezha test agent binary (not executable)\n";
 
+/// `PUBLIC_BASE_URL` of `Env::AgentOffline/Online` (VEZHA-225).
+pub(crate) const PUBLIC_BASE_URL: &str = "https://public.vezha.test";
+
 /// File name production looks for when the agent reports `os = linux`.
 pub(crate) const LINUX_AGENT_FILE: &str = "vezha-agent-linux-musl-x86_64";
 
@@ -985,7 +993,15 @@ fn builder_for(env: Env, dirs: &TestDirs, stubs: &Stubs) -> crate::http_harness:
         Env::Swagger => builder.expose_swagger(true),
         Env::SpaFiles => builder.web_root(&dirs.files),
         Env::SpaEmpty => builder.web_root(&dirs.empty),
-        Env::AgentOffline | Env::AgentOnline => builder.agent_binary_dir(&dirs.agents),
+        // The public base URL the agents download their upgrade from (VEZHA-225): a host that no
+        // header of any case names, so a snapshot shows that the configuration decided.
+        Env::AgentOffline | Env::AgentOnline => builder
+            .agent_binary_dir(&dirs.agents)
+            .config_value("PUBLIC_BASE_URL", PUBLIC_BASE_URL),
+        Env::AgentOnlineNoPublicBase => builder.agent_binary_dir(&dirs.agents),
+        Env::AgentOnlineDevHeaders => builder
+            .agent_binary_dir(&dirs.agents)
+            .config_value("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1"),
         Env::Mail(_) => {
             let mail = stubs.mail.as_ref().expect("the mail stub was started");
             builder
@@ -1071,7 +1087,10 @@ pub(crate) async fn build_database_app_in_zone(
     }
     let app = builder.build().await;
     let mut agent_rx = None;
-    if env == Env::AgentOnline {
+    if matches!(
+        env,
+        Env::AgentOnline | Env::AgentOnlineNoPublicBase | Env::AgentOnlineDevHeaders
+    ) {
         let (tx, rx) = mpsc::channel(8);
         app.state
             .agent_hub
@@ -1224,6 +1243,14 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
         }
         Env::AgentOnline => vec![
             "agent: a Linux agent binary is installed and the agent of server web-01 is connected"
+                .to_string(),
+        ],
+        Env::AgentOnlineNoPublicBase => vec![
+            "agent: a Linux agent binary is installed and the agent of server web-01 is connected; PUBLIC_BASE_URL is not set"
+                .to_string(),
+        ],
+        Env::AgentOnlineDevHeaders => vec![
+            "agent: a Linux agent binary is installed and the agent of server web-01 is connected; PUBLIC_BASE_URL is not set, INSECURE_DEV_UPGRADE_URL_FROM_HEADERS is on"
                 .to_string(),
         ],
         Env::Metrics => vec![format!(

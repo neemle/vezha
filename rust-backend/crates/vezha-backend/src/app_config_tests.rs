@@ -195,6 +195,168 @@ fn redis_nats_and_geoip_values_stay_raw() {
     assert_eq!(cfg.geoip_path.as_deref(), Some(""));
 }
 
+fn with(extra: &[(&'static str, &'static str)]) -> Result<AppConfig> {
+    let mut pairs: Vec<(&str, &str)> = MIN_OIDC.to_vec();
+    pairs.extend_from_slice(extra);
+    AppConfig::from_lookup(&lookup_from(&pairs))
+}
+
+/// The agent download base of an upgrade (VEZHA-225): `PUBLIC_BASE_URL`, nothing else.
+#[test]
+fn the_public_base_url_and_the_dev_flag_default_to_unset() {
+    let cfg = with(&[]).unwrap();
+    assert_eq!(cfg.public_base_url, None);
+    assert!(!cfg.dev_upgrade_url_from_headers);
+    let blank = with(&[("PUBLIC_BASE_URL", "   ")]).unwrap();
+    assert_eq!(blank.public_base_url, None, "a blank value is unset");
+}
+
+#[test]
+fn a_public_base_url_is_normalised_to_scheme_and_authority() {
+    for (given, expected) in [
+        ("https://app.vezha.io", "https://app.vezha.io"),
+        ("https://app.vezha.io/", "https://app.vezha.io"),
+        ("  https://app.vezha.io  ", "https://app.vezha.io"),
+        ("HTTPS://App.Vezha.IO", "https://app.vezha.io"),
+        ("http://127.0.0.1:18080", "http://127.0.0.1:18080"),
+        ("https://app.vezha.io:443", "https://app.vezha.io"),
+        ("https://app.vezha.io:8443/", "https://app.vezha.io:8443"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
+    ] {
+        let cfg = with(&[("PUBLIC_BASE_URL", given)]).unwrap();
+        assert_eq!(cfg.public_base_url.as_deref(), Some(expected), "{given:?}");
+    }
+}
+
+#[test]
+fn a_public_base_url_that_is_not_scheme_and_host_stops_the_start_up_with_its_reason() {
+    for (given, why) in [
+        ("app.vezha.io", "not a URL"),
+        ("ftp://app.vezha.io", "scheme must be http or https"),
+        ("file:///etc/passwd", "scheme must be http or https"),
+        ("https://", "not a URL"),
+        ("https://user:pw@app.vezha.io", "user info"),
+        ("https://user@app.vezha.io", "user info"),
+        ("https://app.vezha.io/vezha", "no path"),
+        ("https://app.vezha.io/?x=1", "no path"),
+        ("https://app.vezha.io#frag", "no path"),
+        ("https://app vezha.io", "whitespace"),
+        ("https://app.vezha.io\u{7}x", "control"),
+    ] {
+        let text = err_text(with(&[("PUBLIC_BASE_URL", given)]));
+        assert!(
+            text.starts_with("invalid PUBLIC_BASE_URL"),
+            "{given:?}: {text}"
+        );
+        assert!(text.contains(why), "{given:?}: {text}");
+    }
+}
+
+#[test]
+fn the_dev_flag_is_a_truthy_switch_and_is_dropped_under_production() {
+    for (value, on) in [
+        ("1", true),
+        ("true", true),
+        ("YES", true),
+        (" on ", true),
+        ("0", false),
+        ("false", false),
+        ("", false),
+        ("maybe", false),
+    ] {
+        let cfg = with(&[("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", value)]).unwrap();
+        assert_eq!(cfg.dev_upgrade_url_from_headers, on, "{value:?}");
+    }
+    // the production stack sets PRODUCTION (the code also reads the older spellings)
+    for key in ["PRODUCTION", "production", "PRODUNCTION", "produnction"] {
+        let cfg = with(&[
+            ("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1"),
+            (key, "true"),
+        ])
+        .unwrap();
+        assert!(
+            !cfg.dev_upgrade_url_from_headers,
+            "{key}=true must switch the flag off"
+        );
+    }
+    let cfg = with(&[
+        ("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1"),
+        ("PRODUCTION", "false"),
+    ])
+    .unwrap();
+    assert!(
+        cfg.dev_upgrade_url_from_headers,
+        "PRODUCTION=false is not production"
+    );
+}
+
+/// The decision itself, on a real `AppState` built from a configuration: the base is the
+/// configured one whatever the request carries; unset, the answer is a refusal and the headers
+/// are not looked at; only the dev flag brings the header-built URL back.
+#[tokio::test]
+async fn the_download_base_is_decided_by_the_configuration_and_never_by_the_headers() {
+    use axum::http::HeaderMap;
+    let forged = {
+        let mut h = HeaderMap::new();
+        h.insert("host", "attacker.example".parse().unwrap());
+        h.insert("x-forwarded-host", "attacker.example:9999".parse().unwrap());
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        h
+    };
+
+    let configured = crate::http_harness::TestApp::builder()
+        .config_value("PUBLIC_BASE_URL", "https://app.vezha.io/")
+        .build()
+        .await;
+    for headers in [HeaderMap::new(), forged.clone()] {
+        assert_eq!(
+            upgrade_download_base(&configured.state, &headers).unwrap(),
+            "https://app.vezha.io"
+        );
+    }
+
+    let unset = crate::http_harness::TestApp::builder().build().await;
+    for headers in [HeaderMap::new(), forged.clone()] {
+        let refusal = upgrade_download_base(&unset.state, &headers).unwrap_err();
+        assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.code, ERR_UPGRADE_BASE_URL_UNSET);
+        assert!(
+            refusal.message.contains("PUBLIC_BASE_URL"),
+            "{}",
+            refusal.message
+        );
+    }
+
+    let dev = crate::http_harness::TestApp::builder()
+        .config_value("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1")
+        .build()
+        .await;
+    assert_eq!(
+        upgrade_download_base(&dev.state, &forged).unwrap(),
+        "http://attacker.example:9999",
+        "development only: the old header-built URL"
+    );
+
+    // the configured base wins over the dev flag
+    let both = crate::http_harness::TestApp::builder()
+        .config_value("PUBLIC_BASE_URL", "https://app.vezha.io")
+        .config_value("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1")
+        .build()
+        .await;
+    assert_eq!(
+        upgrade_download_base(&both.state, &forged).unwrap(),
+        "https://app.vezha.io"
+    );
+
+    // PRODUCTION switches the dev flag off: refused again
+    let production = crate::http_harness::TestApp::builder()
+        .config_value("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1")
+        .config_value("PRODUCTION", "true")
+        .build()
+        .await;
+    assert!(upgrade_download_base(&production.state, &forged).is_err());
+}
+
 /// Every configuration key is wired to the field it belongs to. Each key
 /// gets a distinct value, so a swapped or renamed key shows up here.
 #[test]
