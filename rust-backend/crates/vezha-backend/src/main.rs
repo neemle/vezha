@@ -199,7 +199,11 @@ impl PgPool {
                     info!("database reconnected");
                 }
                 Err(e) => {
-                    error!(%e, "database reconnect failed");
+                    // The whole chain (`{e:#}`): the context says WHAT failed, the causes say WHY
+                    // (connection refused, a refused password, a missing database). The chain of a
+                    // connect error carries the driver's and the server's messages, never the
+                    // connection string or the password; a test pins it (VEZHA-182 TL review).
+                    error!(e = %format_args!("{e:#}"), "database reconnect failed");
                     return Err(ApiError::internal(
                         0x00090001,
                         "database temporarily unavailable",
@@ -228,7 +232,7 @@ impl PgPool {
                 info!("database force-reconnected");
             }
             Err(e) => {
-                warn!(%e, "database force-reconnect failed");
+                warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
             }
         }
     }
@@ -290,7 +294,6 @@ struct JwksCacheInner {
 }
 
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(60 * 60);
-
 #[derive(Default)]
 struct Store {
     users: HashMap<Uuid, User>,

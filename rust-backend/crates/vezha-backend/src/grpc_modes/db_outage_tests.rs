@@ -220,6 +220,81 @@ async fn the_failure_is_logged_on_the_server() {
     );
 }
 
+/// The operator's side of the same outage (TL review of VEZHA-182): the pool's own line used to
+/// carry only the top-level context (`failed to connect to reconnect database`), so the cause (a
+/// refused connection, a refused password) was never in the log. It is now the whole chain
+/// (`{e:#}`). The chain of a connect error holds the driver's and the server's messages and never
+/// the connection string, so a connection string WITH a password (both accepted spellings) is the
+/// subject here: the cause must be in the line, the password and the string must not.
+#[tokio::test]
+async fn the_reconnect_failure_logs_the_cause_and_never_the_connection_string() {
+    const PASSWORD: &str = "S3cr3tPw_TL182";
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let (_fake, dead) = dead_pool().await;
+    // a port nobody listens on: bound, then released
+    let port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let strings = [
+        format!("postgres://vezha_tl182:{PASSWORD}@127.0.0.1:{port}/tl182db"),
+        format!(
+            "Host=127.0.0.1;Port={port};Database=tl182db;Username=vezha_tl182;Password={PASSWORD}"
+        ),
+    ];
+    for conn_str in strings {
+        let pool = PgPool {
+            conn_str: conn_str.clone(),
+            client: dead.client.clone(),
+        };
+        let marker = Uuid::new_v4();
+        let error = async {
+            let error = pool.get().await.err().expect("the reconnect is refused");
+            pool.force_reconnect().await;
+            error
+        }
+        .instrument(tracing::error_span!("vezha182_probe", %marker))
+        .await;
+        // what the caller gets from the pool is unchanged (the fixed `ApiError` this module pins)
+        assert!(
+            format!("{error:?}").contains("database temporarily unavailable"),
+            "{error:?}"
+        );
+        let mine: Vec<String> = log
+            .text()
+            .lines()
+            .filter(|line| line.contains(&marker.to_string()))
+            .map(str::to_string)
+            .collect();
+        for (message, level) in [
+            ("database reconnect failed", "ERROR"),
+            ("database force-reconnect failed", "WARN"),
+        ] {
+            let line = mine
+                .iter()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("`{message}` is logged: {mine:?}"));
+            assert!(line.contains(level), "{message} at {level}: {line}");
+            assert!(
+                line.contains("failed to connect to reconnect database")
+                    || line.contains("failed to connect to force-reconnect database"),
+                "the context: {line}"
+            );
+            assert!(
+                line.contains("error connecting to server"),
+                "the cause (the driver's connect error) is in the chain: {line}"
+            );
+        }
+        for line in &mine {
+            assert!(!line.contains(PASSWORD), "the password is in the log: {line}");
+            assert!(
+                !line.contains(&conn_str) && !line.contains("postgres://"),
+                "the connection string is in the log: {line}"
+            );
+        }
+    }
+}
+
 /// A sibling site: a live connection whose statements fail. `db_status` already answers a fixed
 /// text and logs the database error; this pins both (the text also feeds `is_transient_closed`,
 /// which decides the one retry of the join).
