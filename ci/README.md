@@ -73,7 +73,7 @@ script is built like `backend-tests.sh`:
 - it runs `cargo test --locked` in `agent/` under GNU `timeout` (`VEZHA_CI_AGENT_TIMEOUT`, 900 s; the step limit
   is 20 minutes, the job 35), so a hanging test fails with "TIMED OUT after N s" instead of at the job limit;
 - the run is green only when `test result:` lines exist, none reports a failed test, and the summed `passed`
-  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction).
+  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction; 83 since the 11 tests and the 14 QA tests of the agent upgrade download of VEZHA-225).
   Zero tests, no `test result:` line, or a count under the floor fail with the reason; a higher count passes and
   prints the line to raise the floor to ("raise it: set 'agent <n>'"). Lower the floor only in the commit that
   removes tests on purpose. The `agent` line must be there exactly once with 1 to 9 digits (two lines, or a 20-digit
@@ -133,7 +133,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 379`, `db 322`; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 384`, `db 323`; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;

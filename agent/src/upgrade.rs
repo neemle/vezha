@@ -67,6 +67,9 @@ pub async fn perform_upgrade(
         );
     }
 
+    // One upgrade at a time (see UPGRADE_RUNNING).
+    let slot = UpgradeSlot::take().ok_or("another upgrade is already running")?;
+
     // 1. Find the install path (NOT current_exe, which is memfd for xsfx)
     let install_path = resolve_install_path()?;
     tracing::info!("Install path: {}", install_path.display());
@@ -104,6 +107,8 @@ pub async fn perform_upgrade(
     swap_binary(&install_path, &tmp_path)?;
 
     tracing::info!("Binary swapped. Restarting service shortly...");
+    // Keep the slot until the process is gone: no second upgrade in the meantime.
+    std::mem::forget(slot);
     // Return first so the caller can send the success CommandResult over
     // gRPC (previously the process exited before it was ever sent), then
     // restart after a short grace period.
@@ -328,6 +333,17 @@ pub struct DownloadLimits {
     pub connect_timeout: Duration,
 }
 
+/// The `expected_size` parameter of an upgrade command: a whole number of bytes written with
+/// ASCII digits only; anything else (absent, empty, signed, spaced, too big for a `u64`) is
+/// "no size", and the download is then bounded by [`MAX_UPGRADE_BYTES`].
+pub fn expected_size_param(params: &std::collections::HashMap<String, String>) -> Option<u64> {
+    let value = params.get("expected_size")?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
 /// The limits for a download of a binary the cloud says is `expected_size` bytes: exactly that
 /// size (the SHA-256 would refuse any other length anyway), never above [`MAX_UPGRADE_BYTES`];
 /// without a usable size, [`MAX_UPGRADE_BYTES`].
@@ -351,6 +367,9 @@ async fn download_file(
     dest: &Path,
     limits: &DownloadLimits,
 ) -> Result<String, BoxError> {
+    // The file goes with the guard unless the download ends well: an error, a timeout, and also a
+    // future that is dropped half way (the task was aborted) leave nothing next to the install.
+    let mut guard = RemoveOnDrop::new(dest);
     let outcome = match tokio::time::timeout(
         limits.total_timeout,
         download_stream(url, dest, limits),
@@ -364,10 +383,59 @@ async fn download_file(
         )
         .into()),
     };
-    if outcome.is_err() {
-        let _ = fs::remove_file(dest);
+    if outcome.is_ok() {
+        guard.keep();
     }
     outcome
+}
+
+/// Removes a file when dropped, unless [`RemoveOnDrop::keep`] was called.
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> RemoveOnDrop<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+/// Only one upgrade at a time: two downloads to the same temp file would leave the installed
+/// binary a mix of the two (the first to finish renames the file the second is still writing
+/// into place), and the restart of the first would then run a half-written binary.
+static UPGRADE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The right to upgrade; released when dropped (an error, a cancelled task). A successful upgrade
+/// keeps it until the process exits (a second command in the 2 s before the restart is refused).
+struct UpgradeSlot;
+
+impl UpgradeSlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        UPGRADE_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpgradeSlot {
+    fn drop(&mut self) {
+        UPGRADE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn download_stream(
@@ -418,7 +486,14 @@ async fn download_stream(
         }
     }
 
-    let mut file = tokio::fs::File::create(dest).await?;
+    // A fresh file that is ours alone: `create_new` (O_EXCL) never follows a symlink left at the
+    // name, and 0600 until the hash has passed (the swap makes it executable).
+    let _ = fs::remove_file(dest);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(dest).await?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     while let Some(chunk) = response.chunk().await? {
@@ -438,20 +513,37 @@ async fn download_stream(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Follow a redirect only to the host the download started at, never from https to http, at most
-/// [`MAX_UPGRADE_REDIRECTS`] times; anything else is stopped (the 3xx answer comes back and
-/// [`download_stream`] refuses it).
+/// Whether the download that started at `origin` may follow a redirect to `next`, after the
+/// requests in `previous` (the first of them is the `origin` itself): the same host AND the same
+/// port (a redirect to another port of the host reaches another service of it), the one exception
+/// being a proxy's plain `http` -> `https` hop between the default ports; never from https to
+/// http; no user info in the target; at most [`MAX_UPGRADE_REDIRECTS`] redirects.
+fn redirect_allowed(origin: &reqwest::Url, previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    let same_host = match (origin.host_str(), next.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let same_port = next.port_or_known_default() == origin.port_or_known_default();
+    let default_ports_upgrade = origin.scheme() == "http"
+        && origin.port().is_none()
+        && next.scheme() == "https"
+        && next.port().is_none();
+    let downgrade =
+        next.scheme() == "http" && previous.last().is_some_and(|prev| prev.scheme() == "https");
+    let user_info = !next.username().is_empty() || next.password().is_some();
+    same_host
+        && (same_port || default_ports_upgrade)
+        && !downgrade
+        && !user_info
+        && previous.len() <= MAX_UPGRADE_REDIRECTS
+}
+
+/// The redirect policy of a download: [`redirect_allowed`]; anything else is stopped (the 3xx
+/// answer comes back and [`download_stream`] refuses it).
 fn same_host_redirects(origin: &reqwest::Url) -> reqwest::redirect::Policy {
-    let host = origin.host_str().map(str::to_ascii_lowercase);
+    let origin = origin.clone();
     reqwest::redirect::Policy::custom(move |attempt| {
-        let next = attempt.url();
-        let same_host = next.host_str().map(str::to_ascii_lowercase) == host;
-        let downgrade = next.scheme() == "http"
-            && attempt
-                .previous()
-                .last()
-                .is_some_and(|prev| prev.scheme() == "https");
-        if same_host && !downgrade && attempt.previous().len() <= MAX_UPGRADE_REDIRECTS {
+        if redirect_allowed(&origin, attempt.previous(), attempt.url()) {
             attempt.follow()
         } else {
             attempt.stop()

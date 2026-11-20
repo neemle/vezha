@@ -231,8 +231,16 @@ the **server's own configuration**, never from the request that asked for the up
 - The agent bounds the download: the body may not be longer than the size the backend sends
   (the installed binary's size; at most 256 MiB, which is also the limit when an older backend
   sends none), the whole download must finish within 10 minutes, a redirect is followed only to
-  the same host (never to another host, never from https to http), and the body is streamed to
-  disk and hashed as it arrives. The SHA-256 of the binary is still checked, as before.
+  the same host and port (never to another host or another port of it, never from https to
+  http, at most 3 of them; the one exception is a proxy's plain `http` -> `https` hop between
+  the default ports), and the body is streamed to disk and hashed as it arrives. A
+  `Content-Encoding` is not undone (the limit counts the bytes on the wire). Only one upgrade
+  runs at a time on an agent; a second command while one downloads is refused. The SHA-256 of
+  the binary is still checked, as before.
+- `PUBLIC_BASE_URL` may use `http`: the binary is pinned by the SHA-256 the backend sends over
+  the agent's own channel, so a changed download is refused, but a plain-`http` base lets the
+  network between the agent and the backend read the binary and cut the download. Use `https`
+  in production.
 
 ---
 

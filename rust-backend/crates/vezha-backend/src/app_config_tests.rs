@@ -357,6 +357,190 @@ async fn the_download_base_is_decided_by_the_configuration_and_never_by_the_head
     assert!(upgrade_download_base(&production.state, &forged).is_err());
 }
 
+/// The QA round of VEZHA-225. `PRODUCTION` is read under four spellings (`should_expose_swagger_ui`
+/// reads the same four); any one of them that is true is production, however the others read.
+#[test]
+fn another_spelling_of_the_production_flag_never_shadows_a_true_one() {
+    let pairs: [[(&'static str, &'static str); 2]; 6] = [
+        [("produnction", "false"), ("PRODUCTION", "true")],
+        [("production", "0"), ("PRODUNCTION", "yes")],
+        [("PRODUNCTION", "no"), ("produnction", "on")],
+        [("PRODUCTION", "false"), ("production", "1")],
+        [("PRODUNCTION", "  "), ("PRODUCTION", "TRUE")],
+        [("production", "maybe"), ("PRODUCTION", " Yes ")],
+    ];
+    for pair in pairs {
+        let cfg = with(&[
+            ("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1"),
+            pair[0],
+            pair[1],
+        ])
+        .unwrap();
+        assert!(
+            !cfg.dev_upgrade_url_from_headers,
+            "{pair:?}: one spelling says production, the flag must be off"
+        );
+    }
+    // and with nothing true, the flag stays on (no false positives from the new rule)
+    let cfg = with(&[
+        ("INSECURE_DEV_UPGRADE_URL_FROM_HEADERS", "1"),
+        ("production", "false"),
+        ("PRODUCTION", "0"),
+    ])
+    .unwrap();
+    assert!(cfg.dev_upgrade_url_from_headers);
+}
+
+#[test]
+fn public_base_url_forms_that_are_the_same_host_in_another_spelling_are_normalised() {
+    for (given, expected) in [
+        // a trailing dot is part of the name and is kept (a redirect to the dotless name is another host)
+        ("https://app.vezha.io.", "https://app.vezha.io."),
+        ("HTTP://APP.VEZHA.IO:80", "http://app.vezha.io"),
+        ("HTTPS://app.vezha.io:443/", "https://app.vezha.io"),
+        ("https://[2001:DB8::1]:8443", "https://[2001:db8::1]:8443"),
+        ("https://[::1]", "https://[::1]"),
+        // an internationalised name goes out as punycode, which is what the agent resolves
+        (
+            "https://B\u{fc}cher.example",
+            "https://xn--bcher-kva.example",
+        ),
+        // a path that normalises to the root is the root
+        ("https://app.vezha.io/./", "https://app.vezha.io"),
+        ("https://app.vezha.io/x/..", "https://app.vezha.io"),
+        // a numeric host is written the way the agent will connect to it
+        ("http://2130706433", "http://127.0.0.1"),
+        ("https://app.vezha.io:8443", "https://app.vezha.io:8443"),
+    ] {
+        let cfg = with(&[("PUBLIC_BASE_URL", given)]).unwrap();
+        assert_eq!(cfg.public_base_url.as_deref(), Some(expected), "{given:?}");
+    }
+}
+
+#[test]
+fn public_base_url_forms_that_hide_another_host_or_more_than_a_host_are_refused() {
+    for given in [
+        // another authority behind user info, a backslash, a port that is not one
+        "https://app.vezha.io@evil.example",
+        "https://app.vezha.io:443@evil.example",
+        "https://:pw@app.vezha.io",
+        "https://app.vezha.io\\@evil.example",
+        "https://evil.example\\@app.vezha.io",
+        "https://app.vezha.io:65536",
+        "https://app.vezha.io:port",
+        // more than a host
+        "https://app.vezha.io//",
+        "https://app.vezha.io/..%2fx",
+        "https://app.vezha.io?",
+        "https://app.vezha.io#",
+        "https://app.vezha.io/api/downloads",
+        // not an http(s) base at all
+        "//app.vezha.io",
+        "javascript:alert(1)",
+        "data:text/plain,x",
+        "ws://app.vezha.io",
+        "app.vezha.io:8443",
+        "http://",
+        "http://:80",
+        // characters that must not be in a configuration value
+        "https://app.vezha.io\t.evil.example",
+        "https://app\u{a0}vezha.io",
+        "https://app.vezha.io/\u{0}",
+        "https://app.vezha.io\r\nHost: evil.example",
+    ] {
+        let text = err_text(with(&[("PUBLIC_BASE_URL", given)]));
+        assert!(
+            text.starts_with("invalid PUBLIC_BASE_URL"),
+            "{given:?} was accepted or failed another way: {text}"
+        );
+    }
+}
+
+/// The agent download URL is never read from a header anywhere in the production code: the three
+/// header names that could carry a host appear once, in the function only the development flag
+/// reaches, and that function has one caller.
+#[test]
+fn no_production_code_but_the_dev_flag_path_reads_a_host_from_a_request_header() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                walk(&path, out);
+                continue;
+            }
+            let support = [
+                "test",
+                "harness",
+                "stub",
+                "fake",
+                "characterization",
+                "fixture",
+                "snapshot",
+            ]
+            .iter()
+            .any(|word| name.contains(word));
+            if name.ends_with(".rs") && !support {
+                out.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut sources = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut sources,
+    );
+    assert!(
+        sources.iter().any(|(name, _)| name == "main.rs")
+            && sources.iter().any(|(name, _)| name == "grpc_modes.rs"),
+        "the scan found the production files: {:?}",
+        sources.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    let count = |needle: &str| -> usize {
+        sources
+            .iter()
+            .map(|(_, text)| text.matches(needle).count())
+            .sum()
+    };
+    assert_eq!(count("x-forwarded-host"), 1, "X-Forwarded-Host");
+    assert_eq!(count("x-forwarded-proto"), 1, "X-Forwarded-Proto");
+    assert_eq!(count("header::HOST"), 1, "Host");
+    assert_eq!(
+        count("external_base_url_from_headers("),
+        2,
+        "its definition and one call"
+    );
+    assert_eq!(
+        count("upgrade_download_base("),
+        2,
+        "its definition and the upgrade route"
+    );
+
+    let main = &sources
+        .iter()
+        .find(|(name, _)| name == "main.rs")
+        .unwrap()
+        .1;
+    let call = main
+        .find("Ok(external_base_url_from_headers(")
+        .expect("the call");
+    let enclosing = main[..call].rfind("\nfn ").expect("inside a function");
+    assert!(
+        main[enclosing..].starts_with("\nfn upgrade_download_base("),
+        "the header-built URL is reachable only from upgrade_download_base"
+    );
+    let route = main
+        .find("let base = upgrade_download_base(&state, &headers)?;")
+        .expect("the upgrade route asks the decision");
+    let route_fn = main[..route]
+        .rfind("\nasync fn ")
+        .expect("inside a handler");
+    assert!(
+        main[route_fn..].starts_with("\nasync fn upgrade_agent("),
+        "the decision is asked by the upgrade route"
+    );
+}
+
 /// Every configuration key is wired to the field it belongs to. Each key
 /// gets a distinct value, so a swapped or renamed key shows up here.
 #[test]

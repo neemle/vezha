@@ -3313,9 +3313,12 @@ impl AppConfig {
             ),
             None => None,
         };
-        let production = first_present(lookup, PRODUCTION_KEYS)
-            .as_deref()
-            .is_some_and(is_truthy_env_flag);
+        // Production if ANY spelling says so: `first_present` would let a blank-looking or false
+        // `production=0` next to `PRODUCTION=true` shadow the true one, and the dev flag would
+        // then survive in a production deployment.
+        let production = PRODUCTION_KEYS
+            .iter()
+            .any(|key| lookup(key).as_deref().is_some_and(is_truthy_env_flag));
         let dev_upgrade_url_from_headers = !production
             && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
                 .as_deref()

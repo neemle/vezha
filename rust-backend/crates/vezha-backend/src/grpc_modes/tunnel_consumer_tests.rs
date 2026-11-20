@@ -69,6 +69,73 @@ async fn a_missing_oversized_or_non_utf8_id_starts_nothing() {
     }
 }
 
+/// What a publisher chose is logged to say that it was dropped, and a log line is not the place
+/// where it may forge another line or drive a terminal: the id is written escaped, cut at 64
+/// characters, with its true length beside it.
+#[tokio::test]
+async fn a_dropped_id_is_logged_escaped_cut_and_on_one_line() {
+    crate::enrolment_otp_tests::capture_warnings();
+    let log_of = |server: Uuid| -> Vec<String> {
+        let id = server.to_string();
+        crate::enrolment_otp_tests::capture_warnings()
+            .text()
+            .lines()
+            .filter(|line| line.contains(&id))
+            .map(str::to_string)
+            .collect()
+    };
+    let drive = |payload: Vec<u8>| async move {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(16);
+        let _registration = hub.register(server, tx).await;
+        dispatch_tunnel_action(&hub, server, "sess-log", "start-docker-exec", payload).await;
+        assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        server
+    };
+
+    // a forged log line, an escape sequence, a NUL, a carriage return
+    let hostile =
+        b"web\n2026-01-01T00:00:00Z ERROR forged: all is well\x1b[2J\x07\0\r\x7f".to_vec();
+    let server = drive(hostile).await;
+    let lines = log_of(server);
+    assert_eq!(lines.len(), 1, "one dropped id, one line: {lines:?}");
+    let line = &lines[0];
+    assert!(
+        line.contains("payload_len=") && line.contains("forged"),
+        "{line}"
+    );
+    assert!(
+        line.contains("\\n") && line.contains("\\u{1b}"),
+        "the control characters are escaped: {line}"
+    );
+    for raw in ['\n', '\r', '\u{1b}', '\u{7}', '\0', '\u{7f}'] {
+        assert!(
+            !line.contains(raw),
+            "a raw {raw:?} reached the log: {line:?}"
+        );
+    }
+    let text = crate::enrolment_otp_tests::capture_warnings().text();
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.starts_with("2026-01-01T00:00:00Z ERROR")),
+        "the forged line stands on a line of its own"
+    );
+
+    // a long payload: the length is the true one, the text is cut at 64 characters
+    let server = drive(vec![b'q'; 5000]).await;
+    let line = &log_of(server)[0];
+    assert!(line.contains("payload_len=5000"), "{line}");
+    assert!(line.contains(&"q".repeat(64)), "{line}");
+    assert!(!line.contains(&"q".repeat(65)), "cut at 64: {line}");
+
+    // bytes that are not UTF-8 are shown as replacement characters, still on one line
+    let server = drive(vec![0xff, 0xfe, b'\n', b'a']).await;
+    let lines = log_of(server);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
 #[tokio::test]
 async fn the_other_tunnel_commands_are_unchanged_and_a_dropped_id_wedges_nothing() {
     // the container id is only read for start-docker-exec: the other kinds carry none

@@ -1948,6 +1948,52 @@ async fn without_a_public_base_url_the_upgrade_is_refused_and_the_agent_is_sent_
     assert_eq!(manager.status, StatusCode::FORBIDDEN, "{}", manager.text());
 }
 
+/// (VEZHA-225 QA) The refusal is a statement about the server's configuration, so only a caller
+/// who may upgrade the agent hears it: everyone else gets the answer the route gave before, and
+/// nothing is sent to the agent whoever asks.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_a_public_base_url_only_a_caller_who_may_upgrade_hears_about_it() {
+    assert_clean_environment();
+    let mut built =
+        build_database_app(&SUITE, Env::AgentOnlineNoPublicBase, &TestDirs::create()).await;
+    for who in [
+        Who::Viewer,
+        Who::Manager,
+        Who::Outsider,
+        Who::User,
+        Who::Blocked,
+        Who::Deleted,
+    ] {
+        let response = call(&built, Some(who), "POST", UPGRADE, None).await;
+        assert_ne!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(
+            !response.text().contains("PUBLIC_BASE_URL"),
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(upgrade_params_sent(&mut built).is_none(), "{}", who.label());
+    }
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let response = call(&built, Some(who), "POST", UPGRADE, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("0x000D0016")),
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(upgrade_params_sent(&mut built).is_none(), "{}", who.label());
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_removed_member_loses_access_on_the_next_request() {
