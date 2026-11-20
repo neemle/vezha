@@ -270,7 +270,10 @@ pub(crate) fn plus_days(day: Day, days: i64) -> Day {
         .expect("`NaiveDate + TimeDelta` overflowed")
 }
 
-/// Whole days from `earlier` to `later`.
+/// Whole days from `earlier` to `later`. Test-only since VEZHA-180: the backend counts the days
+/// of a licence in SQL (`end_date - CURRENT_DATE`), and the tests use this to build their
+/// expectations.
+#[cfg(test)]
 pub(crate) fn days_between(later: Day, earlier: Day) -> i64 {
     (later.0 - earlier.0).whole_days()
 }
