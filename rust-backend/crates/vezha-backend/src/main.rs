@@ -199,7 +199,11 @@ impl PgPool {
                     info!("database reconnected");
                 }
                 Err(e) => {
-                    error!(%e, "database reconnect failed");
+                    // The whole chain (`{e:#}`): the context says WHAT failed, the causes say WHY
+                    // (connection refused, a refused password, a missing database). The chain of a
+                    // connect error carries the driver's and the server's messages, never the
+                    // connection string or the password; a test pins it (VEZHA-182 TL review).
+                    error!(e = %format_args!("{e:#}"), "database reconnect failed");
                     return Err(ApiError::internal(
                         0x00090001,
                         "database temporarily unavailable",
@@ -228,7 +232,7 @@ impl PgPool {
                 info!("database force-reconnected");
             }
             Err(e) => {
-                warn!(%e, "database force-reconnect failed");
+                warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
             }
         }
     }
@@ -290,6 +294,19 @@ struct JwksCacheInner {
 }
 
 const JWKS_CACHE_TTL: StdDuration = StdDuration::from_secs(60 * 60);
+
+/// The bound on one call to the identity provider (userinfo, JWKS, token, admin API).
+#[cfg(not(test))]
+const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+/// The same bound in a test process, long enough never to fire by itself: the suites run
+/// hundreds of apps and identity-provider stubs on a handful of threads, so under CPU load
+/// (a busy CI runner, a loaded laptop) a loopback round trip to the in-process stub can wait
+/// for the CPU longer than 10 s. The production bound then turned a slow answer into a
+/// transport error, `0x0001001D` instead of the recorded answer (the `/metrics` cases of the
+/// `health_auth` snapshots failed 3 runs of 5 under 48 busy loops; VEZHA-182 TL review).
+/// A real IdP that never answers is not modelled by any test.
+#[cfg(test)]
+const OIDC_HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Default)]
 struct Store {
@@ -1926,7 +1943,7 @@ fn build_oidc_config_from(settings: OidcSettings) -> Result<Arc<OidcConfig>> {
         userinfo_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/userinfo"));
     let jwks_url = jwks_url.unwrap_or_else(|| format!("{issuer}/protocol/openid-connect/certs"));
     let http_client = HttpClient::builder()
-        .timeout(StdDuration::from_secs(10))
+        .timeout(OIDC_HTTP_TIMEOUT)
         .build()
         .context("failed to build OIDC HTTP client")?;
 
