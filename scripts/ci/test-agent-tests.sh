@@ -8,6 +8,8 @@
 # Runs on the committed/working tree without touching it (a copy of the script and the floor file
 # live in a mktemp directory, removed on exit; no real cargo, no compile). Needs bash, awk, grep,
 # coreutils (`timeout`, `sleep`), Linux or macOS. Exit 0 when every case behaves as expected.
+# The awk programs given to edit_floor are single-quoted on purpose ($2 is awk's, not the shell's).
+# shellcheck disable=SC2016
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
@@ -162,8 +164,8 @@ fresh; rmdir "$tmp/t/agent"; cargo_prints "$(result ok "$floor" 0)"
 run "no agent/ directory" 1 "agent is missing"
 
 # --- QA round (VEZHA-223): the floor line, the counting, the environment, the exit codes, the cleanup
-# edit_floor SED_SCRIPT: change the floor file of the copy
-edit_floor() { sed -e "$1" "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; }
+# edit_floor AWK_PROGRAM: change the floor file of the copy (awk, not sed: \r and \n in a sed replacement are GNU only)
+edit_floor() { awk "$1" "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; }
 # no_cargo_call: cargo must not have been started (a bad floor fails BEFORE the run)
 no_cargo_call() {
   if [ ! -e "$tmp/args" ]; then echo "ok   $1: cargo was not started"; else echo "FAIL $1: cargo was started"; failures=$((failures + 1)); fi
@@ -173,19 +175,19 @@ fresh; printf 'agent 99\n' >>"$tmp/t/ci/baselines/test-floor.txt"; cargo_prints 
 run "two 'agent' lines are refused (a two-line floor would silently skip the check)" 1 "no 'agent <number>' line"
 no_cargo_call "two agent lines"
 
-fresh; edit_floor 's/^agent .*/agent 99999999999999999999/'; cargo_prints "$(result ok "$floor" 0)"
+fresh; edit_floor '/^agent / { $2 = "99999999999999999999" } { print }'; cargo_prints "$(result ok "$floor" 0)"
 run "an agent floor of 20 digits is refused (it would break the integer comparison)" 1 "no 'agent <number>' line"
 
-fresh; edit_floor 's/^agent \(.*\)$/agent \1   /'; cargo_prints "$(result ok "$floor" 0)"
+fresh; edit_floor '/^agent / { $0 = $0 "   " } { print }'; cargo_prints "$(result ok "$floor" 0)"
 run "an agent line with trailing spaces is read" 0 "OK: ${floor} passed (floor ${floor})"
 
-fresh; edit_floor 's/$/\r/'; cargo_prints "$(result ok "$floor" 0)"
+fresh; edit_floor '{ printf "%s\r\n", $0 }'; cargo_prints "$(result ok "$floor" 0)"
 run "a floor file with CRLF line ends fails closed (the number is not a number)" 1 "no 'agent <number>' line"
 
-fresh; edit_floor 's/^agent \([0-9]*\)$/agent 0\1/'; cargo_prints "$(result ok "$floor" 0)"
+fresh; edit_floor '/^agent / { $2 = "0" $2 } { print }'; cargo_prints "$(result ok "$floor" 0)"
 run "a leading zero is decimal, not octal (agent 058 is 58)" 0 "OK: ${floor} passed"
 
-fresh; edit_floor 's/^agent .*/# agent 99 (a comment naming the tier)\nagentx 99\n  agent 58/'; cargo_prints "$(result ok "$floor" 0)"
+fresh; edit_floor '/^agent / { print "# agent 99 (a comment naming the tier)"; print "agentx 99"; print "  agent " $2; next } { print }'; cargo_prints "$(result ok "$floor" 0)"
 run "comment lines and other first words are not agent lines; leading blanks are fine" 0 "OK: ${floor} passed (floor ${floor})"
 
 fresh; cargo_prints "$(result ok "$floor" 0 0 3 9)"
