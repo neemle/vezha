@@ -4481,7 +4481,10 @@ async fn display_name_spellings_of_one_mailbox_share_one_address_cap() {
             .iter()
             .all(|r| r.to_lowercase().contains("shared@vezha.test"))),
         "every mail went to the one mailbox: {:?}",
-        delivered.iter().map(|m| m.rcpt_to.clone()).collect::<Vec<_>>()
+        delivered
+            .iter()
+            .map(|m| m.rcpt_to.clone())
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         scalar(
@@ -4589,7 +4592,8 @@ async fn every_table_shape_the_insert_has_always_accepted_still_takes_a_channel(
     for (config_column, config_type) in [("config_json", "TEXT"), ("config", "JSONB")] {
         for has_created_at in [true, false] {
             for has_verified in [true, false] {
-                let shape = format!("{config_column} created_at={has_created_at} verified={has_verified}");
+                let shape =
+                    format!("{config_column} created_at={has_created_at} verified={has_verified}");
                 let mut ddl = format!(
                     "DROP TABLE IF EXISTS notification_channels CASCADE; \
                      CREATE TABLE notification_channels (id UUID PRIMARY KEY, user_id UUID NOT NULL, \
@@ -4790,10 +4794,21 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
         .collect();
     assert!(rows.len() <= 10, "{} unverified channels", rows.len());
     for id in &old {
-        assert!(rows.contains(id), "an older channel of the user was taken back");
+        assert!(
+            rows.contains(id),
+            "an older channel of the user was taken back"
+        );
     }
-    assert_eq!(rows.contains(&first.id), a_created, "answer and row differ (first)");
-    assert_eq!(rows.contains(&second.id), b_created, "answer and row differ (second)");
+    assert_eq!(
+        rows.contains(&first.id),
+        a_created,
+        "answer and row differ (first)"
+    );
+    assert_eq!(
+        rows.contains(&second.id),
+        b_created,
+        "answer and row differ (second)"
+    );
     let deleted: Vec<Uuid> = admin
         .query("SELECT id FROM qa_deleted", &[])
         .await
