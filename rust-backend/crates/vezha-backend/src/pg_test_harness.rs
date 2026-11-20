@@ -40,7 +40,10 @@ pub(crate) static BULK_CONNECTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 
 /// Peak number of client connections the whole database tier has open at once with
 /// `--test-threads 8` (VEZHA-238: sampled at about 58 on a Postgres with `max_connections=100`; one
-/// `BULK_CONNECTIONS` test holds 40 of them, the seven other tests a handful each).
+/// `BULK_CONNECTIONS` test holds 40 of them, the seven other tests a handful each). Measured again
+/// with the 19 tests of VEZHA-231 in (each opens a pool or two of its own): 60 in two runs (50 ms
+/// sampling), and with this check switched off the tier passed whole at `max_connections=64` and
+/// lost 3 tests at 60, so the true cliff is 61 to 64 and 100 is 60 plus 40 of headroom.
 const DB_TIER_PEAK_CONNECTIONS: i64 = 60;
 
 /// Room on top of the peak: a second test process on the same server, an admin session, the cleanup
@@ -204,14 +207,11 @@ async fn connect_admin(admin_url: &str) -> Result<tokio_postgres::Client> {
         })
 }
 
-/// The process-wide verdict: one `SHOW max_connections` per test process.
+/// The process-wide verdict: one `SHOW max_connections` per test process. The two public creators
+/// pass it, with `REQUIRED_MAX_CONNECTIONS`, to the `*_checked` creators that do the work; the tests
+/// call those with a verdict and a need of their own (VEZHA-238 TL: so that a creation that ignored
+/// the verdict is caught by a test and not only by a run against a server with too few connections).
 static SERVER_CAPACITY: CapacityVerdict = CapacityVerdict::new();
-
-/// Checks the server's `max_connections` against `REQUIRED_MAX_CONNECTIONS` once per process, on the
-/// first admin connection of the first test database (see `CapacityVerdict::check`).
-async fn ensure_server_capacity(admin: &tokio_postgres::Client) -> Result<()> {
-    SERVER_CAPACITY.check(admin, REQUIRED_MAX_CONNECTIONS).await
-}
 
 /// Removes a database when dropped, including during a panic. The removal runs
 /// on its own thread with its own runtime, so it works while the test's
@@ -450,9 +450,14 @@ impl TestDb {
     /// An empty database with no schema at all, for tests that exercise the
     /// code that applies the schema itself.
     pub(crate) async fn create_empty() -> Result<TestDb> {
+        Self::create_empty_checked(&SERVER_CAPACITY, REQUIRED_MAX_CONNECTIONS).await
+    }
+
+    /// `create_empty` with the capacity verdict and the need as parameters (see `SERVER_CAPACITY`).
+    async fn create_empty_checked(capacity: &CapacityVerdict, required: i64) -> Result<TestDb> {
         let admin_url = admin_url_from_env()?;
         let admin = connect_admin(&admin_url).await?;
-        ensure_server_capacity(&admin).await?;
+        capacity.check(&admin, required).await?;
         let db = Self::guarded(
             &admin_url,
             &format!("{TEST_DB_PREFIX}{}", Uuid::new_v4().simple()),
@@ -472,8 +477,27 @@ impl TestDb {
         template: &str,
         schema_sql: &str,
     ) -> Result<TestDb> {
+        Self::create_from_template_checked(
+            admin_url,
+            template,
+            schema_sql,
+            &SERVER_CAPACITY,
+            REQUIRED_MAX_CONNECTIONS,
+        )
+        .await
+    }
+
+    /// `create_from_template` with the capacity verdict and the need as parameters (see
+    /// `SERVER_CAPACITY`).
+    async fn create_from_template_checked(
+        admin_url: &str,
+        template: &str,
+        schema_sql: &str,
+        capacity: &CapacityVerdict,
+        required: i64,
+    ) -> Result<TestDb> {
         let admin = connect_admin(admin_url).await?;
-        ensure_server_capacity(&admin).await?;
+        capacity.check(&admin, required).await?;
         // The guard exists before the database does: if the CREATE below
         // fails half way, or this future is dropped, the name is still swept.
         let db = Self::guarded(
@@ -900,42 +924,61 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap();
+        // The text of a method of `impl TestDb`: from its signature to its closing brace, which is the
+        // first line that is just `    }` (nested blocks are indented deeper).
+        let method = |signature: &str| -> &str {
+            let start = production
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} not found"));
+            let rest = &production[start..];
+            let end = rest
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("{signature} has no end"));
+            &rest[..end]
+        };
+        // The two creators that do the work: connect, then ask the verdict, then make the guard (and
+        // so the database), in that order and in their own bodies.
+        for creator in [
+            "async fn create_empty_checked(",
+            "async fn create_from_template_checked(",
+        ] {
+            let own = method(creator);
+            let connect = own
+                .find("connect_admin(")
+                .unwrap_or_else(|| panic!("{creator} no longer connects"));
+            let check = own
+                .find("capacity.check(&admin, required).await?;")
+                .unwrap_or_else(|| panic!("{creator} does not check the server capacity"));
+            let made = own
+                .find("Self::guarded(")
+                .unwrap_or_else(|| panic!("{creator} no longer makes a database"));
+            assert!(
+                connect < check && check < made,
+                "{creator}: connect, then check the capacity, then make the database"
+            );
+        }
+        // The two public creators hand it the process-wide verdict and the real need.
         for creator in [
             "pub(crate) async fn create_empty(",
             "pub(crate) async fn create_from_template(",
         ] {
-            let start = production
-                .find(creator)
-                .unwrap_or_else(|| panic!("{creator} not found"));
-            let body = &production[start..];
-            let connect = body
-                .find("connect_admin(")
-                .unwrap_or_else(|| panic!("{creator} no longer connects"));
-            let check = body
-                .find("ensure_server_capacity(&admin).await?;")
-                .unwrap_or_else(|| panic!("{creator} does not check the server capacity"));
-            let first_create = body
-                .find("CREATE DATABASE")
-                .unwrap_or_else(|| panic!("{creator} no longer creates a database"));
+            let own = method(creator);
             assert!(
-                connect < check && check < first_create,
-                "{creator}: connect, then check the capacity, then create the database"
-            );
-            // The check must come before the NEXT function starts, i.e. be this function's own.
-            let next_fn = body[1..]
-                .find("\n    pub(crate) ")
-                .map_or(body.len(), |at| at + 1);
-            assert!(
-                check < next_fn,
-                "{creator}: the capacity check is not in its own body"
+                own.contains("&SERVER_CAPACITY") && own.contains("REQUIRED_MAX_CONNECTIONS"),
+                "{creator} must pass SERVER_CAPACITY and REQUIRED_MAX_CONNECTIONS"
             );
         }
         assert_eq!(
             production
-                .matches("ensure_server_capacity(&admin).await?;")
+                .matches("capacity.check(&admin, required).await?;")
                 .count(),
             2,
-            "exactly the two creators call it"
+            "exactly the two creators ask the verdict"
+        );
+        assert_eq!(
+            production.matches("&SERVER_CAPACITY").count(),
+            2,
+            "and only the two public creators hand over the process-wide verdict"
         );
     }
 
@@ -1127,6 +1170,41 @@ mod tests {
         drop(db);
     }
 
+    /// The wiring of the sweep (VEZHA-238 TL): the cleanup of an ENDING test, when it works, sweeps the
+    /// process-wide list of databases that an earlier cleanup could not remove. The sweep above is
+    /// tested on a list of its own; this one is the guard's drop and the real `LEAKS`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn a_cleanup_that_works_sweeps_the_databases_an_earlier_cleanup_could_not_remove() {
+        let admin_url = admin_url_from_env().unwrap();
+        let left_behind = TestDb::create_empty().await.unwrap();
+        let ending = TestDb::create_empty().await.unwrap();
+        let name = left_behind.name().to_string();
+        LEAKS.remember(Leak {
+            admin_url: admin_url.clone(),
+            name: name.clone(),
+            is_template: false,
+        });
+        // The guard of `ending` removes its database; that works, so it sweeps the list.
+        drop(ending);
+        // Another test's cleanup may take the list at the same moment: wait (bounded) for the result.
+        let waited = Instant::now();
+        loop {
+            let on_server = count_databases(&admin_url, "datname = $1", &name)
+                .await
+                .unwrap();
+            if on_server == 0 && !LEAKS.names().contains(&name) {
+                break;
+            }
+            assert!(
+                waited.elapsed() < StdDuration::from_secs(10),
+                "{name} is still on the server ({on_server}) or on the list after a cleanup that works"
+            );
+            tokio::time::sleep(StdDuration::from_millis(25)).await;
+        }
+        drop(left_behind);
+    }
+
     // ---- QA of VEZHA-238: the capacity verdict against a real server, the connection error that
     // is not a capacity message, the leak line on the raw stderr of a passing test, the CI gate's
     // reaction to the two marker lines ----
@@ -1249,6 +1327,14 @@ mod tests {
             "vezha_t_leakchild",
             false,
         ));
+        // The cleanup thread of the guard also REMEMBERS the database (the next cleanup that works
+        // sweeps it, see `a_cleanup_that_works_sweeps_...`). Asserted here, in the child process, so
+        // that the list of the parent test process (and its log) is not touched (VEZHA-238 TL).
+        assert_eq!(
+            LEAKS.names(),
+            vec!["vezha_t_leakchild".to_string()],
+            "the failed cleanup of a guard is remembered, once"
+        );
     }
 
     /// The leak line is on the RAW stderr of the test process: libtest's capture throws away what a
@@ -1500,6 +1586,74 @@ mod tests {
             .await
             .expect_err("the verdict follows the working connection");
         assert!(format!("{err:#}").contains("allows only max_connections="));
+    }
+
+    /// The two creators HONOUR the verdict (VEZHA-238 TL): asked for more connections than the real
+    /// server allows, each refuses with the capacity message and makes nothing (no template is built);
+    /// asked for exactly what it allows, each makes its database. Until now only a run against a server
+    /// that really had too few connections (`scripts/ci/test-db-capacity.sh`, not part of CI) could tell
+    /// a creator that asks the verdict and ignores the answer from one that obeys it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn both_creators_refuse_a_server_with_fewer_connections_than_asked_and_make_nothing() {
+        let admin_url = admin_url_from_env().unwrap();
+        let probe = connect_postgres(&admin_url, "test-probe").await.unwrap();
+        let shown: String = probe
+            .query_one("SHOW max_connections", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let allowed: i64 = shown.trim().parse().unwrap();
+        let asked = allowed + 1;
+        let expected = max_connections_problem_for(allowed, asked).unwrap();
+        let schema = "CREATE TABLE refusal_marker (n INT PRIMARY KEY);";
+        // A throwaway template, so the real one other tests use is untouched.
+        let template = format!("{TEMPLATE_PREFIX}probe_{}", Uuid::new_v4().simple());
+        let _template_guard = DatabaseGuard::new(&admin_url, &template, true);
+
+        let refused = TestDb::create_from_template_checked(
+            &admin_url,
+            &template,
+            schema,
+            &CapacityVerdict::new(),
+            asked,
+        )
+        .await
+        .err()
+        .expect("create_from_template obeys a refusing verdict");
+        assert_eq!(format!("{refused:#}"), expected);
+        assert_eq!(
+            count_databases(&admin_url, "datname = $1", &template)
+                .await
+                .unwrap(),
+            0,
+            "a refused creation builds no template"
+        );
+        let refused = TestDb::create_empty_checked(&CapacityVerdict::new(), asked)
+            .await
+            .err()
+            .expect("create_empty obeys a refusing verdict");
+        assert_eq!(format!("{refused:#}"), expected);
+
+        // Asked for exactly what the server has (>=, not >), both make their database.
+        let verdict = CapacityVerdict::new();
+        let empty = TestDb::create_empty_checked(&verdict, allowed)
+            .await
+            .unwrap();
+        let cloned =
+            TestDb::create_from_template_checked(&admin_url, &template, schema, &verdict, allowed)
+                .await
+                .unwrap();
+        for db in [&empty, &cloned] {
+            assert_eq!(
+                count_databases(&admin_url, "datname = $1", db.name())
+                    .await
+                    .unwrap(),
+                1,
+                "{} exists",
+                db.name()
+            );
+        }
     }
 
     /// The production template: exactly one of it on the server, complete and
