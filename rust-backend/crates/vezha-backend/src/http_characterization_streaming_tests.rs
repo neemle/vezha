@@ -2840,30 +2840,67 @@ async fn the_dashboard_pushes_a_fresh_snapshot_about_every_three_seconds() {
         other => panic!("{other:?}"),
     };
     // the first message is immediate; the snapshot is rebuilt from the database
-    // every time, so a new user shows in the next one
+    // every time, so a new user shows in a later one
+    let first_at = Instant::now();
     let before = first["totalUsers"].as_i64().unwrap();
-    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "dashboard-change")
-        .await
-        .expect("connect");
-    super::oidc_stub::SeedUser::new("late-arrival@vezha.test")
-        .insert(&client)
-        .await;
-    let started = Instant::now();
-    let second = match ws
-        .expect_data("the second snapshot", Duration::from_secs(10))
-        .await
-    {
-        WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
-        other => panic!("{other:?}"),
-    };
-    let waited = started.elapsed();
-    assert_eq!(second["totalUsers"].as_i64().unwrap(), before + 1);
-    // 3 s cadence: not immediate, not far beyond it. The lower bound is 2.4 s so
-    // that a 2 s cadence is caught (TL review mutation); the insert above takes
-    // part of the 3 s interval, which is why it is not closer to 3 s.
+    // The insert runs on its own task, so that the arrival time of each snapshot below is
+    // taken when the snapshot arrives and never after a slow insert (VEZHA-228: on an
+    // overloaded host the connect and the insert took most of the 3 s interval, and the
+    // interval was then measured from the END of the insert: 1.96 s).
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let insert = tokio::spawn(async move {
+        let client = connect_postgres(&url, "dashboard-change")
+            .await
+            .expect("connect");
+        super::oidc_stub::SeedUser::new("late-arrival@vezha.test")
+            .insert(&client)
+            .await;
+    });
+    // 3 s cadence: not immediate, not far beyond it. The cadence is measured from the
+    // ARRIVAL of the first snapshot to the arrival of the fourth, over three intervals, so
+    // that a delay in reading one of them (a starved test thread) moves the result by a
+    // third of what it would move one interval. The lower bound is 2.4 s per interval so
+    // that a 2 s cadence is caught (TL review mutation; three 2 s intervals are 6 s, below
+    // the 7.2 s bound).
+    async fn next_total(ws: &mut WsClient, n: usize) -> i64 {
+        match ws
+            .expect_data(&format!("snapshot number {n}"), Duration::from_secs(30))
+            .await
+        {
+            WsEvent::Text(text) => serde_json::from_str::<serde_json::Value>(&text).expect("JSON")
+                ["totalUsers"]
+                .as_i64()
+                .unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut totals = vec![before];
+    for n in 2..=4 {
+        totals.push(next_total(&mut ws, n).await);
+    }
+    let waited = first_at.elapsed();
     assert!(
-        waited > Duration::from_millis(2400) && waited < Duration::from_secs(8),
-        "the second snapshot came after {waited:?}"
+        waited > Duration::from_millis(3 * 2400) && waited < Duration::from_secs(3 * 8),
+        "three snapshot intervals took {waited:?} (the cadence is 3 s each)"
+    );
+    // The new user shows in the snapshots built after the insert ended. On a slow host the
+    // insert can end after the fourth snapshot was built, so once it has ended a few more
+    // snapshots are read until one follows the database; the count never goes back.
+    insert.await.expect("the insert of the new user");
+    for n in 5..=7 {
+        if totals.last() == Some(&(before + 1)) {
+            break;
+        }
+        totals.push(next_total(&mut ws, n).await);
+    }
+    assert_eq!(
+        totals.last().copied(),
+        Some(before + 1),
+        "the snapshots do not follow the database: {totals:?}"
+    );
+    assert!(
+        totals.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{totals:?}"
     );
     // a client close ends the stream: the loop sees the close frame
     ws.send_close(1000, "bye").await;
@@ -6289,6 +6326,10 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
     };
     let (mut opened, mut still_open, mut wrongly_closed, mut dead) =
         (0usize, 0usize, 0usize, 0usize);
+    // how long the end of a round took to settle (the slowest round), and in how many rounds the
+    // first observation did not agree yet (VEZHA-228: evidence that the end of a round is a
+    // moment that comes, not a state that is there at once)
+    let (mut slowest_settle, mut late_rounds) = (Duration::ZERO, 0usize);
     for round in 0..rounds {
         let cleanups = hub.stream_cleanups();
         let reconnect_at = 1 + next(4) as usize;
@@ -6324,27 +6365,60 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         let new_agent = new_agent.expect("the new agent");
         wait_hub_routes_to(&hub, server, &new_agent).await;
         wait_for_stream_cleanups(&hub, cleanups + 1).await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // the terminals whose shell the NEW stream was told to start
-        let started_new = new_agent
-            .received_since(0)
-            .into_iter()
-            .filter(|r| {
-                matches!(
-                    r,
-                    Received::Command {
-                        command_type: 8,
-                        ..
+        // The round has ended, but the relay task of each terminal is still running on its own:
+        // it registers its tunnel, sends the start command, or ends when the hub closed its
+        // tunnel, and on a host that is slow that takes as long as it takes (VEZHA-228: a fixed
+        // 150 ms was not enough under load, and a socket whose relay had not yet started looked
+        // open and unregistered). So the end state is awaited, not assumed: the round is
+        // observed again and again until the hub's tunnels, the sockets that are still open and
+        // the shells the NEW stream was told to start agree on two observations in a row, or
+        // for at most 30 s. A state that does not settle (a tunnel left in the hub with its
+        // socket gone, a socket left open on a stream that ended, a terminal open that the new
+        // stream never started) is what the assertions below report, from the last observation.
+        let mut gone = vec![false; sockets.len()];
+        let mut agreed = 0;
+        let observing_since = Instant::now();
+        let observe_until = observing_since + Duration::from_secs(30);
+        let mut first_observation_agreed = true;
+        let (open_now, started_new, tunnels) = loop {
+            let checks = sockets
+                .iter_mut()
+                .zip(gone.iter_mut())
+                .map(|(ws, gone)| async move {
+                    if !*gone && !socket_is_open(ws).await {
+                        *gone = true;
                     }
-                )
-            })
-            .count();
-        let mut open_now = 0;
-        for ws in sockets.iter_mut() {
-            if socket_is_open(ws).await {
-                open_now += 1;
+                });
+            futures_util::future::join_all(checks).await;
+            let open_now = gone.iter().filter(|gone| !**gone).count();
+            // the terminals whose shell the NEW stream was told to start
+            let started_new = new_agent
+                .received_since(0)
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        Received::Command {
+                            command_type: 8,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let tunnels = hub.tunnel_count().await;
+            if tunnels == open_now && open_now <= started_new {
+                agreed += 1;
+            } else {
+                agreed = 0;
+                first_observation_agreed = false;
             }
-        }
+            if agreed >= 2 || Instant::now() >= observe_until {
+                break (open_now, started_new, tunnels);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        slowest_settle = slowest_settle.max(observing_since.elapsed());
+        late_rounds += usize::from(!first_observation_agreed);
         opened += sockets.len();
         still_open += open_now;
         if open_now > started_new {
@@ -6354,8 +6428,7 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
             wrongly_closed += started_new - open_now;
         }
         assert_eq!(
-            hub.tunnel_count().await,
-            open_now,
+            tunnels, open_now,
             "round {round}: the hub's tunnels and the open sockets differ"
         );
         assert!(
@@ -6377,7 +6450,9 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
     }
     eprintln!(
         "VEZHA-199 QA race: {rounds} rounds, {opened} terminals opened, {still_open} open at the end, \
-         {wrongly_closed} closed although the NEW stream started their shell, {dead} open and dead"
+         {wrongly_closed} closed although the NEW stream started their shell, {dead} open and dead; \
+         the end of a round was not yet settled at the first observation in {late_rounds} rounds, \
+         the slowest round took {slowest_settle:?} to settle"
     );
     // the second number is the start-command race of `register_tunnel_guarded` (the generation is
     // read at registration, the command goes to whichever stream is current at that moment)
