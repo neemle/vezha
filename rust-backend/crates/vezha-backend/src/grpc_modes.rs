@@ -911,8 +911,9 @@ impl TunnelGuard {
         self.stream_ended.load(Ordering::SeqCst)
     }
 
-    /// The generation of the agent stream this tunnel was recorded on, `None` when no stream
-    /// was registered for the server at the time (the tunnel was not recorded).
+    /// TEST ONLY: the generation of the agent stream this tunnel was recorded on, `None` when
+    /// no stream was registered for the server at the time (the tunnel was not recorded).
+    #[cfg(test)]
     pub fn generation(&self) -> Option<StreamGeneration> {
         self.generation
     }
