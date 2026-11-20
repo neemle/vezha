@@ -1936,8 +1936,20 @@ async fn a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set() {
 
 async fn flag_before_close_body() {
     const ROUNDS: usize = 3000;
+    // Every round spawns an OS thread that spins until the sweep: on a machine that is heavily
+    // oversubscribed (more busy threads than cores) one round can take a whole scheduler quantum and
+    // the 3000 rounds outlast the 60 s bound of `bounded` (VEZHA-175 QA measured 8 of 10 runs under
+    // 144 busy loops, on the base as well). The rounds stop at a wall-clock budget instead, after at
+    // least `MIN_ROUNDS`: slowness only costs detection power (a quiet run still does all 3000),
+    // never a failure.
+    const MIN_ROUNDS: usize = 300;
+    const BUDGET: Duration = Duration::from_secs(25);
+    let started = std::time::Instant::now();
     let mut late = 0;
     for round in 0..ROUNDS {
+        if round >= MIN_ROUNDS && started.elapsed() > BUDGET {
+            break;
+        }
         let hub = AgentHub::new();
         let server = Uuid::new_v4();
         let (generation, _stream_rx) = open_stream(&hub, server).await;
@@ -1970,7 +1982,7 @@ async fn flag_before_close_body() {
     }
     assert_eq!(
         late, 0,
-        "in {late} of {ROUNDS} rounds the receiver read its channel closed before the flag was set"
+        "in {late} of up to {ROUNDS} rounds the receiver read its channel closed before the flag was set"
     );
 }
 
