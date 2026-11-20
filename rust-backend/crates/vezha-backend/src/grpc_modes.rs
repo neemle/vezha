@@ -1881,20 +1881,28 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         };
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
-            let registration = self.state.agent_hub.register(sid, tx.clone()).await;
-            let generation = registration.generation;
-            // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
-            let evicted = registration.cancel;
             let hub = self.state.agent_hub.clone();
             let db_pool = self.state.business_db.clone();
             let geo = self.state.geoip_reader.clone();
             let redis = self.state.redis_conn.clone();
             let nats = self.state.nats_client.clone();
-            // Ensure a long-lived NATS relay exists for this server
-            // (survives agent reconnects)
-            hub.ensure_nats_relay(sid, nats.clone()).await;
-
+            // The registration is made INSIDE the task that owns the stream's whole life, and the
+            // handler only waits for it (VEZHA-175 TL review). tonic drops this handler future when
+            // the client resets the call; a `register` made by a future that was dropped after the
+            // map insert left a registration with a dead channel (the server showed online and
+            // every command failed) until the agent registered again. Now the task always runs to
+            // its cleanup, and a reset call just ends the stream it reads.
+            let (registered_tx, registered_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
+                let registration = hub.register(sid, tx.clone()).await;
+                let generation = registration.generation;
+                // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
+                let evicted = registration.cancel;
+                // Ensure a long-lived NATS relay exists for this server
+                // (survives agent reconnects)
+                hub.ensure_nats_relay(sid, nats.clone()).await;
+                // (an error: the handler was dropped; the stream is read and cleaned up regardless)
+                let _ = registered_tx.send(());
                 let policy_tx = tx.clone();
                 let policy_db = db_pool.clone();
                 let policy_hub = hub.clone();
@@ -1933,6 +1941,11 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // newer registration stays (VEZHA-153, VEZHA-175).
                 hub.deregister_if_current(sid, generation).await;
             });
+            // answer only once the agent is registered (as before: the welcome and the first
+            // commands then find a routable server)
+            registered_rx
+                .await
+                .map_err(|_| Status::internal("agent registration did not complete"))?;
         } else {
             hold_stream_open(tx, inbound);
         }

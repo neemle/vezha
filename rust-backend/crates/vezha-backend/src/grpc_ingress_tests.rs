@@ -5245,6 +5245,48 @@ async fn the_streams_the_breaker_refused_are_told_to_reconnect_when_the_owning_s
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_call_cancelled_while_its_registration_is_being_made_leaves_no_registration_behind() {
+    // VEZHA-175 TL review (QA minor 3). The registration is inserted into the hub before the
+    // handler has returned its response; tonic drops the handler future when the client resets the
+    // call. A handler that was dropped after the insert left a registration with a dead channel
+    // (the server showed online and every command failed) until the agent's next registration.
+    // Here the call is parked inside `register` (a reader holds the tunnel registry, so the sweep
+    // of the registration waits), the client resets it, and only then is the registry released.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let hold = hub.hold_tunnel_registry().await;
+    let channel = ingress.channel().await;
+    let connecting = tokio::spawn(async move {
+        FakeAgent::connect_on(
+            channel,
+            super::fake_agent::default_hello(server),
+            AgentScript::Obliging,
+            server,
+        )
+        .await
+    });
+    wait_online(&hub, server).await; // inserted: the handler is parked at the sweep
+    connecting.abort(); // the client resets the call
+    let _ = connecting.await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // (the server notices the reset, bounded)
+    drop(hold);
+    within("the abandoned registration to go", STEP, async {
+        while hub.is_online(server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(hub.connected_count().await, 0);
+    // and the agent can register again, as the first registration
+    let again = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    assert_eq!(notices_of(&again), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_to_redis_or_nats() {
     // VEZHA-175 (VEZHA-200 part 1): telemetry is stored AND published (Redis `SET`, NATS
     // `vezha.telemetry.accepted`) only by the stream the hub holds. The only way an older stream
