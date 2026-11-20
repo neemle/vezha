@@ -11,7 +11,7 @@
 use super::*;
 
 /// `(what, value, valid)`; keep in step with `CASES` of the agent.
-const CONTAINER_IDS: &[(&str, &str, bool)] = &[
+pub(crate) const CONTAINER_IDS: &[(&str, &str, bool)] = &[
     ("a short hex id", "c0ffee0123", true),
     (
         "a 64-hex id",
