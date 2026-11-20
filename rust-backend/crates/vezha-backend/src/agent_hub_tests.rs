@@ -2986,3 +2986,226 @@ fn the_three_tunnel_kinds_register_with_the_stop_command_of_their_session() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-175 QA: what the dev's tests did not look at. The viewer counts of a server (BR-007 on-demand
+// collection) belong to the server, not to a stream: the cleanup of an evicted stream must not reset
+// them, and a viewer that arrives after the replacement must reach the NEW stream. A storm of
+// registrations for one server, 50 servers replaced at once, two servers that swap ids, three
+// stalled agents evicted one after the other, and the memory of the breaker for many servers.
+// ---------------------------------------------------------------------------------------------
+
+/// How many `ConfigUpdate` messages are queued for the stream behind `rx` (the on-demand collectors
+/// the hub pushes when a viewer arrives or leaves).
+fn config_updates_in(rx: &mut Rx) -> usize {
+    let mut n = 0;
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if matches!(
+            message.payload,
+            Some(grpc::server_to_agent::Payload::ConfigUpdate(_))
+        ) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[tokio::test]
+async fn the_cleanup_of_an_evicted_stream_leaves_the_viewer_counts_and_the_next_viewer_reaches_the_new_stream()
+ {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open_registered(&hub, server).await;
+    // a viewer of the process list is already watching: the first one switches the collector on
+    assert_eq!(hub.increment_viewers(server, "processes").await, 1);
+    assert_eq!(config_updates_in(&mut old_rx), 1);
+    // the agent reconnects: the old stream is evicted and its cleanup runs
+    let (new, mut new_rx) = open_registered(&hub, server).await;
+    assert!(old.cancel.is_cancelled());
+    assert!(!hub.deregister_if_current(server, old.generation).await);
+    // the viewer count is the server's: it is still 1, so a second viewer makes 2 (a reset to 0 by
+    // the cleanup would answer 1 and switch the collector on again for nobody)
+    assert_eq!(
+        hub.increment_viewers(server, "processes").await,
+        2,
+        "the cleanup of the evicted stream reset the viewer count of the server"
+    );
+    // a viewer of ANOTHER feature arrives after the replacement: its config goes to the new stream only
+    assert_eq!(hub.increment_viewers(server, "services").await, 1);
+    assert_eq!(config_updates_in(&mut new_rx), 1);
+    let (lines, closed) = drain(&mut old_rx);
+    assert!(closed);
+    assert!(
+        lines.iter().all(|l| l.starts_with("evicted")),
+        "the evicted stream was sent more than its notice: {lines:?}"
+    );
+    // the end of the new stream does not reset them either (documented: counts outlive streams)
+    assert!(hub.deregister_if_current(server, new.generation).await);
+    assert_eq!(hub.increment_viewers(server, "processes").await, 3);
+}
+
+/// 1000 registrations of one server in a row (a storm): the breaker lets three evictions through,
+/// refuses the rest, keeps at most three times, and the registrations stay cheap.
+#[tokio::test]
+async fn a_storm_of_registrations_for_one_server_costs_three_evictions_and_bounded_memory() {
+    bounded(
+        "a_storm_of_registrations_for_one_server_costs_three_evictions_and_bounded_memory",
+        async {
+            const STORM: usize = 1000;
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let started = std::time::Instant::now();
+            let mut incumbent = open_registered(&hub, server).await;
+            let mut evicted = 0;
+            for _ in 0..STORM {
+                if replace_and_see_if_evicted(&hub, server, &mut incumbent).await {
+                    evicted += 1;
+                }
+            }
+            eprintln!(
+                "storm: {STORM} registrations of one server in {:?}",
+                started.elapsed()
+            );
+            assert_eq!(evicted, EVICTION_FLAP_MAX, "only the allowance is evicted");
+            assert_eq!(hub.eviction_log_len(), 1);
+            assert!(hub.eviction_log_entries() <= EVICTION_FLAP_MAX);
+            assert_eq!(hub.connected_count().await, 1);
+            assert_eq!(
+                hub.current_generation(server).await,
+                Some(incumbent.0.generation)
+            );
+            assert!(routed(&hub, server).await);
+        },
+    )
+    .await;
+}
+
+/// 50 servers each replaced once, all at the same time on a multi-thread runtime: each old stream
+/// is told exactly once and cancelled, no new stream is told anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_servers_replaced_at_once_tell_each_old_stream_exactly_once() {
+    bounded(
+        "fifty_servers_replaced_at_once_tell_each_old_stream_exactly_once",
+        async {
+            let hub = AgentHub::new();
+            let mut firsts = Vec::new();
+            for _ in 0..50 {
+                let server = Uuid::new_v4();
+                firsts.push((server, open_registered(&hub, server).await));
+            }
+            let mut tasks = Vec::new();
+            for (server, _) in &firsts {
+                let (hub, server) = (hub.clone(), *server);
+                tasks.push(tokio::spawn(async move {
+                    open_registered(&hub, server).await
+                }));
+            }
+            let mut news = Vec::new();
+            for task in tasks {
+                news.push(task.await.expect("task"));
+            }
+            for ((_, (old, mut old_rx)), (new, mut new_rx)) in firsts.into_iter().zip(news) {
+                assert_eq!(drain(&mut old_rx), (vec![evicted_line()], true));
+                assert!(old.cancel.is_cancelled());
+                assert_eq!(drain(&mut new_rx), (vec![], false));
+                assert!(!new.cancel.is_cancelled());
+            }
+            assert_eq!(hub.connected_count().await, 50);
+        },
+    )
+    .await;
+}
+
+/// Two machines swap their server ids: the machine of `a` now presents `b` and the other way
+/// round. Each id is replaced once, each old stream is told once, each new one nothing, and the
+/// hub routes each id to the stream that registered last.
+#[tokio::test]
+async fn two_servers_swapping_ids_evict_each_other_once_per_id() {
+    let hub = AgentHub::new();
+    let (id_a, id_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (a1, mut a1_rx) = open_registered(&hub, id_a).await;
+    let (b1, mut b1_rx) = open_registered(&hub, id_b).await;
+    let (a2, mut a2_rx) = open_registered(&hub, id_b).await; // the machine of a now says b
+    let (b2, mut b2_rx) = open_registered(&hub, id_a).await; // the machine of b now says a
+    assert_eq!(drain(&mut a1_rx), (vec![evicted_line()], true));
+    assert_eq!(drain(&mut b1_rx), (vec![evicted_line()], true));
+    assert!(a1.cancel.is_cancelled() && b1.cancel.is_cancelled());
+    assert_eq!(drain(&mut a2_rx), (vec![], false));
+    assert_eq!(drain(&mut b2_rx), (vec![], false));
+    assert!(!a2.cancel.is_cancelled() && !b2.cancel.is_cancelled());
+    assert_eq!(hub.current_generation(id_b).await, Some(a2.generation));
+    assert_eq!(hub.current_generation(id_a).await, Some(b2.generation));
+    assert_eq!(hub.eviction_log_len(), 2);
+    assert_eq!(hub.eviction_log_entries(), 2);
+}
+
+/// Three streams that never read their channel, replaced one after the other (three evictions in a
+/// row): every registration returns at once, every old stream is cancelled, and when the bound of
+/// each waiting notice has passed no stream's channel is held by the hub any more.
+#[tokio::test(start_paused = true)]
+async fn three_stalled_agents_evicted_in_a_row_cost_the_registration_nothing_and_release_their_channels()
+ {
+    bounded(
+        "three_stalled_agents_evicted_in_a_row_cost_the_registration_nothing_and_release_their_channels",
+        async {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let mut stalled = Vec::new();
+            for _ in 0..3 {
+                stalled.push(open_full_stream(&hub, server).await);
+            }
+            let (live, _live_rx) = open_registered(&hub, server).await;
+            for (old, _) in &stalled[..3] {
+                assert!(
+                    old.cancel.is_cancelled(),
+                    "a stalled stream was not cancelled"
+                );
+            }
+            assert_eq!(hub.current_generation(server).await, Some(live.generation));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(EVICTION_SEND_TIMEOUT + Duration::from_secs(1)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            for (_, rx) in &mut stalled {
+                let (_lines, closed) = drain(rx);
+                assert!(closed, "a bounded eviction send outlived its bound");
+            }
+        },
+    )
+    .await;
+}
+
+/// The memory of the breaker for many distinct servers: 100 000 servers each replaced once leave
+/// 100 000 entries until a quiet window has passed and any registration sweeps them. The size is
+/// printed (resident set before and after, Linux only) for the QA report.
+#[tokio::test(start_paused = true)]
+async fn the_breaker_memory_for_a_hundred_thousand_servers_is_swept_after_a_quiet_window() {
+    const SERVERS: usize = 100_000;
+    fn rss_kb() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    }
+    let hub = AgentHub::new();
+    let before = rss_kb();
+    for _ in 0..SERVERS {
+        let server = Uuid::new_v4();
+        let (first, _first_rx) = open_registered(&hub, server).await;
+        let (second, _second_rx) = open_registered(&hub, server).await;
+        assert!(first.cancel.is_cancelled());
+        // the stream ends: the hub keeps nothing of it, only the breaker remembers the eviction
+        assert!(hub.deregister_if_current(server, second.generation).await);
+    }
+    assert_eq!(hub.eviction_log_len(), SERVERS);
+    assert_eq!(hub.connected_count().await, 0);
+    let during = rss_kb();
+    tokio::time::advance(EVICTION_FLAP_WINDOW + Duration::from_secs(1)).await;
+    let (_fresh, _rx) = open_registered(&hub, Uuid::new_v4()).await;
+    assert_eq!(hub.eviction_log_len(), 0, "expired entries stay in memory");
+    eprintln!(
+        "breaker memory: {SERVERS} servers: VmRSS before {before:?} kB, with the entries {during:?} kB"
+    );
+}
