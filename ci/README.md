@@ -43,9 +43,13 @@ a branch of the action repository whose only difference to `master` is a hard-co
 second place for the version. The Dockerfiles (`FROM rust:1.100-...`, `ARG RUST_VERSION=1.100`) and
 the `README.md` stack table cannot run a script, so they keep a literal, and
 `scripts/ci/check-toolchain-pin.sh` (first step of `lint-rust`, no Rust needed) fails when any
-literal in `.github/workflows`, `Dockerfile*`, `docker/Dockerfile*` or `README.md` differs from
-`ci/RUST_VERSION` (MAJOR.MINOR for the Docker tags, the full version otherwise) or when a
-`dtolnay/rust-toolchain` step does not take its version from the `rust-version` step. The
+literal in `.github/workflows`, `.github/actions`, any `Dockerfile` / `Dockerfile.*` / `*.Dockerfile`
+or `README.md` differs from `ci/RUST_VERSION` (MAJOR.MINOR for the Docker tags, the full version
+otherwise) or when a `dtolnay/rust-toolchain` step does not take its version from the `rust-version`
+step (the literal forms it reads: `rust:1.x`, `RUST_VERSION=1.x` / `: 1.x`, `RUSTUP_TOOLCHAIN`,
+`rustup toolchain install|default 1.x`, `toolchain: 1.x` plain, quoted or in `[ ]`, `Rust 1.x`; it
+does not read a list with other entries, prose like `rustc 1.x`, or `docker-compose.yml` /
+`stack/stack.yml` images, and it flags prose such as `Rust 1.0` or `Rust 1.75` that is not a pin). The
 Dockerfile ARGs are deliberately NOT fed from the file by the `docker/build-push-action` steps:
 the ARG is MAJOR.MINOR (the patch floats), the file is MAJOR.MINOR.PATCH, and the local builds
 (`docker compose`, `scripts/build-*.sh`) use the defaults anyway, so the guard is what keeps them
@@ -158,9 +162,13 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
   gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
   file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
-  (backend 171 in 26). A NEW `clippy.toml` is not tracked by cargo's fingerprint until a source file
-  changes (a warm `target/` keeps the old result): touch a source file or run `cargo clean -p vezha-backend`
-  when experimenting.
+  (backend 171 in 26). Creating a `clippy.toml` is not tracked by cargo's fingerprint until a
+  source file changes (a warm `target/` keeps the old result); editing or deleting an existing one is (QA of
+  VEZHA-190, Rust 1.100). Touch a source file or run `cargo clean -p vezha-backend` when experimenting.
+  `crates/vezha-backend/tests/clippy_threshold_canary.rs` pins the value: a 177-byte error under
+  `#[expect(clippy::result_large_err)]`, so a threshold raised above 177 makes the gate fail on
+  `unfulfilled_lint_expectations` instead of silently hiding larger errors; change the array length with
+  the threshold.
 - **Held-back dependency update.** `rust-backend/Cargo.lock` keeps `uuid` at 1.23.1 although
   1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
   the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`
