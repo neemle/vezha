@@ -848,7 +848,8 @@ impl Drop for TunnelGuard {
         let own = self.stream_ended.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                remove_own_entry(&mut senders.write().await, &session_id, &own);
+                let mut tunnels = senders.write().await;
+                remove_own_entry(&mut tunnels, &session_id, &own);
             });
         } else {
             warn!(
