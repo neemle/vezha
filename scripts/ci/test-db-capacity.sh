@@ -44,9 +44,12 @@ else
 fi
 
 fail=0
-check() { # check DESCRIPTION CONDITION-EXIT-CODE
-  if [ "$2" -eq 0 ]; then echo "test-db-capacity: ok: $1"; else echo "test-db-capacity: FAIL: $1" >&2; fail=1; fi
+check() { # check DESCRIPTION COMMAND [ARGS...]: holds when the command succeeds
+  local what=$1
+  shift
+  if "$@"; then echo "test-db-capacity: ok: ${what}"; else echo "test-db-capacity: FAIL: ${what}" >&2; fail=1; fi
 }
+not() { ! "$@"; }
 
 # Compile first, so that the time bound measures the tier and not the build.
 (cd rust-backend && cargo test -p vezha-backend --locked --no-run >/dev/null 2>&1) || {
@@ -61,20 +64,23 @@ rc=$?
 set -e
 took=$((SECONDS - started))
 
-check "the gate failed (exit $rc)" "$([ "$rc" -ne 0 ] && echo 0 || echo 1)"
-check "it failed fast (${took} s, bound ${bound} s)" "$([ "$took" -le "$bound" ] && echo 0 || echo 1)"
+message_with_a_url() { grep -F 'allows only max_connections=' "$log" | grep -qF 'postgres://'; }
 distinct=$(grep -ohE 'the disposable Postgres allows only max_connections=.*section 2\.' "$log" | sort -u | wc -l)
-check "exactly one distinct refusal message (${distinct})" "$([ "$distinct" -eq 1 ] && echo 0 || echo 1)"
-check "the refusal names the server's cap (${cap})" "$(grep -qF "allows only max_connections=${cap}," "$log" && echo 0 || echo 1)"
-# The refusal text quotes "sorry, too many clients already"; a REAL server error is `FATAL: sorry, ...`.
-check "no real FATAL 'too many clients' error from the server" "$(grep -qE 'FATAL: +sorry, too many clients' "$log" && echo 1 || echo 0)"
-check "no LEAKED DATABASE line" "$(grep -qF 'pg_test_harness: LEAKED DATABASE' "$log" && echo 1 || echo 0)"
 closing=$(grep -c '^backend-tests: db: FAIL: the disposable Postgres has too few connections' "$log" || true)
-check "the gate says its closing message once (${closing})" "$([ "$closing" -eq 1 ] && echo 0 || echo 1)"
-check "no database name or password in the message (no 'postgres://')" "$(grep -F 'allows only max_connections=' "$log" | grep -qF 'postgres://' && echo 1 || echo 0)"
+
+check "the gate failed (exit ${rc})" test "$rc" -ne 0
+check "it failed fast (${took} s, bound ${bound} s)" test "$took" -le "$bound"
+check "exactly one distinct refusal message (${distinct})" test "$distinct" -eq 1
+check "the refusal names the server's cap (${cap})" grep -qF "allows only max_connections=${cap}," "$log"
+# The refusal text quotes "sorry, too many clients already"; a REAL server error is `FATAL: sorry, ...`.
+check "no real FATAL 'too many clients' error from the server" not grep -qE 'FATAL: +sorry, too many clients' "$log"
+check "no LEAKED DATABASE line" not grep -qF 'pg_test_harness: LEAKED DATABASE' "$log"
+check "the gate says its closing message once (${closing})" test "$closing" -eq 1
+check "no connection URL (no 'postgres://') in the refusal" not message_with_a_url
 if command -v psql >/dev/null 2>&1; then
-  left=$(psql "$url" -Atc "select count(*) from pg_database where datname like 'vezha\\_t\\_%' or datname like 'vezha\\_tpl\\_%'")
-  check "no test database or template was created or left on the server (${left})" "$([ "$left" -eq 0 ] && echo 0 || echo 1)"
+  # Test databases only: a template of an earlier run at a higher cap may legitimately be on the server.
+  left=$(psql "$url" -Atc "select count(*) from pg_database where datname ~ '^vezha_t_[0-9a-f]{32}\$'")
+  check "no test database was created or left on the server (${left})" test "$left" -eq 0
 else
   echo "test-db-capacity: NOTICE: no psql; the leftover-database check is skipped"
 fi
