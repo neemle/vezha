@@ -8,7 +8,8 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain; **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `test-toolchain-pin.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`) and its self-test; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
+| `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
 
@@ -60,6 +61,56 @@ the ARG is MAJOR.MINOR (the patch floats), the file is MAJOR.MINOR.PATCH, and th
 (`docker compose`, `scripts/build-*.sh`) use the defaults anyway, so the guard is what keeps them
 in step. A bump is: edit `ci/RUST_VERSION`, then the guard lists every other file to change.
 
+### The agent tests (VEZHA-223)
+
+Until VEZHA-223 no job ran the agent's `cargo test`: `ci.yml` built the agent and ran its fmt and clippy
+baselines, so its 58 tests (14 of them added by VEZHA-196: the `docker_input` validators and the tests
+that serve a fake Docker API on a unix socket) ran by hand only. The job `test-agent` runs
+`bash scripts/ci/agent-tests.sh` (toolchain from `ci/RUST_VERSION` through `setup-rust.sh`, `protoc` from apt,
+`Swatinem/rust-cache` with `key: agent-tests`, a cache written by `main` only, like the neighbours). The
+script is built like `backend-tests.sh`:
+
+- it runs `cargo test --locked` in `agent/` under GNU `timeout` (`VEZHA_CI_AGENT_TIMEOUT`, 900 s; the step limit
+  is 20 minutes, the job 35), so a hanging test fails with "TIMED OUT after N s" instead of at the job limit;
+- the run is green only when `test result:` lines exist, none reports a failed test, and the summed `passed`
+  count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction).
+  Zero tests, no `test result:` line, or a count under the floor fail with the reason; a higher count passes and
+  prints the line to raise the floor to ("raise it: set 'agent <n>'"). Lower the floor only in the commit that
+  removes tests on purpose. The `agent` line must be there exactly once with 1 to 9 digits (two lines, or a 20-digit
+  number, would make the comparison fail with status 2, which an `if` reads as "not below the floor": the check
+  would be skipped; this is stricter than `floor_of` in `backend-tests.sh`, see "NOT proven");
+- `RUST_TEST_NOCAPTURE` must be unset (the script refuses to start): it makes passing tests print their output into
+  the stream the `test result:` lines are counted from. Exit 124 or 137 is called a timeout only when the bound
+  has run out; 137 earlier (the out-of-memory killer) is reported as a failure of its own;
+- Linux (or macOS) only: on another system the Unix-only tests are compiled out and the script refuses to run.
+  The tests need no Docker daemon (the fake socket lives in a temp directory), no network and no root; they pass as
+  root and as an ordinary user. `backend-tests.sh` reads only the `plain` and `db` lines of the floor file, so the
+  `agent` line does not touch the backend tiers (the awk of its `floor_of` matches the first word exactly).
+
+`scripts/ci/test-agent-tests.sh` is the self-test of the script. It runs in `lint-rust`, next to the pin guard's
+self-test, because it needs no compile: it runs the script against a fake `cargo` that prints canned
+`test result:` lines and checks the exit status and the message for the floor met exactly (no notice),
+above the floor (the notice), counts summed over several test binaries, one test below the floor, zero tests
+(also only ignored ones), no `test result:` line, a failing test and a compile error (`cargo` exits 101), a failed
+count with exit 0, a hanging `cargo` (the timeout), an invalid timeout, a missing or non-numeric `agent` line,
+a missing floor file and a missing `agent/` directory. The QA round (VEZHA-223) added: two `agent` lines, a 20-digit
+floor, trailing blanks, CRLF line ends (fails closed), `058` (decimal), comment lines that name the tier, result
+lines with `measured` / `filtered out` counts, a failed count in one of several binaries, a doc-tests binary with
+no test, indented and mid-line `test result:` text (not counted), a result line on stderr, a 150000-line log,
+`RUST_TEST_NOCAPTURE` and an argument (refused), exit 124 / 137 before the bound (a failure, not a timeout), a
+`cargo` that ignores SIGTERM (ended by `--kill-after`, exit 137 after the bound), and that no temp directory is left
+after a normal run, a failed run and a SIGTERM. It also checks that `cargo` is called as `cargo test --locked` in
+`agent/` (and is not started at all on a bad floor or a refused variable), and that `test-floor.txt` has exactly one
+`plain`, `db` and `agent` line as read by the real `floor_of` cut out of `backend-tests.sh`. It takes about 25 s
+(one case waits for the 15 s `--kill-after`).
+
+Locally (Linux, or a Linux container with `protoc`; see "Running the scripts locally" for the container form):
+
+```sh
+bash scripts/ci/test-agent-tests.sh   # the self-test, about 25 seconds
+bash scripts/ci/agent-tests.sh        # the real run
+```
+
 ### The database tier
 
 `start-postgres.sh` runs `neemle/pg.lite:18` **pinned by digest** (PostgreSQL 18.6, one static
@@ -99,7 +150,7 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 | `fmt-agent.txt` | `<diff lines> rustfmt <file>`: the agent is not formatted yet | a file gets more diff lines in `cargo fmt --check`, or a clean file becomes unformatted |
 | `audit-backend.txt`, `audit-agent.txt` | `<RUSTSEC id> <crate>` plus the **reason** as comment lines above it; vulnerabilities, unmaintained, unsound and yanked | an (id, crate) pair is not listed |
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
-| `test-floor.txt` | `plain <n>` / `db <n>`: minimum passed tests per tier | a tier ran fewer tests, none, or printed no `test result:` line |
+| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers) and `agent <n>` (the host agent): minimum passed tests | a tier ran fewer tests, none, or printed no `test result:` line |
 
 The gates fail closed: a missing baseline file or a duplicated baseline entry is an error with one
 clear line, and `clippy-gate.sh` rejects a report that is empty, not cargo JSON, or has no successful
@@ -146,7 +197,7 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   `/ci/`, `/scripts/ci/` and `/.github/` plus a baseline-guard check is a follow-up.
 - **Audit key is `(RUSTSEC id, crate)`, not the version:** a second vulnerable version of an
   already accepted crate is invisible, and so is a second yanked version.
-- **Test floors** (`test-floor.txt`) sum every `test result:` line (doc-tests and multiple
+- **Test floors** (`test-floor.txt`, `agent` included) sum every `test result:` line (doc-tests and multiple
   binaries included). An equal count with different tests is not detected, and the "raise
   the floor" notice does not fail, so the floors lag until someone raises them.
 - **Agent lint coverage** is Linux without the `enigo` feature and without
@@ -258,6 +309,8 @@ docker stop vezha-ci-pg
 Without Docker networks (Linux/macOS host): `scripts/test-db.sh start` (a long-lived container
 on 127.0.0.1:54330, see `rust-backend/TESTING.md`), then
 `VEZHA_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54330/postgres scripts/ci/backend-tests.sh all`.
+`agent-tests.sh` needs no database either (`apt-get install -y protobuf-compiler` first); run it the same
+way with `bash scripts/ci/agent-tests.sh` as the last command.
 The gates (`fmt-gate.sh`, `clippy-gate.sh`, `audit-gate.sh`) need no database; run them the same
 way (replace the last two lines of the container command, `clippy-gate.sh agent` needs
 `apt-get install -y protobuf-compiler` first).
@@ -321,6 +374,17 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   revision: the only difference to the `@1.100.0` branch is the input), that `shell: bash` with
   `bash scripts/ci/rust-version.sh` works in Git Bash on the Windows runner and with the macOS system bash 3.2,
   and the Windows / macOS builds themselves (also not run here: only `x86_64-pc-windows-gnu` was checked).
+- **The `test-agent` job** (VEZHA-223): `agent-tests.sh` and its self-test were run in clean Linux containers
+  (`rust:1.100.0`, Debian, as root and as an ordinary user) and the workflow was only parsed, so the job itself never
+  ran on a GitHub runner: the Ubuntu `protoc`, the `rust-cache` key `agent-tests`, the 15 minute bound against the real
+  runner's cold build time, and that the 58 tests also pass on `ubuntu-latest` (a hosted runner has a docker
+  daemon, which these tests never touch). The floor counts a Linux build without the `enigo` feature; macOS and
+  Windows are not covered by it. Two limits of the script itself (found by the QA round, shown on a toy crate and
+  a fake `cargo`, not fixed): the count is of `test result:` lines, so a test whose child process writes such a line
+  to the inherited stdout (libtest does not capture that) inflates the sum, and a child that leaves the process group
+  (`setsid`) and keeps the pipe open holds the script past the bound, until the step limit; the agent's tests do
+  neither. `floor_of` in `backend-tests.sh` still has the weakness the agent script no longer has (two lines of one
+  tier skip the floor comparison).
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).
