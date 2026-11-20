@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
@@ -42,10 +42,41 @@ impl ViewerCounts {
 /// later registration always has a higher value than an earlier one.
 pub type StreamGeneration = u64;
 
+/// What [`AgentHub::register`] hands the stream that registered (VEZHA-175).
+pub struct StreamRegistration {
+    /// The generation of the registration.
+    pub generation: StreamGeneration,
+    /// Cancelled by the hub when a newer stream replaces this registration and EVICTS it (it
+    /// was sent `SessionEvicted` first): the stream's read loop then ends, so it can no longer
+    /// store telemetry, publish or deliver tunnel bytes. Its cleanup still runs.
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// FLAP BREAKER (VEZHA-175). Replacing a live registration evicts the old stream, but the REAL
+/// agent answers `SessionEvicted` by ending its stream and reconnecting after a FIXED 5 s
+/// (`agent/src/grpc/stream.rs`, `run_agent_loop`), and fielded agents cannot be changed: two live
+/// processes with one server id (a cloned machine, a server without an identity secret) would
+/// evict each other every ~5 s for ever. So the hub evicts at most this many streams of one
+/// server within [`EVICTION_FLAP_WINDOW`]; a replacement beyond that is not an eviction (the newer
+/// registration still owns the hub entry, the older stream is not told and not cancelled, its
+/// telemetry is refused by the generation guard) and logs a warning.
+pub(crate) const EVICTION_FLAP_MAX: usize = 3;
+/// The window of [`EVICTION_FLAP_MAX`]: an eviction counts for this long, so a server that has
+/// been quiet for a window has all its allowance back (the breaker resets, sliding).
+pub(crate) const EVICTION_FLAP_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// How long a message for a replaced stream (the stops of its sessions, the notice) waits for
+/// room in its full channel before it is dropped: the registration never waits for it.
+pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
+pub(crate) const SESSION_EVICTED_REASON: &str =
+    "replaced by a newer connection with the same server identity";
+
 /// The live registration of a server: the stream that owns it and its outbound channel.
 struct Registration {
     generation: StreamGeneration,
     tx: AgentTx,
+    /// Cancelled when a newer stream evicts this one (see [`StreamRegistration::cancel`]).
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// One browser tunnel (a terminal, VNC or docker-exec session) as the hub keeps it (VEZHA-199).
@@ -60,15 +91,113 @@ struct TunnelEntry {
     tx: mpsc::Sender<Vec<u8>>,
     /// Set just before the hub drops `tx` because the stream ended (see [`TunnelGuard`]).
     stream_ended: Arc<AtomicBool>,
+    /// The command type that stops the agent-side session (VEZHA-175): when a newer stream
+    /// replaces the stream that runs the session, the hub sends it to the OLD stream before it
+    /// lets the old stream's channel go (the replaced live agent would keep the shell otherwise).
+    stop_cmd: Option<i32>,
+}
+
+/// A tunnel the hub closed because the stream that owned it was replaced or ended.
+struct ClosedTunnel {
+    session_id: String,
+    generation: StreamGeneration,
+    stop_cmd: Option<i32>,
+}
+
+/// Eviction times of the flap breaker: per server, the times of its evictions inside the window.
+/// Memory is bounded: at most [`EVICTION_FLAP_MAX`] times per server, and a server is forgotten
+/// once all its times have expired (swept at most once per window, on a registration).
+struct EvictionLog {
+    /// How many evictions of one server fit in a window (`usize::MAX`: the breaker is off, TEST).
+    max: usize,
+    by_server: HashMap<Uuid, VecDeque<tokio::time::Instant>>,
+    last_sweep: tokio::time::Instant,
+}
+
+impl EvictionLog {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            by_server: HashMap::new(),
+            last_sweep: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Forgets the times older than the window of one server.
+    fn prune(times: &mut VecDeque<tokio::time::Instant>, now: tokio::time::Instant) {
+        while times
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= EVICTION_FLAP_WINDOW)
+        {
+            times.pop_front();
+        }
+    }
+
+    /// Drops every server whose times have all expired; runs at most once per window.
+    fn sweep(&mut self, now: tokio::time::Instant) {
+        if now.duration_since(self.last_sweep) < EVICTION_FLAP_WINDOW {
+            return;
+        }
+        self.last_sweep = now;
+        self.by_server.retain(|_, times| {
+            Self::prune(times, now);
+            !times.is_empty()
+        });
+    }
+
+    /// Asks to evict a stream of `server_id` now. `Ok(())`: allowed, and recorded. `Err(n)`: the
+    /// server already had `n` evictions inside the window; nothing is recorded (a refusal does
+    /// not extend the breaker, so a quiet window resets it).
+    fn admit(&mut self, server_id: Uuid, now: tokio::time::Instant) -> Result<(), usize> {
+        if self.max == usize::MAX {
+            return Ok(());
+        }
+        let times = self.by_server.entry(server_id).or_default();
+        Self::prune(times, now);
+        if times.len() >= self.max {
+            let seen = times.len();
+            if times.is_empty() {
+                self.by_server.remove(&server_id);
+            }
+            return Err(seen);
+        }
+        times.push_back(now);
+        Ok(())
+    }
+}
+
+/// What the flap breaker decided for one registration.
+enum FlapVerdict {
+    /// Nothing live was replaced (a first registration, or after the previous stream ended).
+    NoIncumbent,
+    /// A live stream was replaced and may be evicted (and the eviction is recorded).
+    Evict,
+    /// A live stream was replaced, but the server already had `evictions` evictions inside the
+    /// window: it is not evicted.
+    Refuse { evictions: usize },
+}
+
+/// The command that stops one agent-side session (`stop_cmd` is the stop command of its kind:
+/// terminal, VNC or docker exec; every one names its session in `session_id`).
+fn stop_message(stop_cmd: i32, session_id: &str) -> grpc::ServerToAgent {
+    grpc::ServerToAgent {
+        payload: Some(grpc::server_to_agent::Payload::Command(grpc::Command {
+            command_id: Uuid::new_v4().to_string(),
+            command_type: stop_cmd,
+            params: HashMap::from([("session_id".to_string(), session_id.to_string())]),
+        })),
+    }
 }
 
 /// Shared registry for connected agents, telemetry, and command routing.
 pub struct AgentHub {
     /// One registration per server: the NEWEST stream. An older stream for the same
-    /// server is replaced and no longer routed to, but it can still end later; only
+    /// server is replaced and no longer routed to (and, unless the flap breaker refuses, evicted:
+    /// told `SessionEvicted` and cancelled, VEZHA-175), but it can still end later; only
     /// the stream whose generation is stored here may remove the entry
-    /// ([`AgentHub::deregister_if_current`]). The lock is held only for map operations, never
-    /// across a send to an agent (see `AgentHub::sender_of`).
+    /// ([`AgentHub::deregister_if_current`]) or store telemetry ([`AgentHub::store_telemetry`]).
+    /// The lock is held only for map operations, never across a send to an agent (see
+    /// `AgentHub::sender_of`).
     connections: RwLock<HashMap<Uuid, Registration>>,
     /// Source of [`StreamGeneration`] values; read and advanced only while the
     /// `connections` write lock is held, so generations follow registration order.
@@ -90,14 +219,20 @@ pub struct AgentHub {
     /// ([`AgentHub::deregister_if_current`]): dropping the sender is what tells the relay
     /// loop of the browser WebSocket that the session is over (VEZHA-199).
     ///
-    /// LOCK ORDER of the hub (VEZHA-199): `tunnel_senders` -> `connections` ->
+    /// LOCK ORDER of the hub (VEZHA-199, VEZHA-175): `tunnel_senders` -> `connections` ->
     /// `latest_telemetry`, and no lock is taken against that order. Only
     /// [`AgentHub::register_tunnel_guarded`] holds two of the first pair at once
     /// (`tunnel_senders` write, then `connections` read, so that reading the generation and
     /// inserting the entry are one step as seen by a stream's end); only
-    /// [`AgentHub::deregister_if_current`] takes `connections` and then `latest_telemetry`.
-    /// The sweep of a generation's tunnels runs AFTER `connections` is released, never
-    /// inside it (that would be `connections` -> `tunnel_senders`, the inverted order).
+    /// [`AgentHub::deregister_if_current`] and [`AgentHub::store_telemetry`] take `connections`
+    /// and then `latest_telemetry` (the store holds the `connections` READ lock across its
+    /// insert, so a registration replacing the stream cannot slip between the generation check
+    /// and the write). The sweep of a generation's tunnels runs AFTER `connections` is released,
+    /// never inside it (that would be `connections` -> `tunnel_senders`, the inverted order).
+    /// The flap breaker (`eviction_log`) is a plain `std::sync::Mutex`, a LEAF: nothing is
+    /// awaited and no other lock is taken while it is held. NO lock is held while a message is
+    /// sent to a replaced stream (`AgentHub::notify_replaced_stream`: `try_send`, and a spawned
+    /// bounded send when the channel is full).
     tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
@@ -114,6 +249,9 @@ pub struct AgentHub {
     /// Per-server on-demand config received from business-api via NATS.
     /// Merged into push_collection_config output on the ingress side.
     remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,
+    /// The flap breaker's memory: when each server's streams were last evicted (VEZHA-175).
+    /// Bounded: at most [`EVICTION_FLAP_MAX`] times per server, expired servers swept.
+    eviction_log: Mutex<EvictionLog>,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
@@ -128,6 +266,11 @@ struct RemoteOnDemand {
 
 impl AgentHub {
     pub fn new() -> Arc<Self> {
+        Self::with_flap_limit(EVICTION_FLAP_MAX)
+    }
+
+    /// A hub whose flap breaker allows `max_evictions` evictions per server per window.
+    fn with_flap_limit(max_evictions: usize) -> Arc<Self> {
         Arc::new(Self {
             connections: RwLock::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
@@ -141,6 +284,7 @@ impl AgentHub {
             nats_for_config: RwLock::new(None),
             cluster_collectors: RwLock::new(HashMap::new()),
             remote_on_demand: RwLock::new(HashMap::new()),
+            eviction_log: Mutex::new(EvictionLog::new(max_evictions)),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
         })
@@ -391,45 +535,178 @@ impl AgentHub {
     }
 
     /// Registers `tx` as the stream the hub routes to for `server_id` and returns the
-    /// generation of this registration. An existing registration of the same server
-    /// is REPLACED (the newest stream wins): its sender is dropped here, and the old
-    /// stream is not told (explicit eviction is VEZHA-175). The caller keeps the
-    /// generation and hands it to [`AgentHub::deregister_if_current`] when its stream
-    /// ends, so that a replaced stream's late cleanup cannot remove a newer one.
+    /// generation of this registration and the token that ends the stream's read loop when it
+    /// is evicted. An existing registration of the same server is REPLACED (the newest stream
+    /// wins) and the old stream is EVICTED (VEZHA-175, spec BR-022):
+    ///
+    /// 1. the stop command of every session of the tunnels this registration closes (below) goes
+    ///    to the OLD stream first, then `SessionEvicted` with a static reason, and only then its
+    ///    sender is dropped, so the old agent's channel ends after the notice (the old live
+    ///    agent would otherwise keep its shells until its own stream ends);
+    /// 2. the old stream's cancel token fires, so its read loop ends and it can no longer store
+    ///    telemetry, publish or deliver tunnel bytes; its cleanup still runs and, holding the old
+    ///    generation, leaves this registration alone ([`AgentHub::deregister_if_current`]).
+    ///
+    /// Nothing is awaited under a hub lock and nothing waits for the old stream: the messages are
+    /// queued with `try_send`, and when its channel is full (an agent that stopped reading) a
+    /// spawned task tries for [`EVICTION_SEND_TIMEOUT`] and gives up; the loop is cancelled
+    /// either way. The NEW stream is told nothing.
+    ///
+    /// FLAP BREAKER: more than [`EVICTION_FLAP_MAX`] evictions of one server within
+    /// [`EVICTION_FLAP_WINDOW`] are not performed (two live processes with one server id would
+    /// otherwise evict each other every ~5 s: the real agent reconnects after a fixed 5 s). The
+    /// replacement then behaves as before VEZHA-175: the newer registration owns the entry, the
+    /// older stream is neither told nor cancelled (its sessions are still stopped, because their
+    /// tunnels are closed), its sender is dropped, and its telemetry is refused by the
+    /// generation guard. A warning names the server and the counts.
     ///
     /// The tunnels of the streams this registration replaces are closed here, not when those
     /// streams are noticed to be dead (VEZHA-199, see [`AgentHub::close_tunnels_where`]): a
     /// replaced stream is superseded, nothing can reach its sessions any more. This takes
     /// the `tunnel_senders` write lock after `connections` is released (lock order).
-    pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamGeneration {
+    pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamRegistration {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let (generation, replaced) = {
             let mut conns = self.connections.write().await;
             // under the write lock: generations are handed out in registration order
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            let replaced = conns.insert(server_id, Registration { generation, tx });
-            (generation, replaced.map(|old| old.generation))
+            let replaced = conns.insert(
+                server_id,
+                Registration {
+                    generation,
+                    tx,
+                    cancel: cancel.clone(),
+                },
+            );
+            (generation, replaced)
         };
-        // `connections` is released: the sweep takes `tunnel_senders` (lock order). The
-        // stream this registration replaced is superseded: the agent opened a newer one, so
-        // it stopped the sessions of the old one, commands and keystrokes route to the newer
-        // stream from now on, and nothing can reach those tunnels again. Close them now
-        // instead of when the old stream is finally noticed to be dead (a half-open peer: the
-        // h2 keep-alive, about 35 s). Only generations OLDER than this one: a tunnel recorded
-        // with this generation (opened after the insert above, before this sweep) or a newer
-        // one stays. A tunnel recorded with an older generation before the insert is found
-        // here, and one recorded after it read this generation (it reads under the registry's
-        // write lock, this sweep needs the same lock).
-        let closed_tunnels = self
+        // `connections` is released: the flap breaker is a leaf `std` mutex (nothing awaited or
+        // locked inside), and the sweep takes `tunnel_senders` (lock order). The stream this
+        // registration replaced is superseded: the agent opened a newer one, so it stopped the
+        // sessions of the old one, commands and keystrokes route to the newer stream from now
+        // on, and nothing can reach those tunnels again. Close them now instead of when the old
+        // stream is finally noticed to be dead (a half-open peer: the h2 keep-alive, about
+        // 35 s). Only generations OLDER than this one: a tunnel recorded with this generation
+        // (opened after the insert above, before this sweep) or a newer one stays. A tunnel
+        // recorded with an older generation before the insert is found here, and one recorded
+        // after it read this generation (it reads under the registry's write lock, this sweep
+        // needs the same lock).
+        let verdict = self.flap_verdict(server_id, replaced.is_some());
+        let closed = self
             .close_tunnels_where(server_id, |recorded| recorded < generation)
             .await;
-        match replaced {
+        let closed_tunnels = closed.len();
+        match &verdict {
+            FlapVerdict::NoIncumbent | FlapVerdict::Evict => {}
+            FlapVerdict::Refuse { evictions } => warn!(
+                %server_id, generation, evictions_in_window = *evictions,
+                window_secs = EVICTION_FLAP_WINDOW.as_secs(),
+                "agent stream replaced a live one again within the flap window: NOT evicting it \
+                 (two live processes with one server id?); the newer registration owns the \
+                 server, the older stream stays open and its telemetry is refused",
+            ),
+        }
+        let replaced_generation = replaced.as_ref().map(|old| old.generation);
+        if let Some(old) = replaced {
+            let evict = matches!(verdict, FlapVerdict::Evict);
+            // the messages for the OLD stream, in the order it must see them: the stop of each
+            // session it ran (the tunnels just closed), and last the notice. The notice goes
+            // after every stop: the real agent stops everything at it and returns.
+            let mut messages: Vec<Result<grpc::ServerToAgent, Status>> = closed
+                .iter()
+                .filter(|tunnel| tunnel.generation == old.generation)
+                .filter_map(|tunnel| {
+                    tunnel
+                        .stop_cmd
+                        .map(|cmd| Ok(stop_message(cmd, &tunnel.session_id)))
+                })
+                .collect();
+            if evict {
+                messages.push(Ok(grpc::ServerToAgent {
+                    payload: Some(grpc::server_to_agent::Payload::SessionEvicted(
+                        grpc::SessionEvicted {
+                            reason: SESSION_EVICTED_REASON.to_string(),
+                        },
+                    )),
+                }));
+            }
+            Self::notify_replaced_stream(server_id, old.generation, old.tx.clone(), messages);
+            if evict {
+                // the notice is queued (or being delivered by the bounded task): now the loop
+                old.cancel.cancel();
+            }
+            // `old` (and the hub's sender of the replaced stream) is dropped here
+        }
+        match replaced_generation {
             Some(old) => info!(
                 %server_id, generation, replaced_generation = old, closed_tunnels,
+                evicted = matches!(verdict, FlapVerdict::Evict),
                 "agent registered in hub, replacing an older stream",
             ),
             None => info!(%server_id, generation, closed_tunnels, "agent registered in hub"),
         }
-        generation
+        StreamRegistration { generation, cancel }
+    }
+
+    /// The flap breaker's decision for a registration (VEZHA-175). Also sweeps the memory of
+    /// servers that have been quiet for a window. A plain mutex taken for a few map operations.
+    fn flap_verdict(&self, server_id: Uuid, replaced_a_live_stream: bool) -> FlapVerdict {
+        let now = tokio::time::Instant::now();
+        let mut log = self
+            .eviction_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        log.sweep(now);
+        if !replaced_a_live_stream {
+            return FlapVerdict::NoIncumbent;
+        }
+        match log.admit(server_id, now) {
+            Ok(()) => FlapVerdict::Evict,
+            Err(evictions) => FlapVerdict::Refuse { evictions },
+        }
+    }
+
+    /// Queues `messages` for a stream that was just replaced, WITHOUT waiting and without any
+    /// hub lock: `try_send` in order; at the first message the channel has no room for (the
+    /// agent stopped reading) the rest is handed to a spawned task that waits for room for at most
+    /// [`EVICTION_SEND_TIMEOUT`] altogether and then drops them (and with them its clone of the
+    /// sender, so the stream's channel is released). A channel whose receiver is gone takes
+    /// nothing and costs nothing.
+    fn notify_replaced_stream(
+        server_id: Uuid,
+        generation: StreamGeneration,
+        tx: AgentTx,
+        messages: Vec<Result<grpc::ServerToAgent, Status>>,
+    ) {
+        let mut messages = messages.into_iter();
+        while let Some(message) = messages.next() {
+            match tx.try_send(message) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    let rest: Vec<_> = std::iter::once(message).chain(messages).collect();
+                    tokio::spawn(async move {
+                        let delivered = tokio::time::timeout(EVICTION_SEND_TIMEOUT, async {
+                            for message in rest {
+                                if tx.send(message).await.is_err() {
+                                    return;
+                                }
+                            }
+                        })
+                        .await;
+                        if delivered.is_err() {
+                            warn!(
+                                %server_id, generation,
+                                timeout_secs = EVICTION_SEND_TIMEOUT.as_secs(),
+                                "the replaced stream's channel stayed full: the stops of its \
+                                 sessions and the eviction notice were dropped",
+                            );
+                        }
+                    });
+                    return;
+                }
+            }
+        }
     }
 
     /// Ends the registration made as `generation` and the telemetry sample that goes
@@ -470,8 +747,10 @@ impl AgentHub {
                 false
             }
         };
-        // `connections` is released here: the sweep takes `tunnel_senders` (lock order)
-        let closed_tunnels = self.close_tunnels_of(server_id, generation).await;
+        // `connections` is released here: the sweep takes `tunnel_senders` (lock order). No stop
+        // is sent for the sessions of these tunnels: the stream that ran them has ended (and a
+        // replaced stream's were stopped by the registration that replaced it).
+        let closed_tunnels = self.close_tunnels_of(server_id, generation).await.len();
         if removed {
             info!(%server_id, generation, closed_tunnels, "agent deregistered from hub");
         } else {
@@ -488,35 +767,77 @@ impl AgentHub {
     /// Closes the tunnels that were registered on stream `generation` of `server_id`:
     /// each entry is removed and its sender dropped, so the relay loop of the browser
     /// socket sees its channel closed (after the bytes already queued) and ends. Tunnels
-    /// of other generations and of other servers stay. Returns how many were closed.
+    /// of other generations and of other servers stay. Returns the tunnels that were closed.
     ///
     /// Takes the `tunnel_senders` write lock only; the caller must not hold `connections`
     /// or `latest_telemetry` (lock order, see `tunnel_senders`).
-    async fn close_tunnels_of(&self, server_id: Uuid, generation: StreamGeneration) -> usize {
+    async fn close_tunnels_of(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+    ) -> Vec<ClosedTunnel> {
         self.close_tunnels_where(server_id, |recorded| recorded == generation)
             .await
     }
 
     /// Closes the tunnels of `server_id` whose recorded generation satisfies `closes`
-    /// (see [`AgentHub::close_tunnels_of`], which this is the general form of).
+    /// (see [`AgentHub::close_tunnels_of`], which this is the general form of). Returns what was
+    /// closed, with the stop command of each session, for the caller that stops them on the
+    /// replaced stream ([`AgentHub::register`]).
     async fn close_tunnels_where(
         &self,
         server_id: Uuid,
         closes: impl Fn(StreamGeneration) -> bool,
-    ) -> usize {
-        let mut closed = 0;
-        self.tunnel_senders.write().await.retain(|_, tunnel| {
-            if tunnel.server_id == server_id && closes(tunnel.generation) {
-                // before the sender goes: the relay must find the flag set when its
-                // channel reads closed (it then sends no stop to the agent)
-                tunnel.stream_ended.store(true, Ordering::SeqCst);
-                closed += 1;
-                false
-            } else {
-                true
-            }
-        });
+    ) -> Vec<ClosedTunnel> {
+        let mut closed = Vec::new();
+        self.tunnel_senders
+            .write()
+            .await
+            .retain(|session_id, tunnel| {
+                if tunnel.server_id == server_id && closes(tunnel.generation) {
+                    // before the sender goes: the relay must find the flag set when its
+                    // channel reads closed (it then sends no stop to the agent)
+                    tunnel.stream_ended.store(true, Ordering::SeqCst);
+                    closed.push(ClosedTunnel {
+                        session_id: session_id.clone(),
+                        generation: tunnel.generation,
+                        stop_cmd: tunnel.stop_cmd,
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
         closed
+    }
+
+    /// TEST ONLY (VEZHA-175): how many servers the flap breaker holds eviction times for.
+    #[cfg(test)]
+    pub(crate) fn eviction_log_len(&self) -> usize {
+        self.eviction_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_server
+            .len()
+    }
+
+    /// TEST ONLY (VEZHA-175): how many eviction times the flap breaker holds in all.
+    #[cfg(test)]
+    pub(crate) fn eviction_log_entries(&self) -> usize {
+        self.eviction_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_server
+            .values()
+            .map(VecDeque::len)
+            .sum()
+    }
+
+    /// TEST ONLY (VEZHA-175): a hub whose flap breaker allows `max` evictions per window
+    /// (`usize::MAX`: the breaker is off).
+    #[cfg(test)]
+    pub(crate) fn new_with_flap_limit(max: usize) -> Arc<Self> {
+        Self::with_flap_limit(max)
     }
 
     /// TEST ONLY (VEZHA-199): how many tunnels the hub holds (a leak shows as a count that
@@ -561,8 +882,38 @@ impl AgentHub {
         self.connections.read().await.len()
     }
 
-    pub async fn store_telemetry(&self, sid: Uuid, sample: grpc::TelemetrySample) {
+    /// Stores `sample` as the latest of `sid`, but only for the stream that owns the
+    /// registration: `generation` must be the one `sid` is registered with right now. A replaced
+    /// stream (the old one, in the window before its cancel is noticed, or a duplicate the flap
+    /// breaker did not evict) finds another generation and changes nothing, and so does a stream
+    /// that has ended (its sample would be left behind for ever: nothing removes it). Returns
+    /// whether the sample was stored; the caller publishes it to Redis and NATS only then
+    /// (VEZHA-175, VEZHA-200 part 1).
+    ///
+    /// The check and the write happen under one hold of the `connections` READ lock (then
+    /// `latest_telemetry`: the lock order), so a registration cannot replace the stream between
+    /// the two, and neither can [`AgentHub::deregister_if_current`].
+    pub async fn store_telemetry(
+        &self,
+        sid: Uuid,
+        generation: StreamGeneration,
+        sample: grpc::TelemetrySample,
+    ) -> bool {
+        let connections = self.connections.read().await;
+        if connections
+            .get(&sid)
+            .is_none_or(|current| current.generation != generation)
+        {
+            return false;
+        }
+        // TEST ONLY: a scheduling point between the check and the write, inside the critical
+        // section (the read lock is held, so no registration can run in between). It gives the
+        // stress test of VEZHA-175 a window to hit if the check and the write were ever split
+        // across two lock holds.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         self.latest_telemetry.write().await.insert(sid, sample);
+        true
     }
 
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {
@@ -704,11 +1055,30 @@ impl AgentHub {
     /// on: nothing is recorded, `tx` is dropped (the receiver reads closed at once) and the
     /// guard reports [`TunnelGuard::agent_stream_ended`]. The callers check `is_online`
     /// first; this is the race where the stream ended in between.
+    ///
+    /// (TEST ONLY since VEZHA-175: the three tunnel kinds of `main.rs` register through
+    /// [`AgentHub::register_tunnel_with_stop`], and a source pin keeps it that way. This form,
+    /// with no stop command, is what the tests that do not look at stops use.)
+    #[cfg(test)]
     pub async fn register_tunnel_guarded(
         &self,
         server_id: Uuid,
         session_id: String,
         tx: mpsc::Sender<Vec<u8>>,
+    ) -> TunnelGuard {
+        self.register_tunnel_with_stop(server_id, session_id, tx, None)
+            .await
+    }
+
+    /// [`AgentHub::register_tunnel_guarded`] for a tunnel whose agent-side session the hub
+    /// stops itself when it closes the tunnel of a replaced stream (VEZHA-175):
+    /// `stop_cmd` is the command type that stops it (the `session_id` parameter names it).
+    pub async fn register_tunnel_with_stop(
+        &self,
+        server_id: Uuid,
+        session_id: String,
+        tx: mpsc::Sender<Vec<u8>>,
+        stop_cmd: Option<i32>,
     ) -> TunnelGuard {
         let stream_ended = Arc::new(AtomicBool::new(false));
         let recorded;
@@ -737,6 +1107,7 @@ impl AgentHub {
                             generation,
                             tx,
                             stream_ended: stream_ended.clone(),
+                            stop_cmd,
                         },
                     );
                 }
@@ -1350,7 +1721,10 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         };
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
-            let generation = self.state.agent_hub.register(sid, tx.clone()).await;
+            let registration = self.state.agent_hub.register(sid, tx.clone()).await;
+            let generation = registration.generation;
+            // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
+            let evicted = registration.cancel;
             let hub = self.state.agent_hub.clone();
             let db_pool = self.state.business_db.clone();
             let geo = self.state.geoip_reader.clone();
@@ -1379,13 +1753,24 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     .await;
                 });
                 let nats_for_loop = nats.clone();
-                run_agent_loop(&hub, sid, inbound, tx, redis, nats_for_loop).await;
+                run_agent_loop(
+                    &hub,
+                    sid,
+                    generation,
+                    evicted,
+                    inbound,
+                    tx,
+                    redis,
+                    nats_for_loop,
+                )
+                .await;
                 cancel.cancel();
                 let _ = policy_task.await;
                 // Don't deregister the NATS relay — it survives reconnects.
                 // Remove the registration and sample of THIS stream only: when the
                 // agent has already reconnected (a newer stream replaced this one
-                // in the hub) the newer registration stays (VEZHA-153).
+                // in the hub, and evicted it: its loop above ended because of that) the
+                // newer registration stays (VEZHA-153, VEZHA-175).
                 hub.deregister_if_current(sid, generation).await;
             });
         } else {
@@ -1578,18 +1963,43 @@ fn hold_stream_open(
     });
 }
 
+/// The read loop of one agent stream. It ends when the agent's stream ends or fails, and (VEZHA-175)
+/// when `evicted` is cancelled: a newer stream of the same server replaced this one in the hub
+/// and told it. The cancel is observed while waiting for the next message AND while handling one
+/// (a handler stuck on a stalled tunnel consumer must not keep an evicted stream alive), so an
+/// evicted stream can no longer store telemetry, publish or deliver tunnel bytes after its
+/// current await; a message handled in the window before the cancel is seen is still refused by
+/// the generation guard of [`AgentHub::store_telemetry`].
+#[allow(clippy::too_many_arguments)]
 async fn run_agent_loop(
     hub: &AgentHub,
     server_id: Uuid,
+    generation: StreamGeneration,
+    evicted: tokio_util::sync::CancellationToken,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
     _hold: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     redis: Option<redis::aio::ConnectionManager>,
     nats: Option<async_nats::Client>,
 ) {
     loop {
-        match inbound.message().await {
+        let message = tokio::select! {
+            biased;
+            _ = evicted.cancelled() => {
+                info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                break;
+            }
+            message = inbound.message() => message,
+        };
+        match message {
             Ok(Some(msg)) => {
-                handle_agent_message(hub, server_id, msg, &redis, &nats).await;
+                tokio::select! {
+                    biased;
+                    _ = evicted.cancelled() => {
+                        info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                        break;
+                    }
+                    _ = handle_agent_message(hub, server_id, generation, msg, &redis, &nats) => {}
+                }
             }
             Ok(None) => break,
             Err(err) => {
@@ -1603,6 +2013,7 @@ async fn run_agent_loop(
 async fn handle_agent_message(
     hub: &AgentHub,
     server_id: Uuid,
+    generation: StreamGeneration,
     msg: grpc::AgentToServer,
     redis: &Option<redis::aio::ConnectionManager>,
     nats: &Option<async_nats::Client>,
@@ -1618,9 +2029,13 @@ async fn handle_agent_message(
                     value: days,
                 });
             }
-            hub.store_telemetry(server_id, sample.clone()).await;
-            publish_telemetry_to_redis(redis, server_id, &sample).await;
-            publish_telemetry_to_nats(nats, server_id, &sample).await;
+            if hub
+                .store_telemetry(server_id, generation, sample.clone())
+                .await
+            {
+                publish_telemetry_to_redis(redis, server_id, &sample).await;
+                publish_telemetry_to_nats(nats, server_id, &sample).await;
+            }
         }
         grpc::agent_to_server::Payload::CommandResult(result) => {
             let cid = result.command_id.clone();
@@ -2228,8 +2643,15 @@ async fn run_policy_loop(
         let msg = grpc::ServerToAgent {
             payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(update)),
         };
-        if tx.send(Ok(msg)).await.is_err() {
-            break;
+        // (VEZHA-175: an evicted stream's channel may be full, an agent that stopped reading; the
+        // stream's end cancels this loop and must not wait for room that never comes)
+        tokio::select! {
+            sent = tx.send(Ok(msg)) => {
+                if sent.is_err() {
+                    break;
+                }
+            }
+            _ = cancel.cancelled() => break,
         }
     }
 }

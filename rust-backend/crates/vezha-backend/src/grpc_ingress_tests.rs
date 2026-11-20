@@ -105,8 +105,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "a new `rpc` in the protos fails the BUILD first (the generated server trait gets a method the service does not implement, E0046), so the guard's new-method assertion is effectively unreachable; what it does check is the table against the tests: every covering test must exist and the table may not name a method the protos lack",
     ),
     (
-        "`AgentControl/AgentStream`: the Redis publish of every telemetry sample (`vezha:telemetry:<server>` with a 30 s expiry)",
-        "the Redis stub (suite 4) speaks only the evaluator's HMGET / HSET / EXPIRE, not SET ... EX; the ingress is started without a Redis connection here. By code reading (`publish_telemetry_to_redis`); the hub and NATS paths of the same sample ARE recorded",
+        "`AgentControl/AgentStream`: the content of the Redis publish of every telemetry sample (`vezha:telemetry:<server>` with a 30 s expiry)",
+        "the Redis stub (suite 4) now counts the `SET` commands per key (VEZHA-175: a stream the hub no longer holds must not publish, `an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_to_redis_or_nats`) but still stores no value, so the encoded sample and its 30 s expiry are not read back. By code reading (`publish_telemetry_to_redis`); the hub and NATS paths of the same sample ARE recorded",
     ),
     (
         "`AgentControl/AgentStream`: TLS in front of the ingress (Traefik), the real peer address behind it, h2 connection limits and flow-control windows under load",
@@ -118,7 +118,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "`AgentControl/AgentStream`: a reconnecting agent must stay online after its old stream ends",
-        "owned by suite 5, `a_reconnecting_agent_stays_online_when_its_old_stream_ends` (VEZHA-153, fixed: the end of a replaced stream no longer removes the newer registration): not duplicated; `the_vezha_153_test_of_suite_5_is_still_there` guards that it exists and `duplicate_connection` records everything else about a second stream",
+        "owned by suite 5, `a_reconnecting_agent_stays_online_when_its_old_stream_ends` (VEZHA-153, fixed: the end of a replaced stream no longer removes the newer registration; since VEZHA-175 the replaced stream is also evicted and its loop cancelled): not duplicated; `the_vezha_153_test_of_suite_5_is_still_there` guards that it exists and `duplicate_connection` records everything else about a second stream",
     ),
     (
         "the metrics database as TimescaleDB (`metric_samples` as a hypertable, compression, the 1-minute aggregate)",
@@ -217,8 +217,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The NATS path relays every TerminalData / VncData an agent sends to `vezha.tunnel-out.<session>.<kind>` whatever session id the AGENT names, with no check that the session was opened for this server (the in-process hub path does check). Whether the business-api consumer of that subject re-checks is not verified here. Commands, tunnel input and config updates ride NATS without any check by the ingress that the publisher is authorised: NATS itself must be closed to anyone but the backend. Proof: test (the ingress side) (VEZHA-174)",
     ),
     (
-        "duplicate_connection_and_reconnect",
-        "SEVERITY MEDIUM. A second stream for a server is admitted as well as the first, but the hub keeps only the NEWER registration; the first stream is never told (SessionEvicted is in the proto and never sent), stays open and is still read: its telemetry overwrites the newer stream's sample (its END no longer removes the newer registration since VEZHA-153: suite 5, a_reconnecting_agent_stays_online_when_its_old_stream_ends). Proof: test (VEZHA-175)",
+        "a_second_stream_for_one_server_evicts_the_first / two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions",
+        "SEVERITY LOW (the spec rule BR-022 is implemented; what is left). A second stream for a server evicts the first: the old stream gets SessionEvicted and its read loop is cancelled. (1) Two LIVE processes with one server id (a cloned machine, a server without an identity secret) ping-pong because the real agent reconnects 5 s after an eviction and fielded agents cannot be changed, so the hub evicts at most 3 times per 60 s per server (flap breaker) and then keeps today's behaviour: the newer registration owns the entry, the older stream stays connected, is not told, and its telemetry is refused; if the newer process ends first the server shows OFFLINE although the older one is alive and stays so until that process reconnects (it never does while its stream is up; no stack of registrations by design). (2) Eviction is per ingress node: the same server id on two ingress nodes keeps both streams and both publish to Redis and NATS (last write wins). Proof: test (VEZHA-175)",
     ),
     (
         "handshake_matrix / handshake_identity_matrix / handshake_first_message_matrix",
@@ -4724,6 +4724,7 @@ async fn handshake_geo_matrix() {
         IngressOptions {
             geoip: Some(reader),
             nats: None,
+            redis: None,
         },
     )
     .await;
@@ -4943,10 +4944,11 @@ async fn handshake_geo_matrix() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn duplicate_connection_and_reconnect() {
-    // suite 5 owns the old stream's END (it must not deregister the NEW one: VEZHA-153,
-    // `a_reconnecting_agent_stays_online_when_its_old_stream_ends`); this
-    // records the rest of what a second stream for one server does
+async fn a_second_stream_for_one_server_evicts_the_first() {
+    // VEZHA-175 (spec BR-022). This FLIPS the pin of `duplicate_connection_and_reconnect`, which
+    // recorded that the old stream was never told, stayed open and overwrote the new stream's
+    // telemetry. Suite 5 owns the old stream's cleanup (it must not deregister the NEW one:
+    // VEZHA-153, `a_reconnecting_agent_stays_online_when_its_old_stream_ends`).
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
@@ -4959,18 +4961,28 @@ async fn duplicate_connection_and_reconnect() {
         t
     })
     .await;
-    within("the old stream's telemetry", STEP, async {
-        while !hub
-            .latest_telemetry(server)
-            .await
-            .is_some_and(|t| t.seq == 1)
-        {
+    wait_sample(&hub, server, 1).await;
+    let new = FakeAgent::connect(&ingress, server, AgentScript::Failing).await;
+    let admitted_second = new.welcome.admission == grpc::AdmissionStatus::Admitted as i32;
+    // the old stream is told it was replaced, with the reason, and its stream then ends
+    let reason = old
+        .wait_for("the eviction notice", 0, STEP, |r| match r {
+            Received::SessionEvicted(reason) => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    within("the evicted stream to end", STEP, async {
+        while !old.stream_ended() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    let new = FakeAgent::connect(&ingress, server, AgentScript::Failing).await;
-    let admitted_second = new.welcome.admission == grpc::AdmissionStatus::Admitted as i32;
+    let old_notices = old
+        .received()
+        .iter()
+        .filter(|r| matches!(r, Received::SessionEvicted(_)))
+        .count();
+    assert_eq!(old_notices, 1, "exactly one SessionEvicted");
     // commands go to the NEWEST registration (Failing answers success=false, Obliging success)
     let routed_to_new = within(
         "a command to be answered by the second stream",
@@ -4991,47 +5003,29 @@ async fn duplicate_connection_and_reconnect() {
         .iter()
         .filter(|r| matches!(r, Received::Command { .. }))
         .count();
-    // the old stream is NOT told it was replaced
-    let old_evicted = old
+    // the NEW stream is told nothing: everything it received is a command the hub sent it
+    let new_only_commands = new
         .received()
         .iter()
-        .any(|r| matches!(r, Received::SessionEvicted(_)));
-    // and it is still alive and still believed: its telemetry overwrites the new one's slot
+        .all(|r| matches!(r, Received::Command { .. }));
+    assert!(new_only_commands, "{:?}", new.received());
+    // the new stream's sample is the one the hub holds; the evicted stream is gone and the
+    // hub keeps refusing its generation (agent_hub_tests)
     let mut from_new = sample_telemetry(server);
     from_new.seq = 100;
     new.send_telemetry(from_new).await;
-    within("the new stream's telemetry", STEP, async {
-        while !hub
-            .latest_telemetry(server)
-            .await
-            .is_some_and(|t| t.seq == 100)
-        {
+    wait_sample(&hub, server, 100).await;
+    let new_still_open = !new.stream_ended();
+    assert!(admitted_second && old_commands == 0 && new_still_open);
+    // the cleanup of the evicted stream runs and leaves the new registration alone
+    within("the evicted stream's cleanup", STEP, async {
+        while hub.stream_cleanups() < 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    let mut from_old = sample_telemetry(server);
-    from_old.seq = 2;
-    old.send_telemetry(from_old).await;
-    within(
-        "the old stream's telemetry to overwrite the new one's",
-        STEP,
-        async {
-            while !hub
-                .latest_telemetry(server)
-                .await
-                .is_some_and(|t| t.seq == 2)
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        },
-    )
-    .await;
-    let old_still_open = !old.stream_ended();
-    let new_still_open = !new.stream_ended();
-    assert!(
-        admitted_second && old_commands == 0 && !old_evicted && old_still_open && new_still_open
-    );
+    assert!(hub.is_online(server).await);
+    assert_eq!(hub.latest_telemetry(server).await.map(|t| t.seq), Some(100));
 
     // the reconnect, recorded: a Hello for the same server while the first is open is
     // admitted, there is ONE hub entry (server count stays 1), and the row's last_ip /
@@ -5045,14 +5039,286 @@ async fn duplicate_connection_and_reconnect() {
          second hello admitted: {admitted_second}\n\
          hub entries for the server: {connected} (the newest registration replaces the old one)\n\
          a command sent by the hub goes to: the newest stream ({routed_to_new}); the old stream received {old_commands} commands\n\
-         old stream told that it was replaced (SessionEvicted): {old_evicted}\n\
-         old stream still open and still read by the server: {old_still_open}\n\
-         telemetry of the OLD stream overwrites the hub's sample of the NEW stream (latest wins, by arrival): true\n\
-         the old stream's END leaves the NEW registration alone (VEZHA-153): see suite 5, a_reconnecting_agent_stays_online_when_its_old_stream_ends\n"
+         old stream told that it was replaced (SessionEvicted, spec BR-022): {old_notices} time, reason {reason:?}\n\
+         old stream ended by the server (its read loop is cancelled): {old_ended}\n\
+         new stream told anything: {new_told}; new stream still open: {new_still_open}\n\
+         telemetry of the OLD stream can no longer overwrite the hub's sample of the NEW stream: the stream is ended, and a late sample of its generation is refused (agent_hub_tests)\n\
+         a FOURTH replacement of one server within a minute is NOT an eviction (flap breaker, at most 3 per 60 s per server): see two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions\n\
+         the old stream's cleanup leaves the NEW registration alone (VEZHA-153): see suite 5, a_reconnecting_agent_stays_online_when_its_old_stream_ends\n",
+        old_ended = old.stream_ended(),
+        new_told = !new_only_commands,
     );
     record("duplicate_connection", &text);
     drop(old);
     drop(new);
+}
+
+/// Waits until `agent`'s stream has been ended by the server.
+async fn wait_stream_ended(what: &str, agent: &FakeAgent) {
+    within(what, STEP, async {
+        while !agent.stream_ended() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// How many eviction notices `agent` has received.
+fn notices_of(agent: &FakeAgent) -> usize {
+    agent
+        .received()
+        .iter()
+        .filter(|r| matches!(r, Received::SessionEvicted(_)))
+        .count()
+}
+
+/// Waits until the hub's registration of `server` is newer than `than`.
+async fn wait_generation_after(hub: &Hub, server: Uuid, than: u64) -> u64 {
+    within("the hub to register the newer stream", STEP, async {
+        loop {
+            match hub.current_generation(server).await {
+                Some(generation) if generation > than => return generation,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions() {
+    // VEZHA-175. Two live processes present one server id (a cloned machine, a server without an
+    // identity secret). The REAL agent returns Ok(()) on SessionEvicted and reconnects after a
+    // fixed 5 s (agent/src/grpc/stream.rs, run_agent_loop), so without a breaker each process would
+    // evict the other every ~5 s for ever. Here the two processes reconnect at once, the same thing
+    // for the hub. The hub evicts three times per minute and then keeps today's behaviour: the
+    // newer registration owns the hub entry, the older stream is neither told nor cancelled, and
+    // its telemetry cannot overwrite the newer one's.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let mut current = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let mut generation = hub.current_generation(server).await.expect("registered");
+    let mut evicted_streams = Vec::new();
+    for n in 1..=3 {
+        let next = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+        generation = wait_generation_after(&hub, server, generation).await;
+        wait_stream_ended(
+            &format!("eviction {n}: the replaced stream to end"),
+            &current,
+        )
+        .await;
+        assert_eq!(notices_of(&current), 1, "eviction {n}");
+        assert_eq!(
+            notices_of(&next),
+            0,
+            "eviction {n}: the new stream is told nothing"
+        );
+        evicted_streams.push(std::mem::replace(&mut current, next));
+    }
+    // the fourth replacement within the minute: not an eviction
+    let fourth = FakeAgent::connect(&ingress, server, AgentScript::Failing).await;
+    generation = wait_generation_after(&hub, server, generation).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert!(
+        !current.stream_ended() && notices_of(&current) == 0,
+        "the fourth replacement evicted its incumbent: the breaker did not hold"
+    );
+    assert!(!fourth.stream_ended());
+    // the newer registration owns the hub: commands go to it (Failing answers success=false)
+    let answer = hub
+        .send_command(server, 10, Default::default())
+        .await
+        .expect("a command to the newest stream");
+    assert!(!answer.success, "{answer:?}");
+    assert!(hub.is_online(server).await);
+    // the unevicted stream's telemetry cannot overwrite the newest stream's sample
+    let mut from_newest = sample_telemetry(server);
+    from_newest.seq = 100;
+    fourth.send_telemetry(from_newest).await;
+    wait_sample(&hub, server, 100).await;
+    for seq in 2..8 {
+        let mut stale = sample_telemetry(server);
+        stale.seq = seq;
+        current.send_telemetry(stale).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert_eq!(
+        hub.latest_telemetry(server).await.map(|t| t.seq),
+        Some(100),
+        "an unevicted older stream overwrote the newest stream's sample"
+    );
+
+    // after a quiet minute the breaker has reset: the next duplicate evicts its incumbent again
+    // (the clock is moved in steps shorter than the h2 keep-alive timeout)
+    for _ in 0..4 {
+        jump_clock(Duration::from_secs(16)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let fifth = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_generation_after(&hub, server, generation).await;
+    wait_stream_ended("the fourth stream to be evicted after the reset", &fourth).await;
+    assert_eq!(notices_of(&fourth), 1);
+    assert_eq!(notices_of(&fifth), 0);
+    assert!(hub.is_online(server).await);
+    drop((evicted_streams, current, fifth));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_to_redis_or_nats() {
+    // VEZHA-175 (VEZHA-200 part 1): telemetry is stored AND published (Redis `SET`, NATS
+    // `vezha.telemetry.accepted`) only by the stream the hub holds. The only way an older stream
+    // is still alive and sending is the flap breaker: the fifth stream of a minute replaces the
+    // fourth without evicting it.
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let redis = crate::redis_stub::RedisStub::start().await;
+    let ingress_nats = async_nats::connect(nats.url()).await.expect("NATS client");
+    let ingress_redis = super::connect_redis_at(redis.url())
+        .await
+        .expect("a Redis connection to the stub");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_nats),
+            redis: Some(ingress_redis),
+        },
+    )
+    .await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let key = format!("vezha:telemetry:{server}");
+    let mut generation = 0;
+    let mut agents = Vec::new();
+    for _ in 0..4 {
+        agents.push(FakeAgent::connect(&ingress, server, AgentScript::Obliging).await);
+        generation = wait_generation_after(&hub, server, generation).await;
+    }
+    for evicted in &agents[..3] {
+        wait_stream_ended("an evicted stream to end", evicted).await;
+    }
+    let stale = agents.pop().expect("the fourth stream");
+    let newest = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_generation_after(&hub, server, generation).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !stale.stream_ended(),
+        "the fifth replacement evicted the fourth"
+    );
+
+    let accepted = || nats.published_on("vezha.telemetry.accepted");
+    let mut first = sample_telemetry(server);
+    first.seq = 100;
+    newest.send_telemetry(first).await;
+    wait_sample(&hub, server, 100).await;
+    within("the newest sample to be published", STEP, async {
+        while accepted().is_empty() || redis.set_count(&key) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!((accepted().len(), redis.set_count(&key)), (1, 1));
+
+    // the older stream, still open, sends a burst; the newest stream sends one more after it
+    for seq in 1..=10 {
+        let mut s = sample_telemetry(server);
+        s.seq = seq;
+        stale.send_telemetry(s).await;
+    }
+    let mut last = sample_telemetry(server);
+    last.seq = 101;
+    newest.send_telemetry(last).await;
+    wait_sample(&hub, server, 101).await;
+    within("the second newest sample to be published", STEP, async {
+        while accepted().len() < 2 || redis.set_count(&key) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert_eq!(hub.latest_telemetry(server).await.map(|t| t.seq), Some(101));
+    assert_eq!(
+        accepted().len(),
+        2,
+        "the older stream published to NATS: {:?}",
+        accepted()
+            .iter()
+            .map(|p| p.json()["seq"].clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        redis.set_count(&key),
+        2,
+        "the older stream published to Redis"
+    );
+    let seqs: Vec<u64> = accepted()
+        .iter()
+        .map(|p| p.json()["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![100, 101]);
+    drop((agents, stale, newest));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn concurrent_duplicate_connections_and_stream_ends_leave_nothing_behind() {
+    // VEZHA-175 stress through the real ingress: several servers, each with agents that keep
+    // connecting while the previous stream is open (evicting it) and some that end by themselves.
+    // Every stream's cleanup must run (an evicted stream's loop is cancelled, not leaked), and
+    // when everything is closed the hub is empty.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let servers = [world.id("s_total"), world.id("s_360"), world.id("s_720")];
+    const ROUNDS: usize = 8;
+    let mut all = Vec::new();
+    let runs = servers.map(|server| {
+        let ingress = &ingress;
+        async move {
+            let mut streams = Vec::new();
+            let mut previous: Option<FakeAgent> = None;
+            for round in 0..ROUNDS {
+                let agent = FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
+                if round % 3 == 2 {
+                    // this one ends by itself before the next connects
+                    if let Some(mut old) = previous.take() {
+                        old.disconnect();
+                        streams.push(old);
+                    }
+                } else if let Some(old) = previous.take() {
+                    streams.push(old);
+                }
+                previous = Some(agent);
+            }
+            streams.extend(previous);
+            streams
+        }
+    });
+    for streams in futures_util::future::join_all(runs).await {
+        all.extend(streams);
+    }
+    let total = servers.len() * ROUNDS;
+    assert_eq!(all.len(), total);
+    // end whatever is still connected, then every stream's cleanup must have run
+    for agent in &mut all {
+        agent.disconnect();
+    }
+    within("every stream's cleanup", STEP, async {
+        while hub.stream_cleanups() < total as u64 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(hub.connected_count().await, 0);
+    assert_eq!(hub.tunnel_count().await, 0);
+    for server in servers {
+        assert!(hub.latest_telemetry(server).await.is_none());
+    }
 }
 
 #[test]
@@ -5297,6 +5563,7 @@ async fn telemetry_world() -> Telemetry {
         IngressOptions {
             geoip: None,
             nats: Some(nats),
+            redis: None,
         },
     )
     .await;
@@ -6268,6 +6535,60 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_evicted_stream_stuck_on_a_stalled_tunnel_consumer_still_ends_and_cleans_up() {
+    // VEZHA-175: the read loop of the old stream can be INSIDE a handler when it is evicted: a
+    // tunnel frame waiting for room in the full channel of a consumer that stopped reading (see
+    // `a_stalled_tunnel_consumer_freezes_only_its_own_agent`: it freezes that agent's whole loop).
+    // The cancel must end the loop anyway (it is observed while a message is handled, not only
+    // while waiting for the next one), or the evicted stream would live on, hold its channel and
+    // never run its cleanup.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let old = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    // capacity 1 stands for "the consumer's channel is full" (production: 2048); nobody reads it
+    let (tx, _rx_nobody_reads) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let _guard = hub
+        .register_tunnel_guarded(server, "stuck".to_string(), tx)
+        .await;
+    for n in 0..3u8 {
+        old.send_terminal("stuck", &[n], 1).await;
+    }
+    old.send_telemetry({
+        let mut t = sample_telemetry(server);
+        t.seq = 901;
+        t
+    })
+    .await;
+    // the old loop is now inside the handler of the second frame (absence, bounded in real time)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !hub.latest_telemetry(server)
+            .await
+            .is_some_and(|t| t.seq == 901),
+        "the stuck stream made progress: the test does not stall its loop"
+    );
+
+    let cleanups = hub.stream_cleanups();
+    let new = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    within("the stuck evicted stream's cleanup", STEP, async {
+        while hub.stream_cleanups() < cleanups + 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    wait_stream_ended("the stuck evicted stream to end", &old).await;
+    assert_eq!(notices_of(&old), 1);
+    // and the new registration is intact, without the sample the stuck stream never stored
+    assert!(hub.is_online(server).await);
+    assert!(hub.latest_telemetry(server).await.is_none());
+    assert!(!new.stream_ended());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn nats_relay() {
     let world = World::create().await;
     let nats = crate::nats_stub::NatsStub::start().await;
@@ -6279,6 +6600,7 @@ async fn nats_relay() {
         IngressOptions {
             geoip: None,
             nats: Some(ingress_client),
+            redis: None,
         },
     )
     .await;
@@ -7209,6 +7531,7 @@ async fn the_nats_relay_is_started_once_per_server_however_often_the_agent_recon
         IngressOptions {
             geoip: None,
             nats: Some(ingress_client.clone()),
+            redis: None,
         },
     )
     .await;
@@ -7357,7 +7680,7 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "handshake_geo_matrix",
             "handshake_first_message_matrix",
             "handshake_policy_refresh",
-            "duplicate_connection_and_reconnect",
+            "a_second_stream_for_one_server_evicts_the_first",
             "telemetry_acceptance",
             "frames_matrix",
             "command_round_trip",

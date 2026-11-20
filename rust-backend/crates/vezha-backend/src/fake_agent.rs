@@ -121,6 +121,9 @@ pub(crate) struct Ingress {
 pub(crate) struct IngressOptions {
     pub(crate) geoip: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     pub(crate) nats: Option<async_nats::Client>,
+    /// A Redis connection (the test's [`crate::redis_stub::RedisStub`]): the ingress then also
+    /// publishes every accepted telemetry sample with `SET` (VEZHA-175).
+    pub(crate) redis: Option<redis::aio::ConnectionManager>,
 }
 
 /// Binds a free loopback port by binding and releasing a listener (the
@@ -183,7 +186,7 @@ impl Ingress {
             pool,
             state.agent_hub.clone(),
             options.geoip,
-            None,
+            options.redis,
             options.nats,
         ));
         let (addr, tx, task) = start_on_free_port("ingress", |addr, rx| {

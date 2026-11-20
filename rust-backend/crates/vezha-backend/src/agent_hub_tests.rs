@@ -50,8 +50,21 @@ async fn bounded<F: Future<Output = ()>>(test: &str, body: F) {
 /// A new stream of `server`: its registration in the hub and the receiving end of its channel.
 async fn open_stream(hub: &AgentHub, server: Uuid) -> (StreamGeneration, Rx) {
     let (tx, rx) = mpsc::channel(16);
-    let generation = hub.register(server, tx).await;
+    let generation = hub.register(server, tx).await.generation;
     (generation, rx)
+}
+
+/// Stores the sample `seq` for `server` under the generation it is registered with right now.
+async fn store(hub: &AgentHub, server: Uuid, seq: u64) {
+    let generation = hub
+        .current_generation(server)
+        .await
+        .expect("the server is registered");
+    assert!(
+        hub.store_telemetry(server, generation, sample(server, seq))
+            .await,
+        "the current registration's sample is stored"
+    );
 }
 
 fn sample(server: Uuid, seq: u64) -> grpc::TelemetrySample {
@@ -102,8 +115,8 @@ async fn the_end_of_the_only_stream_deregisters_it_and_its_telemetry() {
     let other = Uuid::new_v4();
     let (generation, _rx) = open_stream(&hub, server).await;
     let (_other_generation, _other_rx) = open_stream(&hub, other).await;
-    hub.store_telemetry(server, sample(server, 1)).await;
-    hub.store_telemetry(other, sample(other, 5)).await;
+    store(&hub, server, 1).await;
+    store(&hub, other, 5).await;
     assert!(hub.is_online(server).await);
     assert_eq!(hub.connected_count().await, 2);
 
@@ -130,7 +143,7 @@ async fn a_replaced_streams_late_cleanup_changes_nothing() {
     let server = Uuid::new_v4();
     let (old, mut old_rx) = open_stream(&hub, server).await;
     let (new, mut new_rx) = open_stream(&hub, server).await;
-    hub.store_telemetry(server, sample(server, 9)).await;
+    store(&hub, server, 9).await;
 
     assert!(
         !hub.deregister_if_current(server, old).await,
@@ -149,7 +162,11 @@ async fn a_replaced_streams_late_cleanup_changes_nothing() {
         .expect("the vnc bytes are routed");
     assert_eq!(commands_in(&mut new_rx), 1);
     assert!(new_rx.try_recv().is_err(), "three messages, all read");
-    assert!(old_rx.try_recv().is_err(), "nothing reached the old stream");
+    assert_eq!(
+        drain(&mut old_rx).0,
+        vec![evicted_line()],
+        "nothing reached the old stream but the notice that it was replaced (VEZHA-175)"
+    );
 
     // the new stream's own end takes the server offline
     assert!(hub.deregister_if_current(server, new).await);
@@ -160,11 +177,20 @@ async fn a_replaced_streams_late_cleanup_changes_nothing() {
 #[tokio::test]
 async fn replacing_a_registration_releases_the_old_streams_sender() {
     // the hub must not keep the replaced registration's channel alive: once the stream's own
-    // clones are gone, its receiving side sees the channel closed
+    // clones are gone, its receiving side reads the notice that it was replaced (VEZHA-175)
+    // and then sees the channel closed
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (_old, mut old_rx) = open_stream(&hub, server).await;
     let (_new, _new_rx) = open_stream(&hub, server).await;
+    let notice = tokio::time::timeout(Duration::from_secs(5), old_rx.recv())
+        .await
+        .expect("the notice is queued for the old stream")
+        .expect("the channel closed before the notice");
+    assert!(matches!(
+        notice.expect("ok").payload,
+        Some(grpc::server_to_agent::Payload::SessionEvicted(_))
+    ));
     let closed = tokio::time::timeout(Duration::from_secs(5), old_rx.recv())
         .await
         .expect("the old channel is closed once the hub drops its sender");
@@ -176,14 +202,14 @@ async fn an_old_stream_that_ends_before_the_new_one_registers_removes_only_itsel
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (old, _old_rx) = open_stream(&hub, server).await;
-    hub.store_telemetry(server, sample(server, 1)).await;
+    store(&hub, server, 1).await;
     assert!(hub.deregister_if_current(server, old).await);
     assert!(!hub.is_online(server).await);
 
     // the agent reconnects afterwards
     let (new, mut new_rx) = open_stream(&hub, server).await;
     assert!(new > old);
-    hub.store_telemetry(server, sample(server, 2)).await;
+    store(&hub, server, 2).await;
     assert!(hub.is_online(server).await);
     // a repeat of the old stream's cleanup (or one that comes late) is a no-op
     assert!(!hub.deregister_if_current(server, old).await);
@@ -199,8 +225,8 @@ async fn a_cleanup_matches_neither_another_server_nor_a_made_up_generation() {
     let (a, b, never) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let (ga, _rxa) = open_stream(&hub, a).await;
     let (gb, _rxb) = open_stream(&hub, b).await;
-    hub.store_telemetry(a, sample(a, 1)).await;
-    hub.store_telemetry(b, sample(b, 2)).await;
+    store(&hub, a, 1).await;
+    store(&hub, b, 2).await;
 
     // b's generation names no registration of a, and the other way round
     assert!(!hub.deregister_if_current(a, gb).await);
@@ -235,7 +261,7 @@ async fn three_overlapping_streams_end_in_every_order_and_only_the_newest_ends_t
         let (g1, mut rx1) = open_stream(&hub, server).await;
         let (g2, mut rx2) = open_stream(&hub, server).await;
         let generations = [g0, g1, g2];
-        hub.store_telemetry(server, sample(server, 7)).await;
+        store(&hub, server, 7).await;
         let mut newest_ended = false;
         for index in order {
             let removed = hub.deregister_if_current(server, generations[index]).await;
@@ -255,10 +281,10 @@ async fn three_overlapping_streams_end_in_every_order_and_only_the_newest_ends_t
             );
         }
         assert_eq!(hub.connected_count().await, 0, "order {order:?}");
-        assert!(
-            rx0.try_recv().is_err() && rx1.try_recv().is_err() && rx2.try_recv().is_err(),
-            "nothing was sent to any stream"
-        );
+        // (VEZHA-175) the two replaced streams were told once, the newest was sent nothing
+        assert_eq!(drain(&mut rx0).0, vec![evicted_line()], "order {order:?}");
+        assert_eq!(drain(&mut rx1).0, vec![evicted_line()], "order {order:?}");
+        assert_eq!(drain(&mut rx2).0, Vec::<String>::new(), "order {order:?}");
     }
 }
 
@@ -330,6 +356,7 @@ async fn every_interleaving_of_four_streams_agrees_with_the_reference_model() {
         let mut owner: Option<usize> = None; // the model: who owns the registration
         let mut stored: Option<u64> = None; // the model: the stored sample
         let mut expected = [0usize; STREAMS]; // the model: commands each stream must have got
+        let mut evicted = [false; STREAMS]; // the model: which streams were replaced while live
         let mut last_generation = 0;
         for (index, &(stream, registers)) in life.iter().enumerate() {
             let what = format!("{life:?}, step {index}: stream {stream}");
@@ -342,8 +369,10 @@ async fn every_interleaving_of_four_streams_agrees_with_the_reference_model() {
                 last_generation = generation;
                 generations[stream] = Some(generation);
                 receivers[stream] = Some(rx);
-                hub.store_telemetry(server, sample(server, stream as u64))
-                    .await;
+                store(&hub, server, stream as u64).await;
+                if let Some(replaced) = owner {
+                    evicted[replaced] = true; // VEZHA-175: the live owner is told it was replaced
+                }
                 owner = Some(stream);
                 stored = Some(stream as u64);
             } else {
@@ -377,10 +406,17 @@ async fn every_interleaving_of_four_streams_agrees_with_the_reference_model() {
             }
         }
         for (stream, rx) in receivers.iter_mut().enumerate() {
-            let got = rx.as_mut().map_or(0, commands_in);
+            let lines = rx.as_mut().map_or_else(Vec::new, |rx| drain(rx).0);
+            let got = lines.iter().filter(|l| l.starts_with("command")).count();
             assert_eq!(
                 got, expected[stream],
                 "{life:?}: commands that reached stream {stream}"
+            );
+            // exactly the streams that were replaced while they owned the registration were told
+            assert_eq!(
+                lines.iter().filter(|l| l.starts_with("evicted")).count(),
+                usize::from(evicted[stream]),
+                "{life:?}: eviction notices of stream {stream}"
             );
         }
     }
@@ -453,7 +489,7 @@ async fn stale_cleanups_body() {
             let mut current = first;
             let mut receivers = Vec::new();
             for round in 0..ROUNDS as u64 {
-                hub.store_telemetry(server, sample(server, round)).await;
+                store(&hub, server, round).await;
                 assert!(hub.is_online(server).await, "round {round}: offline");
                 tokio::task::yield_now().await;
                 assert!(hub.is_online(server).await, "round {round}: went offline");
@@ -1849,7 +1885,7 @@ async fn command_before_the_sweep_body() {
         let hub = hub.clone();
         tokio::spawn(async move {
             let (tx, rx) = mpsc::channel(16);
-            let generation = hub.register(server, tx).await;
+            let generation = hub.register(server, tx).await.generation;
             (generation, rx)
         })
     };
@@ -1960,6 +1996,886 @@ fn the_three_tunnel_kinds_start_their_session_through_fire_command_on_tunnel() {
         assert!(
             !main.contains(plain),
             "a start command is sent to whichever stream is current again: {plain}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-175: a registration that replaces a live one EVICTS it (spec BR-022).
+//
+// Before: the replaced stream was never told (`SessionEvicted` is in the proto and was never sent),
+// stayed open and was still read, its telemetry overwrote the newer stream's sample, and its agent
+// kept the shells of the tunnels the hub had closed. Now the registration sends the old stream
+// (never waiting for room, never under a hub lock) the stop commands of its swept sessions and then
+// `SessionEvicted`, and cancels its read loop; the telemetry store is guarded by the generation; and
+// a per-server flap breaker stops evicting a duplicate that keeps coming back (the REAL agent
+// reconnects 5 s after an eviction, so two live processes with one server id would otherwise evict
+// each other for ever): more than 3 evictions within 60 s are not evictions any more.
+// ---------------------------------------------------------------------------------------------
+
+use crate::grpc_modes::{
+    EVICTION_FLAP_MAX, EVICTION_FLAP_WINDOW, EVICTION_SEND_TIMEOUT, SESSION_EVICTED_REASON,
+    StreamRegistration,
+};
+
+/// A new stream of `server` with its whole registration (generation and cancel token).
+async fn open_registered(hub: &AgentHub, server: Uuid) -> (StreamRegistration, Rx) {
+    let (tx, rx) = mpsc::channel(16);
+    (hub.register(server, tx).await, rx)
+}
+
+/// Everything queued for the stream behind `rx`, in order, one line each (`command <type> <session>`
+/// or `evicted <reason>`), and whether its channel is closed after that (the hub and the stream hold
+/// no sender any more).
+fn drain(rx: &mut Rx) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(message)) => lines.push(match message.payload {
+                Some(grpc::server_to_agent::Payload::Command(c)) => format!(
+                    "command {} {}",
+                    c.command_type,
+                    c.params.get("session_id").cloned().unwrap_or_default()
+                ),
+                Some(grpc::server_to_agent::Payload::SessionEvicted(e)) => {
+                    format!("evicted {}", e.reason)
+                }
+                other => format!("other {other:?}"),
+            }),
+            Ok(Err(status)) => lines.push(format!("status {status}")),
+            Err(TryRecvError::Empty) => return (lines, false),
+            Err(TryRecvError::Disconnected) => return (lines, true),
+        }
+    }
+}
+
+fn evicted_line() -> String {
+    format!("evicted {SESSION_EVICTED_REASON}")
+}
+
+/// A tunnel whose agent-side session the hub stops itself (`stop_cmd`) when it closes the tunnel.
+async fn open_tunnel_with_stop(
+    hub: &AgentHub,
+    server: Uuid,
+    session: &str,
+    stop_cmd: i32,
+) -> (TunnelGuard, TunnelRx) {
+    let (tx, rx) = mpsc::channel(16);
+    let guard = hub
+        .register_tunnel_with_stop(server, session.to_string(), tx, Some(stop_cmd))
+        .await;
+    (guard, rx)
+}
+
+#[test]
+fn the_flap_breaker_constants_and_the_reason_are_pinned() {
+    // three evictions per minute are allowed, the fourth is not; the notice names no id
+    assert_eq!(EVICTION_FLAP_MAX, 3);
+    assert_eq!(EVICTION_FLAP_WINDOW, Duration::from_secs(60));
+    assert_eq!(EVICTION_SEND_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(
+        SESSION_EVICTED_REASON,
+        "replaced by a newer connection with the same server identity"
+    );
+    assert!(!SESSION_EVICTED_REASON.chars().any(|c| c.is_ascii_digit()));
+}
+
+#[tokio::test]
+async fn replacing_a_live_registration_tells_the_old_stream_exactly_once_and_ends_its_channel() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open_registered(&hub, server).await;
+    let (new, mut new_rx) = open_registered(&hub, server).await;
+
+    let (lines, closed) = drain(&mut old_rx);
+    assert_eq!(lines, vec![evicted_line()], "exactly one SessionEvicted");
+    assert!(closed, "the hub holds no sender of the replaced stream");
+    assert!(
+        old.cancel.is_cancelled(),
+        "the old stream's loop is told to stop"
+    );
+    // the NEW stream sees nothing at all and keeps its registration
+    assert!(!new.cancel.is_cancelled());
+    assert_eq!(drain(&mut new_rx), (vec![], false));
+    assert_eq!(hub.current_generation(server).await, Some(new.generation));
+    assert!(hub.is_online(server).await);
+    assert!(routed(&hub, server).await);
+    assert_eq!(commands_in(&mut new_rx), 1);
+}
+
+#[tokio::test]
+async fn a_first_registration_and_a_registration_after_an_end_evict_nobody() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (first, mut first_rx) = open_registered(&hub, server).await;
+    assert_eq!(
+        drain(&mut first_rx),
+        (vec![], false),
+        "nothing at the first registration"
+    );
+    // a normal end: the stream is not told anything, and its token is not cancelled
+    assert!(hub.deregister_if_current(server, first.generation).await);
+    assert_eq!(drain(&mut first_rx), (vec![], true));
+    assert!(!first.cancel.is_cancelled());
+    // the agent comes back after the end: there is nobody to evict
+    let (second, mut second_rx) = open_registered(&hub, server).await;
+    assert_eq!(drain(&mut second_rx), (vec![], false));
+    assert!(!first.cancel.is_cancelled() && !second.cancel.is_cancelled());
+    assert_eq!(
+        drain(&mut first_rx),
+        (vec![], true),
+        "the ended stream is not told later"
+    );
+}
+
+#[tokio::test]
+async fn another_servers_registration_evicts_nobody() {
+    let hub = AgentHub::new();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (stream_a, mut rx_a) = open_registered(&hub, a).await;
+    let (_stream_b, _rx_b) = open_registered(&hub, b).await;
+    assert_eq!(drain(&mut rx_a), (vec![], false));
+    assert!(!stream_a.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn the_sessions_of_a_replaced_stream_are_stopped_before_it_is_told_and_before_its_channel_ends()
+ {
+    let hub = AgentHub::new();
+    let (server, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_old, mut old_rx) = open_registered(&hub, server).await;
+    let (_other_stream, mut other_rx) = open_registered(&hub, other).await;
+    let (terminal, mut terminal_rx) = open_tunnel_with_stop(&hub, server, "term-1", 9).await;
+    let (vnc, mut vnc_rx) = open_tunnel_with_stop(&hub, server, "vnc-1", 4).await;
+    let (exec, mut exec_rx) = open_tunnel_with_stop(&hub, server, "exec-1", 17).await;
+    // a tunnel registered without a stop command is closed but nothing is stopped for it
+    let (plain, mut plain_rx) = open_tunnel(&hub, server, "plain-1").await;
+    // another server's tunnel is not the replaced stream's
+    let (bystander, mut bystander_rx) = open_tunnel_with_stop(&hub, other, "other-1", 9).await;
+    assert_eq!(hub.tunnel_count().await, 5);
+
+    let (new, mut new_rx) = open_registered(&hub, server).await;
+
+    let (lines, closed) = drain(&mut old_rx);
+    assert!(closed);
+    assert_eq!(
+        lines.len(),
+        4,
+        "three stops and the eviction notice: {lines:?}"
+    );
+    let mut stops: Vec<String> = lines[..3].to_vec();
+    stops.sort();
+    assert_eq!(
+        stops,
+        vec![
+            "command 17 exec-1".to_string(),
+            "command 4 vnc-1".to_string(),
+            "command 9 term-1".to_string(),
+        ],
+        "the stop of each swept session, with its own command type"
+    );
+    assert_eq!(
+        lines[3],
+        evicted_line(),
+        "the eviction notice comes after every stop"
+    );
+    // the tunnels are closed and flagged, the others untouched
+    for (name, guard, rx) in [
+        ("terminal", &terminal, &mut terminal_rx),
+        ("vnc", &vnc, &mut vnc_rx),
+        ("exec", &exec, &mut exec_rx),
+        ("plain", &plain, &mut plain_rx),
+    ] {
+        assert!(is_closed(rx) && guard.agent_stream_ended(), "{name}");
+    }
+    assert!(is_open(&mut bystander_rx) && !bystander.agent_stream_ended());
+    assert_eq!(
+        drain(&mut other_rx),
+        (vec![], false),
+        "another server's stream is told nothing"
+    );
+    assert_eq!(
+        drain(&mut new_rx),
+        (vec![], false),
+        "the new stream sees nothing"
+    );
+    assert_eq!(hub.current_generation(server).await, Some(new.generation));
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+#[tokio::test]
+async fn only_the_replaced_streams_own_sessions_are_stopped_on_it() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (_first, mut first_rx) = open_registered(&hub, server).await;
+    let (_second, mut second_rx) = open_registered(&hub, server).await;
+    let (fresh, mut fresh_rx) = open_tunnel_with_stop(&hub, server, "fresh", 9).await;
+    // a third stream replaces the second: the tunnel of the second is stopped on the SECOND only
+    let (_third, mut third_rx) = open_registered(&hub, server).await;
+    assert!(is_closed(&mut fresh_rx) && fresh.agent_stream_ended());
+    assert_eq!(
+        drain(&mut first_rx),
+        (vec![evicted_line()], true),
+        "the first stream: the eviction only"
+    );
+    assert_eq!(
+        drain(&mut second_rx),
+        (vec!["command 9 fresh".to_string(), evicted_line()], true),
+        "the second stream: the stop of its session, then the eviction"
+    );
+    assert_eq!(drain(&mut third_rx), (vec![], false));
+}
+
+#[tokio::test]
+async fn a_replaced_stream_whose_channel_is_already_gone_is_replaced_quietly() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, old_rx) = open_registered(&hub, server).await;
+    let (_tunnel, mut tunnel_rx) = open_tunnel_with_stop(&hub, server, "t", 9).await;
+    drop(old_rx);
+    let (new, _new_rx) = open_registered(&hub, server).await;
+    assert!(is_closed(&mut tunnel_rx));
+    assert!(
+        old.cancel.is_cancelled(),
+        "the old loop is still told to stop"
+    );
+    assert_eq!(hub.current_generation(server).await, Some(new.generation));
+    assert!(!hub.deregister_if_current(server, old.generation).await);
+    assert!(hub.is_online(server).await);
+}
+
+/// The cleanup of the cancelled old stream (it still runs: the end of its read loop) must not
+/// touch the newer registration, its sample or its tunnels.
+#[tokio::test]
+async fn the_cleanup_of_an_evicted_stream_leaves_the_newer_registration_alone() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, _old_rx) = open_registered(&hub, server).await;
+    let (new, _new_rx) = open_registered(&hub, server).await;
+    assert!(old.cancel.is_cancelled());
+    assert!(
+        hub.store_telemetry(server, new.generation, sample(server, 9))
+            .await
+    );
+    let (fresh, mut fresh_rx) = open_tunnel_with_stop(&hub, server, "fresh", 9).await;
+    // the evicted stream's loop ends and its cleanup runs, once or twice
+    assert!(!hub.deregister_if_current(server, old.generation).await);
+    assert!(!hub.deregister_if_current(server, old.generation).await);
+    assert!(hub.is_online(server).await);
+    assert_eq!(seq_of(&hub, server).await, Some(9));
+    assert!(is_open(&mut fresh_rx) && !fresh.agent_stream_ended());
+    assert!(!new.cancel.is_cancelled());
+}
+
+// ---- a full or stalled old channel: the registration is bounded ------------------------------
+
+/// A stream whose channel of ONE slot is full (an agent that stopped reading).
+async fn open_full_stream(hub: &AgentHub, server: Uuid) -> (StreamRegistration, Rx) {
+    let (tx, rx) = mpsc::channel(1);
+    let registration = hub.register(server, tx).await;
+    assert!(routed(hub, server).await, "the command takes the only slot");
+    (registration, rx)
+}
+
+#[tokio::test]
+async fn evicting_a_stream_with_a_full_channel_does_not_wait_for_room_and_does_not_stall_the_hub() {
+    bounded(
+        "evicting_a_stream_with_a_full_channel_does_not_wait_for_room_and_does_not_stall_the_hub",
+        async {
+            let hub = AgentHub::new();
+            let (server, other) = (Uuid::new_v4(), Uuid::new_v4());
+            let (old, mut old_rx) = open_full_stream(&hub, server).await;
+            // a tunnel on the stalled stream: its stop has no room either
+            let (_tunnel, mut tunnel_rx) = open_tunnel_with_stop(&hub, server, "t", 9).await;
+            let five = Duration::from_secs(5);
+            let (new, _new_rx) = tokio::time::timeout(five, open_registered(&hub, server))
+                .await
+                .expect("the registration waits for room in the replaced stream's full channel");
+            assert_eq!(hub.current_generation(server).await, Some(new.generation));
+            assert!(
+                old.cancel.is_cancelled(),
+                "the loop is cancelled although nothing could be sent"
+            );
+            assert!(is_closed(&mut tunnel_rx));
+            // the hub serves everything else meanwhile (the notice is still waiting for room)
+            let (generation, _other_rx) = tokio::time::timeout(five, open_stream(&hub, other))
+                .await
+                .expect("another server's registration is stuck");
+            assert!(
+                tokio::time::timeout(five, hub.is_online(server))
+                    .await
+                    .expect("is_online")
+            );
+            assert!(
+                tokio::time::timeout(five, routed(&hub, server))
+                    .await
+                    .expect("a command")
+            );
+            assert!(
+                tokio::time::timeout(five, hub.deregister_if_current(other, generation))
+                    .await
+                    .expect("the end of another stream")
+            );
+            // the stalled agent reads again within the bound: the stop and the notice arrive, in order
+            let first = old_rx
+                .recv()
+                .await
+                .expect("the command that filled the channel");
+            assert!(matches!(
+                first.expect("ok").payload,
+                Some(grpc::server_to_agent::Payload::Command(_))
+            ));
+            let mut kinds = Vec::new();
+            while kinds.len() < 2 {
+                let message = tokio::time::timeout(five, old_rx.recv())
+                    .await
+                    .expect("the queued messages never arrived")
+                    .expect("the channel closed before the notice arrived")
+                    .expect("ok");
+                kinds.push(match message.payload {
+                    Some(grpc::server_to_agent::Payload::Command(_)) => "command",
+                    Some(grpc::server_to_agent::Payload::SessionEvicted(_)) => "evicted",
+                    _ => "other",
+                });
+            }
+            assert_eq!(
+                kinds,
+                vec!["command", "evicted"],
+                "the stop first, the eviction last"
+            );
+        },
+    )
+    .await;
+}
+
+/// Nothing drains the stalled channel: at its bound the waiting notice is dropped and the hub must
+/// then hold no sender of the replaced stream any more (the stream can end, nothing leaks, and a
+/// notice is never queued late into a channel the agent has long given up on).
+#[tokio::test(start_paused = true)]
+async fn an_eviction_that_never_finds_room_is_dropped_at_its_bound_and_the_old_channel_is_released()
+{
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open_full_stream(&hub, server).await;
+    let (_new, _new_rx) = open_registered(&hub, server).await;
+    assert!(old.cancel.is_cancelled());
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(EVICTION_SEND_TIMEOUT + Duration::from_secs(1)).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let (lines, closed) = drain(&mut old_rx);
+    assert_eq!(
+        lines,
+        vec!["command 9 ".to_string()],
+        "only what was queued before is left; the notice found no room and was dropped"
+    );
+    assert!(
+        closed,
+        "a sender of the replaced stream outlived the bound of the eviction"
+    );
+}
+
+// ---- the telemetry store is guarded by the generation -----------------------------------------
+
+#[tokio::test]
+async fn a_replaced_streams_telemetry_changes_nothing_and_is_not_reported_stored() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, _old_rx) = open_registered(&hub, server).await;
+    assert!(
+        hub.store_telemetry(server, old.generation, sample(server, 1))
+            .await
+    );
+    let (new, _new_rx) = open_registered(&hub, server).await;
+    assert!(
+        hub.store_telemetry(server, new.generation, sample(server, 100))
+            .await
+    );
+    // the old stream's late sample (before it noticed it was cancelled) is refused
+    assert!(
+        !hub.store_telemetry(server, old.generation, sample(server, 2))
+            .await
+    );
+    assert_eq!(seq_of(&hub, server).await, Some(100));
+    // and so is a generation nobody was given
+    assert!(
+        !hub.store_telemetry(server, new.generation + 1000, sample(server, 3))
+            .await
+    );
+    assert_eq!(seq_of(&hub, server).await, Some(100));
+    // the newest keeps writing
+    assert!(
+        hub.store_telemetry(server, new.generation, sample(server, 101))
+            .await
+    );
+    assert_eq!(seq_of(&hub, server).await, Some(101));
+}
+
+#[tokio::test]
+async fn a_store_after_the_end_of_the_registration_or_for_another_server_stores_nothing() {
+    let hub = AgentHub::new();
+    let (server, other, never) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (stream, _rx) = open_registered(&hub, server).await;
+    let (other_stream, _other_rx) = open_registered(&hub, other).await;
+    assert!(hub.deregister_if_current(server, stream.generation).await);
+    // a late sample of the ended stream would be left behind for ever (nothing removes it)
+    assert!(
+        !hub.store_telemetry(server, stream.generation, sample(server, 5))
+            .await
+    );
+    assert_eq!(seq_of(&hub, server).await, None);
+    // another server's generation names no registration of this one, and a server that never registered
+    assert!(
+        !hub.store_telemetry(server, other_stream.generation, sample(server, 6))
+            .await
+    );
+    assert!(
+        !hub.store_telemetry(never, stream.generation, sample(never, 7))
+            .await
+    );
+    assert_eq!(seq_of(&hub, server).await, None);
+    assert_eq!(seq_of(&hub, never).await, None);
+    assert_eq!(seq_of(&hub, other).await, None);
+}
+
+/// Stress 7: the old stream keeps storing samples while the newer stream registers. Once the
+/// registration returned, nothing the old stream stores may be visible: the final sample is always
+/// the newer stream's. A store that checks the generation and inserts under two separate lock holds
+/// lets the old stream's sample land after the new one's (the cfg(test) yield inside the real
+/// critical section widens that window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_streams_late_store_never_overwrites_the_newer_sample() {
+    bounded(
+        "a_replaced_streams_late_store_never_overwrites_the_newer_sample",
+        late_store_body(),
+    )
+    .await;
+}
+
+async fn late_store_body() {
+    const ROUNDS: u64 = 300;
+    let hub = AgentHub::new();
+    for round in 0..ROUNDS {
+        let server = Uuid::new_v4();
+        let (old, _old_rx) = open_stream(&hub, server).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let storer = {
+            let (hub, stop) = (hub.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut seq = 1_000_000;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    seq += 1;
+                    hub.store_telemetry(server, old, sample(server, seq)).await;
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for _ in 0..(round % 5) {
+            tokio::task::yield_now().await;
+        }
+        let (new, _new_rx) = open_stream(&hub, server).await;
+        // from here on the old stream's stores are refused; the new stream stores its own
+        assert!(
+            hub.store_telemetry(server, new, sample(server, round))
+                .await
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        storer.await.expect("storer");
+        assert_eq!(
+            seq_of(&hub, server).await,
+            Some(round),
+            "round {round}: the replaced stream's sample overwrote the newer stream's"
+        );
+        assert!(hub.deregister_if_current(server, new).await);
+    }
+}
+
+// ---- the flap breaker -------------------------------------------------------------------------
+
+/// Replaces the live registration of `server` and tells whether the old stream was evicted, read
+/// from what the old stream was actually sent (and whether its loop was cancelled).
+async fn replace_and_see_if_evicted(
+    hub: &AgentHub,
+    server: Uuid,
+    incumbent: &mut (StreamRegistration, Rx),
+) -> bool {
+    let next = open_registered(hub, server).await;
+    let (lines, _closed) = drain(&mut incumbent.1);
+    let evicted = lines.iter().any(|l| l.starts_with("evicted"));
+    assert_eq!(
+        evicted,
+        incumbent.0.cancel.is_cancelled(),
+        "the notice and the cancel go together"
+    );
+    *incumbent = next;
+    evicted
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_fourth_replacement_within_a_minute_is_not_an_eviction() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let mut incumbent = open_registered(&hub, server).await;
+    for n in 1..=3 {
+        assert!(
+            replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+            "replacement {n} evicts"
+        );
+    }
+    // the 4th and the 5th: the hub keeps today's behaviour (the newer registration owns the entry,
+    // the older stream is NOT told and NOT cancelled)
+    for n in 4..=5 {
+        let old_generation = incumbent.0.generation;
+        assert!(
+            !replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+            "replacement {n} must not evict"
+        );
+        assert_eq!(
+            hub.current_generation(server).await,
+            Some(incumbent.0.generation)
+        );
+        assert!(incumbent.0.generation > old_generation);
+        // the unevicted old stream cannot overwrite what the newer one stores
+        assert!(
+            hub.store_telemetry(server, incumbent.0.generation, sample(server, 50))
+                .await
+        );
+        assert!(
+            !hub.store_telemetry(server, old_generation, sample(server, 51))
+                .await
+        );
+        assert_eq!(seq_of(&hub, server).await, Some(50));
+    }
+    assert!(hub.is_online(server).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_eviction_still_stops_the_sessions_of_the_replaced_stream_but_does_not_tell_or_cancel_it()
+ {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let mut incumbent = open_registered(&hub, server).await;
+    for _ in 0..3 {
+        assert!(replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+    }
+    let (tunnel, mut tunnel_rx) = open_tunnel_with_stop(&hub, server, "t", 9).await;
+    let (old, mut old_rx) = incumbent;
+    let (new, _new_rx) = open_registered(&hub, server).await;
+    assert!(is_closed(&mut tunnel_rx) && tunnel.agent_stream_ended());
+    assert!(
+        !old.cancel.is_cancelled(),
+        "a refused eviction does not cancel the old loop"
+    );
+    assert_eq!(
+        drain(&mut old_rx),
+        (vec!["command 9 t".to_string()], true),
+        "the session is stopped, nothing else is sent, and the hub's sender is dropped as before"
+    );
+    assert_eq!(hub.current_generation(server).await, Some(new.generation));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_resets_after_the_window_with_a_sliding_edge() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let mut incumbent = open_registered(&hub, server).await;
+    // evictions at t = 0, 10, 20
+    for _ in 0..3 {
+        assert!(replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    // t = 30: refused, and the refusal itself is not recorded
+    assert!(!replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+    // t = 59.9: the eviction at t = 0 is 59.9 s old: still refused
+    tokio::time::advance(Duration::from_millis(29_900)).await;
+    assert!(!replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+    // t = 60.0: the eviction at t = 0 is exactly one window old and has expired: one slot is free
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(
+        replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+        "t = 60 s"
+    );
+    // (evictions now at 10, 20, 60: full again)
+    assert!(!replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+    // t = 70: the one at t = 10 has expired
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(
+        replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+        "t = 70 s"
+    );
+    // a quiet minute with nothing at all: every slot is free again
+    tokio::time::advance(Duration::from_secs(61)).await;
+    for n in 1..=3 {
+        assert!(
+            replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+            "after a quiet minute, eviction {n}"
+        );
+    }
+    assert!(!replace_and_see_if_evicted(&hub, server, &mut incumbent).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_is_per_server() {
+    let hub = AgentHub::new();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut stream_a = open_registered(&hub, a).await;
+    let mut stream_b = open_registered(&hub, b).await;
+    for _ in 0..3 {
+        assert!(replace_and_see_if_evicted(&hub, a, &mut stream_a).await);
+    }
+    assert!(
+        !replace_and_see_if_evicted(&hub, a, &mut stream_a).await,
+        "a is tripped"
+    );
+    // b has used none of its own: it still evicts three times, then trips by itself
+    for n in 1..=3 {
+        assert!(
+            replace_and_see_if_evicted(&hub, b, &mut stream_b).await,
+            "b, eviction {n}: another server's flapping must not trip it"
+        );
+    }
+    assert!(!replace_and_see_if_evicted(&hub, b, &mut stream_b).await);
+    assert!(!replace_and_see_if_evicted(&hub, a, &mut stream_a).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_registrations_and_registrations_after_an_end_do_not_use_up_the_breaker() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    for _ in 0..10 {
+        let (stream, _rx) = open_registered(&hub, server).await;
+        assert!(hub.deregister_if_current(server, stream.generation).await);
+    }
+    let mut incumbent = open_registered(&hub, server).await;
+    for n in 1..=3 {
+        assert!(
+            replace_and_see_if_evicted(&hub, server, &mut incumbent).await,
+            "eviction {n}: ordinary reconnects after a clean end are not flapping"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_keeps_a_bounded_memory_per_server_and_forgets_quiet_servers() {
+    let hub = AgentHub::new();
+    // one server flapping 100 times in a minute: at most the allowed number of times are kept
+    let flapper = Uuid::new_v4();
+    let mut incumbent = open_registered(&hub, flapper).await;
+    for _ in 0..100 {
+        replace_and_see_if_evicted(&hub, flapper, &mut incumbent).await;
+    }
+    assert_eq!(hub.eviction_log_len(), 1);
+    assert!(
+        hub.eviction_log_entries() <= 3,
+        "{} times kept for one server",
+        hub.eviction_log_entries()
+    );
+    // 500 servers each replaced once: one entry each ...
+    let mut streams = Vec::new();
+    for _ in 0..500 {
+        let server = Uuid::new_v4();
+        let first = open_registered(&hub, server).await;
+        let second = open_registered(&hub, server).await;
+        streams.push((first, second));
+    }
+    assert_eq!(hub.eviction_log_len(), 501);
+    // ... forgotten once a quiet window has passed: the next registration of any server sweeps
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let (_fresh, _rx) = open_registered(&hub, Uuid::new_v4()).await;
+    assert_eq!(hub.eviction_log_len(), 0, "expired entries stay in memory");
+    assert_eq!(hub.eviction_log_entries(), 0);
+}
+
+// ---- stress: register, evict, store and stream end together ----------------------------------
+
+/// Stress 8 (VEZHA-175): tasks register streams of a few servers (each registration evicts the
+/// stream before it: the breaker is switched off so that nearly every one does), open tunnels with
+/// stop commands, store samples under the generation they hold and end their streams, all at once.
+/// The locks of the registration (connections, the breaker, the tunnel registry), of the tunnel
+/// opener (the registry, then connections), of a store (connections, then the sample map) and of a
+/// stream end (connections, then the sample map, then the registry) are taken from different tasks:
+/// an inversion deadlocks and fails through [`bounded`]. Afterwards: no tunnel and no registration
+/// is left, no stream was told twice, and a stream that was cancelled had been told first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_register_evict_store_and_stream_end_neither_deadlock_nor_leak() {
+    bounded(
+        "concurrent_register_evict_store_and_stream_end_neither_deadlock_nor_leak",
+        evict_stress_body(),
+    )
+    .await;
+}
+
+async fn evict_stress_body() {
+    const SERVERS: usize = 3;
+    const TASKS_PER_SERVER: usize = 4;
+    const ROUNDS: usize = 150;
+    let hub = AgentHub::new_with_flap_limit(usize::MAX);
+    let servers: Vec<Uuid> = (0..SERVERS).map(|_| Uuid::new_v4()).collect();
+    let mut tasks = Vec::new();
+    for &server in &servers {
+        for task in 0..TASKS_PER_SERVER {
+            let hub = hub.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut streams = Vec::new();
+                for round in 0..ROUNDS {
+                    // the channel is big enough for everything the hub may queue for this stream
+                    let (tx, rx) = mpsc::channel(64);
+                    let registration = hub.register(server, tx).await;
+                    let guard = hub
+                        .register_tunnel_with_stop(
+                            server,
+                            format!("s-{server}-{task}-{round}"),
+                            mpsc::channel(4).0,
+                            Some(9),
+                        )
+                        .await;
+                    let _ = hub
+                        .store_telemetry(
+                            server,
+                            registration.generation,
+                            sample(server, round as u64),
+                        )
+                        .await;
+                    tokio::task::yield_now().await;
+                    if round % 3 == 0 {
+                        hub.deregister_if_current(server, registration.generation)
+                            .await;
+                    }
+                    drop(guard);
+                    streams.push((registration.cancel, rx));
+                }
+                streams
+            }));
+        }
+    }
+    let mut told_total = 0;
+    for task in tasks {
+        for (cancel, mut rx) in task.await.expect("task") {
+            let (lines, _closed) = drain(&mut rx);
+            let notices = lines.iter().filter(|l| l.starts_with("evicted")).count();
+            assert!(
+                notices <= 1,
+                "a stream was told it was evicted twice: {lines:?}"
+            );
+            assert_eq!(
+                cancel.is_cancelled(),
+                notices == 1,
+                "a stream is cancelled exactly when it was told: {lines:?}"
+            );
+            if notices == 1 {
+                // the notice is the last thing a stream is sent: every stop precedes it
+                assert_eq!(lines.last(), Some(&evicted_line()), "{lines:?}");
+                // (a tunnel opened right after a registration may be recorded with a newer
+                // generation than the opener's own: stops of other tasks' sessions can be here)
+                assert!(
+                    lines[..lines.len() - 1]
+                        .iter()
+                        .all(|l| l.starts_with("command 9 s-")),
+                    "{lines:?}"
+                );
+            }
+            told_total += notices;
+        }
+    }
+    assert!(
+        told_total > 0,
+        "no eviction happened at all: the test does not exercise the hub"
+    );
+    // every stream ended or was replaced; end the survivors
+    for &server in &servers {
+        if let Some(generation) = hub.current_generation(server).await {
+            hub.deregister_if_current(server, generation).await;
+        }
+    }
+    assert_eq!(hub.connected_count().await, 0);
+    assert_eq!(hub.tunnel_count().await, 0, "tunnels leaked in the hub");
+    for &server in &servers {
+        assert_eq!(seq_of(&hub, server).await, None);
+    }
+    // with the breaker switched off nothing is recorded
+    assert_eq!(hub.eviction_log_entries(), 0);
+}
+
+/// The same with the real breaker (3 per minute): most registrations are refused evictions, a few
+/// are evictions, and the same invariants hold; the breaker keeps at most 3 times per server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_breaker_under_concurrent_registrations_keeps_its_bound_and_the_hub_consistent() {
+    bounded(
+        "the_breaker_under_concurrent_registrations_keeps_its_bound_and_the_hub_consistent",
+        breaker_stress_body(),
+    )
+    .await;
+}
+
+async fn breaker_stress_body() {
+    const SERVERS: usize = 3;
+    const TASKS_PER_SERVER: usize = 4;
+    const ROUNDS: usize = 150;
+    let hub = AgentHub::new();
+    let servers: Vec<Uuid> = (0..SERVERS).map(|_| Uuid::new_v4()).collect();
+    let mut tasks = Vec::new();
+    for &server in &servers {
+        for _ in 0..TASKS_PER_SERVER {
+            let hub = hub.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut streams = Vec::new();
+                for _ in 0..ROUNDS {
+                    let (tx, rx) = mpsc::channel(64);
+                    let registration = hub.register(server, tx).await;
+                    tokio::task::yield_now().await;
+                    if registration.generation % 5 == 0 {
+                        hub.deregister_if_current(server, registration.generation)
+                            .await;
+                    }
+                    streams.push((registration.cancel, rx));
+                }
+                streams
+            }));
+        }
+    }
+    let mut told_total = 0;
+    for task in tasks {
+        for (cancel, mut rx) in task.await.expect("task") {
+            let (lines, _closed) = drain(&mut rx);
+            let notices = lines.iter().filter(|l| l.starts_with("evicted")).count();
+            assert!(notices <= 1, "{lines:?}");
+            assert_eq!(cancel.is_cancelled(), notices == 1, "{lines:?}");
+            told_total += notices;
+        }
+    }
+    // the breaker allows 3 evictions per server per minute and the run is far shorter than a minute
+    assert!(
+        told_total <= SERVERS * EVICTION_FLAP_MAX,
+        "{told_total} evictions: the breaker did not hold"
+    );
+    assert!(told_total > 0);
+    assert!(hub.eviction_log_entries() <= SERVERS * EVICTION_FLAP_MAX);
+    assert!(hub.eviction_log_len() <= SERVERS);
+}
+
+/// The three tunnel kinds register with the stop command the hub sends when it closes their
+/// tunnel: terminal 9, VNC 4, docker exec 17 (the commands the relay loops send at their end).
+/// Like the start command, a call site is a few characters in a 17 000-line file that no
+/// behavioural test can swap, so the source is pinned.
+#[test]
+fn the_three_tunnel_kinds_register_with_the_stop_command_of_their_session() {
+    let main = include_str!("main.rs");
+    assert_eq!(
+        main.matches(".register_tunnel_with_stop(").count(),
+        3,
+        "a tunnel kind registers without a stop command (terminal, VNC, exec)"
+    );
+    assert!(
+        !main.contains(".register_tunnel_guarded("),
+        "a tunnel kind registers without a stop command"
+    );
+    for stop in ["Some(9)", "Some(stop_cmd)", "Some(17)"] {
+        assert!(
+            main.contains(&format!("session_id.clone(), tunnel_tx, {stop})")),
+            "no tunnel registers with {stop}"
         );
     }
 }

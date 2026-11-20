@@ -194,11 +194,11 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) and, since VEZHA-197, for the Admin role of the join and reconnect OTP routes (both storage paths, nothing written by a refusal, the role of the server's own cluster) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, the abuse caps of VEZHA-201: 20 database tests and 2 plain tests, see "Email verification abuse caps" below, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 73 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
-| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 52 tests (46 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
+| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 75 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 56 tests (50 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
-| `src/agent_hub_tests.rs` | (VEZHA-153) the ownership rule of the agent hub's registrations, no database and no sockets, 42 tests in every `cargo test` (14 of VEZHA-153, 12 of VEZHA-199 on the tunnels of a stream, 5 of its QA and 11 of its TL review, see "Closing the tunnels of an ended stream"): `register` returns a generation, a stream's cleanup `deregister_if_current` removes the registration and the telemetry only while the registration is still that stream's (an old stream ending after the agent reconnected changes nothing; every order of three overlapping streams; every one of the 2520 interleavings of four streams checked against a reference model; the old stream ending before the new one registers; another server's generation), the replaced registration's sender is released, two tests that a send waiting for room in one agent's full channel (a command, a config update) does not stall the other servers of the hub, and three stress tests on a multi-thread runtime, no sleeps, each under one 60 s timeout so that a deadlock fails instead of hanging (stale cleanups against a newer registration, a cleanup racing the registration that replaces it, many streams registering and ending at once). The same scenario through the real ingress is `a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours in suite 5; they wait for `AgentHub::stream_cleanups` (a `cfg(test)` counter of finished stream cleanups), because the cleanup of a replaced stream changes nothing a test could otherwise observe |
+| `src/agent_hub_tests.rs` | (VEZHA-153) the ownership rule of the agent hub's registrations, no database and no sockets, 64 tests in every `cargo test` (14 of VEZHA-153, 22 of VEZHA-175 (see "Evicting a replaced stream"), 12 of VEZHA-199 on the tunnels of a stream, 5 of its QA and 11 of its TL review, see "Closing the tunnels of an ended stream"): `register` returns a generation, a stream's cleanup `deregister_if_current` removes the registration and the telemetry only while the registration is still that stream's (an old stream ending after the agent reconnected changes nothing; every order of three overlapping streams; every one of the 2520 interleavings of four streams checked against a reference model; the old stream ending before the new one registers; another server's generation), the replaced registration's sender is released, two tests that a send waiting for room in one agent's full channel (a command, a config update) does not stall the other servers of the hub, and three stress tests on a multi-thread runtime, no sleeps, each under one 60 s timeout so that a deadlock fails instead of hanging (stale cleanups against a newer registration, a cleanup racing the registration that replaces it, many streams registering and ending at once). The same scenario through the real ingress is `a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours in suite 5; they wait for `AgentHub::stream_cleanups` (a `cfg(test)` counter of finished stream cleanups), because the cleanup of a replaced stream changes nothing a test could otherwise observe |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
@@ -230,16 +230,16 @@ How the runner behaves (details in the `characterization.rs` header):
   takes about 30-37 s on Windows (more under CPU load); suite 3 adds about 45-50 s
   (about 300 database clones: every write matrix cell has its own); suite 4 adds
   about 40 s alone (about 450 clones, plus the stubs); suite 5 adds about 16 s for
-  its snapshot tier and runs its 80 dedicated tests beside it (the longest wait in
+  its snapshot tier and runs its 82 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (291 tests since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (297 tests since the eviction tests of VEZHA-175: 2 more in `http_characterization_streaming_tests.rs` (the new stream untouched while the old one is evicted; the old sessions stopped before the notice, sockets closed), 4 in `grpc_ingress_tests.rs` (two live processes and the flap breaker, an unevicted older stream cannot publish, an evicted stream stuck on a stalled consumer, concurrent duplicates); 291 since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
-  5's dedicated tests, suite 6's 46 database tests (about 9 s on their own at 8
+  5's dedicated tests, suite 6's 50 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (309 tests since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
+  the plain `cargo test` suite (331 tests since the 22 tests of VEZHA-175 in `agent_hub_tests.rs` (the eviction, the stops before the notice, a full channel, the telemetry guard, the flap breaker, two stress tests, a source pin); 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -699,9 +699,9 @@ an agent that is really connected to the hub.
 ### Suite 6: gRPC ingress, enrollment and agent control (VEZHA-49)
 
 `src/grpc_ingress_tests.rs`, snapshots under `snapshots/grpc/` (20 files, 160
-matrix rows), 52 tests: 6 run in every `cargo test` (the method inventory guard,
+matrix rows), 56 tests: 6 run in every `cargo test` (the method inventory guard,
 the snapshot-files guard, the pinned / uncovered documentation guard, the
-environment guard, the GeoIP builder, the VEZHA-153 reference guard), 46 need the
+environment guard, the GeoIP builder, the VEZHA-153 reference guard), 50 need the
 database. Not a route suite: it drives the REAL gRPC servers
 (`run_enrollment_server`, `run_ingress_server`) over loopback, no production
 change. Dedicated tests write their snapshots through `record()`, which goes
@@ -866,6 +866,11 @@ read and an insert split across two lock holds (without it that planted failure 
 with it it fails 40 of 40); `deliver_tunnel_data` is `pub(crate)` for the hub tests. The TL review added
 two more `cfg(test)` accessors, `AgentHub::current_generation` and `AgentHub::hold_tunnel_registry` (holds
 the registry's read lock so a test parks every writer of it and runs the steps of a race one at a time).
+Since VEZHA-175 a registration also evicts the stream it replaces (`SessionEvicted`, the stops of its
+sessions, a cancel token for its read loop), the telemetry store is guarded by the generation and a
+per-server flap breaker limits evictions (see "Evicting a replaced stream"); `register` returns a
+`StreamRegistration`, `register_tunnel_guarded` became test-only (the tunnels register through
+`register_tunnel_with_stop`), and the fake ingress can be given a Redis connection (`IngressOptions::redis`).
 
 #### Closing the tunnels of an ended stream (VEZHA-199)
 
@@ -925,6 +930,80 @@ accident). Now:
   `tunnel_terminal_closes_when_the_agent_goes_away` and
   `tunnel_an_oversized_agent_message_tears_the_agent_connection_down` were flipped (they pinned the dead
   tunnel).
+
+#### Evicting a replaced stream (VEZHA-175, spec BR-022)
+
+Until VEZHA-175 a registration that replaced a live one only dropped the hub's sender of the old
+stream: the old stream was never told (`SessionEvicted` is in the proto and was never sent), stayed open
+and was still read, its telemetry overwrote the newer stream's sample and was published to Redis and
+NATS, and its agent kept the shells of the tunnels the hub had closed. Now `AgentHub::register` returns a
+`StreamRegistration { generation, cancel }` and, when it replaces a live registration:
+
+- **Tells the old stream, bounded.** The stop command of every session whose tunnel the registration
+  closes (terminal 9, VNC 4, docker exec 17: `register_tunnel_with_stop`, pinned at the three call sites in
+  `main.rs` by `the_three_tunnel_kinds_register_with_the_stop_command_of_their_session`) and then ONE
+  `SessionEvicted` with the static reason `replaced by a newer connection with the same server identity`
+  (`SESSION_EVICTED_REASON`, no ids) are queued with `try_send`, in that order, BEFORE the hub's sender of
+  the old stream is dropped: the old stream's channel ends after the notice. A full channel (an agent that
+  stopped reading) hands the rest to a spawned task that waits at most `EVICTION_SEND_TIMEOUT` (5 s) and then
+  drops it and its sender clone, so `register` never waits for the old stream and no hub lock is held while
+  anything is sent. A closed channel takes nothing. The NEW stream is sent nothing.
+- **Cancels the old stream's read loop** (`StreamRegistration::cancel`, selected in `run_agent_loop`
+  while waiting for a message AND while handling one, so a handler stuck on a stalled tunnel consumer does not
+  keep an evicted stream alive; the policy loop's send selects on its cancel too). The cleanup of the cancelled
+  stream still runs and, holding the old generation, leaves the newer registration alone
+  (`deregister_if_current`).
+- **Guards the sample and the publishes by the generation** (VEZHA-200 part 1): `store_telemetry(sid,
+  generation, sample)` checks the generation and writes under one hold of the `connections` read lock (then
+  `latest_telemetry`: the lock order) and returns whether it stored; `handle_agent_message` publishes to
+  Redis and NATS only when it did. A replaced stream's late sample, the sample of a duplicate the breaker did
+  not evict, and a sample of a stream that has ended (it would stay for ever) are all refused. (Part 2 of
+  VEZHA-200, bounded sends to a stuck agent, is VEZHA-241 and not part of this.)
+- **Flap breaker** (`EVICTION_FLAP_MAX` = 3 evictions per server within `EVICTION_FLAP_WINDOW` = 60 s, in the
+  hub, per server id): the REAL agent answers `SessionEvicted` by returning `Ok(())` and sleeping a FIXED 5 s
+  before it reconnects (`agent/src/grpc/stream.rs`, `run_agent_loop`), and fielded agents cannot be changed, so
+  two live processes with one server id (a cloned machine, a server without an identity secret) would evict
+  each other every ~5 s for ever. The fourth replacement within the window is NOT an eviction: the newer
+  registration owns the hub entry, the older stream is neither told nor cancelled (it stays connected; the
+  sessions of its closed tunnels are still stopped), its telemetry is refused, a `warn!` names the server, the
+  count and the window (no secrets). A refusal is not recorded, so a quiet window resets the breaker (a sliding
+  window: an eviction expires exactly one window after it). Memory: a `VecDeque` of at most three times per
+  server in a leaf `std` mutex, a server forgotten once all its times expired (swept at most once per window, on
+  a registration). A server with a stream registered for the first time, or after the previous stream ended,
+  uses none of its allowance.
+- **Lock order** is unchanged: `tunnel_senders` -> `connections` -> `latest_telemetry`. `register` releases
+  `connections`, then takes the breaker mutex (a leaf: nothing is awaited or locked inside), then the
+  `tunnel_senders` write lock for the sweep, then sends with no lock held; `store_telemetry` takes
+  `connections` (read) then `latest_telemetry`, the same pair as `deregister_if_current`.
+- **Not done, by design:** no stack of registrations (it would route commands into a black hole for up to
+  ~35 s until the keep-alive ended a half-open stream), and no cross-node eviction: the hub is per ingress
+  node, so one server id connected to two ingress nodes keeps both streams and both publish to Redis and NATS
+  (last write wins). In the breaker's fallback state, if the newer of two live duplicates ends, the server shows
+  offline while the older (unevicted, unregistered) one stays connected, until that process reconnects (it does
+  not while its stream is up). A command already sent to an evicted stream whose result never comes back times
+  out after 30 s as before.
+- **Hub test seams** (`cfg(test)`): `AgentHub::new_with_flap_limit` (the breaker off or tuned),
+  `eviction_log_len`, `eviction_log_entries`, and a scheduling point (`yield_now`) between the generation check
+  and the write of `store_telemetry`, inside the critical section, which gives the stress test a window to
+  catch a check and a write split across two lock holds.
+- **Tests:** 22 plain in `agent_hub_tests.rs` (exactly one notice and a closed channel, nothing for the first
+  registration or after an end or for another server, the stops before the notice with their own command
+  types, only the replaced stream's own sessions, a gone channel, the cleanup of an evicted stream, a full
+  channel (registration and hub not stalled, the notice delivered within the bound, dropped after it with the
+  sender released: paused clock), the generation guard, the late-store stress test, the breaker (fourth
+  replacement refused, refused eviction still stops sessions, the sliding edge at 59.9 s / 60.0 s, per server,
+  not used by first registrations, bounded memory), two stress tests (everything at once with the breaker off,
+  and with it on) and the call-site pin), the 4-stream reference model extended with who must have been told
+  (2520 interleavings), 4 DB tests in `grpc_ingress_tests.rs` (the real ingress: the flipped
+  `a_second_stream_for_one_server_evicts_the_first`, which keeps the `duplicate_connection` snapshot name and
+  records the new behaviour, `two_live_processes_with_one_server_id_stop_evicting_each_other_after_three_evictions`
+  with the quiet minute on the paused clock, `an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_to_redis_or_nats`
+  (the Redis stub now counts `SET`s), `an_evicted_stream_stuck_on_a_stalled_tunnel_consumer_still_ends_and_cleans_up`,
+  `concurrent_duplicate_connections_and_stream_ends_leave_nothing_behind`) and 2 in suite 5 (the new stream
+  online and told nothing throughout; the old sessions stopped before the notice and the sockets closed). Existing
+  suite-5 tests of the reconnect scenarios were adapted: the cleanup of the old stream now runs by itself
+  at the registration, so they read `AgentHub::stream_cleanups` before the newer stream connects.
+  The snapshot `grpc/duplicate_connection.snap` is the only one that changed (4 lines replaced by 6).
 
 ### Outbound stubs (VEZHA-47)
 

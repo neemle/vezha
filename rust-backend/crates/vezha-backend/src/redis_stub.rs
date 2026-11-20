@@ -21,6 +21,9 @@ struct Data {
     hashes: HashMap<String, HashMap<String, String>>,
     /// `EXPIRE key seconds` as received (the stub never expires anything).
     expiries: HashMap<String, u64>,
+    /// Every `SET key value ...` as received, in order: the key only (the ingress publishes its
+    /// telemetry samples with `SET vezha:telemetry:<server> <protobuf> EX 30`, VEZHA-175).
+    sets: Vec<String>,
 }
 
 pub(crate) struct RedisStub {
@@ -70,6 +73,10 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
             data.expiries
                 .insert(args[1].clone(), args[2].parse().unwrap_or(0));
             b":1\r\n".to_vec()
+        }
+        "SET" if args.len() >= 3 => {
+            data.sets.push(args[1].clone());
+            b"+OK\r\n".to_vec()
         }
         // `redis::cmd("GET")` of a telemetry key: nothing stored.
         "GET" => bulk(None),
@@ -152,6 +159,17 @@ impl RedisStub {
         let mut keys: Vec<String> = self.data.lock().unwrap().hashes.keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// How many `SET`s of `key` the stub has received.
+    pub(crate) fn set_count(&self, key: &str) -> usize {
+        self.data
+            .lock()
+            .unwrap()
+            .sets
+            .iter()
+            .filter(|set| set.as_str() == key)
+            .count()
     }
 
     /// The `EXPIRE` seconds recorded for `key`.

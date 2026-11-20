@@ -15740,8 +15740,10 @@ async fn run_terminal_local_with_audit(
     // RAII guard: clears tunnel_senders on drop (normal return OR panic
     // unwind). Replaces the explicit deregister_tunnel call below so a
     // panic in the relay loop can't leak the session entry.
+    // (the stop command 9 is the one the hub sends to the old stream when a newer stream replaces
+    // it, VEZHA-175)
     let tunnel_guard = hub
-        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(9))
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 9, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
@@ -16082,7 +16084,7 @@ async fn run_tunnel_local(
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
     let tunnel_guard = hub
-        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(stop_cmd))
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, stop_cmd, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
@@ -16410,7 +16412,7 @@ async fn run_docker_exec_local(
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
     let tunnel_guard = hub
-        .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
+        .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(17))
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 17, &session_id);
     let params = HashMap::from([

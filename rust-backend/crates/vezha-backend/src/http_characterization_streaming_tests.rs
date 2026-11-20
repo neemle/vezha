@@ -3353,6 +3353,25 @@ async fn wait_for_stream_cleanups(hub: &crate::grpc_modes::AgentHub, at_least: u
     .await;
 }
 
+/// How many eviction notices (`SessionEvicted`, VEZHA-175) `agent` has been sent.
+fn eviction_notices(agent: &fake_agent::FakeAgent) -> usize {
+    agent
+        .received()
+        .iter()
+        .filter(|r| matches!(r, Received::SessionEvicted(_)))
+        .count()
+}
+
+/// Waits until the server has ended `agent`'s stream (an evicted stream ends).
+async fn wait_for_stream_end(agent: &fake_agent::FakeAgent) {
+    within("the server to end the evicted stream", STEP, async {
+        while !agent.stream_ended() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 async fn wait_for_telemetry_seq(hub: &crate::grpc_modes::AgentHub, server: Uuid, seq: u64) {
     within("the telemetry sample in the hub", STEP, async {
         while !hub
@@ -3381,10 +3400,13 @@ async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
     // VEZHA-153. The agent reconnects while its old gRPC stream is still open: the
     // hub routes to the NEW stream, and when the OLD one ends later (its cleanup
     // runs after the replacement) the new registration, its telemetry and the
-    // terminal opened on it must all survive.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // terminal opened on it must all survive. Since VEZHA-175 the newer registration EVICTS the
+    // old stream (it is told, its loop is cancelled), so the old stream's cleanup runs by itself
+    // soon after the registration instead of when the test cuts the old stream.
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
+    let cleanups = hub.stream_cleanups();
     let second = fake_agent::FakeAgent::connect(
         built.ingress.as_ref().unwrap(),
         server,
@@ -3410,10 +3432,10 @@ async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
     };
     let session = second.session_of(8, mark).await;
 
-    // the OLD stream ends; wait until its cleanup has really run in the hub
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
+    // the OLD stream is evicted and ends; wait until its cleanup has really run in the hub
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    wait_for_stream_end(built.agent.as_ref().unwrap()).await;
+    assert_eq!(eviction_notices(built.agent.as_ref().unwrap()), 1);
 
     // the server is still online, with the telemetry of the new stream, and commands
     // reach the new stream and are answered (not the no-agent 502); every check is
@@ -3498,16 +3520,18 @@ async fn a_reconnecting_agent_stays_online_when_its_old_stream_ends() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn three_overlapping_reconnects_end_in_order_and_only_the_newest_stream_ends_the_registration()
+async fn three_overlapping_reconnects_evict_each_older_stream_once_and_only_the_newest_ends_the_registration()
  {
-    // VEZHA-153: three streams for one server, each opened while the previous one
-    // is still open (a flapping network); the first two then end. Only the end of
-    // the NEWEST stream takes the server offline.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // VEZHA-153 + VEZHA-175: three streams for one server, each opened while the previous one
+    // is still open (a flapping network). Each registration evicts the stream it replaces (told
+    // once, then ended); the newest is never told. Only the end of the NEWEST stream takes the
+    // server offline.
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
     let ingress = built.ingress.as_ref().unwrap();
-    let mut second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Failing).await;
+    let cleanups = hub.stream_cleanups();
+    let second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Failing).await;
     wait_hub_routes_to(&hub, server, &second).await;
     let third = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Json).await;
     wait_hub_routes_to(&hub, server, &third).await;
@@ -3516,12 +3540,18 @@ async fn three_overlapping_reconnects_end_in_order_and_only_the_newest_stream_en
     third.send_telemetry(newest).await;
     wait_for_telemetry_seq(&hub, server, 33).await;
 
-    // the first stream ends, then the second: both are stale
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
-    wait_for_stream_cleanups(&hub, cleanups + 1).await;
-    second.disconnect();
+    // the first stream and the second were evicted: both ended, each told exactly once
     wait_for_stream_cleanups(&hub, cleanups + 2).await;
+    wait_for_stream_end(built.agent.as_ref().unwrap()).await;
+    wait_for_stream_end(&second).await;
+    assert_eq!(eviction_notices(built.agent.as_ref().unwrap()), 1);
+    assert_eq!(eviction_notices(&second), 1);
+    assert_eq!(
+        eviction_notices(&third),
+        0,
+        "the newest stream is told nothing"
+    );
+    assert!(!third.stream_ended());
     assert!(hub.is_online(server).await);
     assert_eq!(hub.latest_telemetry(server).await.map(|s| s.seq), Some(33));
     // commands go to the third stream only (its Json script answers with its own text)
@@ -3563,6 +3593,145 @@ async fn the_end_of_a_single_stream_still_deregisters_the_agent_and_its_telemetr
     .await;
     wait_hub_routes_to(&hub, server, &again).await;
     assert!(hub.is_online(server).await);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_new_stream_is_online_and_told_nothing_while_the_old_one_is_evicted() {
+    // VEZHA-175: the registration that replaces a live stream must not make the server flicker
+    // offline for the new stream (the VEZHA-153 failure, the other way round: the eviction and
+    // the cleanup of the evicted stream must not touch the new registration), and the new stream
+    // is sent nothing. A monitor asks the hub every millisecond for the whole eviction.
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let cleanups = hub.stream_cleanups();
+    let monitor = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let (mut samples, mut offline) = (0u64, 0u64);
+            loop {
+                samples += 1;
+                if !hub.is_online(server).await {
+                    offline += 1;
+                }
+                if hub.stream_cleanups() > cleanups {
+                    // one more round after the evicted stream's cleanup ran
+                    tokio::task::yield_now().await;
+                    if !hub.is_online(server).await {
+                        offline += 1;
+                    }
+                    return (samples, offline);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    let (samples, offline) = within("the evicted stream's cleanup", STEP, monitor)
+        .await
+        .expect("monitor");
+    assert!(samples > 0);
+    assert_eq!(
+        offline, 0,
+        "the server was offline in {offline} of {samples} samples while the old stream was evicted"
+    );
+    wait_hub_routes_to(&hub, server, &second).await;
+    wait_for_stream_end(built.agent.as_ref().unwrap()).await;
+    assert_eq!(eviction_notices(built.agent.as_ref().unwrap()), 1);
+    // the new stream was sent nothing but the command that routed to it
+    assert!(
+        second
+            .received()
+            .iter()
+            .all(|r| matches!(r, Received::Command { .. })),
+        "the new stream was sent something besides commands: {:?}",
+        second.received()
+    );
+    assert!(!second.stream_ended());
+    assert!(hub.is_online(server).await);
+    assert_eq!(hub.connected_count().await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_evicted_streams_sessions_are_stopped_before_it_is_told_and_its_sockets_close() {
+    // VEZHA-175 (and the VEZHA-199 note): a terminal, a VNC and a docker-exec tunnel are open on
+    // the old stream. The agent reconnects (a second live stream): the three browser sockets
+    // close at the registration, the OLD agent is sent the stop of each of its sessions (the
+    // replaced live agent otherwise keeps its shells until its own stream ends) and only then
+    // the eviction notice, and its stream ends. The new agent is sent none of it.
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "1",
+    )
+    .await;
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &second).await;
+    old.expect_all_closed("when the newer stream registered")
+        .await;
+    let old_agent = built.agent.as_ref().unwrap();
+    wait_for_stream_end(old_agent).await;
+    let received = old_agent.received();
+    let position_of = |wanted: &dyn Fn(&Received) -> bool| received.iter().position(wanted);
+    let evicted = position_of(&|r| matches!(r, Received::SessionEvicted(_)))
+        .expect("the old stream was never told");
+    assert_eq!(eviction_notices(old_agent), 1, "{received:?}");
+    // the stop of every session (terminal 9, VNC 4, docker exec 17), each before the notice
+    for (name, stop, session) in [
+        ("terminal", 9, &old.terminal.1),
+        ("VNC", 4, &old.vnc.1),
+        ("docker exec", 17, &old.exec.1),
+    ] {
+        let at = position_of(&|r| {
+            matches!(r, Received::Command { command_type, params, .. }
+                if *command_type == stop && params.get("session_id") == Some(session))
+        })
+        .unwrap_or_else(|| panic!("the {name} session was never stopped: {received:?}"));
+        assert!(
+            at < evicted,
+            "the {name} stop came after the notice: {received:?}"
+        );
+    }
+    // the notice is the last message of the old stream, and the new stream saw none of this
+    assert_eq!(evicted, received.len() - 1, "{received:?}");
+    assert_no_command_for(&second, 0, &old.sessions()).await;
+    assert_eq!(eviction_notices(&second), 0);
+    // the audit trail of the terminal is complete, once
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(hub.tunnel_count().await, 0);
+    assert!(hub.is_online(server).await);
+    // what the user sees next: a new terminal on the new stream works
+    let (mut again, session) = open_tunnel_on(&built, &second, Who::Owner, TERMINAL_PATH, 8).await;
+    again.send_binary(b"after the eviction").await;
+    second
+        .wait_for(
+            "the keystrokes at the new stream",
+            0,
+            STEP,
+            terminal_data(&session, b"after the eviction".to_vec(), 1),
+        )
+        .await;
 }
 
 // ---- VEZHA-199: the tunnels of an agent stream end with the stream ---------------------------
@@ -3712,7 +3881,9 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     // stream to end (VEZHA-199 TL: a half-open old stream is noticed only after the hub's
     // keep-alive, about 35 s; the real agent stopped all its sessions with that stream and
     // the new stream ignores their ids). The old stream's own end afterwards changes nothing.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // Since VEZHA-175 the registration also EVICTS the old stream (see
+    // `an_evicted_streams_sessions_are_stopped_before_it_is_told_and_its_sockets_close`).
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
     let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
@@ -3727,6 +3898,9 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     .await;
     assert_eq!(hub.tunnel_count().await, 3);
 
+    // (the newer registration evicts the old stream, VEZHA-175: its cleanup runs by itself, so the
+    // count is read before the newer stream connects)
+    let cleanups = hub.stream_cleanups();
     let second = fake_agent::FakeAgent::connect(
         built.ingress.as_ref().unwrap(),
         server,
@@ -3736,8 +3910,8 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     wait_hub_routes_to(&hub, server, &second).await;
     // (every command the new stream ever received is checked below: the relay of a closed tunnel
     // sends its stop right after the close, which can be before any mark taken here)
-    // the OLD stream is still open (not ended), yet its three sockets close with the
-    // registration of the newer one
+    // the three sockets close with the registration of the newer stream, without waiting for the
+    // old stream to end
     old.expect_all_closed("when the newer stream registered")
         .await;
     assert_eq!(hub.tunnel_count().await, 0, "tunnels leaked in the hub");
@@ -3749,11 +3923,9 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     )
     .await;
 
-    // the old stream finally ends: nothing more happens
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
+    // the evicted old stream's cleanup runs: nothing more happens
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
-    // the server is still online on the new stream, and nobody was told to stop anything
+    // the server is still online on the new stream, and the new stream was told to stop nothing
     assert!(hub.is_online(server).await);
     assert_eq!(hub.tunnel_count().await, 0);
     assert_no_command_for(&second, 0, &old.sessions()).await;
@@ -3782,11 +3954,14 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_stream_ends() {
     // VEZHA-199, the VEZHA-153 race the other way round: the end of the OLD stream must close
-    // the tunnels of the old stream only. Tunnels of all three kinds on both streams.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // the tunnels of the old stream only. Tunnels of all three kinds on both streams. (Since
+    // VEZHA-175 the newer registration evicts the old stream, whose cleanup then runs by itself
+    // while the tunnels of the new stream are being opened.)
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
     let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    let cleanups = hub.stream_cleanups();
     let second = fake_agent::FakeAgent::connect(
         built.ingress.as_ref().unwrap(),
         server,
@@ -3807,8 +3982,6 @@ async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_strea
         .await;
     assert_eq!(hub.tunnel_count().await, 3);
 
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
 
     old.expect_all_closed("after the old stream ended").await;
@@ -3898,13 +4071,16 @@ async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_e
     // VEZHA-199: three streams, each opened while the previous one is still open (a flapping
     // network), a set of tunnels on each. Each registration closes the tunnels of the stream
     // it replaced (VEZHA-199 TL); the two replaced streams then end and change nothing; the
-    // third stream's tunnels relay until its own end closes them.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // third stream's tunnels relay until its own end closes them. (Since VEZHA-175 each newer
+    // registration also evicts the stream it replaces: the two replaced streams end by
+    // themselves, each told once.)
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
     let ingress = built.ingress.as_ref().unwrap();
     let mut first = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
-    let mut second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
+    let cleanups = hub.stream_cleanups();
+    let second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
     wait_hub_routes_to(&hub, server, &second).await;
     let mut on_second = Tunnels::open(&built, &second).await;
     let third = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
@@ -3920,14 +4096,14 @@ async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_e
         .await;
     assert_eq!(hub.tunnel_count().await, 3);
 
-    // the replaced streams end, in any order: nothing more happens to anyone's tunnels
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
-    wait_for_stream_cleanups(&hub, cleanups + 1).await;
-    assert_eq!(hub.tunnel_count().await, 3);
-    second.disconnect();
+    // the replaced streams end (evicted), in either order: nothing more happens to anyone's tunnels
     wait_for_stream_cleanups(&hub, cleanups + 2).await;
     assert_eq!(hub.tunnel_count().await, 3);
+    wait_for_stream_end(built.agent.as_ref().unwrap()).await;
+    wait_for_stream_end(&second).await;
+    assert_eq!(eviction_notices(built.agent.as_ref().unwrap()), 1);
+    assert_eq!(eviction_notices(&second), 1);
+    assert_eq!(eviction_notices(&third), 0);
     // nobody was told to stop the sessions of a stream that was replaced
     assert_no_command_for(&second, 0, &first.sessions()).await;
     assert_no_command_for(&third, 0, &first.sessions()).await;
@@ -3981,9 +4157,12 @@ async fn a_terminal_opened_on_the_new_stream_while_the_old_one_is_ending_stays_o
     // each time the old stream is cut and a terminal is opened on the NEW stream in the same
     // breath, so the old stream's cleanup runs while (or just before, or just after) the new
     // terminal registers. Whenever the cleanup ran, the new terminal must be open and relay.
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
+    // (the agent of `agent_app` is replaced by `old_agent`, which evicts it: its cleanup runs by
+    // itself, VEZHA-175)
+    let cleanups = hub.stream_cleanups();
     let mut old_agent = fake_agent::FakeAgent::connect(
         built.ingress.as_ref().unwrap(),
         server,
@@ -3991,11 +4170,12 @@ async fn a_terminal_opened_on_the_new_stream_while_the_old_one_is_ending_stays_o
     )
     .await;
     wait_hub_routes_to(&hub, server, &old_agent).await;
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
     let addr = built.socket().await.addr();
     for round in 0..8 {
+        // (the newer registration evicts the old stream, VEZHA-175, and its cleanup runs by itself
+        // right after it: the count is read before the new stream connects)
+        let cleanups = hub.stream_cleanups();
         let new_agent = fake_agent::FakeAgent::connect(
             built.ingress.as_ref().unwrap(),
             server,
@@ -4004,8 +4184,8 @@ async fn a_terminal_opened_on_the_new_stream_while_the_old_one_is_ending_stays_o
         .await;
         wait_hub_routes_to(&hub, server, &new_agent).await;
         let mark = new_agent.mark();
-        let cleanups = hub.stream_cleanups();
-        // cut the old stream and open a terminal on the new one, at once
+        // cut the old stream (already evicted: a no-op for the server) and open a terminal on the
+        // new one, at once
         old_agent.disconnect();
         let WsOutcome::Open(mut ws, _) = ws_connect(
             addr,
@@ -6083,9 +6263,14 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(40);
-    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
+    // (the agent of `agent_app` is replaced by `old_agent`, which evicts it: its cleanup runs by
+    // itself, VEZHA-175. The flap breaker allows three evictions a minute per server, so most
+    // rounds below are replacements that do NOT evict: the old stream is then cut by the test,
+    // as before VEZHA-175; either way exactly one cleanup runs per round)
+    let cleanups = hub.stream_cleanups();
     let mut old_agent = fake_agent::FakeAgent::connect(
         built.ingress.as_ref().unwrap(),
         server,
@@ -6093,8 +6278,6 @@ async fn terminals_opened_every_few_milliseconds_while_the_old_stream_ends_are_n
     )
     .await;
     wait_hub_routes_to(&hub, server, &old_agent).await;
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
     let addr = built.socket().await.addr();
     let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
