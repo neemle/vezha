@@ -3096,9 +3096,9 @@ async fn fifty_servers_replaced_at_once_tell_each_old_stream_exactly_once() {
             let mut tasks = Vec::new();
             for (server, _) in &firsts {
                 let (hub, server) = (hub.clone(), *server);
-                tasks.push(tokio::spawn(async move {
-                    open_registered(&hub, server).await
-                }));
+                tasks.push(tokio::spawn(
+                    async move { open_registered(&hub, server).await },
+                ));
             }
             let mut news = Vec::new();
             for task in tasks {
