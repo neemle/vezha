@@ -637,6 +637,12 @@ impl AgentHub {
                 .await
                 .get(&server_id)
                 .map(|registration| registration.generation);
+            // TEST ONLY: a scheduling point between reading the generation and inserting the
+            // entry, inside the critical section (the `tunnel_senders` write lock is held, so
+            // nothing can run between the two). It gives the stress test of VEZHA-199 a window
+            // to hit if the read and the insert were ever split across two lock holds.
+            #[cfg(test)]
+            tokio::task::yield_now().await;
             match generation {
                 Some(generation) => {
                     tunnels.insert(

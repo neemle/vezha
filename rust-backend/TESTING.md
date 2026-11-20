@@ -860,7 +860,10 @@ the agent stream the tunnel was opened on (`TunnelEntry`, `AgentHub::register_tu
 tunnels of a generation when that stream's cleanup runs (`deregister_if_current`, owner of the
 registration or not; the sender is dropped, so the relay loop of the browser socket ends and the socket
 is dropped without a close frame, as the watchdog does) and has one more `cfg(test)` accessor
-(`AgentHub::tunnel_count`); `deliver_tunnel_data` is `pub(crate)` for the hub tests.
+(`AgentHub::tunnel_count`) and a `cfg(test)` scheduling point (`yield_now`) in `register_tunnel_guarded`,
+between reading the generation and inserting the entry, which gives the stress test a window to catch a
+read and an insert split across two lock holds (without it that planted failure survived 40 of 40 runs,
+with it it fails 40 of 40); `deliver_tunnel_data` is `pub(crate)` for the hub tests.
 
 #### Closing the tunnels of an ended stream (VEZHA-199)
 
