@@ -101,6 +101,54 @@ Copy `stack.env` and edit it for your environment. Every value marked
 | `TRAEFIK_CERT_RESOLVER` | `embedded` | TLS cert resolver (`letsencrypt` or `embedded`) |
 | `TRAEFIK_NETWORK` | `traefik-net` | Name of the external Traefik overlay network |
 
+### Client address behind Traefik: `TRUSTED_PROXY_COUNT` (REQUIRED for the HTTP API)
+
+> **Set this when you deploy a build that contains VEZHA-209, or every user shares one address.**
+> The backend no longer believes the client-written part of `X-Forwarded-For`. Its default is to
+> use the TCP peer address, and behind Traefik the peer of every request is **Traefik's own
+> address**. With the setting missing:
+>
+> - the **login / register / refresh rate limit is one bucket for everybody** (one user, or one
+>   attacker, locks every other user out of signing in for five seconds at a time), and
+> - every **audit row** (terminal open/close, integrity and forensic writes, incident
+>   acknowledgement) records the proxy's address instead of the user's.
+>
+> The backend logs `a request carries X-Forwarded-For but TRUSTED_PROXY_COUNT is 0 ...` at WARN
+> (at most once every 10 minutes) while it runs like that.
+
+| Variable | Default | Description |
+|---|---|---|
+| `TRUSTED_PROXY_COUNT` | `0` | Number of reverse-proxy hops between the internet and `business-api`. Each hop appends the address it received the request from to `X-Forwarded-For`; the client address is the Nth entry from the **right**. `0` = trust no forwarded header (the TCP peer is the client). Whole number 0-16; anything else stops the start. |
+
+Choosing the value: count the proxies that **append** to `X-Forwarded-For` and sit between the
+client and the backend.
+
+| Topology | Value |
+|---|---|
+| Traefik (this stack) faces the clients directly | `1` |
+| A CDN / load balancer in front of Traefik, and Traefik's entrypoint trusts it (`forwardedHeaders.trustedIPs`) | `2` |
+| Nothing in front (backend port exposed to clients directly, development) | `0` |
+
+Check it after the deploy: sign in from a known address and read the audit log (or send a request
+with a forged `X-Forwarded-For: 6.6.6.6` and confirm the audit row shows your own address, not
+`6.6.6.6`).
+
+Wiring (both are **commented out** in the files of this repository, so nothing changes until you
+decide):
+
+1. `stack.env`: uncomment `VEZHA_TRUSTED_PROXY_COUNT=1` (set the number for your topology).
+2. `stack.yml`, service `business-api`, `environment:`: uncomment the line
+   `TRUSTED_PROXY_COUNT: ${VEZHA_TRUSTED_PROXY_COUNT}`. `stack.yml` lists the variables it passes
+   one by one, so a value in `stack.env` alone reaches nothing.
+
+The count is a statement about the deployment: with `1` or more the backend takes the last
+entry as written by the proxy, so the backend must be reachable **only through** the proxy (the
+services of this stack publish no host port; keep it that way). A client that reaches the backend
+directly could write that entry itself.
+
+The agents' gRPC services (`enrollment`, `ingress`) are not covered by this setting; they read
+the forwarded header on their own (geo-blocking of agents).
+
 ### Defaults (usually fine as-is)
 
 | Variable | Default | Description |
