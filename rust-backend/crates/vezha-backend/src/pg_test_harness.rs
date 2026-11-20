@@ -179,6 +179,31 @@ impl CapacityVerdict {
     }
 }
 
+/// Opens the admin session of a test database creation. A server that has no free connection at all
+/// refuses even this one (SQLSTATE 53300, "sorry, too many clients already"), before the capacity
+/// verdict can be read: with a cap far below the need and tests that fail fast, some tests meet that
+/// instead of the refusal (VEZHA-238 QA: 15 of 309 at max_connections=20). It is the same problem, so it
+/// gets the same pointer instead of a bare FATAL.
+async fn connect_admin(admin_url: &str) -> Result<tokio_postgres::Client> {
+    connect_postgres(admin_url, "test-admin")
+        .await
+        .map_err(|err| {
+            let full = err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .is_some_and(|pg| pg.code() == Some(&SqlState::TOO_MANY_CONNECTIONS))
+            });
+            if !full {
+                return err;
+            }
+            err.context(format!(
+                "the disposable Postgres has no free connection (too many clients): the database test tier needs \
+                 max_connections of at least {REQUIRED_MAX_CONNECTIONS} and a server that no other client keeps full; \
+                 see rust-backend/TESTING.md, section 2"
+            ))
+        })
+}
+
 /// The process-wide verdict: one `SHOW max_connections` per test process.
 static SERVER_CAPACITY: CapacityVerdict = CapacityVerdict::new();
 
@@ -426,7 +451,7 @@ impl TestDb {
     /// code that applies the schema itself.
     pub(crate) async fn create_empty() -> Result<TestDb> {
         let admin_url = admin_url_from_env()?;
-        let admin = connect_postgres(&admin_url, "test-admin").await?;
+        let admin = connect_admin(&admin_url).await?;
         ensure_server_capacity(&admin).await?;
         let db = Self::guarded(
             &admin_url,
@@ -447,7 +472,7 @@ impl TestDb {
         template: &str,
         schema_sql: &str,
     ) -> Result<TestDb> {
-        let admin = connect_postgres(admin_url, "test-admin").await?;
+        let admin = connect_admin(admin_url).await?;
         ensure_server_capacity(&admin).await?;
         // The guard exists before the database does: if the CREATE below
         // fails half way, or this future is dropped, the name is still swept.
@@ -884,7 +909,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{creator} not found"));
             let body = &production[start..];
             let connect = body
-                .find("connect_postgres(")
+                .find("connect_admin(")
                 .unwrap_or_else(|| panic!("{creator} no longer connects"));
             let check = body
                 .find("ensure_server_capacity(&admin).await?;")
@@ -1123,6 +1148,88 @@ mod tests {
         assert!(
             !text.contains("max_connections") && !text.contains("allows only"),
             "a refused connection is not a capacity verdict: {text}"
+        );
+    }
+
+    /// A TCP endpoint that answers the first connection with a FATAL `ErrorResponse` of the given SQLSTATE
+    /// and message, as a Postgres does before it lets a session in; returns the URL to connect to.
+    async fn a_server_that_answers_every_connection_with_a_fatal(
+        sqlstate: &'static str,
+        message: &'static str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            loop {
+                let mut len = [0u8; 4];
+                socket.read_exact(&mut len).await.unwrap();
+                let mut rest = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                socket.read_exact(&mut rest).await.unwrap();
+                if u32::from_be_bytes(len) == 8 {
+                    socket.write_all(b"N").await.unwrap(); // an SSLRequest: no TLS here
+                    continue;
+                }
+                break; // the startup message
+            }
+            let mut fields = Vec::new();
+            for (tag, value) in [
+                (b'S', "FATAL"),
+                (b'V', "FATAL"),
+                (b'C', sqlstate),
+                (b'M', message),
+            ] {
+                fields.push(tag);
+                fields.extend_from_slice(value.as_bytes());
+                fields.push(0);
+            }
+            fields.push(0);
+            let mut reply = vec![b'E'];
+            reply.extend_from_slice(&u32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+            reply.extend_from_slice(&fields);
+            socket.write_all(&reply).await.unwrap();
+        });
+        format!("postgres://postgres@127.0.0.1:{port}/postgres")
+    }
+
+    /// A server with NO free connection refuses even the admin session of the creation (SQLSTATE 53300)
+    /// before the capacity verdict can be read; that is explained with the same pointer (the need and
+    /// TESTING.md section 2) and keeps the server's own words. Any other FATAL stays as it is.
+    #[tokio::test]
+    async fn a_server_with_no_free_connection_is_explained_and_other_fatal_errors_are_not() {
+        let full = a_server_that_answers_every_connection_with_a_fatal(
+            "53300",
+            "sorry, too many clients already",
+        )
+        .await;
+        let err = TestDb::create_from_template(&full, "vezha_tpl_full", "SELECT 1")
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a full server cannot make a database"));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("has no free connection")
+                && text.contains(&format!("at least {REQUIRED_MAX_CONNECTIONS}"))
+                && text.contains("rust-backend/TESTING.md")
+                && text.contains("sorry, too many clients already"),
+            "{text}"
+        );
+        assert!(!text.contains("postgres://"), "no URL: {text}");
+
+        let wrong_password = a_server_that_answers_every_connection_with_a_fatal(
+            "28P01",
+            "password authentication failed",
+        )
+        .await;
+        let err = TestDb::create_from_template(&wrong_password, "vezha_tpl_auth", "SELECT 1")
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a refused login cannot make a database"));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("password authentication failed") && !text.contains("no free connection"),
+            "another FATAL is not a capacity problem: {text}"
         );
     }
 
