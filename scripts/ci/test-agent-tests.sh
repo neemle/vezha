@@ -26,12 +26,24 @@ fresh() {
 
 # The fake cargo: records its arguments and directory, prints $FAKE_OUT, exits $FAKE_RC; with
 # FAKE_HANG set it never returns (the timeout case).
+#   FAKE_HANG=1       never returns (the timeout case); FAKE_HANG=ignore-term ignores SIGTERM as well,
+#                     so only the --kill-after SIGKILL ends it (exit 137, not 124)
+#   FAKE_ERR=FILE     also prints that file on stderr (the stdout/stderr interleaving of the real cargo)
+#   FAKE_BIG=N        prints N lines of test names first (a very large log)
 cat >"$tmp/bin-cargo" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >"$FAKE_ARGS"
 pwd >"$FAKE_PWD"
-if [ -n "${FAKE_HANG:-}" ]; then exec sleep 120; fi
+if [ "${FAKE_HANG:-}" = ignore-term ]; then
+  trap '' TERM
+  while true; do sleep 1; done
+fi
+if [ -n "${FAKE_HANG:-}" ]; then exec sleep 30; fi
+if [ -n "${FAKE_BIG:-}" ]; then
+  seq 1 "$FAKE_BIG" | sed -e 's/^/test some::module::test_number_/; s/$/ ... ok/'
+fi
 cat "$FAKE_OUT"
+if [ -n "${FAKE_ERR:-}" ]; then cat "$FAKE_ERR" >&2; fi
 exit "${FAKE_RC:-0}"
 EOF
 mkdir -p "$tmp/bin"
@@ -70,7 +82,17 @@ run() {
 }
 
 # --- the floor file itself: the backend's awk must still read its two tiers, and not the agent line
-floor_of() { awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$root/ci/baselines/test-floor.txt"; }
+# floor_of is the REAL function of backend-tests.sh, cut out of it (a copy here could drift from it);
+# it reads the global floor_file
+# shellcheck disable=SC2034
+floor_file="$root/ci/baselines/test-floor.txt"
+sed -n '/^floor_of() {$/,/^}$/p' "$root/scripts/ci/backend-tests.sh" >"$tmp/backend-floor-of.sh"
+if ! grep -q '^floor_of()' "$tmp/backend-floor-of.sh"; then
+  echo "FAIL backend-tests.sh: no floor_of function found to check the floor file against"
+  failures=$((failures + 1))
+fi
+# shellcheck source=/dev/null
+. "$tmp/backend-floor-of.sh"
 for tier in plain db agent; do
   n=$(awk -v tier="$tier" '$1 == tier' "$root/ci/baselines/test-floor.txt" | wc -l)
   v=$(floor_of "$tier" || true)
@@ -138,6 +160,90 @@ run "no floor file" 1 "test-floor.txt is missing"
 
 fresh; rmdir "$tmp/t/agent"; cargo_prints "$(result ok "$floor" 0)"
 run "no agent/ directory" 1 "agent is missing"
+
+# --- QA round (VEZHA-223): the floor line, the counting, the environment, the exit codes, the cleanup
+# edit_floor SED_SCRIPT: change the floor file of the copy
+edit_floor() { sed -e "$1" "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; }
+# no_cargo_call: cargo must not have been started (a bad floor fails BEFORE the run)
+no_cargo_call() {
+  if [ ! -e "$tmp/args" ]; then echo "ok   $1: cargo was not started"; else echo "FAIL $1: cargo was started"; failures=$((failures + 1)); fi
+}
+
+fresh; printf 'agent 99\n' >>"$tmp/t/ci/baselines/test-floor.txt"; cargo_prints "$(result ok "$floor" 0)"
+run "two 'agent' lines are refused (a two-line floor would silently skip the check)" 1 "no 'agent <number>' line"
+no_cargo_call "two agent lines"
+
+fresh; edit_floor 's/^agent .*/agent 99999999999999999999/'; cargo_prints "$(result ok "$floor" 0)"
+run "an agent floor of 20 digits is refused (it would break the integer comparison)" 1 "no 'agent <number>' line"
+
+fresh; edit_floor 's/^agent \(.*\)$/agent \1   /'; cargo_prints "$(result ok "$floor" 0)"
+run "an agent line with trailing spaces is read" 0 "OK: ${floor} passed (floor ${floor})"
+
+fresh; edit_floor 's/$/\r/'; cargo_prints "$(result ok "$floor" 0)"
+run "a floor file with CRLF line ends fails closed (the number is not a number)" 1 "no 'agent <number>' line"
+
+fresh; edit_floor 's/^agent \([0-9]*\)$/agent 0\1/'; cargo_prints "$(result ok "$floor" 0)"
+run "a leading zero is decimal, not octal (agent 058 is 58)" 0 "OK: ${floor} passed"
+
+fresh; edit_floor 's/^agent .*/# agent 99 (a comment naming the tier)\nagentx 99\n  agent 58/'; cargo_prints "$(result ok "$floor" 0)"
+run "comment lines and other first words are not agent lines; leading blanks are fine" 0 "OK: ${floor} passed (floor ${floor})"
+
+fresh; cargo_prints "$(result ok "$floor" 0 0 3 9)"
+run "a result line with measured and filtered out counts" 0 "OK: ${floor} passed (floor ${floor}) in 1 test binaries"
+
+fresh; cargo_prints "$(result ok "$((floor - 10))" 0)" "$(result ok 10 0)" "$(result FAILED 4 1)" "$(result ok 0 0)"
+run "a failed count in the third of four binaries, cargo exit 0" 1 "1 test(s) failed although cargo exited 0"
+
+fresh; cargo_prints "$(result ok "$floor" 0)" "$(result ok 0 0)"
+run "a trailing doc-tests binary with no test is fine" 0 "OK: ${floor} passed (floor ${floor}) in 2 test binaries"
+
+fresh; cargo_prints "   $(result ok 999 0)" "stray text $(result ok 999 0)" "$(result ok "$floor" 0)"
+run "indented and mid-line 'test result:' text is not counted" 0 "OK: ${floor} passed (floor ${floor}) in 1 test binaries"
+
+fresh; : >"$tmp/fake-out"; result ok "$floor" 0 >"$tmp/fake-err"
+run "the result line on stderr is read as well (2>&1)" 0 "OK: ${floor} passed (floor ${floor})" FAKE_ERR="$tmp/fake-err"
+
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "a very large log (150000 lines) is read" 0 "OK: ${floor} passed (floor ${floor})" FAKE_BIG=150000
+
+fresh; cargo_prints "$(result ok 999 0)"
+run "RUST_TEST_NOCAPTURE is refused (tests could print 'test result:' lines into the counted stream)" 1 "RUST_TEST_NOCAPTURE is set" RUST_TEST_NOCAPTURE=1
+no_cargo_call "RUST_TEST_NOCAPTURE"
+
+fresh; cargo_prints "$(result ok "$floor" 0)"
+(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" FAKE_OUT="$tmp/fake-out" FAKE_ARGS="$tmp/args" FAKE_PWD="$tmp/pwd" bash scripts/ci/agent-tests.sh --nope >"$tmp/out" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 2 ] && grep -qF "usage:" "$tmp/out"; then echo "ok   an argument is refused (exit 2)"; else echo "FAIL an argument: exit $rc"; failures=$((failures + 1)); fi
+
+# exit codes 124 / 137 that did NOT come from the timeout are not called a timeout
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "exit 137 at once (the out-of-memory killer) is a failure, not a timeout" 1 "FAILED (exit 137)" FAKE_RC=137
+grep -q 'TIMED OUT' "$tmp/out" && { echo "FAIL exit 137: called a timeout"; failures=$((failures + 1)); } || echo "ok   exit 137 at once: not called a timeout"
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "exit 124 at once (not from timeout) is a failure, not a timeout" 1 "FAILED (exit 124)" FAKE_RC=124
+
+# a cargo that ignores SIGTERM is ended by --kill-after (exit 137 AFTER the bound): still a timeout
+fresh; : >"$tmp/fake-out"
+run "a cargo that ignores SIGTERM: killed after the bound, reported as a timeout (exit 137)" 1 "TIMED OUT after 1 s (exit 137)" FAKE_HANG=ignore-term VEZHA_CI_AGENT_TIMEOUT=1
+
+# the temp directory (the log) is removed after a normal run, a failure and a SIGTERM
+mkdir -p "$tmp/td"
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "a normal run leaves no temp directory" 0 "OK:" TMPDIR="$tmp/td"
+if [ -z "$(ls -A "$tmp/td")" ]; then echo "ok   no temp directory left after a normal run"; else echo "FAIL left in TMPDIR: $(ls -A "$tmp/td")"; failures=$((failures + 1)); fi
+fresh; cargo_prints "$(result ok 1 0)"
+run "a run below the floor leaves no temp directory" 1 "below the committed floor" TMPDIR="$tmp/td"
+if [ -z "$(ls -A "$tmp/td")" ]; then echo "ok   no temp directory left after a failed run"; else echo "FAIL left in TMPDIR: $(ls -A "$tmp/td")"; failures=$((failures + 1)); fi
+fresh; cargo_prints "$(result ok "$floor" 0)"
+cd "$tmp/t"
+env TMPDIR="$tmp/td" PATH="$tmp/bin:$PATH" FAKE_OUT="$tmp/fake-out" FAKE_ARGS="$tmp/args" FAKE_PWD="$tmp/pwd" FAKE_HANG=1 \
+  bash scripts/ci/agent-tests.sh >"$tmp/out" 2>&1 &
+script_pid=$!
+cd "$root"
+waited=0
+while [ -z "$(ls -A "$tmp/td")" ] && [ "$waited" -lt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
+kill -TERM "$script_pid" 2>/dev/null || true
+wait "$script_pid" 2>/dev/null || true
+if [ -z "$(ls -A "$tmp/td")" ] && [ "$waited" -lt 50 ]; then echo "ok   no temp directory left after SIGTERM to the script"; else echo "FAIL temp directory after SIGTERM: waited $waited, left: $(ls -A "$tmp/td")"; failures=$((failures + 1)); fi
 
 if [ "$failures" -ne 0 ]; then
   echo "test-agent-tests: $failures case(s) failed" >&2

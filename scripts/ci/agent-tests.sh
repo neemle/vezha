@@ -32,6 +32,15 @@ cd "$root"
 floor_file="$root/ci/baselines/test-floor.txt"
 tier=agent
 
+# Environment switches that change what the run records (the backend script has the same guard for
+# its own switches). RUST_TEST_NOCAPTURE=1 makes passing tests print their output into the stream the
+# `test result:` lines are counted from, so a test that prints such a line (or a child process of one)
+# would inflate the count; unset it. None of the agent's tests read a VEZHA_* variable.
+if [ -n "${RUST_TEST_NOCAPTURE:-}" ]; then
+  echo "agent-tests: RUST_TEST_NOCAPTURE is set; it must be unset in CI (it prints the tests' own output into the stream the counts are read from)." >&2
+  exit 1
+fi
+
 case "$(uname -s)" in
   Linux | Darwin) ;;
   *)
@@ -72,14 +81,16 @@ log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 log="$log_dir/${tier}.log"
 
-# floor_of TIER: the committed minimum of passed tests ('agent 58' line). The same awk as
-# backend-tests.sh: a line is read only when its first word is the tier and the second a number.
+# floor_of TIER: the committed minimum of passed tests ('agent 58' line). Stricter than the awk of
+# backend-tests.sh: the tier must have EXACTLY ONE line (first word the tier) and its second word must be
+# 1 to 9 digits. Two lines would give a two-line value, and `[ "$passed" -lt "$floor" ]` then fails with
+# status 2, which `if` reads as false: the floor check would be skipped and the run would pass.
 floor_of() {
-  awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$floor_file"
+  awk -v tier="$1" '$1 == tier { n++; v = $2 } END { if (n == 1 && v ~ /^[0-9]+$/ && length(v) <= 9) { print v; exit 0 } exit 1 }' "$floor_file"
 }
 
 if ! floor=$(floor_of "$tier"); then
-  echo "agent-tests: FAIL: no '${tier} <number>' line in ${floor_file}." >&2
+  echo "agent-tests: FAIL: no '${tier} <number>' line (exactly one, 1 to 9 digits) in ${floor_file}." >&2
   exit 1
 fi
 
@@ -92,13 +103,20 @@ rc=${PIPESTATUS[0]}
 set -e
 echo "::endgroup::" 2>/dev/null || true
 
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+# 124 is `timeout` itself, 137 is the SIGKILL of --kill-after; the same codes before the bound has
+# run out are something else (137: the kernel's out-of-memory killer, for one), so they are not
+# called a timeout.
+elapsed=$((SECONDS - started))
+if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$elapsed" -ge "$bound" ]; then
   echo "agent-tests: FAIL: TIMED OUT after ${bound} s (exit ${rc})." >&2
   echo "  A test is hanging (a fake Docker socket or a pty nobody ends, a lock). Bound: VEZHA_CI_AGENT_TIMEOUT." >&2
   exit 1
 fi
 if [ "$rc" -ne 0 ]; then
-  echo "agent-tests: FAILED (exit ${rc}) after $((SECONDS - started)) s" >&2
+  echo "agent-tests: FAILED (exit ${rc}) after ${elapsed} s" >&2
+  if [ "$rc" -eq 137 ]; then
+    echo "  Exit 137 before the bound ran out: the process was killed (SIGKILL), usually by the out-of-memory killer; not a timeout." >&2
+  fi
   exit 1
 fi
 

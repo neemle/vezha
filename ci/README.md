@@ -76,7 +76,12 @@ script is built like `backend-tests.sh`:
   count reaches the `agent` line of `ci/baselines/test-floor.txt` (58, the true count at the introduction).
   Zero tests, no `test result:` line, or a count under the floor fail with the reason; a higher count passes and
   prints the line to raise the floor to ("raise it: set 'agent <n>'"). Lower the floor only in the commit that
-  removes tests on purpose;
+  removes tests on purpose. The `agent` line must be there exactly once with 1 to 9 digits (two lines, or a 20-digit
+  number, would make the comparison fail with status 2, which an `if` reads as "not below the floor": the check
+  would be skipped; this is stricter than `floor_of` in `backend-tests.sh`, see "NOT proven");
+- `RUST_TEST_NOCAPTURE` must be unset (the script refuses to start): it makes passing tests print their output into
+  the stream the `test result:` lines are counted from. Exit 124 or 137 is called a timeout only when the bound
+  has run out; 137 earlier (the out-of-memory killer) is reported as a failure of its own;
 - Linux (or macOS) only: on another system the Unix-only tests are compiled out and the script refuses to run.
   The tests need no Docker daemon (the fake socket lives in a temp directory), no network and no root; they pass as
   root and as an ordinary user. `backend-tests.sh` reads only the `plain` and `db` lines of the floor file, so the
@@ -88,13 +93,21 @@ self-test, because it needs no compile: it runs the script against a fake `cargo
 above the floor (the notice), counts summed over several test binaries, one test below the floor, zero tests
 (also only ignored ones), no `test result:` line, a failing test and a compile error (`cargo` exits 101), a failed
 count with exit 0, a hanging `cargo` (the timeout), an invalid timeout, a missing or non-numeric `agent` line,
-a missing floor file and a missing `agent/` directory. It also checks that `cargo` is called as
-`cargo test --locked` in `agent/` and that `test-floor.txt` has exactly one `plain`, `db` and `agent` line.
+a missing floor file and a missing `agent/` directory. The QA round (VEZHA-223) added: two `agent` lines, a 20-digit
+floor, trailing blanks, CRLF line ends (fails closed), `058` (decimal), comment lines that name the tier, result
+lines with `measured` / `filtered out` counts, a failed count in one of several binaries, a doc-tests binary with
+no test, indented and mid-line `test result:` text (not counted), a result line on stderr, a 150000-line log,
+`RUST_TEST_NOCAPTURE` and an argument (refused), exit 124 / 137 before the bound (a failure, not a timeout), a
+`cargo` that ignores SIGTERM (ended by `--kill-after`, exit 137 after the bound), and that no temp directory is left
+after a normal run, a failed run and a SIGTERM. It also checks that `cargo` is called as `cargo test --locked` in
+`agent/` (and is not started at all on a bad floor or a refused variable), and that `test-floor.txt` has exactly one
+`plain`, `db` and `agent` line as read by the real `floor_of` cut out of `backend-tests.sh`. It takes about 25 s
+(one case waits for the 15 s `--kill-after`).
 
 Locally (Linux, or a Linux container with `protoc`; see "Running the scripts locally" for the container form):
 
 ```sh
-bash scripts/ci/test-agent-tests.sh   # the self-test, seconds
+bash scripts/ci/test-agent-tests.sh   # the self-test, about 25 seconds
 bash scripts/ci/agent-tests.sh        # the real run
 ```
 
@@ -366,7 +379,12 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   ran on a GitHub runner: the Ubuntu `protoc`, the `rust-cache` key `agent-tests`, the 15 minute bound against the real
   runner's cold build time, and that the 58 tests also pass on `ubuntu-latest` (a hosted runner has a docker
   daemon, which these tests never touch). The floor counts a Linux build without the `enigo` feature; macOS and
-  Windows are not covered by it.
+  Windows are not covered by it. Two limits of the script itself (found by the QA round, shown on a toy crate and
+  a fake `cargo`, not fixed): the count is of `test result:` lines, so a test whose child process writes such a line
+  to the inherited stdout (libtest does not capture that) inflates the sum, and a child that leaves the process group
+  (`setsid`) and keeps the pipe open holds the script past the bound, until the step limit; the agent's tests do
+  neither. `floor_of` in `backend-tests.sh` still has the weakness the agent script no longer has (two lines of one
+  tier skip the floor comparison).
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).
