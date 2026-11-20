@@ -2310,6 +2310,23 @@ ALTER TABLE app_users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
 
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS display_name TEXT NULL;
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE;
+-- VEZHA-201: the lifetime failed-verification counter of an email channel and the end of the
+-- 24 h lock it earns (NULL = not locked). Same start-up mechanism and shape as otps.attempts
+-- (VEZHA-102); both are decided by one UPDATE (take_lifetime_verify_attempt).
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verify_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verify_locked_until TIMESTAMPTZ NULL;
+
+-- VEZHA-201: the verification mails sent per destination address, across channels and users.
+-- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
+-- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most
+-- EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY entries), so a row cannot grow, and rows of addresses
+-- not mailed for a day are deleted by the next send (reserve_email_verify_send).
+CREATE TABLE IF NOT EXISTS email_verification_sends (
+    address_hash TEXT PRIMARY KEY,
+    sent_at TIMESTAMPTZ[] NOT NULL,
+    last_sent_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verification_sends_last_sent_idx ON email_verification_sends (last_sent_at);
 
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,
@@ -6903,6 +6920,112 @@ async fn get_cluster_stats(
     }))
 }
 
+/// What `insert_notification_channel` did.
+enum ChannelInsert {
+    Created,
+    /// The user already has `EMAIL_UNVERIFIED_CHANNELS_PER_USER` unverified Email channels (VEZHA-201);
+    /// nothing was stored.
+    CapReached,
+}
+
+/// Stores a new notification channel, unless it is an Email channel and its user already has
+/// `EMAIL_UNVERIFIED_CHANNELS_PER_USER` unverified Email channels (verified channels and other
+/// types are not counted).
+///
+/// The column set follows the table the database really has (a `config_json` or a `config` column,
+/// with or without `created_at` and `verified`), as before VEZHA-201.
+///
+/// Check and insert are ONE statement (`INSERT ... SELECT ... WHERE count < N`): within one backend
+/// process, whose requests share one database connection, the statements run one after the other
+/// and exactly N channels are admitted however many requests arrive together. Two replicas can each
+/// see N-1 at the same moment, so a second statement counts again after the insert and takes
+/// the new row back when the count is above N: the number of unverified Email channels never
+/// stays above N (the price is that two simultaneous creates of different replicas may both be
+/// turned away, and the member simply retries).
+async fn insert_notification_channel(
+    client: &tokio_postgres::Client,
+    channel: &NotificationChannel,
+) -> Result<ChannelInsert, ApiError> {
+    let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
+    let has_verified = column_exists(client, "notification_channels", "verified").await?;
+    let (config_column, config_value) =
+        if column_exists(client, "notification_channels", "config_json").await? {
+            ("config_json", "$4::text")
+        } else if column_exists(client, "notification_channels", "config").await? {
+            ("config", "($4::text)::jsonb")
+        } else {
+            return Err(ApiError::internal(
+                0x00060004,
+                "notification_channels table is missing config/config_json column",
+            ));
+        };
+
+    let unverified = false;
+    let cap = EMAIL_UNVERIFIED_CHANNELS_PER_USER;
+    let mut columns = vec!["id", "user_id", "type", config_column];
+    let mut values = vec![
+        "$1::uuid".to_string(),
+        "$2::uuid".to_string(),
+        "$3::text".to_string(),
+        config_value.to_string(),
+    ];
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
+        &channel.id,
+        &channel.user_id,
+        &channel.channel_type,
+        &channel.config_json,
+    ];
+    if has_verified {
+        columns.push("verified");
+        params.push(&unverified);
+        values.push(format!("${}::bool", params.len()));
+    }
+    if has_created_at {
+        columns.push("created_at");
+        params.push(&channel.created_at);
+        values.push(format!("${}::timestamptz", params.len()));
+    }
+    params.push(&cap);
+    let sql = format!(
+        "INSERT INTO notification_channels ({}) SELECT {} \
+         WHERE $3::text <> 'Email' OR (SELECT count(*) FROM notification_channels \
+         WHERE user_id = $2::uuid AND type = 'Email' AND verified = false) < ${}::bigint",
+        columns.join(", "),
+        values.join(", "),
+        params.len()
+    );
+    let inserted = client
+        .execute(&sql, &params)
+        .await
+        .map_err(|err| db_error("failed to create notification channel", err))?;
+    if inserted == 0 {
+        return Ok(ChannelInsert::CapReached);
+    }
+
+    if channel.channel_type == "Email" {
+        let total: i64 = client
+            .query_one(
+                "SELECT count(*) FROM notification_channels \
+                 WHERE user_id = $1 AND type = 'Email' AND verified = false",
+                &[&channel.user_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to count notification channels", err))?
+            .get(0);
+        if total > cap {
+            client
+                .execute(
+                    "DELETE FROM notification_channels WHERE id = $1",
+                    &[&channel.id],
+                )
+                .await
+                .map_err(|err| db_error("failed to withdraw notification channel", err))?;
+            return Ok(ChannelInsert::CapReached);
+        }
+    }
+    Ok(ChannelInsert::Created)
+}
+
 async fn create_notification_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6954,145 +7077,10 @@ async fn create_notification_channel(
             verified: false,
             created_at: datetime::now(),
         };
-        let has_created_at = column_exists(client, "notification_channels", "created_at").await?;
-        let has_verified = column_exists(client, "notification_channels", "verified").await?;
-
-        if column_exists(client, "notification_channels", "config_json").await? {
-            if has_created_at && has_verified {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config_json, verified, created_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &false,
-                            &channel.created_at,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else if has_created_at {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config_json, created_at) \
-                         VALUES ($1, $2, $3, $4, $5)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &channel.created_at,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else if has_verified {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config_json, verified) \
-                         VALUES ($1, $2, $3, $4, $5)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &false,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config_json) \
-                         VALUES ($1, $2, $3, $4)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            }
-        } else if column_exists(client, "notification_channels", "config").await? {
-            if has_created_at && has_verified {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config, verified, created_at) \
-                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5, $6)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &false,
-                            &channel.created_at,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else if has_created_at {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config, created_at) \
-                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &channel.created_at,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else if has_verified {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config, verified) \
-                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB, $5)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                            &false,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            } else {
-                client
-                    .execute(
-                        "INSERT INTO notification_channels \
-                         (id, user_id, type, config) \
-                         VALUES ($1, $2, $3, ($4::TEXT)::JSONB)",
-                        &[
-                            &channel.id,
-                            &channel.user_id,
-                            &channel.channel_type,
-                            &channel.config_json,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| db_error("failed to create notification channel", err))?;
-            }
-        } else {
-            return Err(ApiError::internal(
-                0x00060004,
-                "notification_channels table is missing config/config_json column",
+        if let ChannelInsert::CapReached = insert_notification_channel(client, &channel).await? {
+            return Err(ApiError::too_many_requests(
+                0x0006001A,
+                "too many unverified email channels, verify or delete some first",
             ));
         }
 
@@ -7314,6 +7302,163 @@ async fn take_email_verify_attempt(
     })
 }
 
+// ---- VEZHA-201: caps on the abuse of email verification -----------------------------------
+//
+// VEZHA-102 limits the guesses at ONE code. Nothing limited how many codes, channels or
+// addresses one member could use, so the platform could be made to mail a third party's address
+// again and again, and the 6-digit codes could be walked across channels. Three product
+// parameters, one constant each (the numbers are the ticket's own examples); raising one makes
+// the abuse it caps cheaper, lowering one makes a legitimate retry costlier:
+//
+// 1. per DESTINATION ADDRESS, across channels and users: at most this many verification mails
+//    an hour and a day (a sliding window, counted in the database, so every replica agrees).
+const EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR: i64 = 3;
+const EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY: i64 = 10;
+/// 2. per USER: at most this many unverified Email channels (verified and non-Email channels
+///    are not counted).
+const EMAIL_UNVERIFIED_CHANNELS_PER_USER: i64 = 10;
+/// 3. per CHANNEL, over its lifetime and across all of its codes: this many failed verifications,
+///    then its verification is locked for `EMAIL_VERIFY_LOCK_SECONDS`.
+const EMAIL_VERIFY_LIFETIME_FAILURES: i32 = 25;
+const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
+
+/// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
+/// address in lower case with the surrounding blanks removed, and NOTHING more. Plus-addressing
+/// (`a+1@x.test`) and Gmail's dots (`a.b@gmail.com` = `ab@gmail.com`) are deliberately NOT
+/// folded: the rules differ per provider, so they cannot be applied to an address in general, and
+/// an address written another way stays a separate address for this cap.
+fn email_verify_address_key(address: &str) -> String {
+    use sha2::Digest;
+    hex::encode(Sha256::digest(address.trim().to_lowercase().as_bytes()))
+}
+
+/// What `reserve_email_verify_send` decided.
+enum SendReservation {
+    /// The send is recorded; it may go ahead.
+    Reserved,
+    /// The address has had its share of mails in the last hour or day; nothing was recorded.
+    Refused,
+}
+
+/// Records one verification mail to `address`, unless the address has already had
+/// `EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR` in the last hour or `..._PER_DAY` in the last day.
+///
+/// ONE statement checks and records: the row of the address is locked by the upsert and the
+/// `WHERE` of its `DO UPDATE` is evaluated again on the latest committed version of the row
+/// after a wait, so concurrent sends (from any connection or replica) are admitted one after the
+/// other and exactly as many as the caps allow get through. A count followed by an insert would
+/// let every parallel send see the old count. The same statement drops the send times older than a day
+/// from the row. Rows of addresses idle for a day are then deleted (any send does it; the table
+/// is bounded by the addresses mailed in the last day).
+///
+/// A send counts when it is ATTEMPTED, before the code is stored and the mail is handed to SMTP
+/// (VEZHA-103: a refused mail has already stored its code and started the resend guard, so the
+/// attempt is what costs the platform and the address owner something; a failed delivery is not
+/// refunded). `now` is a parameter so the sliding window can be tested without waiting.
+async fn reserve_email_verify_send(
+    client: &tokio_postgres::Client,
+    address: &str,
+    now: Timestamp,
+) -> Result<SendReservation, ApiError> {
+    let key = email_verify_address_key(address);
+    let hour_ago = datetime::minus_seconds(now, 60 * 60);
+    let day_ago = datetime::minus_seconds(now, 24 * 60 * 60);
+    let reserved = client
+        .query_opt(
+            "INSERT INTO email_verification_sends AS s (address_hash, sent_at, last_sent_at) \
+             VALUES ($1, ARRAY[$2::timestamptz], $2) \
+             ON CONFLICT (address_hash) DO UPDATE \
+             SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
+                 last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
+             WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
+               AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
+             RETURNING 1",
+            &[
+                &key,
+                &now,
+                &hour_ago,
+                &day_ago,
+                &EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR,
+                &EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to record verification mail", e))?;
+    // Housekeeping, not part of the decision: a failure here costs nothing but a longer table.
+    if let Err(e) = client
+        .execute(
+            "DELETE FROM email_verification_sends WHERE last_sent_at < $1",
+            &[&day_ago],
+        )
+        .await
+    {
+        warn!(%e, "failed to purge old verification-mail records");
+    }
+    Ok(if reserved.is_some() {
+        SendReservation::Reserved
+    } else {
+        SendReservation::Refused
+    })
+}
+
+/// What `take_lifetime_verify_attempt` found.
+enum LifetimeAttempt {
+    /// An attempt was taken; the channel's failure count now (this attempt included). The
+    /// attempt that reaches `EMAIL_VERIFY_LIFETIME_FAILURES` also starts the lock.
+    Taken(i32),
+    /// The channel is locked: nothing was taken and nothing may be compared.
+    Locked,
+}
+
+/// Takes one of the channel's lifetime verification attempts, before the code is compared.
+///
+/// ONE statement decides: it counts the attempt, starts the 24 h lock when the count reaches
+/// `EMAIL_VERIFY_LIFETIME_FAILURES`, and refuses (no row) while a lock is running, so concurrent
+/// attempts serialise on the row and exactly that many are ever compared per lock period, however
+/// they arrive. A lock that has run out starts a new period at 1. The count is zeroed by a
+/// successful verification (`verify_channel_otp`), so what it holds is the number of attempts
+/// since the last success, every one of which failed.
+async fn take_lifetime_verify_attempt(
+    client: &tokio_postgres::Client,
+    channel_id: Uuid,
+    now: Timestamp,
+) -> Result<LifetimeAttempt, ApiError> {
+    let locked_until = datetime::plus_seconds(now, EMAIL_VERIFY_LOCK_SECONDS);
+    let row = client
+        .query_opt(
+            "UPDATE notification_channels SET \
+               verify_failures = CASE WHEN verify_locked_until IS NULL THEN verify_failures + 1 ELSE 1 END, \
+               verify_locked_until = CASE WHEN \
+                 (CASE WHEN verify_locked_until IS NULL THEN verify_failures + 1 ELSE 1 END) >= $3::int4 \
+                 THEN $2::timestamptz ELSE NULL END \
+             WHERE id = $1 AND (verify_locked_until IS NULL OR verify_locked_until <= $4::timestamptz) \
+             RETURNING verify_failures",
+            &[
+                &channel_id,
+                &locked_until,
+                &EMAIL_VERIFY_LIFETIME_FAILURES,
+                &now,
+            ],
+        )
+        .await
+        .map_err(|e| db_error("failed to record verification attempt", e))?;
+    Ok(match row {
+        Some(row) => LifetimeAttempt::Taken(row.get("verify_failures")),
+        None => LifetimeAttempt::Locked,
+    })
+}
+
+/// The refusal for a channel whose lifetime failures are used up. One answer for the right code
+/// and a wrong one, for `verify-otp` and `send-otp` alike, and it carries no count and no address.
+/// Not `0x00060018`: that answer tells the caller to request a new code, which `send-otp` refuses
+/// while the lock runs.
+fn email_verify_locked_error() -> ApiError {
+    ApiError::too_many_requests(
+        0x0006001B,
+        "verification is locked for this channel, try again later",
+    )
+}
+
 #[derive(Serialize)]
 struct MessageResponse {
     message: String,
@@ -7341,7 +7486,7 @@ async fn send_channel_otp(
 
     let row = client
         .query_opt(
-            "SELECT id, user_id, type, config_json, verified \
+            "SELECT id, user_id, type, config_json, verified, verify_locked_until \
              FROM notification_channels WHERE id = $1",
             &[&channel_id],
         )
@@ -7370,6 +7515,14 @@ async fn send_channel_otp(
     }
     let config_json: String = row.get("config_json");
 
+    // VEZHA-201: a channel whose lifetime failures are used up is not mailed either, or the
+    // platform would keep mailing the address for a channel that cannot be verified. (Read from
+    // the row loaded above; the verifying side decides atomically, see `take_lifetime_verify_attempt`.)
+    let locked_until: Option<Timestamp> = row.get("verify_locked_until");
+    if locked_until.is_some_and(|until| until > datetime::now()) {
+        return Err(email_verify_locked_error());
+    }
+
     // Rate limit: check if OTP was sent recently
     {
         let store = state.store.read().await;
@@ -7390,6 +7543,18 @@ async fn send_channel_otp(
         .ok()
         .and_then(|v| v.get("email")?.as_str().map(String::from))
         .ok_or_else(|| ApiError::bad_request(0x00060010, "no email in channel config"))?;
+
+    // VEZHA-201: at most N mails an hour and M a day to one address, whoever asks and through
+    // whichever channel. Recorded before the code is stored and the mail sent, one statement.
+    // The answer carries neither the address nor the counts.
+    if let SendReservation::Refused =
+        reserve_email_verify_send(client, &email, datetime::now()).await?
+    {
+        return Err(ApiError::too_many_requests(
+            0x00060019,
+            "too many verification codes requested for this address, try again later",
+        ));
+    }
 
     let otp = generate_numeric_otp();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
@@ -7449,7 +7614,7 @@ async fn verify_channel_otp(
     let row = client
         .query_opt(
             "SELECT id, user_id, type, config_json, display_name, \
-             verified, created_at \
+             verified, created_at, verify_locked_until \
              FROM notification_channels WHERE id = $1",
             &[&channel_id],
         )
@@ -7463,13 +7628,39 @@ async fn verify_channel_otp(
         return Err(ApiError::forbidden(0x00060013, "channel access denied"));
     }
 
+    // VEZHA-201: a locked channel is refused before anything is read or counted (no per-code
+    // attempt is spent on it), the same for the right code and a wrong one. This read only saves
+    // work; the decision that no code is compared once the lifetime failures are used up is the
+    // atomic statement below.
+    let locked_until: Option<Timestamp> = row.get("verify_locked_until");
+    if locked_until.is_some_and(|until| until > datetime::now()) {
+        return Err(email_verify_locked_error());
+    }
+
     // A wrong, expired or missing code is answered the same way, so the answer never says
     // whether a code exists. A used-up code is told apart (the caller owns the channel and has to
     // ask for a new code); that is decided before the comparison, so once the limit is reached
     // the right code and a wrong one get the same answer.
     let valid = match take_email_verify_attempt(client, channel_id).await? {
         VerifyAttempt::Compare(code, attempts) => {
+            // VEZHA-201: the channel's lifetime failures, taken (and the lock decided) in one
+            // statement BEFORE the comparison. Spent after the per-code attempt, so an expired or
+            // missing code (nothing is compared) costs no lifetime attempt either.
+            let failures =
+                match take_lifetime_verify_attempt(client, channel_id, datetime::now()).await? {
+                    LifetimeAttempt::Taken(failures) => failures,
+                    LifetimeAttempt::Locked => return Err(email_verify_locked_error()),
+                };
             let right = constant_time_eq(code.as_bytes(), payload.otp.as_bytes());
+            if !right && failures >= EMAIL_VERIFY_LIFETIME_FAILURES {
+                // Once per lock (the attempt that starts it); the code is never logged.
+                warn!(
+                    %channel_id,
+                    user_id = %auth.user_id,
+                    failures,
+                    "email verification locked for 24 h after repeated wrong codes"
+                );
+            }
             if !right && attempts >= EMAIL_VERIFY_MAX_ATTEMPTS {
                 // Once per code (the attempt that used it up), so a guesser cannot flood the
                 // log; the code itself is never logged.
@@ -7498,10 +7689,11 @@ async fn verify_channel_otp(
         ));
     }
 
-    // Mark channel as verified
+    // Mark channel as verified (and clear its lifetime failures and lock, VEZHA-201)
     client
         .execute(
-            "UPDATE notification_channels SET verified = true \
+            "UPDATE notification_channels SET verified = true, \
+             verify_failures = 0, verify_locked_until = NULL \
              WHERE id = $1",
             &[&channel_id],
         )

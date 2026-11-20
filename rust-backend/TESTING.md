@@ -193,7 +193,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_tests.rs` | suite 1, `health_auth`: health/infra + `/api/auth/*`; its header lists the route groups, what is deliberately not covered |
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) and, since VEZHA-197, for the Admin role of the join and reconnect OTP routes (both storage paths, nothing written by a refusal, the role of the server's own cluster) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
+| `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, the abuse caps of VEZHA-201: 20 database tests and 2 plain tests, see "Email verification abuse caps" below, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 73 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
 | `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 52 tests (46 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
@@ -233,13 +233,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 73 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (250 tests since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (270 tests since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 46 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (276 tests) about 4 s.
+  the plain `cargo test` suite (278 tests, 276 before the two plain tests of VEZHA-201) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -536,6 +536,68 @@ an agent that is really connected to the hub.
   `server_role_gate_tests.rs` (the constant, the ladder, the refusal text). Whether Manager should keep the
   right is the owner's call (`PINNED_QUESTIONABLE`): it is a change of the constant and of the Manager
   rows and dedicated tests above.
+- **Email verification abuse caps (VEZHA-201).** VEZHA-102 limits the guesses at ONE emailed code (five);
+  nothing limited the codes, channels or addresses one member could use, so the platform could be made to
+  mail a third party's address again and again (every channel every two minutes) and the 6-digit codes
+  could be walked across codes and channels (a hit sets `verified`, which gates incident mail). Three caps,
+  each ONE named constant in `main.rs` (the numbers are the ticket's examples): (1) per DESTINATION
+  ADDRESS, across channels and users, `EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR` = 3 and `..._PER_DAY` = 10
+  send-otp mails (sliding windows) -> 429 `0x00060019`; (2) per USER, `EMAIL_UNVERIFIED_CHANNELS_PER_USER`
+  = 10 unverified Email channels (verified and non-Email channels are not counted) -> 429 `0x0006001A` on
+  `POST /api/notifications/channels`; (3) per CHANNEL, `EMAIL_VERIFY_LIFETIME_FAILURES` = 25 failed
+  verifications across all its codes, then `EMAIL_VERIFY_LOCK_SECONDS` = 24 h without verification -> 429
+  `0x0006001B` for `verify-otp` (the same answer for the right code and a wrong one, no per-code attempt
+  spent) AND for `send-otp` (a locked channel is not mailed). A success zeroes the count and the lock; a
+  lock that has run out starts a new period at one. Why not `0x00060018` for the lock: that answer tells
+  the caller to request a new code, which send-otp refuses while the lock runs. No answer carries the
+  address or a count.
+  Design: cap 1 is ONE upsert on `email_verification_sends` (one row per address, key = SHA-256 of the
+  address lower-cased and trimmed, NOTHING more: plus-addressing and Gmail dots are other addresses), the
+  `WHERE` of its `ON CONFLICT DO UPDATE` checks both windows on the locked, latest version of the row,
+  so exactly the allowance gets through under any number of connections or replicas
+  (`forty_connections_record_exactly_three_sends_to_one_address`, the daily twin, and a two-replica live
+  run); the same statement drops the send times older than a day, and every send deletes the rows of
+  addresses idle for a day (retention: the table holds the addresses mailed in the last day, a hash
+  and at most ten timestamps each). A send counts when it is ATTEMPTED, before the code is stored and the
+  mail handed to SMTP (VEZHA-103: a refused mail has stored its code and started the guard; it is not
+  given back); sends refused by the resend guard or an earlier check are not attempts. Cap 2 is one
+  `INSERT ... SELECT ... WHERE count < N` (exact within a backend process, whose requests share one
+  database connection) plus a second statement that counts again and takes the new row back when the
+  count is above N, so two replicas racing cannot leave more than N (the price: two simultaneous
+  creates of different replicas may both be turned away); `insert_notification_channel` keeps the column
+  variants the handler had (`config_json` / `config`, with or without `created_at`, `verified`). Cap 3 is
+  ONE `UPDATE notification_channels SET verify_failures ..., verify_locked_until ... WHERE id = $1 AND
+  (locked_until IS NULL OR locked_until <= now) RETURNING`, taken AFTER the per-code attempt (an expired or
+  missing code is not compared and costs no lifetime attempt) and BEFORE the comparison. The state is two
+  columns on `notification_channels` and the `email_verification_sends` table, added by the start-up
+  schema script only (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`; tested on an existing
+  database with rows, twice). The clock is a parameter of the two statements, so the windows and the lock
+  expire in tests without waiting. The disposable Postgres allows 100 connections and the tier runs eight
+  tests at a time, so the tests that open 16 to 40 connections at once (the attempt races of VEZHA-102,
+  VEZHA-165 and VEZHA-201) take turns through `pg_test_harness::BULK_CONNECTIONS`; without it
+  `FATAL: sorry, too many clients already` hit whichever test connected next (seen while planting
+  failures). Limits that stay (`PINNED_QUESTIONABLE`): the resend guard is still
+  in memory per replica; a third party can use up an address's allowance and keep its real owner from
+  verifying it for up to a day (no override is built: an admin/owner reset of the address row is the
+  proposal); accounts themselves are not limited. Tests: `a_fourth_verification_mail_to_one_address_...`,
+  `the_address_cap_spans_channels_users_and_spelling_but_not_other_addresses`,
+  `a_mail_the_smtp_server_refuses_still_counts_against_the_address`,
+  `a_send_the_resend_guard_refuses_does_not_count_against_the_address`,
+  `twenty_parallel_sends_to_one_address_let_exactly_three_through`,
+  `the_address_window_slides_by_the_hour_and_by_the_day`, `the_address_key_ignores_case_and_surrounding_blanks_only`,
+  `forty_connections_record_exactly_three_sends_to_one_address`,
+  `forty_connections_record_exactly_one_send_when_nine_of_ten_daily_sends_are_used`,
+  `the_send_log_holds_hashes_one_row_per_address_and_forgets_idle_addresses`,
+  `the_eleventh_unverified_email_channel_of_a_user_is_refused`, `twenty_parallel_creates_fill_the_unverified_cap_exactly`,
+  `forty_connections_creating_channels_never_leave_more_than_ten`,
+  `twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day`,
+  `the_right_code_after_24_failures_verifies_and_resets_the_count`,
+  `the_lock_lasts_until_its_end_and_an_expired_lock_starts_a_new_period`,
+  `the_right_code_after_the_lock_has_run_out_verifies_and_clears_the_count`,
+  `an_expired_code_costs_no_lifetime_attempt`, `forty_connections_are_given_exactly_25_lifetime_attempts`,
+  `the_schema_script_adds_the_verification_cap_state_to_an_existing_database` (database tier) and
+  `the_send_log_key_is_the_hash_of_the_trimmed_lower_cased_address`, `the_verification_caps_are_the_agreed_numbers`
+  (plain). No recorded snapshot changed (no existing case reaches a cap); the refusals are pinned by these tests.
 - **Join and reconnect code attempt limit (VEZHA-165).** The codes the two routes above mint are
   redeemed through the Enrollment service (`grpc_modes.rs`): `JoinWithOtp` against
   `cluster_join_otps` (one row per cluster) and `ReconnectWithOtp` against `server_reconnect_otps` (one
@@ -921,7 +983,7 @@ What `backend-tests.sh` enforces beyond running the tests (the points of this do
 - admin URL = the superuser `postgres` of the throw-away container, always the same
   database (`/postgres`), plain `cargo test` (no nextest), `--test-threads 8`;
 - a tier is green only if it ran tests: the `test result:` lines must exist and the summed
-  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 276, DB tier 250;
+  passed count must reach the floor in `ci/baselines/test-floor.txt` (plain 278, DB tier 270;
   higher never fails, the script prints the line to raise it to), so a run that compiles the
   tests out (`#![cfg(not(test))]`) or filters everything away fails (the VEZHA-54 failure class);
 - each tier is bounded by `timeout` (`VEZHA_CI_PLAIN_TIMEOUT` / `VEZHA_CI_DB_TIMEOUT`, 1200 s each):

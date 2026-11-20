@@ -30,6 +30,14 @@ pub(crate) const TEST_DB_PREFIX: &str = "vezha_t_";
 /// Prefix of the template databases (`vezha_tpl_<hash>`).
 pub(crate) const TEMPLATE_PREFIX: &str = "vezha_tpl_";
 
+/// The turn of a test that opens dozens of database connections at once (the attempt races of
+/// VEZHA-102, VEZHA-165 and VEZHA-201: 16 to 40 connections each). The disposable Postgres allows
+/// 100 (`max_connections`) and the database tier runs eight tests at a time, so without a turn two
+/// or three of them together, or one of them and the ordinary tests, ran the server out of connections
+/// (`FATAL: sorry, too many clients already`) in whichever test connected next. One such test at a
+/// time; the ordinary tests need a handful of connections each. Held for the whole test.
+pub(crate) static BULK_CONNECTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Key of the session-level advisory lock that serialises template creation
 /// and clone creation across tests and across test processes. ("VEZHA042")
 const HARNESS_LOCK_KEY: i64 = 0x5645_5a48_4130_3432;

@@ -113,7 +113,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "send-otp / verify-otp across a restart or a second backend replica",
-        "the code is stored in `otps` and in the in-memory store. `send-otp` reads the MEMORY for its resend guard (hydrated from `otps` at start-up, which the fixture's stored code relies on), so a second replica does not see a code another replica sent; `verify-otp` has read the table since VEZHA-102 (the attempt count has to be taken in one statement on the row, which `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times` runs from forty connections at once), so the limit holds across replicas, but two replicas are not modelled end to end and neither is a restart: the count survives one only because it lives in the table",
+        "the code is stored in `otps` and in the in-memory store. `send-otp` reads the MEMORY for its resend guard (hydrated from `otps` at start-up, which the fixture's stored code relies on), so a second replica does not see a code another replica sent; `verify-otp` has read the table since VEZHA-102 (the attempt count has to be taken in one statement on the row, which `forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times` runs from forty connections at once), so the limit holds across replicas, but two replicas are not modelled end to end by the snapshot suites and neither is a restart: the count survives one only because it lives in the table. The VEZHA-201 caps (per address, per user, lifetime failures) live in the database as well: their statements are run from forty separate connections by the dedicated tests, and a two-replica live run (not part of this suite) showed three of forty parallel sends and ten of sixty parallel creates going through",
     ),
     (
         "Telegram: the real Bot API (rate limit 429 with retry_after, messages over 4096 characters, a revoked token)",
@@ -154,8 +154,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
-        "a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard (dedicated test)",
-        "SEVERITY MEDIUM as a whole, LOW for one channel; residual after VEZHA-102 (verify-otp takes five guesses per code, EMAIL_VERIFY_MAX_ATTEMPTS). A new code resets the count and the only limit on new codes is the two-minute resend guard of send-otp, so ONE channel can be guessed at five times per guard period without end (about 3 600 guesses a day against 900 000 codes, about 0.4 % a day). That alone is small; what makes it worth a follow-up is that nothing caps the number of email channels a member can create (create_notification_channel counts nothing) nor the channels or codes per destination address: 25 channels at one address are about 9.5 % a day, and every channel mails the address owner a code every two minutes (720 a day each) from the platform's SMTP identity. A hit marks the channel verified, and a verified channel receives every incident notification of its owner (alert_eval.rs), i.e. the platform mails a third party's address. The attacker reads none of it; the harm is unwanted mail from the platform and its sender reputation. Needs: a cap on send-otp per destination address (across channels and users), a cap on unverified email channels per user, and a lifetime failed-attempt cap per channel (schema state). By code reading and the dedicated test; the figures are arithmetic from the constants and the 123 s guard measured by the VEZHA-102 QA (VEZHA-102)",
+        "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
+        "SEVERITY LOW, residual after VEZHA-201 (it was MEDIUM: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is normalised by case and surrounding blanks only: `a+1@x.test` and Gmail's `a.b@gmail.com` are other addresses to the cap, so one mailbox can be reached under many spellings, each with its own allowance, and each spelling is also its own target for guessing (a member's ten unverified channels can use ten spellings: up to 100 mails a day to one mailbox from one account; more accounts, more); folding them needs provider-specific rules and is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -2819,6 +2819,7 @@ async fn twenty_parallel_wrong_guesses_count_exactly_five_and_the_right_code_sta
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times() {
     assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
     let db = TestDb::create().await.expect("create the test database");
     let channel = Uuid::new_v4();
     let admin = connect_postgres(db.url(), "attempt-race-setup")
@@ -2888,6 +2889,7 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_code_is_never_given_out_more_than_five_times_while_send_otp_keeps_resetting_it() {
     assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
     let db = TestDb::create().await.expect("create the test database");
     let channel = Uuid::new_v4();
     let admin = connect_postgres(db.url(), "rearm-race-setup")
@@ -3177,6 +3179,1243 @@ async fn without_a_database_no_verify_attempt_is_ever_accepted() {
             response.text()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-201: caps on the abuse of email verification (per destination address, per user's
+// unverified channels, lifetime failures per channel)
+// ---------------------------------------------------------------------------
+
+/// 429 `0x00060019`: the destination address has had its mails for the hour or the day.
+fn is_address_capped(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref())
+        == (StatusCode::TOO_MANY_REQUESTS, Some("0x00060019"))
+}
+
+/// 429 `0x0006001A`: the user has too many unverified email channels.
+fn is_channel_capped(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref())
+        == (StatusCode::TOO_MANY_REQUESTS, Some("0x0006001A"))
+}
+
+/// 429 `0x0006001B`: the channel's verification is locked (lifetime failures).
+fn is_channel_locked(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref())
+        == (StatusCode::TOO_MANY_REQUESTS, Some("0x0006001B"))
+}
+
+/// A refusal of the caps names neither the address nor a count: no digit in the message (the
+/// code is a separate field), and nothing of the address anywhere in the body.
+fn assert_refusal_says_nothing_about_addresses_or_counts(
+    response: &HttpResponse,
+    address_part: &str,
+) {
+    let message = response.json()["error"]
+        .as_str()
+        .expect("an error message")
+        .to_string();
+    assert!(
+        !message.chars().any(|c| c.is_ascii_digit()),
+        "the message carries a count: {message}"
+    );
+    let body = response.text().to_lowercase();
+    assert!(
+        !body.contains(address_part) && !body.contains("vezha.test") && !body.contains('@'),
+        "the answer carries (part of) an address: {body}"
+    );
+}
+
+fn fid(built: &Built, name: &str) -> Uuid {
+    built.fixture.as_ref().unwrap().id(name)
+}
+
+fn mails(built: &Built) -> usize {
+    built.mail.as_ref().expect("a mail env").messages().len()
+}
+
+/// Lets the 2-minute resend guard of `channel` pass: the guard reads the in-memory expiry of the
+/// stored code (`now < expiry - 8 min`), so a code that expires in 450 s was sent 2.5 minutes ago.
+/// A channel that was never sent a code has no entry and needs nothing.
+async fn skip_resend_guard(built: &Built, channel: Uuid) {
+    let mut store = built.app.state.store.write().await;
+    if let Some(record) = store.otps.get_mut(&("email_verify".to_string(), channel)) {
+        record.expires_at = crate::datetime::plus_seconds(crate::datetime::now(), 450);
+    }
+}
+
+async fn send_to(built: &Built, who: Who, channel: &str) -> HttpResponse {
+    call(
+        built,
+        Some(who),
+        "POST",
+        &format!("/api/notifications/channels/{channel}/send-otp"),
+        None,
+    )
+    .await
+}
+
+fn channel_uuid(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+
+/// An unverified Email channel straight into the table (not through the route, so the per-user
+/// cap does not get in the way of a test of the per-address cap). `user` is a fixture name.
+async fn add_email_channel(built: &Built, n: u32, user: &str, address: &str) {
+    run_sql(
+        built,
+        &format!(
+            "INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES \
+             ('{}', '{{{user}}}', 'Email', '{{\"email\":\"{address}\"}}', false)",
+            channel_uuid(n)
+        ),
+    )
+    .await;
+}
+
+async fn unverified_email_channels(built: &Built, user: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT count(*)::text FROM notification_channels \
+             WHERE user_id = '{{{user}}}' AND type = 'Email' AND NOT verified"
+        ),
+    )
+    .await
+}
+
+// ---- cap 1: per destination address ----------------------------------------------------
+
+/// Three mails an hour to one address: the fourth is refused (429 `0x00060019`), nobody is mailed,
+/// no new code is stored, and the answer says nothing about the address or the counts. Each of the
+/// first three passes the 2-minute resend guard (skipped here), so it is the address cap that
+/// decides.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let channel = fid(&built, "owner_unverified_channel_id");
+    for n in 1..=3 {
+        skip_resend_guard(&built, channel).await;
+        let sent = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    assert_eq!(mails(&built), 3);
+    let stored = scalar(
+        &built,
+        &format!("SELECT otp FROM otps WHERE {OWNER_CODE_ROW}"),
+    )
+    .await;
+
+    skip_resend_guard(&built, channel).await;
+    let refused = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert!(is_address_capped(&refused), "{}", refused.text());
+    assert_refusal_says_nothing_about_addresses_or_counts(&refused, "owner-alt");
+    assert_eq!(mails(&built), 3, "the fourth send mailed nobody");
+    assert_eq!(
+        scalar(
+            &built,
+            &format!("SELECT otp FROM otps WHERE {OWNER_CODE_ROW}")
+        )
+        .await,
+        stored,
+        "the refused send stored no new code"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "3",
+        "a refused send is not recorded"
+    );
+}
+
+/// The cap belongs to the ADDRESS: three channels of two users and three spellings of one address
+/// (case only) share it; plus-addressing and a dotted local part are other addresses (nothing is
+/// folded beyond case and surrounding blanks), and so is any different address.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_address_cap_spans_channels_users_and_spelling_but_not_other_addresses() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET config_json = '{\"email\":\"Shared@Vezha.Test\"}' \
+         WHERE id = '{owner_unverified_channel_id}'",
+    )
+    .await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET config_json = '{\"email\":\"SHARED@vezha.test\"}' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    add_email_channel(&built, 1, "owner_user_id", "shared@VEZHA.test").await;
+    // the viewer's channel belongs to ANOTHER user and has a stored code (a resend guard to pass)
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+
+    let first = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    let second = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    let third = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    for (n, sent) in [&first, &second, &third].into_iter().enumerate() {
+        assert_eq!(
+            sent.status,
+            StatusCode::OK,
+            "send {}: {}",
+            n + 1,
+            sent.text()
+        );
+    }
+    // the fourth, through any of the channels, by anyone
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let fourth = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
+    skip_resend_guard(&built, fid(&built, "owner_unverified_channel_id")).await;
+    let fifth = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert!(is_address_capped(&fifth), "{}", fifth.text());
+    assert_eq!(mails(&built), 3);
+
+    // other addresses are not touched: plus-addressing, a dotted local part, a different mailbox
+    for (n, address) in [
+        (2, "shared+1@vezha.test"),
+        (3, "sha.red@vezha.test"),
+        (4, "someone-else@vezha.test"),
+    ] {
+        add_email_channel(&built, n, "owner_user_id", address).await;
+        let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert_eq!(sent.status, StatusCode::OK, "{address}: {}", sent.text());
+    }
+    assert_eq!(mails(&built), 6);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "4",
+        "four distinct addresses, one row each"
+    );
+}
+
+/// A send counts when it is ATTEMPTED (VEZHA-103: the code is stored and the guard started before
+/// the mail goes out): a mail the SMTP server refuses is not given back.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mail_the_smtp_server_refuses_still_counts_against_the_address() {
+    assert_clean_environment();
+    let built = build_database_app(
+        &SUITE,
+        Env::Mail(MailMode::RefuseRecipient),
+        &TestDirs::create(),
+    )
+    .await;
+    let channel = fid(&built, "owner_unverified_channel_id");
+    for n in 1..=3 {
+        skip_resend_guard(&built, channel).await;
+        let sent = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+        assert_eq!(
+            (sent.status, code_of(&sent).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "attempt {n}: {}",
+            sent.text()
+        );
+    }
+    skip_resend_guard(&built, channel).await;
+    let fourth = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert!(is_address_capped(&fourth), "{}", fourth.text());
+    assert!(mails(&built) == 0, "no mail was ever delivered");
+}
+
+/// A send that the resend guard (or any earlier check) refuses is not an attempt: it neither mails
+/// nor counts.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_the_resend_guard_refuses_does_not_count_against_the_address() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let first = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    for _ in 0..5 {
+        let too_soon = send_to(&built, Who::Owner, "{owner_unverified_channel_id}").await;
+        assert_eq!(code_of(&too_soon).as_deref(), Some("0x0006000F"));
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "1"
+    );
+}
+
+/// Twenty channels of one address, one send each, all at once: exactly three go through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_parallel_sends_to_one_address_let_exactly_three_through() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    for n in 1..=20 {
+        add_email_channel(&built, n, "owner_user_id", "burst@vezha.test").await;
+    }
+    let ids: Vec<String> = (1..=20).map(channel_uuid).collect();
+    let answers =
+        futures_util::future::join_all(ids.iter().map(|id| send_to(&built, Who::Owner, id))).await;
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let capped = answers.iter().filter(|a| is_address_capped(a)).count();
+    assert_eq!(
+        (sent, capped),
+        (3, 17),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert_eq!(mails(&built), 3);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "3"
+    );
+}
+
+async fn raw_client(db: &TestDb, label: &str) -> tokio_postgres::Client {
+    connect_postgres(db.url(), label)
+        .await
+        .expect("connect a probe")
+}
+
+/// `true` when the send was recorded.
+async fn reserve_at(
+    client: &tokio_postgres::Client,
+    address: &str,
+    now: crate::datetime::Timestamp,
+) -> bool {
+    matches!(
+        super::reserve_email_verify_send(client, address, now)
+            .await
+            .map_err(|err| format!("{err:?}"))
+            .expect("the statement runs"),
+        super::SendReservation::Reserved
+    )
+}
+
+/// The window slides (it is not a fixed hour or day): by the hour (three, then one more as the
+/// oldest slides out) and by the day (ten, refused with the hour empty, then allowed again once the
+/// first three are a day old). The clock is a parameter of the statement, so nothing waits.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_address_window_slides_by_the_hour_and_by_the_day() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "window-slide").await;
+    let t0 = crate::datetime::now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+
+    let hourly = "hourly@vezha.test";
+    for seconds in [0, 600, 1200] {
+        assert!(reserve_at(&client, hourly, at(seconds)).await, "{seconds}");
+    }
+    assert!(
+        !reserve_at(&client, hourly, at(3599)).await,
+        "the first send is still inside the hour"
+    );
+    assert!(
+        reserve_at(&client, hourly, at(3601)).await,
+        "the first has slid out, two remain: one more fits"
+    );
+    assert!(
+        !reserve_at(&client, hourly, at(3602)).await,
+        "600, 1200 and 3601 are inside the hour"
+    );
+    assert!(
+        reserve_at(&client, hourly, at(4801)).await,
+        "600 and 1200 have slid out too"
+    );
+
+    let daily = "daily@vezha.test";
+    let hours = |h: i64| h * 3600;
+    for (h, sends) in [(0, 3), (2, 3), (4, 3), (6, 1)] {
+        for _ in 0..sends {
+            assert!(reserve_at(&client, daily, at(hours(h))).await, "hour {h}");
+        }
+    }
+    assert!(
+        !reserve_at(&client, daily, at(hours(8))).await,
+        "ten in a day: refused although the last hour is empty"
+    );
+    assert!(
+        !reserve_at(&client, daily, at(hours(24) - 1)).await,
+        "the first three are not yet a day old"
+    );
+    assert!(
+        reserve_at(&client, daily, at(hours(24) + 1)).await,
+        "the first three have slid out: seven in the day"
+    );
+    assert!(reserve_at(&client, daily, at(hours(24) + 2)).await);
+    assert!(reserve_at(&client, daily, at(hours(24) + 3)).await);
+    assert!(
+        !reserve_at(&client, daily, at(hours(24) + 4)).await,
+        "three in the last hour (and ten in the day)"
+    );
+}
+
+/// The cap is on the address as typed with its case and surrounding blanks removed, and nothing
+/// more, however it arrives.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_address_key_ignores_case_and_surrounding_blanks_only() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "address-spelling").await;
+    let now = crate::datetime::now();
+    for spelling in [
+        " Mixed@Vezha.Test ",
+        "MIXED@VEZHA.TEST",
+        "\tmixed@vezha.test\n",
+    ] {
+        assert!(reserve_at(&client, spelling, now).await, "{spelling:?}");
+    }
+    for spelling in ["mixed@vezha.test", "MiXeD@vezha.test", "  MIXED@vezha.test"] {
+        assert!(
+            !reserve_at(&client, spelling, now).await,
+            "{spelling:?} is the same address"
+        );
+    }
+    for other in [
+        "mixed+1@vezha.test",
+        "mi.xed@vezha.test",
+        "mixed@vezha.test.example",
+        "mixed2@vezha.test",
+    ] {
+        assert!(reserve_at(&client, other, now).await, "{other:?}");
+    }
+}
+
+/// Forty connections (what replicas and a pool would be) send to one address at once: exactly the
+/// hourly allowance is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_record_exactly_three_sends_to_one_address() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "send-race-setup").await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("send-race-{n}")).await);
+    }
+    let now = crate::datetime::now();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .map(|client| {
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                reserve_at(&client, "race@vezha.test", now).await
+            })
+        })
+        .collect();
+    let mut reserved = 0;
+    for task in tasks {
+        reserved += usize::from(task.await.unwrap());
+    }
+    assert_eq!(reserved, 3, "the hourly cap is exact, not approximate");
+    let recorded: i32 = admin
+        .query_one(
+            "SELECT cardinality(sent_at) FROM email_verification_sends",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded, 3);
+}
+
+/// The DAILY cap is exact under parallel sends too: nine sends spread over the last hours of the
+/// day are on the books (never more than three in an hour), the hour is empty, forty connections
+/// send at once: only the tenth of the day goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_record_exactly_one_send_when_nine_of_ten_daily_sends_are_used() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "daily-race-setup").await;
+    let now = crate::datetime::now();
+    for hours_ago in [10, 8, 6] {
+        for _ in 0..3 {
+            assert!(
+                reserve_at(
+                    &admin,
+                    "daily-race@vezha.test",
+                    crate::datetime::plus_seconds(now, -hours_ago * 3600)
+                )
+                .await
+            );
+        }
+    }
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("daily-race-{n}")).await);
+    }
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .map(|client| {
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                reserve_at(&client, "daily-race@vezha.test", now).await
+            })
+        })
+        .collect();
+    let mut reserved = 0;
+    for task in tasks {
+        reserved += usize::from(task.await.unwrap());
+    }
+    assert_eq!(reserved, 1);
+    let recorded: i32 = admin
+        .query_one(
+            "SELECT cardinality(sent_at) FROM email_verification_sends",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded, 10);
+}
+
+/// The send log holds a hash of the address and nothing else about it, one row per address, with
+/// at most a day of send times; an address nobody has mailed for a day is forgotten by the next
+/// send to anyone (so the table cannot grow without bound).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_send_log_holds_hashes_one_row_per_address_and_forgets_idle_addresses() {
+    use sha2::Digest;
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "retention").await;
+    let t0 = crate::datetime::now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+
+    assert!(reserve_at(&client, "First.Idle@vezha.test", at(0)).await);
+    assert!(reserve_at(&client, "second.idle@vezha.test", at(60)).await);
+    let hashes: Vec<String> = client
+        .query(
+            "SELECT address_hash FROM email_verification_sends ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut expected = vec![
+        hex::encode(sha2::Sha256::digest(b"first.idle@vezha.test")),
+        hex::encode(sha2::Sha256::digest(b"second.idle@vezha.test")),
+    ];
+    expected.sort();
+    assert_eq!(
+        hashes, expected,
+        "the key is the SHA-256 of the lower-cased address"
+    );
+    assert!(
+        hashes.iter().all(|h| !h.contains('@') && h.len() == 64),
+        "no address is stored"
+    );
+
+    // a day and an hour later a send to a third address deletes both idle rows
+    assert!(reserve_at(&client, "third@vezha.test", at(25 * 3600)).await);
+    let left: Vec<String> = client
+        .query("SELECT address_hash FROM email_verification_sends", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        left,
+        vec![hex::encode(sha2::Sha256::digest(b"third@vezha.test"))],
+        "the two idle addresses are forgotten"
+    );
+
+    // a busy address keeps one row with at most a day of send times (here every three hours for
+    // five days: eight in a day)
+    for n in 0..40 {
+        assert!(
+            reserve_at(&client, "busy@vezha.test", at(26 * 3600 + n * 3 * 3600)).await,
+            "send {n}"
+        );
+    }
+    let (rows, longest): (i64, i32) = {
+        let row = client
+            .query_one(
+                "SELECT count(*), max(cardinality(sent_at)) FROM email_verification_sends \
+                 WHERE address_hash = $1",
+                &[&hex::encode(sha2::Sha256::digest(b"busy@vezha.test"))],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!((rows, longest), (1, 8), "one row, a day of send times");
+}
+
+// ---- cap 2: unverified email channels per user -------------------------------------------
+
+/// The owner has three unverified email channels in the fixture: seven more are accepted (ten),
+/// the eleventh is refused (429 `0x0006001A`) and stores nothing. Verified and non-email channels
+/// are not counted (a Telegram channel is still accepted at the cap, and verifying one frees a
+/// place), and another user is not affected.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_eleventh_unverified_email_channel_of_a_user_is_refused() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    assert_eq!(
+        unverified_email_channels(&built, "owner_user_id").await,
+        "3"
+    );
+    for n in 4..=10 {
+        let created = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            CHANNELS,
+            Some(EMAIL_CHANNEL_BODY),
+        )
+        .await;
+        assert_eq!(
+            created.status,
+            StatusCode::OK,
+            "channel {n}: {}",
+            created.text()
+        );
+    }
+    assert_eq!(
+        unverified_email_channels(&built, "owner_user_id").await,
+        "10"
+    );
+    let refused = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(EMAIL_CHANNEL_BODY),
+    )
+    .await;
+    assert!(is_channel_capped(&refused), "{}", refused.text());
+    assert_refusal_says_nothing_about_addresses_or_counts(&refused, "new-address");
+    assert_eq!(
+        unverified_email_channels(&built, "owner_user_id").await,
+        "10"
+    );
+    let total = scalar(&built, "SELECT count(*)::text FROM notification_channels").await;
+
+    // not counted: a Telegram channel (unverified too), and a verified email channel
+    let telegram = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(r#"{"type":"Telegram","configJson":"{\"chat_id\":1}"}"#),
+    )
+    .await;
+    assert_eq!(telegram.status, StatusCode::OK, "{}", telegram.text());
+    assert_eq!(
+        unverified_email_channels(&built, "owner_user_id").await,
+        "10"
+    );
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET verified = true WHERE id = '{owner_bad_address_channel_id}'",
+    )
+    .await;
+    assert_eq!(
+        unverified_email_channels(&built, "owner_user_id").await,
+        "9"
+    );
+    let again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(EMAIL_CHANNEL_BODY),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let full_again = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        CHANNELS,
+        Some(EMAIL_CHANNEL_BODY),
+    )
+    .await;
+    assert!(is_channel_capped(&full_again), "{}", full_again.text());
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM notification_channels").await,
+        (total.parse::<i64>().unwrap() + 2).to_string(),
+        "the Telegram channel and the email channel after the verification; nothing else"
+    );
+
+    // the cap is per user: the viewer (one unverified email channel) is unaffected
+    let other = call(
+        &built,
+        Some(Who::Viewer),
+        "POST",
+        CHANNELS,
+        Some(EMAIL_CHANNEL_BODY),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text());
+}
+
+/// Twenty creates at once by a user with one unverified channel: exactly nine are accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_parallel_creates_fill_the_unverified_cap_exactly() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    assert_eq!(unverified_email_channels(&built, "user_id").await, "1");
+    let answers = futures_util::future::join_all((0..20).map(|_| {
+        call(
+            &built,
+            Some(Who::Viewer),
+            "POST",
+            CHANNELS,
+            Some(EMAIL_CHANNEL_BODY),
+        )
+    }))
+    .await;
+    let created = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let capped = answers.iter().filter(|a| is_channel_capped(a)).count();
+    assert_eq!(
+        (created, capped),
+        (9, 11),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert_eq!(unverified_email_channels(&built, "user_id").await, "10");
+}
+
+fn email_channel_of(user: Uuid, n: u32) -> super::NotificationChannel {
+    super::NotificationChannel {
+        id: Uuid::new_v4(),
+        user_id: user,
+        channel_type: "Email".to_string(),
+        config_json: format!(r#"{{"email":"racer{n}@vezha.test"}}"#),
+        display_name: None,
+        verified: false,
+        created_at: crate::datetime::now(),
+    }
+}
+
+/// Forty separate connections create channels for one user at once (what two replicas would do):
+/// the statement can let several through at the same moment, but a second statement counts again and
+/// takes the new rows back, so the user never keeps more than ten, every `Created` is a row that is
+/// still there, and the member who was turned away can simply retry up to the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_creating_channels_never_leave_more_than_ten() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "create-race-setup").await;
+    let user = Uuid::new_v4();
+    admin
+        .execute(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ($1, 'racer@vezha.test', 'x', 'racer', false)",
+            &[&user],
+        )
+        .await
+        .expect("a user");
+    // eight already exist (a verified one and a Telegram one are not counted)
+    for n in 0..8 {
+        let channel = email_channel_of(user, 100 + n);
+        assert!(matches!(
+            super::insert_notification_channel(&admin, &channel).await,
+            Ok(super::ChannelInsert::Created)
+        ));
+    }
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES \
+             (gen_random_uuid(), '{user}', 'Email', '{{\"email\":\"v@vezha.test\"}}', true), \
+             (gen_random_uuid(), '{user}', 'Telegram', '{{\"chat_id\":1}}', false)"
+        ))
+        .await
+        .expect("a verified and a Telegram channel");
+
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("create-race-{n}")).await);
+    }
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .enumerate()
+        .map(|(n, client)| {
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let channel = email_channel_of(user, n as u32);
+                let outcome = super::insert_notification_channel(&client, &channel)
+                    .await
+                    .map_err(|err| format!("{err:?}"))
+                    .expect("the statements run");
+                (channel.id, matches!(outcome, super::ChannelInsert::Created))
+            })
+        })
+        .collect();
+    let mut created = Vec::new();
+    for task in tasks {
+        let (id, ok) = task.await.unwrap();
+        if ok {
+            created.push(id);
+        }
+    }
+    let count = |sql: &'static str| {
+        let admin = &admin;
+        async move { admin.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+    };
+    let unverified =
+        count("SELECT count(*) FROM notification_channels WHERE type = 'Email' AND NOT verified")
+            .await;
+    assert!(unverified <= 10, "{unverified} unverified email channels");
+    assert_eq!(
+        unverified,
+        8 + created.len() as i64,
+        "every Created is a row that is still there, and nothing else was left behind"
+    );
+    // the ones turned away can retry: sequentially the cap fills to exactly ten
+    let mut n = 1000;
+    while count("SELECT count(*) FROM notification_channels WHERE type = 'Email' AND NOT verified")
+        .await
+        < 10
+    {
+        let channel = email_channel_of(user, n);
+        n += 1;
+        assert!(matches!(
+            super::insert_notification_channel(&admin, &channel).await,
+            Ok(super::ChannelInsert::Created)
+        ));
+    }
+    assert!(matches!(
+        super::insert_notification_channel(&admin, &email_channel_of(user, n)).await,
+        Ok(super::ChannelInsert::CapReached)
+    ));
+}
+
+// ---- cap 3: lifetime failures per channel ------------------------------------------------
+
+/// A fresh stored code `TEST-CODE` (count zero) for the viewer's channel, as a new `send-otp`
+/// would store it; the lifetime counter lives on the channel and does not reset with it.
+async fn rearm_viewer_code(built: &Built) {
+    run_sql(
+        built,
+        "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+         ('email_verify', '{viewer_channel_id}', 'TEST-CODE', NOW() + interval '10 minutes') \
+         ON CONFLICT (otp_type, subject_id) DO UPDATE \
+         SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
+    )
+    .await;
+}
+
+/// `n` wrong guesses at the viewer's channel spread over fresh codes (five guesses a code, the
+/// per-code limit of VEZHA-102), each answered like any wrong code.
+async fn wrong_guesses_across_codes(built: &Built, n: usize) {
+    for i in 0..n {
+        if i % 5 == 0 {
+            rearm_viewer_code(built).await;
+        }
+        let guess = format!("{:06}", 100_000 + i);
+        let response = verify_with(built, Who::Viewer, VERIFY_OTP, &guess).await;
+        assert!(is_refused_code(&response), "guess {i}: {}", response.text());
+    }
+}
+
+async fn viewer_channel_column(built: &Built, expression: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT ({expression})::text FROM notification_channels WHERE id = '{{viewer_channel_id}}'"
+        ),
+    )
+    .await
+}
+
+/// VEZHA-102 stops at five guesses per code, but a new code resets that count: 25 wrong guesses
+/// across five codes lock the channel's verification for 24 hours. A locked channel answers the
+/// right code like a wrong one (429 `0x0006001B`, no count and no address in it), spends no
+/// per-code attempt, is not mailed by send-otp (and a refused send is not recorded), and does not
+/// touch another channel.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    wrong_guesses_across_codes(&built, 24).await;
+    // the 25th failure is compared and answered like any wrong code, and starts the lock
+    let twenty_fifth = verify_with(&built, Who::Viewer, VERIFY_OTP, "000000").await;
+    assert!(is_refused_code(&twenty_fifth), "{}", twenty_fifth.text());
+
+    // a fresh code, the RIGHT one, and a wrong one: the same refusal, nothing spent or compared
+    rearm_viewer_code(&built).await;
+    let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_channel_locked(&right), "{}", right.text());
+    assert_refusal_says_nothing_about_addresses_or_counts(&right, "viewer");
+    assert_eq!(viewer_channel_column(&built, "verify_failures").await, "25");
+    assert_eq!(
+        viewer_channel_column(
+            &built,
+            "verify_locked_until - now() > interval '23 hours 59 minutes' \
+             AND verify_locked_until - now() <= interval '24 hours'"
+        )
+        .await,
+        "true",
+        "locked for 24 hours"
+    );
+    let wrong = verify_with(&built, Who::Viewer, VERIFY_OTP, "000000").await;
+    assert!(is_channel_locked(&wrong), "{}", wrong.text());
+    assert_eq!(
+        wrong.text(),
+        right.text(),
+        "the right code is not told apart"
+    );
+    assert_eq!(viewer_channel_column(&built, "verify_failures").await, "25");
+    assert_eq!(viewer_channel_column(&built, "verified").await, "false");
+    assert_eq!(attempts_of(&built, VIEWER_CODE_ROW).await, "0");
+
+    // send-otp does not mail a locked channel, and records nothing
+    let sent = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert!(is_channel_locked(&sent), "{}", sent.text());
+    assert_refusal_says_nothing_about_addresses_or_counts(&sent, "viewer");
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let sent_again = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert!(is_channel_locked(&sent_again), "{}", sent_again.text());
+    assert_eq!(mails(&built), 0, "a locked channel is never mailed");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "0"
+    );
+
+    // another channel (the owner's, with its own code) is not affected
+    run_sql(
+        &built,
+        "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+         ('email_verify', '{owner_unverified_channel_id}', '123456', NOW() + interval '10 minutes')",
+    )
+    .await;
+    let owner = verify_with(&built, Who::Owner, OWNER_VERIFY, "123456").await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+}
+
+/// 24 failures and then the right code: the channel verifies (at-the-limit passes), and the count
+/// and the lock are cleared, so the next failures start from zero.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_right_code_after_24_failures_verifies_and_resets_the_count() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    wrong_guesses_across_codes(&built, 24).await;
+    rearm_viewer_code(&built).await;
+    let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    assert_eq!(viewer_channel_column(&built, "verified").await, "true");
+    assert_eq!(viewer_channel_column(&built, "verify_failures").await, "0");
+    assert_eq!(
+        viewer_channel_column(&built, "verify_locked_until IS NULL").await,
+        "true"
+    );
+}
+
+/// A lock that is still running (a minute left) refuses; one that has run out lets the next
+/// attempt be compared and starts a new period at one, not at 25.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_lock_lasts_until_its_end_and_an_expired_lock_starts_a_new_period() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    wrong_guesses_across_codes(&built, 25).await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET verify_locked_until = NOW() + interval '1 minute' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    rearm_viewer_code(&built).await;
+    let still = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert!(is_channel_locked(&still), "{}", still.text());
+
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET verify_locked_until = NOW() - interval '1 second' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    // the lock has run out: a wrong code is compared again (and counts as the FIRST of a new period)
+    let wrong = verify_with(&built, Who::Viewer, VERIFY_OTP, "000000").await;
+    assert!(is_refused_code(&wrong), "{}", wrong.text());
+    assert_eq!(viewer_channel_column(&built, "verify_failures").await, "1");
+    assert_eq!(
+        viewer_channel_column(&built, "verify_locked_until IS NULL").await,
+        "true"
+    );
+    // and send-otp mails again (the resend guard of the fixture's code has to pass)
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let sent = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(mails(&built), 1);
+}
+
+/// After the lock has run out the RIGHT code verifies the channel and clears everything.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_right_code_after_the_lock_has_run_out_verifies_and_clears_the_count() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    wrong_guesses_across_codes(&built, 25).await;
+    run_sql(
+        &built,
+        "UPDATE notification_channels SET verify_locked_until = NOW() - interval '1 second' \
+         WHERE id = '{viewer_channel_id}'",
+    )
+    .await;
+    rearm_viewer_code(&built).await;
+    let right = verify_with(&built, Who::Viewer, VERIFY_OTP, "TEST-CODE").await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    assert_eq!(viewer_channel_column(&built, "verify_failures").await, "0");
+    assert_eq!(
+        viewer_channel_column(&built, "verify_locked_until IS NULL").await,
+        "true"
+    );
+}
+
+/// Expired or missing codes are not compared and so cost no lifetime attempt.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_expired_code_costs_no_lifetime_attempt() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for _ in 0..30 {
+        let expired = verify_with(
+            &built,
+            Who::Owner,
+            "/api/notifications/channels/{owner_no_address_channel_id}/verify-otp",
+            "999999",
+        )
+        .await;
+        assert!(is_refused_code(&expired), "{}", expired.text());
+        let none = verify_with(&built, Who::Owner, OWNER_VERIFY, "999999").await;
+        assert!(is_refused_code(&none), "{}", none.text());
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT sum(verify_failures)::text FROM notification_channels \
+             WHERE id IN ('{owner_no_address_channel_id}', '{owner_unverified_channel_id}')"
+        )
+        .await,
+        "0"
+    );
+}
+
+/// Forty connections take the lifetime attempts of one channel at once: exactly 25 are given the
+/// code to compare, the other 15 find the channel locked, and the lock is decided by the 25th.
+/// The clock is a parameter: just before the 24 hours are over the channel is still locked, just
+/// after, the next attempt starts a new period at one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_connections_are_given_exactly_25_lifetime_attempts() {
+    assert_clean_environment();
+    let _turn = super::pg_test_harness::BULK_CONNECTIONS.lock().await;
+    let db = TestDb::create().await.expect("create the test database");
+    let admin = raw_client(&db, "lifetime-race-setup").await;
+    let user = Uuid::new_v4();
+    let channel = Uuid::new_v4();
+    admin
+        .execute(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ($1, 'lock@vezha.test', 'x', 'lock', false)",
+            &[&user],
+        )
+        .await
+        .expect("a user");
+    admin
+        .execute(
+            "INSERT INTO notification_channels (id, user_id, type, config_json) \
+             VALUES ($1, $2, 'Email', '{\"email\":\"lock@vezha.test\"}')",
+            &[&channel, &user],
+        )
+        .await
+        .expect("a channel");
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push(raw_client(&db, &format!("lifetime-race-{n}")).await);
+    }
+    let now = crate::datetime::now();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .map(|client| {
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                super::take_lifetime_verify_attempt(&client, channel, now)
+                    .await
+                    .map_err(|err| format!("{err:?}"))
+                    .expect("the statement runs")
+            })
+        })
+        .collect();
+    let (mut taken, mut locked) = (Vec::new(), 0);
+    for task in tasks {
+        match task.await.unwrap() {
+            super::LifetimeAttempt::Taken(n) => taken.push(n),
+            super::LifetimeAttempt::Locked => locked += 1,
+        }
+    }
+    taken.sort();
+    assert_eq!(
+        taken,
+        (1..=25).collect::<Vec<i32>>(),
+        "25 attempts, each with its own place in the count"
+    );
+    assert_eq!(locked, 15);
+    let row = admin
+        .query_one(
+            "SELECT verify_failures, verify_locked_until IS NOT NULL FROM notification_channels WHERE id = $1",
+            &[&channel],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, bool>(1)), (25, true));
+
+    let at = |seconds: i64| crate::datetime::plus_seconds(now, seconds);
+    assert!(matches!(
+        super::take_lifetime_verify_attempt(&admin, channel, at(24 * 3600 - 1)).await,
+        Ok(super::LifetimeAttempt::Locked)
+    ));
+    assert!(matches!(
+        super::take_lifetime_verify_attempt(&admin, channel, at(24 * 3600 + 1)).await,
+        Ok(super::LifetimeAttempt::Taken(1))
+    ));
+    let row = admin
+        .query_one(
+            "SELECT verify_failures, verify_locked_until IS NULL FROM notification_channels WHERE id = $1",
+            &[&channel],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, i32>(0), row.get::<_, bool>(1)),
+        (1, true),
+        "a new period: one failure, no lock"
+    );
+}
+
+/// The new state reaches a database that already has the tables: the start-up script (there is
+/// no migration framework) adds the two channel columns and creates the send log on an existing
+/// database with rows in it, and is safe to run again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_schema_script_adds_the_verification_cap_state_to_an_existing_database() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "schema-probe-201").await;
+    client
+        .batch_execute(
+            "ALTER TABLE notification_channels DROP COLUMN verify_failures; \
+             ALTER TABLE notification_channels DROP COLUMN verify_locked_until; \
+             DROP TABLE email_verification_sends",
+        )
+        .await
+        .expect("an older database has none of it");
+    client
+        .batch_execute(
+            "INSERT INTO app_users (id, email, password, name, is_admin) \
+             VALUES ('00000000-0000-4000-8000-0000000000a1', 'old@vezha.test', 'x', 'old', false); \
+             INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES \
+             ('00000000-0000-4000-8000-0000000000c1', '00000000-0000-4000-8000-0000000000a1', 'Email', \
+              '{\"email\":\"old@vezha.test\"}', false)",
+        )
+        .await
+        .expect("a channel from before the change");
+    for _ in 0..2 {
+        client
+            .batch_execute(super::BUSINESS_SCHEMA_SQL)
+            .await
+            .expect("the start-up script runs on the existing database, twice");
+    }
+    let row = client
+        .query_one(
+            "SELECT verify_failures, verify_locked_until IS NULL, \
+             (SELECT is_nullable FROM information_schema.columns \
+              WHERE table_name = 'notification_channels' AND column_name = 'verify_failures'), \
+             (SELECT count(*) FROM email_verification_sends) FROM notification_channels",
+            &[],
+        )
+        .await
+        .expect("the old channel is still there");
+    assert_eq!(
+        row.get::<_, i32>(0),
+        0,
+        "an old channel starts with no failures"
+    );
+    assert!(row.get::<_, bool>(1), "and no lock");
+    assert_eq!(row.get::<_, String>(2), "NO");
+    assert_eq!(row.get::<_, i64>(3), 0);
+}
+
+/// The key of the send log (a plain test): case and surrounding blanks are removed and nothing
+/// more; the key is a SHA-256 hex digest, not the address.
+#[test]
+fn the_send_log_key_is_the_hash_of_the_trimmed_lower_cased_address() {
+    use sha2::Digest;
+    let key = super::email_verify_address_key;
+    assert_eq!(key(" Person@Vezha.TEST\t"), key("person@vezha.test"));
+    assert_eq!(
+        key("person@vezha.test"),
+        hex::encode(sha2::Sha256::digest(b"person@vezha.test"))
+    );
+    assert_eq!(key("person@vezha.test").len(), 64);
+    assert!(!key("person@vezha.test").contains("person"));
+    // NOT folded: plus-addressing and Gmail's dots are other addresses to this cap
+    assert_ne!(key("person+1@vezha.test"), key("person@vezha.test"));
+    assert_ne!(key("pe.rson@gmail.com"), key("person@gmail.com"));
+    assert_ne!(key("person@vezha.test"), key("person@vezha.test."));
+}
+
+/// The caps are product parameters (one constant each): the numbers the ticket gave, and in an
+/// order that makes sense (an hour never allows more than a day).
+#[test]
+fn the_verification_caps_are_the_agreed_numbers() {
+    assert_eq!(super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR, 3);
+    assert_eq!(super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY, 10);
+    assert_eq!(super::EMAIL_UNVERIFIED_CHANNELS_PER_USER, 10);
+    assert_eq!(super::EMAIL_VERIFY_LIFETIME_FAILURES, 25);
+    assert_eq!(super::EMAIL_VERIFY_LOCK_SECONDS, 24 * 60 * 60);
+    assert!(
+        super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR
+            <= super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY
+    );
 }
 
 #[tokio::test]

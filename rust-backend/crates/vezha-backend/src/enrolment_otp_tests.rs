@@ -183,6 +183,7 @@ impl Codes {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exactly_five_times() {
+    let _turn = crate::pg_test_harness::BULK_CONNECTIONS.lock().await;
     let codes = Codes::create().await;
     for kind in [EnrolmentOtp::Join, EnrolmentOtp::Reconnect] {
         let subject = codes.subject(kind, 0);
@@ -249,6 +250,7 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_resetting_it() {
+    let _turn = crate::pg_test_harness::BULK_CONNECTIONS.lock().await;
     let codes = Codes::create().await;
     for kind in [EnrolmentOtp::Join, EnrolmentOtp::Reconnect] {
         let subject = codes.subject(kind, 0);
