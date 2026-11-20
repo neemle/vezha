@@ -6,6 +6,7 @@
 #
 # Runs on the committed/working tree without touching it (the copy lives in a mktemp directory,
 # removed on exit). Needs bash, sed, cp, mkdir. Exit 0 when every case behaves as expected.
+# shellcheck disable=SC2016 # the sed expressions name a literal `${{ ... }}`, not a shell variable
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 

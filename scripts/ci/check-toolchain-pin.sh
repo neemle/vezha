@@ -136,8 +136,9 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
   crlf=$(git ls-files --eol -- '*.sh' | { grep -E '^i/(crlf|mixed) ' || true; } | cut -f2)
 else
   cr=$(printf '\r')
+  nl=$(printf '\nx'); nl=${nl%x}
   while IFS= read -r f; do
-    if grep -q "$cr" "$f"; then crlf="$crlf${crlf:+$'\n'}$f"; fi
+    if grep -q "$cr" "$f"; then crlf="$crlf${crlf:+$nl}$f"; fi
   done < <(find . \( -name .git -o -name node_modules -o -name target -o -name dist \) -prune -o -type f -name '*.sh' -print | LC_ALL=C sort)
 fi
 if [ -n "$crlf" ]; then
