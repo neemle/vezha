@@ -155,7 +155,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY MEDIUM, residual after VEZHA-201 (the QA of VEZHA-201 raised it from LOW: points (3) and (7) are open, measured live; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address, not per account: at most 10 codes of 5 guesses a day, i.e. 50 guesses against 900 000 codes (about 0.006 % a day, 2 % over a year of daily attempts), because accounts themselves are not limited; (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are not limited at all: one member can add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client) and the platform mails every one of them, each leaving a send-log row of about 330 bytes (kept for a day) and an orphaned `otps` row (the delete route never removed it, older than VEZHA-201); (8) `send_email` logs every recipient address (`error!`/`info!` with `%to`): third-party addresses end up in the logs. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity is still usable as a spam relay by anyone who can register accounts (rate-limit registration, not this cap); each send leaves a log row of about 330 bytes (kept for a day); (8) `send_email` logs every recipient address (`error!`/`info!` with `%to`): third-party addresses end up in the logs. Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -4340,7 +4340,8 @@ async fn the_schema_script_adds_the_verification_cap_state_to_an_existing_databa
         .batch_execute(
             "ALTER TABLE notification_channels DROP COLUMN verify_failures; \
              ALTER TABLE notification_channels DROP COLUMN verify_locked_until; \
-             DROP TABLE email_verification_sends",
+             DROP TABLE email_verification_sends; \
+             DROP TABLE email_verification_user_sends",
         )
         .await
         .expect("an older database has none of it");
@@ -4365,7 +4366,8 @@ async fn the_schema_script_adds_the_verification_cap_state_to_an_existing_databa
             "SELECT verify_failures, verify_locked_until IS NULL, \
              (SELECT is_nullable FROM information_schema.columns \
               WHERE table_name = 'notification_channels' AND column_name = 'verify_failures'), \
-             (SELECT count(*) FROM email_verification_sends) FROM notification_channels",
+             (SELECT count(*) FROM email_verification_sends), \
+             (SELECT count(*) FROM email_verification_user_sends) FROM notification_channels",
             &[],
         )
         .await
@@ -4378,6 +4380,7 @@ async fn the_schema_script_adds_the_verification_cap_state_to_an_existing_databa
     assert!(row.get::<_, bool>(1), "and no lock");
     assert_eq!(row.get::<_, String>(2), "NO");
     assert_eq!(row.get::<_, i64>(3), 0);
+    assert_eq!(row.get::<_, i64>(4), 0, "the per-user send log exists too");
 }
 
 /// The key of the send log (a plain test): case and surrounding blanks are removed and nothing
@@ -4408,10 +4411,15 @@ fn the_verification_caps_are_the_agreed_numbers() {
     assert_eq!(super::EMAIL_UNVERIFIED_CHANNELS_PER_USER, 10);
     assert_eq!(super::EMAIL_VERIFY_LIFETIME_FAILURES, 25);
     assert_eq!(super::EMAIL_VERIFY_LOCK_SECONDS, 24 * 60 * 60);
-    // checked when this compiles: an hour never allows more than a day
+    assert_eq!(super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY, 30);
+    // checked when this compiles: an hour never allows more than a day, and a user's day allows
+    // at least what ONE address gets (or a single address could never be used up)
     const _: () = assert!(
         super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR
             <= super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY
+    );
+    const _: () = assert!(
+        super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY <= super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY
     );
 }
 
@@ -4617,6 +4625,263 @@ async fn plus_tag_quoted_and_display_name_spellings_of_one_mailbox_share_one_add
     // another mailbox of the same domain still has its own allowance
     let other = send_to(&built, Who::Owner, &channel_uuid(50)).await;
     assert_eq!(other.status, StatusCode::OK, "{}", other.text());
+}
+
+// ---- TL review: the per-USER daily send cap ---------------------------------------------------
+
+/// 429 `0x0006001C`: the user has had its share of verification mails for the day.
+fn is_user_capped(response: &HttpResponse) -> bool {
+    (response.status, code_of(response).as_deref())
+        == (StatusCode::TOO_MANY_REQUESTS, Some("0x0006001C"))
+}
+
+/// The abuse the per-address cap cannot bound: DISTINCT addresses (the QA mailed 1,500 of them from
+/// one account, 14 a second) and the spellings no key can fold. One user is mailed for at most
+/// `EMAIL_VERIFY_SENDS_PER_USER_PER_DAY` codes a day, whatever the addresses: the next send is
+/// refused (429 `0x0006001C`, nothing is mailed, stored or recorded for its address, the answer
+/// names neither an address nor a count); another user is not affected; and nobody can use up
+/// another user's allowance (a foreign channel is refused 403 before anything is counted).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_user_is_mailed_for_at_most_the_daily_cap_of_codes_whatever_the_addresses() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let cap = super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY as u32;
+    for n in 1..=cap + 5 {
+        add_email_channel(
+            &built,
+            n,
+            "owner_user_id",
+            &format!("distinct{n}@vezha.test"),
+        )
+        .await;
+    }
+    for n in 1..=cap {
+        let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    assert_eq!(mails(&built), cap as usize);
+
+    let refused = send_to(&built, Who::Owner, &channel_uuid(cap + 1)).await;
+    assert!(is_user_capped(&refused), "{}", refused.text());
+    assert_refusal_says_nothing_about_addresses_or_counts(&refused, "distinct");
+    // an address that was already mailed is refused by the user cap first, the same way
+    skip_resend_guard(&built, Uuid::parse_str(&channel_uuid(1)).unwrap()).await;
+    let again = send_to(&built, Who::Owner, &channel_uuid(1)).await;
+    assert!(is_user_capped(&again), "{}", again.text());
+    assert_eq!(mails(&built), cap as usize, "nobody was mailed");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        cap.to_string(),
+        "the refused send recorded nothing for its address"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM otps WHERE otp_type = 'email_verify' AND subject_id = '{}'",
+                channel_uuid(cap + 1)
+            )
+        )
+        .await,
+        "0",
+        "no code was stored for the refused send"
+    );
+
+    // another user has an allowance of its own
+    skip_resend_guard(&built, fid(&built, "viewer_channel_id")).await;
+    let other = send_to(&built, Who::Viewer, "{viewer_channel_id}").await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text());
+    // and cannot use up this user's: a foreign channel is 403 before anything is counted
+    let before = scalar(
+        &built,
+        "SELECT cardinality(sent_at)::text FROM email_verification_user_sends \
+         WHERE user_id = '{owner_user_id}'",
+    )
+    .await;
+    assert_eq!(before, cap.to_string());
+    let foreign = send_to(&built, Who::Viewer, &channel_uuid(cap + 2)).await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_user_sends \
+             WHERE user_id = '{owner_user_id}'"
+        )
+        .await,
+        before
+    );
+}
+
+/// The user's allowance counts mails that were really attempted: a send the ADDRESS cap refuses
+/// is given back, so a third party that has used up an address cannot also use up the allowance of
+/// the person who keeps trying to verify it (and the address cap's own count is untouched).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_send_the_address_cap_refuses_is_given_back_to_the_users_daily_allowance() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    for n in 1..=8 {
+        add_email_channel(&built, n, "owner_user_id", "refund@vezha.test").await;
+    }
+    for n in 1..=3 {
+        let sent = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 4..=8 {
+        let refused = send_to(&built, Who::Owner, &channel_uuid(n)).await;
+        assert!(is_address_capped(&refused), "send {n}: {}", refused.text());
+    }
+    assert_eq!(mails(&built), 3);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_user_sends \
+             WHERE user_id = '{owner_user_id}'"
+        )
+        .await,
+        "3",
+        "five refused sends cost the user nothing"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_sends"
+        )
+        .await,
+        "3"
+    );
+}
+
+/// The daily cap is exact however the sends arrive: forty sends to forty distinct addresses at
+/// once let exactly the allowance through (the same single-statement upsert as the address cap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forty_parallel_sends_to_distinct_addresses_let_exactly_the_daily_cap_through() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let cap = super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY as usize;
+    for n in 1..=40 {
+        add_email_channel(
+            &built,
+            n,
+            "owner_user_id",
+            &format!("parallel{n}@vezha.test"),
+        )
+        .await;
+    }
+    let ids: Vec<String> = (1..=40).map(channel_uuid).collect();
+    let answers =
+        futures_util::future::join_all(ids.iter().map(|id| send_to(&built, Who::Owner, id))).await;
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let capped = answers.iter().filter(|a| is_user_capped(a)).count();
+    assert_eq!(
+        (sent, capped),
+        (cap, 40 - cap),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert_eq!(mails(&built), cap);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT cardinality(sent_at)::text FROM email_verification_user_sends"
+        )
+        .await,
+        cap.to_string()
+    );
+}
+
+/// The user's window slides like the address's: the allowance is used up, the edge is exact (a
+/// send exactly a day old no longer counts, one second younger still does), a clock that moves
+/// backwards frees nothing, the row never holds more than the allowance, and giving a send back
+/// removes exactly ONE entry (even when other entries have the same time) and only for that user.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_user_window_slides_by_the_day_and_a_refund_takes_back_exactly_one_send() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "user-window").await;
+    let cap = super::EMAIL_VERIFY_SENDS_PER_USER_PER_DAY;
+    let t0 = crate::datetime::now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let reserve = |user: Uuid, now: crate::datetime::Timestamp| {
+        let client = &client;
+        async move {
+            matches!(
+                super::reserve_user_verify_send(client, user, now)
+                    .await
+                    .map_err(|err| format!("{err:?}"))
+                    .expect("the statement runs"),
+                super::SendReservation::Reserved
+            )
+        }
+    };
+    let entries = |user: Uuid| {
+        let client = &client;
+        async move {
+            client
+                .query_one(
+                    "SELECT cardinality(sent_at) FROM email_verification_user_sends WHERE user_id = $1",
+                    &[&user],
+                )
+                .await
+                .expect("the row")
+                .get::<_, i32>(0)
+        }
+    };
+    let (user, other) = (Uuid::new_v4(), Uuid::new_v4());
+
+    // used up at t0, the edge is exact, a clock that goes back frees nothing
+    for _ in 0..cap {
+        assert!(reserve(user, at(0)).await);
+    }
+    assert!(!reserve(user, at(1)).await, "the day's allowance is used");
+    assert!(!reserve(user, at(24 * 3600 - 1)).await, "23:59:59 old");
+    assert!(
+        !reserve(user, at(-2 * 3600)).await,
+        "a clock that moved back frees nothing"
+    );
+    assert!(
+        reserve(user, at(24 * 3600)).await,
+        "sends exactly a day old no longer count"
+    );
+    // another user has its own row and its own allowance
+    assert!(reserve(other, at(0)).await);
+
+    // a refund takes back ONE entry, even among equal times, and nothing of another user
+    for _ in 0..2 {
+        assert!(reserve(user, at(24 * 3600)).await);
+    }
+    assert_eq!(entries(user).await, 3, "three sends at the same time");
+    super::refund_user_verify_send(&client, user, at(24 * 3600)).await;
+    assert_eq!(entries(user).await, 2, "one of them was given back");
+    assert_eq!(entries(other).await, 1, "another user's row is untouched");
+    // a refund for a time that is not on the books changes nothing
+    super::refund_user_verify_send(&client, user, at(5)).await;
+    assert_eq!(entries(user).await, 2);
+    // and the allowance really is given back: two sends are on the books, so exactly the rest
+    // of the day's allowance is left
+    for _ in 0..cap - 2 {
+        assert!(reserve(user, at(24 * 3600 + 1)).await);
+    }
+    assert!(!reserve(user, at(24 * 3600 + 2)).await);
+
+    // the row never holds more than the allowance, whatever is attempted
+    let grow = Uuid::new_v4();
+    let mut longest = 0;
+    for step in 0..200 {
+        reserve(grow, at(step * 31 * 60)).await;
+        longest = longest.max(entries(grow).await);
+    }
+    assert!(longest <= cap as i32, "the row held {longest} send times");
 }
 
 /// QA: the edges of the sliding windows are exact (a send exactly an hour or a day old no longer

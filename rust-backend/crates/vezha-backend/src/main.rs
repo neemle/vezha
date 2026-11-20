@@ -2328,6 +2328,16 @@ CREATE TABLE IF NOT EXISTS email_verification_sends (
 );
 CREATE INDEX IF NOT EXISTS email_verification_sends_last_sent_idx ON email_verification_sends (last_sent_at);
 
+-- VEZHA-201 (TL review): the verification mails sent on behalf of each user, in the last day: the
+-- same shape and the same rules as email_verification_sends, keyed by the user (a UUID, no address
+-- in it) instead of the address; at most EMAIL_VERIFY_SENDS_PER_USER_PER_DAY entries a row.
+CREATE TABLE IF NOT EXISTS email_verification_user_sends (
+    user_id UUID PRIMARY KEY,
+    sent_at TIMESTAMPTZ[] NOT NULL,
+    last_sent_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verification_user_sends_last_sent_idx ON email_verification_user_sends (last_sent_at);
+
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,
     incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -7330,6 +7340,11 @@ const EMAIL_UNVERIFIED_CHANNELS_PER_USER: i64 = 10;
 ///    then its verification is locked for `EMAIL_VERIFY_LOCK_SECONDS`.
 const EMAIL_VERIFY_LIFETIME_FAILURES: i32 = 25;
 const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
+/// 4. per USER (TL review): at most this many verification mails a day on its behalf, whatever the
+///    addresses. The per-address cap cannot bound distinct addresses (the QA mailed 1,500 of them
+///    from one account) or spellings of one mailbox that no key can fold; this one does, and with
+///    it the guesses an account can make in a day (30 codes x 5 guesses = 150 of 900,000).
+const EMAIL_VERIFY_SENDS_PER_USER_PER_DAY: i64 = 30;
 
 /// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
 /// MAILBOX the mail goes to, folded by `canonical_mailbox`. `send_email` parses the stored text as a
@@ -7410,33 +7425,108 @@ async fn reserve_email_verify_send(
     now: Timestamp,
 ) -> Result<SendReservation, ApiError> {
     let key = email_verify_address_key(address);
+    reserve_in_send_log(
+        client,
+        SendLog::Address,
+        &key,
+        now,
+        EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR,
+        EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY,
+    )
+    .await
+}
+
+/// Records one verification mail on behalf of `user_id`, unless the user has already had
+/// `EMAIL_VERIFY_SENDS_PER_USER_PER_DAY` in the last day (the same single statement as the
+/// per-address cap; the hourly bound is the daily one, so only the day counts). The cap that bounds
+/// what no address key can: distinct addresses, and spellings of one mailbox that are not folded.
+async fn reserve_user_verify_send(
+    client: &tokio_postgres::Client,
+    user_id: Uuid,
+    now: Timestamp,
+) -> Result<SendReservation, ApiError> {
+    reserve_in_send_log(
+        client,
+        SendLog::User,
+        &user_id,
+        now,
+        EMAIL_VERIFY_SENDS_PER_USER_PER_DAY,
+        EMAIL_VERIFY_SENDS_PER_USER_PER_DAY,
+    )
+    .await
+}
+
+/// Gives back the reservation `reserve_user_verify_send` made at `now`: the user's allowance
+/// counts the mails that were really attempted, not the sends the per-address cap then refused (or
+/// a third party that used up an address would also use up the allowance of the person who keeps
+/// trying to verify it). Best effort: a failure keeps the reservation, which only costs the user.
+async fn refund_user_verify_send(client: &tokio_postgres::Client, user_id: Uuid, now: Timestamp) {
+    if let Err(e) = client
+        .execute(
+            // Exactly ONE entry of that time (array_remove would take every equal one).
+            "UPDATE email_verification_user_sends SET sent_at = ARRAY( \
+               SELECT t FROM unnest(sent_at) WITH ORDINALITY AS u(t, n) \
+               WHERE n IS DISTINCT FROM (SELECT min(v.n) FROM unnest(sent_at) WITH ORDINALITY AS v(t, n) \
+                                         WHERE v.t = $2::timestamptz) \
+               ORDER BY n) \
+             WHERE user_id = $1",
+            &[&user_id, &now],
+        )
+        .await
+    {
+        warn!(%e, "failed to give back a verification-mail reservation");
+    }
+}
+
+/// The two send logs: one row per destination address (key: hash of its mailbox) and one per user
+/// (key: the user id). The same shape and the same rules; only the names and the key differ.
+#[derive(Clone, Copy)]
+enum SendLog {
+    Address,
+    User,
+}
+
+impl SendLog {
+    /// (table, key column): fixed literals, never built from input.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            SendLog::Address => ("email_verification_sends", "address_hash"),
+            SendLog::User => ("email_verification_user_sends", "user_id"),
+        }
+    }
+}
+
+async fn reserve_in_send_log(
+    client: &tokio_postgres::Client,
+    log: SendLog,
+    key: &(dyn tokio_postgres::types::ToSql + Sync),
+    now: Timestamp,
+    per_hour: i64,
+    per_day: i64,
+) -> Result<SendReservation, ApiError> {
+    let (table, key_column) = log.names();
     let hour_ago = datetime::minus_seconds(now, 60 * 60);
     let day_ago = datetime::minus_seconds(now, 24 * 60 * 60);
     let reserved = client
         .query_opt(
-            "INSERT INTO email_verification_sends AS s (address_hash, sent_at, last_sent_at) \
-             VALUES ($1, ARRAY[$2::timestamptz], $2) \
-             ON CONFLICT (address_hash) DO UPDATE \
-             SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
-                 last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
-             WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
-               AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
-             RETURNING 1",
-            &[
-                &key,
-                &now,
-                &hour_ago,
-                &day_ago,
-                &EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR,
-                &EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY,
-            ],
+            &format!(
+                "INSERT INTO {table} AS s ({key_column}, sent_at, last_sent_at) \
+                 VALUES ($1, ARRAY[$2::timestamptz], $2) \
+                 ON CONFLICT ({key_column}) DO UPDATE \
+                 SET sent_at = array_append(ARRAY(SELECT t FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz), $2::timestamptz), \
+                     last_sent_at = GREATEST(s.last_sent_at, $2::timestamptz) \
+                 WHERE (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $3::timestamptz) < $5::bigint \
+                   AND (SELECT count(*) FROM unnest(s.sent_at) AS t WHERE t > $4::timestamptz) < $6::bigint \
+                 RETURNING 1"
+            ),
+            &[key, &now, &hour_ago, &day_ago, &per_hour, &per_day],
         )
         .await
         .map_err(|e| db_error("failed to record verification mail", e))?;
     // Housekeeping, not part of the decision: a failure here costs nothing but a longer table.
     if let Err(e) = client
         .execute(
-            "DELETE FROM email_verification_sends WHERE last_sent_at < $1",
+            &format!("DELETE FROM {table} WHERE last_sent_at < $1"),
             &[&day_ago],
         )
         .await
@@ -7594,15 +7684,34 @@ async fn send_channel_otp(
         .ok_or_else(|| ApiError::bad_request(0x00060010, "no email in channel config"))?;
 
     // VEZHA-201: at most N mails an hour and M a day to one address, whoever asks and through
-    // whichever channel. Recorded before the code is stored and the mail sent, one statement.
-    // The answer carries neither the address nor the counts.
-    if let SendReservation::Refused =
-        reserve_email_verify_send(client, &email, datetime::now()).await?
-    {
+    // whichever channel, and at most K a day on behalf of one user, whatever the addresses.
+    // Recorded before the code is stored and the mail sent, one statement each. The user's
+    // allowance is taken first and given back when the address refuses, so a send that mails
+    // nobody costs the user nothing; if the address is taken first and the user then refuses, the
+    // address would lose an allowance to a mail that was never sent. The answers carry neither the
+    // address nor the counts.
+    let now = datetime::now();
+    let user_id = auth.user_id;
+    if let SendReservation::Refused = reserve_user_verify_send(client, user_id, now).await? {
         return Err(ApiError::too_many_requests(
-            0x00060019,
-            "too many verification codes requested for this address, try again later",
+            0x0006001C,
+            "too many verification codes requested, try again later",
         ));
+    }
+    match reserve_email_verify_send(client, &email, now).await {
+        Ok(SendReservation::Reserved) => {}
+        Ok(SendReservation::Refused) => {
+            refund_user_verify_send(client, user_id, now).await;
+            return Err(ApiError::too_many_requests(
+                0x00060019,
+                "too many verification codes requested for this address, try again later",
+            ));
+        }
+        Err(e) => {
+            // Nothing was recorded for the address, nothing is mailed.
+            refund_user_verify_send(client, user_id, now).await;
+            return Err(e);
+        }
     }
 
     let otp = generate_numeric_otp();
