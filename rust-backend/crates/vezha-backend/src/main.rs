@@ -4461,17 +4461,17 @@ async fn ensure_oidc_user_db(
         // (VEZHA-213): `Unknown` (the JWKS could not be fetched or parsed) writes
         // nothing, so an identity-provider hiccup never demotes (or promotes) anyone.
         let verdict = verify_admin_role(oidc, token).await;
-        if let Some(kc_admin) = verdict.decided() {
-            if user.is_admin != kc_admin {
-                client
-                    .execute(
-                        "UPDATE app_users SET is_admin = $2 WHERE id = $1",
-                        &[&user.id, &kc_admin],
-                    )
-                    .await
-                    .map_err(|e| db_error("sync admin role", e))?;
-                user.is_admin = kc_admin;
-            }
+        if let Some(kc_admin) = verdict.decided()
+            && user.is_admin != kc_admin
+        {
+            client
+                .execute(
+                    "UPDATE app_users SET is_admin = $2 WHERE id = $1",
+                    &[&user.id, &kc_admin],
+                )
+                .await
+                .map_err(|e| db_error("sync admin role", e))?;
+            user.is_admin = kc_admin;
         }
         return Ok(OidcUserSync {
             user,
