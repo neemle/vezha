@@ -748,7 +748,8 @@ async fn the_end_of_the_only_stream_closes_its_tunnels_after_the_bytes_already_q
 }
 
 #[tokio::test]
-async fn the_end_of_a_replaced_stream_closes_its_tunnels_but_not_those_of_the_newer_stream() {
+async fn the_end_of_a_replaced_stream_leaves_the_tunnels_of_the_newer_stream_and_those_of_the_old_stay_closed()
+ {
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (old, _old_rx) = open_stream(&hub, server).await;
@@ -756,10 +757,12 @@ async fn the_end_of_a_replaced_stream_closes_its_tunnels_but_not_those_of_the_ne
     let (terminal, mut terminal_rx) = open_tunnel(&hub, server, "terminal").await;
     let (vnc, mut vnc_rx) = open_tunnel(&hub, server, "vnc").await;
     let (exec, mut exec_rx) = open_tunnel(&hub, server, "exec").await;
+    // the new stream's registration closes those (VEZHA-199 TL: see the tests of the
+    // registration below)
     let (new, _new_rx) = open_stream(&hub, server).await;
     // and one opened on the NEW stream
     let (fresh, mut fresh_rx) = open_tunnel(&hub, server, "fresh").await;
-    assert_eq!(hub.tunnel_count().await, 4);
+    assert_eq!(hub.tunnel_count().await, 1);
 
     // the OLD stream ends after the new one replaced it: it no longer owns the registration
     assert!(
@@ -827,17 +830,28 @@ async fn three_overlapping_streams_each_close_only_their_own_tunnels_in_every_en
         let server = Uuid::new_v4();
         let mut generations = Vec::new();
         let mut keep = Vec::new();
-        let mut tunnels = Vec::new(); // per stream: two tunnels
+        let mut tunnels: Vec<[(TunnelGuard, TunnelRx); 2]> = Vec::new(); // per stream: two tunnels
         for stream in 0..3 {
             let (generation, rx) = open_stream(&hub, server).await;
             generations.push(generation);
             keep.push(rx);
+            // the registration closed the tunnels of the stream it replaced (VEZHA-199 TL),
+            // and only those
+            if let Some(previous) = tunnels.last_mut() {
+                for (guard, rx) in previous.iter_mut() {
+                    assert!(
+                        is_closed(rx) && guard.agent_stream_ended(),
+                        "stream {stream}"
+                    );
+                }
+            }
             let a = open_tunnel(&hub, server, &format!("{stream}a")).await;
             let b = open_tunnel(&hub, server, &format!("{stream}b")).await;
             tunnels.push([a, b]);
         }
-        assert_eq!(hub.tunnel_count().await, 6);
-        let mut ended = [false; 3];
+        // only the newest stream's two tunnels are left, whatever order the streams end in
+        assert_eq!(hub.tunnel_count().await, 2);
+        let mut ended = [true, true, false];
         for index in order {
             hub.deregister_if_current(server, generations[index]).await;
             ended[index] = true;
@@ -996,8 +1010,9 @@ struct ModelTunnel {
 /// The tunnels of the hub against a reference model written without its data structure: a tunnel
 /// belongs to the stream that owned its server when it was opened (or to none, when the server had
 /// no stream: it is then closed at once); it is open until that stream's cleanup runs, whether or
-/// not that stream still owned the registration, until the browser drops it, and never because of
-/// any other stream. Random operations over three servers, a fixed sequence per seed.
+/// not that stream still owned the registration, or until a newer stream of the server registers
+/// (the replaced stream is superseded: VEZHA-199 TL), until the browser drops it, and never
+/// because of any other stream. Random operations over three servers, a fixed sequence per seed.
 #[tokio::test]
 async fn random_lives_of_streams_and_tunnels_agree_with_the_reference_model() {
     for seed in 1..=12u64 {
@@ -1020,7 +1035,15 @@ async fn random_lives_of_streams_and_tunnels_agree_with_the_reference_model() {
                         _rx: rx,
                     });
                     ended.push(false);
-                    owner[server] = Some(streams.len() - 1);
+                    // the registration replaces every older stream of the server: their
+                    // tunnels close now, whether or not those streams have ended (VEZHA-199 TL)
+                    let newest = streams.len() - 1;
+                    for (index, older) in streams.iter().enumerate() {
+                        if older.server == server && index != newest {
+                            ended[index] = true;
+                        }
+                    }
+                    owner[server] = Some(newest);
                 }
                 2..=5 => {
                     let server = rng.below(3);
@@ -1458,4 +1481,247 @@ async fn fifty_servers_body() {
     }
     assert_eq!(hub.tunnel_count().await, 0);
     assert_eq!(hub.connected_count().await, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-199 TL review: a registration closes the tunnels of the stream it replaces.
+//
+// A replaced stream is superseded by definition: the agent opened a newer one, so it stopped the
+// sessions of the old one (the real agent stops all its sessions when its stream ends, and it
+// opens the next stream only after that), commands and keystrokes route to the newer stream, and
+// the older stream's sender is already dropped. Waiting for the old stream's own cleanup to close
+// its tunnels left them open and dead for as long as the hub took to notice a half-open peer
+// (the h2 keep-alive: about 35 s; measured 34.2 s with the real agent and SIGSTOP).
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn registering_a_newer_stream_closes_the_tunnels_of_the_stream_it_replaces_at_once() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let (old, _old_rx) = open_stream(&hub, server).await;
+    let (_other_stream, _other_rx) = open_stream(&hub, other).await;
+    let (terminal, mut terminal_rx) = open_tunnel(&hub, server, "terminal").await;
+    let (vnc, mut vnc_rx) = open_tunnel(&hub, server, "vnc").await;
+    let (exec, mut exec_rx) = open_tunnel(&hub, server, "exec").await;
+    let (bystander, mut bystander_rx) = open_tunnel(&hub, other, "other-server").await;
+    hub.deliver_tunnel_data("terminal", b"last words".to_vec(), server)
+        .await;
+    assert_eq!(hub.tunnel_count().await, 4);
+
+    // the agent's newer stream registers while the old stream is still open (half-open): its
+    // cleanup has NOT run
+    let (new, _new_rx) = open_stream(&hub, server).await;
+
+    for (name, guard, rx) in [
+        ("terminal", &terminal, &mut terminal_rx),
+        ("vnc", &vnc, &mut vnc_rx),
+        ("exec", &exec, &mut exec_rx),
+    ] {
+        // (the bytes queued before the replacement are still read, then the channel reads closed)
+        while rx.try_recv().is_ok() {}
+        assert!(
+            is_closed(rx),
+            "the {name} tunnel of the replaced stream is still open"
+        );
+        assert!(guard.agent_stream_ended(), "{name}: flag");
+    }
+    // another server's tunnel is untouched
+    assert!(is_open(&mut bystander_rx) && !bystander.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 1);
+    // frames the half-open old stream still sends for a closed session go nowhere
+    hub.deliver_tunnel_data("terminal", b"zombie".to_vec(), server)
+        .await;
+    assert!(is_closed(&mut terminal_rx));
+
+    // a tunnel opened on the NEW stream stays open, also when the old stream finally ends
+    let (fresh, mut fresh_rx) = open_tunnel(&hub, server, "fresh").await;
+    assert_eq!(fresh.generation(), Some(new));
+    assert!(
+        !hub.deregister_if_current(server, old).await,
+        "the old stream does not own the registration"
+    );
+    assert!(is_open(&mut fresh_rx) && !fresh.agent_stream_ended());
+    hub.deliver_tunnel_data("fresh", b"alive".to_vec(), server)
+        .await;
+    assert_eq!(fresh_rx.recv().await.as_deref(), Some(&b"alive"[..]));
+    assert!(hub.is_online(server).await);
+    assert_eq!(hub.tunnel_count().await, 2);
+}
+
+#[tokio::test]
+async fn the_first_registration_of_a_server_and_a_registration_after_its_stream_ended_close_nothing()
+ {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let (_other_stream, _other_rx) = open_stream(&hub, other).await;
+    let (_keep, mut other_tunnel) = open_tunnel(&hub, other, "other").await;
+    let (first, _first_rx) = open_stream(&hub, server).await;
+    assert!(
+        is_open(&mut other_tunnel),
+        "the registration of a server closed another server's tunnel"
+    );
+    let (_t, mut tunnel) = open_tunnel(&hub, server, "t").await;
+    // the stream ends (the sweep of its end closes the tunnel), a new one registers
+    assert!(hub.deregister_if_current(server, first).await);
+    assert!(is_closed(&mut tunnel));
+    let (_second, _second_rx) = open_stream(&hub, server).await;
+    let (_u, mut after) = open_tunnel(&hub, server, "u").await;
+    assert!(is_open(&mut after) && is_open(&mut other_tunnel));
+    assert_eq!(hub.tunnel_count().await, 2);
+}
+
+/// The registration inserts itself into `connections` and only then sweeps (the lock order
+/// forbids sweeping inside `connections`), so a tunnel can be recorded in between with the NEW
+/// generation: the sweep of that very registration must leave it alone (it closes the tunnels of
+/// OLDER generations only). The test runs the steps of that race one at a time: a tunnel opener
+/// waits for the write lock of the registry, a registration then inserts itself and queues its
+/// sweep behind the opener; when the lock is released the opener runs first, reads the new
+/// generation, and the sweep follows.
+#[tokio::test]
+async fn the_sweep_of_a_registration_leaves_a_tunnel_recorded_with_that_registration() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (first, _first_rx) = open_stream(&hub, server).await;
+    let held = hub.hold_tunnel_registry().await;
+
+    let opener = {
+        let hub = hub.clone();
+        tokio::spawn(async move { open_tunnel(&hub, server, "raced").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !opener.is_finished(),
+        "the opener got the registry while it was held"
+    );
+    let registering = {
+        let hub = hub.clone();
+        tokio::spawn(async move { open_stream(&hub, server).await })
+    };
+    // the new registration is in `connections`, its sweep waits for the registry
+    let mut waited = 0;
+    while hub.current_generation(server).await != Some(first + 1) {
+        waited += 1;
+        assert!(waited < 2000, "the registration never inserted itself");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !registering.is_finished(),
+        "the registration finished its sweep while the registry was held"
+    );
+
+    drop(held);
+    let (guard, mut rx) = opener.await.expect("opener");
+    let (second, _second_rx) = registering.await.expect("registering");
+    assert_eq!(second, first + 1);
+    assert_eq!(
+        guard.generation(),
+        Some(second),
+        "the tunnel was recorded with the new registration"
+    );
+    assert!(
+        is_open(&mut rx) && !guard.agent_stream_ended(),
+        "the sweep of the registration closed a tunnel recorded with it"
+    );
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+/// The registration itself waits for nothing but the registry's write lock, which nobody holds
+/// across a wait (VEZHA-199 QA): a consumer that stopped reading must not hold a registration.
+#[tokio::test]
+async fn a_registration_does_not_wait_for_a_stalled_tunnel_consumer() {
+    let hub = AgentHub::new();
+    let (stalled_server, server) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_a, _a_rx) = open_stream(&hub, stalled_server).await;
+    let (_guard, _rx, waiting) = stall_a_consumer(&hub, stalled_server, "stalled").await;
+    let registered = tokio::time::timeout(Duration::from_secs(5), open_stream(&hub, server)).await;
+    assert!(
+        registered.is_ok(),
+        "a registration waits for the stalled consumer of another server"
+    );
+    assert!(!waiting.is_finished());
+}
+
+/// Stress 6 (VEZHA-199 TL): tunnels opened while newer streams of the same server register, and
+/// no stream ever ends (every older stream is half-open: its own cleanup never runs). At the end
+/// exactly the tunnels recorded with the NEWEST generation are open; every tunnel recorded with
+/// an older one was closed by the registration that replaced it, none is left in the registry, and
+/// none of the newest generation was closed by that registration's own sweep. The locks of the
+/// registration (connections, then the registry) and of the tunnel opener (the registry, then
+/// connections) are taken from different tasks at once: an inversion deadlocks and fails through
+/// [`bounded`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tunnels_opened_while_newer_streams_register_close_exactly_when_replaced() {
+    bounded(
+        "tunnels_opened_while_newer_streams_register_close_exactly_when_replaced",
+        replaced_tunnels_body(),
+    )
+    .await;
+}
+
+async fn replaced_tunnels_body() {
+    const ROUNDS: usize = 200;
+    for round in 0..ROUNDS {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_first, first_rx) = open_stream(&hub, server).await;
+        let mut keep = vec![first_rx];
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut openers = Vec::new();
+        for opener in 0..4 {
+            let (hub, stop) = (hub.clone(), stop.clone());
+            openers.push(tokio::spawn(async move {
+                let mut held: Vec<(TunnelGuard, TunnelRx)> = Vec::new();
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) || n == 0 {
+                    held.push(open_tunnel(&hub, server, &format!("{round}-{opener}-{n}")).await);
+                    n += 1;
+                    tokio::task::yield_now().await;
+                }
+                held
+            }));
+        }
+        let mut newest = 0;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            let (generation, rx) = open_stream(&hub, server).await;
+            keep.push(rx);
+            newest = generation;
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut all = Vec::new();
+        for opener in openers {
+            all.extend(opener.await.expect("an opener panicked"));
+        }
+        let mut open = 0;
+        for (index, (guard, rx)) in all.iter_mut().enumerate() {
+            let generation = guard.generation().expect("a stream was registered");
+            assert!(generation <= newest, "round {round}: tunnel {index}");
+            if generation == newest {
+                open += 1;
+                assert!(
+                    is_open(rx) && !guard.agent_stream_ended(),
+                    "round {round}: tunnel {index} of the newest stream was closed"
+                );
+            } else {
+                while rx.try_recv().is_ok() {}
+                assert!(
+                    is_closed(rx) && guard.agent_stream_ended(),
+                    "round {round}: tunnel {index} of the replaced generation {generation} \
+                     (newest {newest}) is still open"
+                );
+            }
+        }
+        assert_eq!(
+            hub.tunnel_count().await,
+            open,
+            "round {round}: a tunnel of a replaced stream is left in the registry"
+        );
+        // the newest stream ends: nothing is left
+        assert!(hub.deregister_if_current(server, newest).await);
+        assert_eq!(hub.tunnel_count().await, 0, "round {round}");
+        drop(keep);
+    }
 }

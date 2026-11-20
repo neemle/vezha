@@ -3705,12 +3705,13 @@ async fn assert_no_command_for(agent: &fake_agent::FakeAgent, mark: usize, sessi
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnels_opened_on_the_old_stream_close_when_it_ends_after_a_newer_stream_replaced_it() {
+async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it() {
     // VEZHA-199: a terminal, a VNC and a docker-exec tunnel opened on the OLD stream. The agent
-    // reconnects (the new stream replaces the old one in the hub, which stays online), then the
-    // old stream ends: its cleanup does NOT own the registration any more, and the three
-    // browser sockets must still close (the real agent stopped all its sessions with that
-    // stream; the new stream ignores their ids).
+    // reconnects (the new stream replaces the old one in the hub, which stays online): the
+    // three browser sockets close AT ONCE, at the registration, without waiting for the old
+    // stream to end (VEZHA-199 TL: a half-open old stream is noticed only after the hub's
+    // keep-alive, about 35 s; the real agent stopped all its sessions with that stream and
+    // the new stream ignores their ids). The old stream's own end afterwards changes nothing.
     let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
@@ -3733,17 +3734,11 @@ async fn tunnels_opened_on_the_old_stream_close_when_it_ends_after_a_newer_strea
     )
     .await;
     wait_hub_routes_to(&hub, server, &second).await;
-    // both streams are open, so nothing has closed yet
-    for ws in [&mut old.terminal.0, &mut old.vnc.0, &mut old.exec.0] {
-        assert!(ping_barrier(ws).await.is_empty());
-    }
     let mark = second.mark();
-
-    let cleanups = hub.stream_cleanups();
-    built.agent.as_mut().unwrap().disconnect();
-    wait_for_stream_cleanups(&hub, cleanups + 1).await;
-
-    old.expect_all_closed("when the old stream ended").await;
+    // the OLD stream is still open (not ended), yet its three sockets close with the
+    // registration of the newer one
+    old.expect_all_closed("when the newer stream registered")
+        .await;
     assert_eq!(hub.tunnel_count().await, 0, "tunnels leaked in the hub");
     // the audit trail of the terminal is complete: the normal exit path ran
     wait_for_count(
@@ -3752,8 +3747,14 @@ async fn tunnels_opened_on_the_old_stream_close_when_it_ends_after_a_newer_strea
         "1",
     )
     .await;
+
+    // the old stream finally ends: nothing more happens
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
     // the server is still online on the new stream, and nobody was told to stop anything
     assert!(hub.is_online(server).await);
+    assert_eq!(hub.tunnel_count().await, 0);
     assert_no_command_for(&second, mark, &old.sessions()).await;
 
     // what the user sees next: a new terminal on the new stream works
@@ -3798,14 +3799,18 @@ async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_strea
         "2",
     )
     .await;
-    assert_eq!(hub.tunnel_count().await, 6);
+    // the old tunnels closed when the second stream registered (VEZHA-199 TL), the new ones
+    // are the only ones left
+    old.expect_all_closed("when the newer stream registered")
+        .await;
+    assert_eq!(hub.tunnel_count().await, 3);
     let mark = second.mark();
 
     let cleanups = hub.stream_cleanups();
     built.agent.as_mut().unwrap().disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
 
-    old.expect_all_closed("when the old stream ended").await;
+    old.expect_all_closed("after the old stream ended").await;
     // the three tunnels of the new stream are open and relay both ways
     fresh
         .expect_all_relay(&second, "after the old stream ended")
@@ -3888,8 +3893,9 @@ async fn tunnels_close_when_the_old_stream_ends_before_the_new_one_registers() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_ends() {
     // VEZHA-199: three streams, each opened while the previous one is still open (a flapping
-    // network), a set of tunnels on each; the first two end, then the third. Each end closes
-    // its own stream's tunnels only.
+    // network), a set of tunnels on each. Each registration closes the tunnels of the stream
+    // it replaced (VEZHA-199 TL); the two replaced streams then end and change nothing; the
+    // third stream's tunnels relay until its own end closes them.
     let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
     let server = built.fixture.as_ref().unwrap().id("server_id");
     let hub = built.app.state.agent_hub.clone();
@@ -3901,27 +3907,23 @@ async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_e
     let third = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
     wait_hub_routes_to(&hub, server, &third).await;
     let mut on_third = Tunnels::open(&built, &third).await;
-    assert_eq!(hub.tunnel_count().await, 9);
+    // each registration closed the tunnels of the stream it replaced (VEZHA-199 TL): the first
+    // and the second stream are both still open, but their tunnels are gone
+    first
+        .expect_all_closed("when the second stream registered")
+        .await;
+    on_second
+        .expect_all_closed("when the third stream registered")
+        .await;
+    assert_eq!(hub.tunnel_count().await, 3);
 
+    // the replaced streams end, in any order: nothing more happens to anyone's tunnels
     let cleanups = hub.stream_cleanups();
     built.agent.as_mut().unwrap().disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 1).await;
-    first.expect_all_closed("when the first stream ended").await;
-    assert_eq!(hub.tunnel_count().await, 6);
-    // the second stream's tunnels are still there (the stream is open, though replaced)
-    for ws in [
-        &mut on_second.terminal.0,
-        &mut on_second.vnc.0,
-        &mut on_second.exec.0,
-    ] {
-        assert!(ping_barrier(ws).await.is_empty());
-    }
-
+    assert_eq!(hub.tunnel_count().await, 3);
     second.disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 2).await;
-    on_second
-        .expect_all_closed("when the second stream ended")
-        .await;
     assert_eq!(hub.tunnel_count().await, 3);
     on_third
         .expect_all_relay(&third, "after two older streams ended")

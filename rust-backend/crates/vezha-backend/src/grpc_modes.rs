@@ -401,6 +401,11 @@ impl AgentHub {
     /// stream is not told (explicit eviction is VEZHA-175). The caller keeps the
     /// generation and hands it to [`AgentHub::deregister_if_current`] when its stream
     /// ends, so that a replaced stream's late cleanup cannot remove a newer one.
+    ///
+    /// The tunnels of the streams this registration replaces are closed here, not when those
+    /// streams are noticed to be dead (VEZHA-199, see [`AgentHub::close_tunnels_where`]): a
+    /// replaced stream is superseded, nothing can reach its sessions any more. This takes
+    /// the `tunnel_senders` write lock after `connections` is released (lock order).
     pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamGeneration {
         let (generation, replaced) = {
             let mut conns = self.connections.write().await;
@@ -409,12 +414,25 @@ impl AgentHub {
             let replaced = conns.insert(server_id, Registration { generation, tx });
             (generation, replaced.map(|old| old.generation))
         };
+        // `connections` is released: the sweep takes `tunnel_senders` (lock order). The
+        // stream this registration replaced is superseded: the agent opened a newer one, so
+        // it stopped the sessions of the old one, commands and keystrokes route to the newer
+        // stream from now on, and nothing can reach those tunnels again. Close them now
+        // instead of when the old stream is finally noticed to be dead (a half-open peer: the
+        // h2 keep-alive, about 35 s). Only generations OLDER than this one: a tunnel recorded
+        // with this generation (opened after the insert above, before this sweep) or a newer
+        // one stays. A tunnel recorded with an older generation before the insert is found
+        // here, and one recorded after it read this generation (it reads under the registry's
+        // write lock, this sweep needs the same lock).
+        let closed_tunnels = self
+            .close_tunnels_where(server_id, |recorded| recorded < generation)
+            .await;
         match replaced {
             Some(old) => info!(
-                %server_id, generation, replaced_generation = old,
+                %server_id, generation, replaced_generation = old, closed_tunnels,
                 "agent registered in hub, replacing an older stream",
             ),
-            None => info!(%server_id, generation, "agent registered in hub"),
+            None => info!(%server_id, generation, closed_tunnels, "agent registered in hub"),
         }
         generation
     }
@@ -480,9 +498,20 @@ impl AgentHub {
     /// Takes the `tunnel_senders` write lock only; the caller must not hold `connections`
     /// or `latest_telemetry` (lock order, see `tunnel_senders`).
     async fn close_tunnels_of(&self, server_id: Uuid, generation: StreamGeneration) -> usize {
+        self.close_tunnels_where(server_id, |recorded| recorded == generation)
+            .await
+    }
+
+    /// Closes the tunnels of `server_id` whose recorded generation satisfies `closes`
+    /// (see [`AgentHub::close_tunnels_of`], which this is the general form of).
+    async fn close_tunnels_where(
+        &self,
+        server_id: Uuid,
+        closes: impl Fn(StreamGeneration) -> bool,
+    ) -> usize {
         let mut closed = 0;
         self.tunnel_senders.write().await.retain(|_, tunnel| {
-            if tunnel.server_id == server_id && tunnel.generation == generation {
+            if tunnel.server_id == server_id && closes(tunnel.generation) {
                 // before the sender goes: the relay must find the flag set when its
                 // channel reads closed (it then sends no stop to the agent)
                 tunnel.stream_ended.store(true, Ordering::SeqCst);
@@ -500,6 +529,24 @@ impl AgentHub {
     #[cfg(test)]
     pub(crate) async fn tunnel_count(&self) -> usize {
         self.tunnel_senders.read().await.len()
+    }
+
+    /// TEST ONLY (VEZHA-199): the generation `server_id` is registered with right now.
+    #[cfg(test)]
+    pub(crate) async fn current_generation(&self, server_id: Uuid) -> Option<StreamGeneration> {
+        self.connections
+            .read()
+            .await
+            .get(&server_id)
+            .map(|registration| registration.generation)
+    }
+
+    /// TEST ONLY (VEZHA-199): holds the READ lock of the tunnel registry until the returned
+    /// value is dropped, so a test can park every writer of it (the sweeps, the registration of
+    /// a tunnel) at a known point and run the steps of a race one at a time.
+    #[cfg(test)]
+    pub(crate) async fn hold_tunnel_registry(&self) -> impl Send + '_ {
+        self.tunnel_senders.read().await
     }
 
     /// TEST ONLY (VEZHA-153): the number of agent streams whose cleanup has run
@@ -628,6 +675,7 @@ impl AgentHub {
         tx: mpsc::Sender<Vec<u8>>,
     ) -> TunnelGuard {
         let stream_ended = Arc::new(AtomicBool::new(false));
+        let recorded;
         {
             // order: tunnel_senders, then connections
             let mut tunnels = self.tunnel_senders.write().await;
@@ -643,6 +691,7 @@ impl AgentHub {
             // to hit if the read and the insert were ever split across two lock holds.
             #[cfg(test)]
             tokio::task::yield_now().await;
+            recorded = generation;
             match generation {
                 Some(generation) => {
                     tunnels.insert(
@@ -668,6 +717,7 @@ impl AgentHub {
             senders: self.tunnel_senders.clone(),
             session_id,
             stream_ended,
+            generation: recorded,
         }
     }
 
@@ -801,6 +851,9 @@ pub struct TunnelGuard {
     senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     session_id: String,
     stream_ended: Arc<AtomicBool>,
+    /// The generation of the stream the tunnel was recorded on (`None`: no stream was
+    /// registered, nothing was recorded).
+    generation: Option<StreamGeneration>,
 }
 
 impl TunnelGuard {
@@ -812,6 +865,12 @@ impl TunnelGuard {
     /// sender that ends the loop.
     pub fn agent_stream_ended(&self) -> bool {
         self.stream_ended.load(Ordering::SeqCst)
+    }
+
+    /// The generation of the agent stream this tunnel was recorded on, `None` when no stream
+    /// was registered for the server at the time (the tunnel was not recorded).
+    pub fn generation(&self) -> Option<StreamGeneration> {
+        self.generation
     }
 }
 
