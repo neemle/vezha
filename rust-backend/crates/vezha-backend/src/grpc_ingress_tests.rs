@@ -8967,6 +8967,62 @@ async fn an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_lost_in_the_cluster_lookup_after_the_counted_code_is_one_error_and_no_retry()
+{
+    // VEZHA-231 TL decision on the QA's minor: the read of the cluster after a COUNTED right code is
+    // deliberately not retried either (the retry stays around the code check alone, a rule that is
+    // simple to keep and to pin). The connection dies in that lookup (its answer is lost, after the
+    // database ran it): ONE error, no server, the code is still stored and was counted once; the
+    // agent's own re-run takes its own attempt (redeemed at 2) and makes the one server.
+    let world = World::create().await;
+    let relay = LossyRelay::start(world.app.db.as_ref().unwrap().url()).await;
+    let pool = crate::PgPool::new(relay.url(), "lookup-pool")
+        .await
+        .expect("a pool through the relay");
+    let enrollment = Enrollment::start_with_pool(&world.app.state, pool).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    log_redeemed_attempts(&world, "cluster_join_otps").await;
+    let before = probe(&world, main, owner).await;
+
+    relay.lose_the_answer_to("SELECT name, owner_id FROM clusters");
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the lookup loses its connection");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    assert_eq!(
+        relay.lost_answers(),
+        1,
+        "premise: the lookup's answer was lost"
+    );
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(after.join_otps, 1, "the code is still stored");
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        1,
+        "the right code was counted once and the request was not run again"
+    );
+
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the pool recovered and the agent's own re-run joins");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(last.servers - before.servers, 1, "one server for the story");
+    assert_eq!(last.join_otps, 0, "the code is consumed");
+    assert_eq!(
+        redeemed_attempts(&world).await,
+        vec![2],
+        "the re-run is the second attempt of the code"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_rejected_welcome_carries_nothing_but_the_reason() {
     // the rejected hello is for a server that EXISTS, has a pinned IP and a licence
     let world = World::create().await;
@@ -9135,6 +9191,7 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_server_for_a_request",
             "a_client_cannot_tell_a_lost_connection_from_a_failing_statement",
             "an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once_and_the_join_makes_one_server",
+            "a_connection_lost_in_the_cluster_lookup_after_the_counted_code_is_one_error_and_no_retry",
             "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
             "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
             "concurrent_joins_on_one_connection_keep_the_database_consistent",
