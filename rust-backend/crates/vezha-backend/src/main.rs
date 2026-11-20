@@ -7323,13 +7323,23 @@ const EMAIL_VERIFY_LIFETIME_FAILURES: i32 = 25;
 const EMAIL_VERIFY_LOCK_SECONDS: i64 = 24 * 60 * 60;
 
 /// The key of a destination address in `email_verification_sends`: the SHA-256 (hex) of the
-/// address in lower case with the surrounding blanks removed, and NOTHING more. Plus-addressing
-/// (`a+1@x.test`) and Gmail's dots (`a.b@gmail.com` = `ab@gmail.com`) are deliberately NOT
-/// folded: the rules differ per provider, so they cannot be applied to an address in general, and
-/// an address written another way stays a separate address for this cap.
+/// MAILBOX the mail goes to, in lower case, with the surrounding blanks removed. `send_email`
+/// parses the stored text as a mailbox, so `Name <a@x.test>` and `Other <a@x.test>` (the channel
+/// route only wants an `@` and a `.`) are mailed at `a@x.test` and must share its allowance: the key
+/// is the address part of what the mail is addressed to (VEZHA-201 QA: keyed on the raw text, every
+/// display name was another address and the per-address cap was open to anyone). Text that does
+/// not parse as a mailbox is never mailed; it is keyed as it stands (trimmed, lower-cased).
+/// Plus-addressing (`a+1@x.test`) and Gmail's dots (`a.b@gmail.com` = `ab@gmail.com`) are
+/// deliberately NOT folded: the rules differ per provider, so they cannot be applied to an address in
+/// general, and an address written another way stays a separate address for this cap.
 fn email_verify_address_key(address: &str) -> String {
     use sha2::Digest;
-    hex::encode(Sha256::digest(address.trim().to_lowercase().as_bytes()))
+    let trimmed = address.trim();
+    let mailbox = trimmed
+        .parse::<lettre::message::Mailbox>()
+        .map(|mailbox| mailbox.email.to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
+    hex::encode(Sha256::digest(mailbox.to_lowercase().as_bytes()))
 }
 
 /// What `reserve_email_verify_send` decided.

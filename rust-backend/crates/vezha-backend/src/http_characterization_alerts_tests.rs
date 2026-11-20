@@ -4419,6 +4419,208 @@ fn the_verification_caps_are_the_agreed_numbers() {
     );
 }
 
+// ---- VEZHA-201 independent QA additions ---------------------------------------------------
+
+/// QA: the key is the MAILBOX the mail goes to, not the text typed into the channel. The channel
+/// route only wants an `@` and a `.`, and `send_email` parses the stored text as a mailbox, so a
+/// display name in front of the address is another spelling of the same mailbox (found live: three
+/// mails an hour was no cap at all for anyone who wrote `A <x@y>`, `B <x@y>`, ...).
+#[test]
+fn the_send_log_key_is_the_mailbox_not_the_text_it_was_typed_in() {
+    let key = super::email_verify_address_key;
+    let plain = key("person@vezha.test");
+    assert_eq!(key("Friend <person@vezha.test>"), plain);
+    assert_eq!(key("Another Friend <PERSON@Vezha.TEST>"), plain);
+    assert_eq!(key("  <person@vezha.test>\n"), plain);
+    assert_eq!(key("\"Doe, Jane\" <person@vezha.test>"), plain);
+    // still not folded
+    assert_ne!(key("Friend <person+1@vezha.test>"), plain);
+    assert_ne!(key("Friend <other@vezha.test>"), plain);
+    // text that is not a mailbox is never mailed: keyed as it stands, never the same as a mailbox
+    assert_eq!(key("not an address"), key("  NOT AN ADDRESS "));
+    assert_ne!(key("not an address"), plain);
+}
+
+/// QA: every display-name spelling of one mailbox shares the mailbox's three mails an hour, and all
+/// of them are mailed to that one mailbox (the live exploit of the key defect).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn display_name_spellings_of_one_mailbox_share_one_address_cap() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    let spellings = [
+        "shared@vezha.test",
+        "Friend <shared@vezha.test>",
+        "Another Friend <SHARED@Vezha.Test>",
+        "Third <shared@vezha.test>",
+        "Fourth <shared@vezha.test>",
+    ];
+    for (n, address) in spellings.iter().enumerate() {
+        add_email_channel(&built, n as u32 + 1, "owner_user_id", address).await;
+    }
+    let mut answers = Vec::new();
+    for n in 1..=spellings.len() as u32 {
+        answers.push(send_to(&built, Who::Owner, &channel_uuid(n)).await);
+    }
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let capped = answers.iter().filter(|a| is_address_capped(a)).count();
+    assert_eq!(
+        (sent, capped),
+        (3, 2),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    let delivered = built.mail.as_ref().expect("a mail env").messages();
+    assert_eq!(delivered.len(), 3);
+    assert!(
+        delivered.iter().all(|m| m
+            .rcpt_to
+            .iter()
+            .all(|r| r.to_lowercase().contains("shared@vezha.test"))),
+        "every mail went to the one mailbox: {:?}",
+        delivered.iter().map(|m| m.rcpt_to.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "1",
+        "one mailbox, one row"
+    );
+}
+
+/// QA: the edges of the sliding windows are exact (a send exactly an hour or a day old no longer
+/// counts, one second younger still does), a clock that moves BACKWARDS frees nothing (the sends
+/// of the "future" still count), and however long the caps are probed the row never holds more
+/// than the day's allowance (the array cannot grow).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_window_edges_are_exact_a_backwards_clock_frees_nothing_and_the_row_stays_bounded() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "window-edges").await;
+    let t0 = crate::datetime::now();
+    let at = |seconds: i64| crate::datetime::plus_seconds(t0, seconds);
+    let hours = |h: i64| h * 3600;
+
+    // exactly one hour
+    let hourly = "edge-hour@vezha.test";
+    for seconds in [0, 1, 2] {
+        assert!(reserve_at(&client, hourly, at(seconds)).await);
+    }
+    assert!(!reserve_at(&client, hourly, at(3599)).await, "59:59 old");
+    assert!(
+        reserve_at(&client, hourly, at(3600)).await,
+        "a send exactly an hour old no longer counts"
+    );
+
+    // exactly one day (ten in the day, the first three at t0)
+    let daily = "edge-day@vezha.test";
+    for (h, sends) in [(0, 3), (2, 3), (4, 3), (6, 1)] {
+        for _ in 0..sends {
+            assert!(reserve_at(&client, daily, at(hours(h))).await);
+        }
+    }
+    assert!(
+        !reserve_at(&client, daily, at(hours(24) - 1)).await,
+        "23:59:59 old"
+    );
+    assert!(
+        reserve_at(&client, daily, at(hours(24))).await,
+        "a send exactly a day old no longer counts"
+    );
+
+    // a clock that goes back two hours: the three sends at t0 are in its "last hour" (and later)
+    let backwards = "edge-back@vezha.test";
+    for _ in 0..3 {
+        assert!(reserve_at(&client, backwards, at(0)).await);
+    }
+    assert!(
+        !reserve_at(&client, backwards, at(-hours(2))).await,
+        "a clock that moved back frees no send"
+    );
+    assert!(
+        !reserve_at(&client, backwards, at(-hours(30))).await,
+        "nor does one that moved back more than a day"
+    );
+    assert!(
+        reserve_at(&client, backwards, at(3601)).await,
+        "and the hour is over for the real clock"
+    );
+
+    // the row never holds more than the day's allowance, whatever is attempted
+    let grow = "edge-grow@vezha.test";
+    let mut longest = 0;
+    for step in 0..400 {
+        reserve_at(&client, grow, at(step * 17 * 60)).await;
+        let n: i32 = client
+            .query_one(
+                "SELECT cardinality(sent_at) FROM email_verification_sends s \
+                 WHERE s.address_hash = $1",
+                &[&super::email_verify_address_key(grow)],
+            )
+            .await
+            .expect("the row")
+            .get(0);
+        longest = longest.max(n);
+    }
+    assert!(
+        longest <= super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY as i32,
+        "the row held {longest} send times"
+    );
+}
+
+/// QA: who can lock what. send-otp and verify-otp answer another user's channel with 403 before
+/// anything is counted: a member can neither burn another member's lifetime attempts (lock the
+/// channel) nor make the platform mail its address through the other member's channel.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn another_users_channel_can_neither_be_locked_nor_mailed() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "INSERT INTO otps (otp_type, subject_id, otp, expires_at) VALUES \
+         ('email_verify', '{owner_unverified_channel_id}', '123456', NOW() + interval '10 minutes')",
+    )
+    .await;
+    for i in 0..60 {
+        let guess = format!("{:06}", 100_000 + i);
+        let r = verify_with(&built, Who::Viewer, OWNER_VERIFY, &guess).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "guess {i}: {}", r.text());
+    }
+    let sent = send_to(&built, Who::Viewer, "{owner_unverified_channel_id}").await;
+    assert_eq!(sent.status, StatusCode::FORBIDDEN, "{}", sent.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT verify_failures::text || '/' || (verify_locked_until IS NULL)::text \
+             FROM notification_channels WHERE id = '{owner_unverified_channel_id}'"
+        )
+        .await,
+        "0/true",
+        "nothing was counted or locked"
+    );
+    assert_eq!(attempts_of(&built, OWNER_CODE_ROW).await, "0");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_sends"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(mails(&built), 0);
+    // and the owner is unaffected
+    let owner = verify_with(&built, Who::Owner, OWNER_VERIFY, "123456").await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text());
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not() {
