@@ -100,6 +100,10 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/check-toolchain-pin.sh
 
+      - name: Toolchain pin guard self-test (planted mismatches)
+        timeout-minutes: 2
+        run: bash scripts/ci/test-toolchain-pin.sh
+
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
@@ -243,14 +247,15 @@ jobs:
 
       # The toolchain version has ONE source, ci/RUST_VERSION (VEZHA-190); scripts/ci/check-toolchain-pin.sh
       # (job lint-rust) fails when a workflow, Dockerfile or the README says otherwise. The action
-      # is pinned by revision (master at the time of writing); its `toolchain` input selects the version.
+      # is pinned by revision: master of dtolnay/rust-toolchain on 2026-11-15 (PR #190 merge). Re-verify
+      # with `gh api repos/dtolnay/rust-toolchain/commits/<sha>`; its `toolchain` input selects the version.
       - name: Read the pinned Rust version
         id: rust-version
         shell: bash
         run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
           targets: ${{ matrix.target }}
@@ -292,7 +297,7 @@ jobs:
         run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
           targets: x86_64-pc-windows-msvc

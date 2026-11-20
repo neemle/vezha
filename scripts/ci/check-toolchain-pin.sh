@@ -11,14 +11,17 @@
 #   1. every Rust version literal in .github/workflows/*.y*ml, .github/actions/*/action.y*ml, every
 #      Dockerfile in the tree (Dockerfile, Dockerfile.*, *.Dockerfile) and README.md (`rust:1.x`,
 #      `RUST_VERSION=1.x` / `RUST_VERSION: 1.x`, `RUSTUP_TOOLCHAIN=1.x`, `rustup toolchain install
-#      1.x`, `rust-toolchain@1.x`, `toolchain: 1.x` also quoted or in `[ ]`, `Rust 1.x`) must equal
-#      ci/RUST_VERSION: MAJOR.MINOR.PATCH literals the full version, MAJOR.MINOR literals (the
-#      Docker tags, the patch floats) its MAJOR.MINOR;
+#      1.x`, `rust-toolchain@1.x`, `toolchain: 1.x` also quoted or in `[ ]`, and `Rust 1.x` in a
+#      README.md table row) must equal ci/RUST_VERSION: MAJOR.MINOR.PATCH literals the full version,
+#      MAJOR.MINOR literals (the Docker tags, the patch floats) its MAJOR.MINOR;
 #   2. every `uses: dtolnay/rust-toolchain@<ref>` step of a workflow must get the version from
 #      the `rust-version` step (`toolchain: ${{ steps.rust-version.outputs.version }}`, and a step
 #      with `id: rust-version` must exist for each such step), and its ref must not select a
 #      toolchain itself (`@1.100.0`, `@stable`, ...: the ref of that action is a branch that
-#      names the toolchain, a second source of the version).
+#      names the toolchain, a second source of the version);
+#   3. no tracked `*.sh` is CRLF in the index (`git ls-files --eol`; a working-tree scan outside a
+#      git checkout): .gitattributes converts on `git add`, this catches a script that arrives
+#      by another route (a rule change, a file added with the attribute bypassed).
 #
 # Fails closed: no file to scan, or no version literal found at all, is an error. Exit 0 and a
 # summary line otherwise. Needs bash, grep and awk only (the Linux runner, a Linux container).
@@ -57,7 +60,11 @@ fi
 # 1. version literals (a quote, a space or a `[` between the key and the number is tolerated:
 # `toolchain: "1.99.0"` is the natural spelling in YAML, where a bare 1.100 would be the float 1.1)
 quote="[\"']"
-pattern="(rust:|rust-toolchain@|Rust |RUST_VERSION[=:] *${quote}?|RUSTUP_TOOLCHAIN[=:] *${quote}?|toolchain: *[][\"' ]*|rustup (toolchain install|default) +)1\\.[0-9]+(\\.[0-9]+)?"
+pattern="(rust:|rust-toolchain@|RUST_VERSION[=:] *${quote}?|RUSTUP_TOOLCHAIN[=:] *${quote}?|toolchain: *[][\"' ]*|rustup (toolchain install|default) +)1\\.[0-9]+(\\.[0-9]+)?"
+# `Rust 1.x` is read only in a README.md table row (the stack table: `| Backend | Rust 1.100 | ...`):
+# prose such as "Rust 1.75 added async fn in traits" or a Dockerfile comment is not a pin and must
+# not block an unrelated documentation edit.
+table='^\|.*Rust 1\.[0-9]+(\.[0-9]+)?'
 checked=0
 while IFS= read -r hit; do
   [ -n "$hit" ] || continue
@@ -72,7 +79,10 @@ while IFS= read -r hit; do
   if [ "$ver" != "$want" ]; then
     report "$loc: Rust $ver, but ci/RUST_VERSION is $full (expected $want here)"
   fi
-done < <(grep -noE "$pattern" "${files[@]}" /dev/null || true)
+done < <(
+  grep -noE "$pattern" "${files[@]}" /dev/null || true
+  if [ -f README.md ]; then grep -noE "$table" README.md /dev/null || true; fi
+)
 if [ "$checked" -eq 0 ]; then
   report "no Rust version literal found in ${#files[@]} files (nothing was checked; was the format changed?)"
 fi
@@ -120,8 +130,24 @@ for f in .github/workflows/*.yml .github/workflows/*.yaml .github/actions/*/acti
   fi
 done
 
+# 3. shell scripts are LF (a CRLF script fails `bash -n` with `in\r` and shellcheck with SC1017)
+crlf=""
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  crlf=$(git ls-files --eol -- '*.sh' | { grep -E '^i/(crlf|mixed) ' || true; } | cut -f2)
+else
+  cr=$(printf '\r')
+  while IFS= read -r f; do
+    if grep -q "$cr" "$f"; then crlf="$crlf${crlf:+$'\n'}$f"; fi
+  done < <(find . \( -name .git -o -name node_modules -o -name target -o -name dist \) -prune -o -type f -name '*.sh' -print | LC_ALL=C sort)
+fi
+if [ -n "$crlf" ]; then
+  while IFS= read -r f; do
+    report "$f: a shell script with CRLF line endings (renormalise: git add --renormalize, see .gitattributes)"
+  done <<<"$crlf"
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-toolchain-pin: FAILED (ci/RUST_VERSION is $full)" >&2
   exit 1
 fi
-echo "check-toolchain-pin: OK: $checked version literals in ${#files[@]} files agree with ci/RUST_VERSION ($full); $steps dtolnay/rust-toolchain steps read it"
+echo "check-toolchain-pin: OK: $checked version literals in ${#files[@]} files agree with ci/RUST_VERSION ($full); $steps dtolnay/rust-toolchain steps read it; no CRLF shell script"

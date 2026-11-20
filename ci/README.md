@@ -8,7 +8,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | Job | What it does | Script |
 |-----|--------------|--------|
 | `test-backend` | pinned toolchain; **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `test-toolchain-pin.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
 
@@ -47,9 +47,14 @@ literal in `.github/workflows`, `.github/actions`, any `Dockerfile` / `Dockerfil
 or `README.md` differs from `ci/RUST_VERSION` (MAJOR.MINOR for the Docker tags, the full version
 otherwise) or when a `dtolnay/rust-toolchain` step does not take its version from the `rust-version`
 step (the literal forms it reads: `rust:1.x`, `RUST_VERSION=1.x` / `: 1.x`, `RUSTUP_TOOLCHAIN`,
-`rustup toolchain install|default 1.x`, `toolchain: 1.x` plain, quoted or in `[ ]`, `Rust 1.x`; it
-does not read a list with other entries, prose like `rustc 1.x`, or `docker-compose.yml` /
-`stack/stack.yml` images, and it flags prose such as `Rust 1.0` or `Rust 1.75` that is not a pin). The
+`rustup toolchain install|default 1.x`, `toolchain: 1.x` plain, quoted or in `[ ]`, and `Rust 1.x` in a
+`README.md` table row only; it does not read a list with other entries, prose like `rustc 1.x` or `Rust 1.75`
+(a README sentence or a Dockerfile comment is not a pin and does not block an unrelated documentation edit),
+or `docker-compose.yml` / `stack/stack.yml` images). The same script also fails when a tracked `*.sh` is
+CRLF in the index (`.gitattributes` converts on `git add`; the check catches what arrives by another route),
+and `scripts/ci/test-toolchain-pin.sh` (the next step of `lint-rust`) plants a dozen mismatches in a copy of the
+tree and checks that the guard fails on each (and stays green on the innocuous ones). The action revision
+is `master` of 2026-11-15 (merge of PR #190); re-verify with `gh api repos/dtolnay/rust-toolchain/commits/<sha>`. The
 Dockerfile ARGs are deliberately NOT fed from the file by the `docker/build-push-action` steps:
 the ARG is MAJOR.MINOR (the patch floats), the file is MAJOR.MINOR.PATCH, and the local builds
 (`docker compose`, `scripts/build-*.sh`) use the defaults anyway, so the guard is what keeps them
