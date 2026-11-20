@@ -2833,10 +2833,16 @@ async fn run_policy_loop(
     }
 }
 
-async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
+/// Days from the database's today to the nearest end date of the server's open licences,
+/// -1 when it has none (or the query fails). The day count is made BY THE DATABASE in the same
+/// statement that filters on `CURRENT_DATE` (VEZHA-180): `resolve_license` and every other
+/// licence check compare dates with the database's `CURRENT_DATE`, so counting from the
+/// application's UTC date made the count disagree with them by a day for hours every day
+/// whenever the database's time zone is not UTC.
+pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
     match db
         .query_opt(
-            "SELECT MIN(l.end_date) AS min_end \
+            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
              FROM server_license_assignments sla \
              JOIN licenses l ON l.id = sla.license_id \
              WHERE sla.server_id = $1 \
@@ -2848,14 +2854,8 @@ async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
         .await
     {
         Ok(Some(row)) => {
-            let end_date: Option<Day> = row.get("min_end");
-            match end_date {
-                Some(end) => {
-                    let today = datetime::today();
-                    datetime::days_between(end, today) as f64
-                }
-                None => -1.0,
-            }
+            let days: Option<i32> = row.get("days");
+            days.map_or(-1.0, f64::from)
         }
         _ => -1.0,
     }
@@ -3011,33 +3011,34 @@ async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String
     Ok((record.get("name"), record.get("owner_id")))
 }
 
-async fn issue_trial_license(
+pub(crate) async fn issue_trial_license(
     client: &Client,
     server_id: Uuid,
     owner_id: Uuid,
 ) -> Result<(), Status> {
-    let today = datetime::today();
-    let end_date = datetime::plus_days(today, 30);
     let license_id = Uuid::new_v4();
-
-    client
-        .execute(
-            "INSERT INTO licenses \
-             (id, customer_id, level, start_date, duration_months, \
-              end_date, created_by_user_id) \
-             VALUES ($1, $2, 'Total', $3, 1, $4, $5)",
-            &[&license_id, &owner_id, &today, &end_date, &owner_id],
-        )
-        .await
-        .map_err(db_status)?;
-
     let assignment_id = Uuid::new_v4();
+
+    // ONE statement, and the dates come from the database (VEZHA-180): every licence check
+    // (`resolve_license`, `compute_license_days`, the alert evaluator, the web API) compares
+    // with the database's `CURRENT_DATE`, so a trial that starts and ends on the application's
+    // UTC date is "not yet started" (the agent is told to ignore) or one day off whenever the
+    // database's time zone is not UTC. `CURRENT_DATE` is fixed for a statement, so the licence
+    // and its assignment get the same day (two statements could straddle midnight), and the
+    // pair is written or not written together.
     client
         .execute(
-            "INSERT INTO server_license_assignments \
-             (id, server_id, license_id, activates_at) \
-             VALUES ($1, $2, $3, $4)",
-            &[&assignment_id, &server_id, &license_id, &today],
+            "WITH new_license AS ( \
+               INSERT INTO licenses \
+                 (id, customer_id, level, start_date, duration_months, \
+                  end_date, created_by_user_id) \
+               VALUES ($1, $2, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $2) \
+               RETURNING id \
+             ) \
+             INSERT INTO server_license_assignments \
+               (id, server_id, license_id, activates_at) \
+             SELECT $3, $4, id, CURRENT_DATE FROM new_license",
+            &[&license_id, &owner_id, &assignment_id, &server_id],
         )
         .await
         .map_err(db_status)?;

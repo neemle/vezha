@@ -251,11 +251,14 @@ pub async fn run(
 }
 
 /// Inject a synthetic `license.days_until_expiry` metric into telemetry.
-/// Computes days remaining from the server's active license assignment end_date.
+/// Computes days remaining from the server's active license assignment end_date. The days are
+/// counted by the database from its own `CURRENT_DATE`, the date the filter above uses and the
+/// one every licence check uses (VEZHA-180): counting from the application's UTC date was a day
+/// off whenever the database's time zone is not UTC.
 async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
     let row = db
         .query_opt(
-            "SELECT MIN(l.end_date) AS min_end \
+            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
              FROM server_license_assignments sla \
              JOIN licenses l ON l.id = sla.license_id \
              WHERE sla.server_id = $1 \
@@ -268,14 +271,8 @@ async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted)
 
     let days = match row {
         Ok(Some(r)) => {
-            let end_date: Option<datetime::Day> = r.get("min_end");
-            match end_date {
-                Some(end) => {
-                    let today = datetime::today();
-                    datetime::days_between(end, today) as f64
-                }
-                None => -1.0, // no active license
-            }
+            let days: Option<i32> = r.get("days");
+            days.map_or(-1.0, f64::from) // -1: no active license
         }
         _ => -1.0,
     };

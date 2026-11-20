@@ -237,10 +237,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY HIGH. A reconnect OTP (6 digits, 10 minutes, five guesses since VEZHA-165) is enough to take over an ALREADY ENROLLED server that has an identity secret: whoever HOLDS a code gets a bootstrap token, MintCert issues a certificate and a NEW identity secret and replaces the stored one, so the real agent's secret stops working (`Identity proof required`) and only the attacker authenticates. The code is not bound to the agent, so reading it off the screen or having it passed on is enough; guessing it (a window of 41 codes around the real one, which opened it before VEZHA-165) is now refused after five guesses. The only input besides the code is the server id. Proof: test (VEZHA-179)",
     ),
     (
-        "the_database_time_zone_decides_which_licences_count_today / code reading (grpc_modes.rs resolve_license, compute_license_days, issue_trial_license)",
-        "SEVERITY LOW. The ingress mixes two calendars: licence validity is compared with the database's `CURRENT_DATE` (session time zone) while the trial licence is written from, and the licence days metric computed with, the UTC date (`datetime::today()`). With a database zone behind UTC a server enrolled in the first hours of the UTC day has a trial licence that starts 'tomorrow' and is told LicenseExpired; ahead of UTC a licence ending today (UTC) is already expired; the days metric is off by one. The harness of this suite fixes the database zone to UTC to stay deterministic. Proof: test (a zone chosen so that its day differs from UTC's right now), code reading for the days metric (VEZHA-180)",
-    ),
-    (
         "code reading (grpc_modes.rs mint_cert)",
         "SEVERITY LOW. MintCert writes the new identity secret to `servers.identity_secret` BEFORE the response that carries it is sent: a response lost on the way leaves the agent with its old secret and the server with a new one, so the agent can no longer authenticate until a new reconnect OTP is made, and the bootstrap token that would retry is already consumed. Proof: code reading only (the response cannot be dropped deterministically in process) (VEZHA-181)",
     ),
@@ -513,11 +509,12 @@ struct World {
 }
 
 impl World {
-    /// The world with the database's time zone fixed to UTC: the ingress compares
-    /// licence dates with the database's `CURRENT_DATE` but computes the trial
-    /// licence and the licence-days metric from the UTC date (a defect pinned in
-    /// `the_database_time_zone_decides_which_licences_count_today`), so a database
-    /// that runs in any other zone would make this suite depend on the hour it runs.
+    /// The world with the database's time zone fixed to UTC, whatever the zone of the
+    /// server: every licence date of the ingress is the database's (`CURRENT_DATE`, also the
+    /// trial licence and the licence-days metric since VEZHA-180), so the behaviour does not
+    /// depend on the zone, but the SNAPSHOTS show dates as offsets from the database's today
+    /// and one fixed zone keeps a recording the same everywhere. The licence tests that run
+    /// in other zones use `create_in_zone` (`LICENCE_ZONES`).
     async fn create() -> World {
         Self::create_in_zone("UTC").await
     }
@@ -7217,10 +7214,11 @@ async fn transport_security() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_database_time_zone_decides_which_licences_count_today() {
-    // The ingress compares licence dates with the database's CURRENT_DATE (its session
-    // time zone) but writes the trial licence from the UTC date (`datetime::today()`): a
-    // database whose zone is not UTC disagrees with itself for hours every day. The
-    // zone is picked so that its calendar day differs from UTC's right now.
+    // The ingress compares licence dates with the database's CURRENT_DATE (its session time
+    // zone), and the trial licence and the licence-days metric are made from the same date
+    // (VEZHA-180: they used the UTC date, so a database whose zone is not UTC disagreed with
+    // itself for hours every day). The zone is picked so that its calendar day differs from
+    // UTC's right now, whatever the hour of the run is.
     // Near 00:00 and 12:00 UTC the zone chosen from the hour can stop differing from UTC
     // while the world is being created (a second or two): pick again, at most twice.
     let mut attempt = 0;
@@ -7238,67 +7236,562 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
         world.today, utc_today,
         "the zone {zone} shows another day than UTC"
     );
+    assert_eq!(
+        behind,
+        world.today < utc_today,
+        "the database is behind UTC exactly when the hour is before 12"
+    );
     let ingress = Ingress::start(&world.app.state).await;
-    if behind {
-        // database date = yesterday (UTC): a server enrolled NOW gets a trial licence that
-        // starts on the UTC date, which is "tomorrow" for the database: no licence
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    // a server enrolled NOW gets a trial licence that starts on the DATABASE's date (not the
+    // UTC one, which is "tomorrow" for a database behind UTC) and ends 30 days after it
+    let server = join_fresh_server(&world, &client, "222222").await;
+    let start: Day = world
+        .db
+        .query_one(
+            "SELECT l.start_date FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
+            &[&server],
+        )
+        .await
+        .expect("the trial licence")
+        .get(0);
+    assert_eq!(
+        start, world.today,
+        "the trial licence starts on the database's date ({zone}), not on the UTC date"
+    );
+    assert_ne!(start, utc_today);
+    let w = hello_of(&world, &ingress, server).await;
+    assert_eq!(
+        w.ingest_mode,
+        grpc::IngestMode::Active as i32,
+        "a freshly enrolled server is Active under its trial: {w:?}"
+    );
+    assert!(w.ignore_reasons.is_empty(), "{w:?}");
+    assert_eq!(w.effective_license, grpc::LicenseLevel::Total as i32);
+    assert_eq!(
+        crate::grpc_modes::compute_license_days(&world.db, server).await,
+        30.0,
+        "30 days left on the database's calendar"
+    );
+
+    // the day boundary, on the database's calendar: a licence that ends on the database's
+    // today is still valid today (0 days left) and over tomorrow
+    for (end, expected_mode, expected_days) in [
+        ("CURRENT_DATE", grpc::IngestMode::Active, 0.0),
+        ("CURRENT_DATE - 1", grpc::IngestMode::Ignore, -1.0),
+    ] {
+        world.set_trial_end(server, end).await;
+        let w = hello_of(&world, &ingress, server).await;
+        assert_eq!(
+            w.ingest_mode, expected_mode as i32,
+            "a licence ending at `{end}` in {zone}: {w:?}"
+        );
+        if expected_mode == grpc::IngestMode::Ignore {
+            assert_eq!(
+                w.ignore_reasons,
+                [grpc::IgnoreReason::LicenseExpired as i32]
+            );
+        }
+        assert_eq!(
+            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            expected_days,
+            "days left of a licence ending at `{end}` in {zone}"
+        );
+    }
+}
+
+/// The database time zones the licence tests run in: UTC, Paris (the zone of the local test
+/// Postgres, DST included), the zone that is a whole day behind UTC for the first 12 hours of
+/// every UTC day and the one that is a day ahead for the last 14, so at any hour of the day
+/// at least one of them shows another calendar day than UTC.
+pub(crate) const LICENCE_ZONES: [&str; 4] =
+    ["UTC", "Europe/Paris", "Etc/GMT+12", "Pacific/Kiritimati"];
+
+/// A new server of c_main joined with `JoinWithOtp` (which issues its trial licence).
+async fn join_fresh_server(world: &World, client: &EnrollmentClient, otp: &str) -> Uuid {
+    // a day of validity, not the ten minutes of `FUTURE`: the server compares the expiry with
+    // its own clock, so a test run with the application clock moved (libfaketime, see
+    // TESTING.md) must still be able to join
+    world
+        .seed_join_otp("c_main", otp, "NOW() + interval '1 day'")
+        .await;
+    let joined = client
+        .join_with_otp(join_request(world.id("c_main"), otp))
+        .await
+        .expect("join");
+    joined.server_id.parse().expect("a server id")
+}
+
+/// What the ingress answers when `server` says hello (it must be admitted).
+async fn hello_of(world: &World, ingress: &Ingress, server: Uuid) -> grpc::Welcome {
+    let (outcome, _) = run_hello(world, ingress, default_hello(server), &[]).await;
+    let HelloOutcome::Welcome(w) = outcome else {
+        panic!("no welcome")
+    };
+    assert_eq!(w.admission, grpc::AdmissionStatus::Admitted as i32, "{w:?}");
+    w
+}
+
+impl World {
+    /// The end date of the trial licence of `server`, as an SQL date expression evaluated by
+    /// the database (`CURRENT_DATE + 3`).
+    async fn set_trial_end(&self, server: Uuid, end_expression: &str) {
+        self.exec(&format!(
+            "UPDATE licenses SET end_date = {end_expression} WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{server}')"
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_fresh_enrolment_is_active_under_its_trial_in_every_database_time_zone() {
+    // VEZHA-180: JoinWithOtp wrote the trial from the UTC date while every check compares with
+    // the database's CURRENT_DATE. In each zone: the trial rows hold the DATABASE's dates
+    // (start today, end in 30 days, assignment today), the first hello is Active with the Total
+    // level and the licence-days metric says 30.
+    let mut other_day = Vec::new();
+    for zone in LICENCE_ZONES {
+        let world = World::create_in_zone(zone).await;
+        let ingress = Ingress::start(&world.app.state).await;
         let enrollment = Enrollment::start(&world.app.state).await;
         let client = enrollment.client().await;
-        world.seed_join_otp("c_main", "222222", FUTURE).await;
-        let joined = client
-            .join_with_otp(join_request(world.id("c_main"), "222222"))
+        let server = join_fresh_server(&world, &client, "222222").await;
+        let utc_today = datetime::today();
+        if world.today != utc_today {
+            other_day.push(zone);
+        }
+        let context = format!(
+            "zone {zone}: the database date is {}, the UTC date {}",
+            datetime::day_to_string(world.today),
+            datetime::day_to_string(utc_today)
+        );
+        let rows = world
+            .db
+            .query(
+                "SELECT l.start_date = CURRENT_DATE AS starts_today, l.end_date = CURRENT_DATE + 30 AS ends_in_30,
+                        a.activates_at = CURRENT_DATE AS assigned_today, l.level, l.duration_months, l.is_active,
+                        a.deactivated_at IS NULL AS open
+                   FROM server_license_assignments a JOIN licenses l ON l.id = a.license_id WHERE a.server_id = $1",
+                &[&server],
+            )
             .await
-            .expect("join");
-        let server: Uuid = joined.server_id.parse().unwrap();
-        let start: Day = world
+            .expect("the trial licence");
+        assert_eq!(rows.len(), 1, "{context}: one licence and one assignment");
+        let row = &rows[0];
+        assert!(row.get::<_, bool>("starts_today"), "{context}");
+        assert!(row.get::<_, bool>("ends_in_30"), "{context}");
+        assert!(row.get::<_, bool>("assigned_today"), "{context}");
+        assert_eq!(row.get::<_, String>("level"), "Total", "{context}");
+        assert_eq!(row.get::<_, i32>("duration_months"), 1, "{context}");
+        assert!(row.get::<_, bool>("is_active"), "{context}");
+        assert!(row.get::<_, bool>("open"), "{context}");
+
+        let w = hello_of(&world, &ingress, server).await;
+        assert_eq!(
+            w.ingest_mode,
+            grpc::IngestMode::Active as i32,
+            "{context}: a freshly enrolled server is Active under its trial: {w:?}"
+        );
+        assert!(w.ignore_reasons.is_empty(), "{context}: {w:?}");
+        assert_eq!(
+            w.effective_license,
+            grpc::LicenseLevel::Total as i32,
+            "{context}"
+        );
+        assert_eq!(
+            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            30.0,
+            "{context}: days until the trial ends"
+        );
+    }
+    assert!(
+        !other_day.is_empty(),
+        "the zones must include one whose calendar day differs from UTC's right now"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_check_and_the_day_count_agree_at_the_day_boundary_in_every_zone() {
+    // VEZHA-180: `resolve_license` (the hello and the 30 s refresh) and `compute_license_days`
+    // (the licence-days metric) must say the same thing about the same row: a licence ending
+    // on the database's today is valid with 0 days left, ending yesterday it is over (-1),
+    // ending tomorrow it is valid with 1 day left, and one that starts tomorrow does not count
+    // yet; in every zone.
+    let mut other_day = 0;
+    for zone in LICENCE_ZONES {
+        let world = World::create_in_zone(zone).await;
+        if world.today != datetime::today() {
+            other_day += 1;
+        }
+        let ingress = Ingress::start(&world.app.state).await;
+        let enrollment = Enrollment::start(&world.app.state).await;
+        let client = enrollment.client().await;
+        let server = join_fresh_server(&world, &client, "333333").await;
+        for (end, active, days) in [
+            ("CURRENT_DATE + 1", true, 1.0),
+            ("CURRENT_DATE", true, 0.0),
+            ("CURRENT_DATE - 1", false, -1.0),
+            ("CURRENT_DATE + 30", true, 30.0),
+        ] {
+            world.set_trial_end(server, end).await;
+            let w = hello_of(&world, &ingress, server).await;
+            let expected = if active {
+                grpc::IngestMode::Active
+            } else {
+                grpc::IngestMode::Ignore
+            };
+            assert_eq!(
+                w.ingest_mode, expected as i32,
+                "zone {zone}: a licence ending at `{end}`: {w:?}"
+            );
+            assert_eq!(
+                w.effective_license != 0,
+                active,
+                "zone {zone}: `{end}`: {w:?}"
+            );
+            assert_eq!(
+                crate::grpc_modes::compute_license_days(&world.db, server).await,
+                days,
+                "zone {zone}: days left of a licence ending at `{end}`"
+            );
+        }
+        // a licence that starts tomorrow (the database's tomorrow) is not valid today
+        world
+            .exec(&format!(
+                "UPDATE licenses SET start_date = CURRENT_DATE + 1 WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{server}')"
+            ))
+            .await;
+        let w = hello_of(&world, &ingress, server).await;
+        assert_eq!(
+            w.ingest_mode,
+            grpc::IngestMode::Ignore as i32,
+            "zone {zone}: a licence that starts tomorrow: {w:?}"
+        );
+    }
+    // a zone list reduced to UTC would make this test pass vacuously on the unfixed code too
+    assert!(
+        other_day >= 1,
+        "the zones must include one whose calendar day differs from UTC's right now"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_fresh_agent_keeps_its_trial_through_the_policy_refresh_in_zones_a_day_apart_from_utc() {
+    // The 30 s refresh (`run_policy_loop`) re-resolves the licence and caches the licence
+    // days the hub puts into the agent's telemetry: for a freshly enrolled agent the refresh
+    // says Active again and the telemetry carries 30, in a zone behind and in a zone ahead of
+    // UTC (VEZHA-180).
+    for zone in ["Etc/GMT+12", "Pacific/Kiritimati"] {
+        let world = World::create_in_zone(zone).await;
+        let ingress = Ingress::start(&world.app.state).await;
+        let enrollment = Enrollment::start(&world.app.state).await;
+        let client = enrollment.client().await;
+        let hub = world.app.state.agent_hub.clone();
+        let server = join_fresh_server(&world, &client, "444444").await;
+        let mut stream = ingress
+            .open_stream(Some(hello_message(default_hello(server))), &[])
+            .await
+            .expect("open");
+        let welcome = stream.welcome().await;
+        assert_eq!(
+            welcome.ingest_mode,
+            grpc::IngestMode::Active as i32,
+            "{zone}: {welcome:?}"
+        );
+        wait_online(&hub, server).await;
+        jump_clock(Duration::from_secs(35)).await;
+        let policy = within("the policy refresh", STEP, async {
+            loop {
+                match stream.next(STEP).await {
+                    Inbound::Message(grpc::ServerToAgent {
+                        payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(policy)),
+                    }) => return policy,
+                    Inbound::Message(_) => {}
+                    other => panic!("expected the policy refresh, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            policy.ingest_mode,
+            grpc::IngestMode::Active as i32,
+            "{zone}: the refresh keeps the trial: {policy:?}"
+        );
+        assert!(policy.ignore_reasons.is_empty(), "{zone}: {policy:?}");
+        assert_eq!(policy.effective_license, grpc::LicenseLevel::Total as i32);
+        let mut sample = sample_telemetry(server);
+        sample.seq = 5;
+        stream
+            .send(grpc::AgentToServer {
+                payload: Some(grpc::agent_to_server::Payload::Telemetry(sample)),
+            })
+            .await;
+        let days = within("telemetry with the licence metric", STEP, async {
+            loop {
+                if let Some(t) = hub.latest_telemetry(server).await
+                    && t.seq == 5
+                {
+                    return t
+                        .metrics
+                        .iter()
+                        .filter(|m| m.metric_key == "license.days_until_expiry")
+                        .map(|m| m.value)
+                        .collect::<Vec<_>>();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(days, vec![30.0], "{zone}: licence days in the telemetry");
+        // and the number is the DATABASE's own count of the days left: with the trial dates
+        // and the day count both made from the UTC date a database AHEAD of UTC still says 30
+        // here while its calendar says 29, so this is red at every hour on the unfixed code
+        let in_database: i32 = world
             .db
             .query_one(
-                "SELECT l.start_date FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
+                "SELECT (l.end_date - CURRENT_DATE) FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
                 &[&server],
             )
             .await
             .expect("the trial licence")
             .get(0);
-        assert_eq!(start, utc_today, "the trial licence starts on the UTC date");
-        let (outcome, _) = run_hello(&world, &ingress, default_hello(server), &[]).await;
-        let HelloOutcome::Welcome(w) = outcome else {
-            panic!("no welcome")
-        };
-        assert_eq!(w.admission, grpc::AdmissionStatus::Admitted as i32);
         assert_eq!(
-            w.ingest_mode,
-            grpc::IngestMode::Ignore as i32,
-            "a freshly enrolled server is told to ignore: {w:?}"
-        );
-        assert_eq!(
-            w.ignore_reasons,
-            [grpc::IgnoreReason::LicenseExpired as i32]
-        );
-        assert_eq!(w.effective_license, 0);
-    } else {
-        // database date = tomorrow (UTC): a licence that ends on the UTC date is already
-        // over for the database while the UTC day is not
-        world
-            .exec(&format!(
-                "UPDATE licenses SET end_date = '{}' WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{}')",
-                datetime::day_to_string(utc_today),
-                world.id("s_total")
-            ))
-            .await;
-        let (outcome, _) = run_hello(&world, &ingress, hello_for(&world, "s_total"), &[]).await;
-        let HelloOutcome::Welcome(w) = outcome else {
-            panic!("no welcome")
-        };
-        assert_eq!(
-            w.ingest_mode,
-            grpc::IngestMode::Ignore as i32,
-            "a licence ending today (UTC) is already expired: {w:?}"
-        );
-        assert_eq!(
-            w.ignore_reasons,
-            [grpc::IgnoreReason::LicenseExpired as i32]
+            days,
+            vec![f64::from(in_database)],
+            "{zone}: the telemetry's days are the database's count"
         );
     }
+}
+
+/// `source` with its comments (`//`, `///`, nested `/* */`) and the contents of its string and
+/// character literals blanked out (newlines kept, so line numbers still match), and cut off at
+/// the top-level `#[cfg(test)] mod`: what is left is the production code a call can hide in.
+fn production_code_only(source: &str) -> String {
+    let source = source
+        .split("\n#[cfg(test)]\nmod ")
+        .next()
+        .expect("a split has a first part");
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let (c, next) = (chars[i], chars.get(i + 1).copied());
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 1;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                match (chars[i], chars.get(i + 1).copied()) {
+                    ('/', Some('*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    ('*', Some('/')) => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    (ch, _) => {
+                        if ch == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == 'r'
+            && let Some(hashes) = raw_string_hashes(&chars[i + 1..])
+        {
+            // a raw string `r"..."` / `r#"..."#` (also the tail of `br"..."`): no escapes, ends
+            // at a quote followed by as many `#` as opened it; it may hold quotes and a trailing
+            // backslash that would end or shift a cooked string
+            out.push_str("\"\"");
+            i += 1 + hashes + 1;
+            while i < chars.len() {
+                if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                    i += 1 + hashes;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if c == '"' {
+            out.push_str("\"\"");
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'\n') {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '\'' && next == Some('\\') {
+            // a character literal with an escape: '\n', '\'', '\u{..}'
+            i += 3;
+            while i < chars.len() && chars[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+            out.push_str("''");
+        } else if c == '\'' && chars.get(i + 2) == Some(&'\'') {
+            i += 3;
+            out.push_str("''");
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// After an `r`: the number of `#` of a raw string's opening (`r"` is 0, `r#"` is 1), or `None`
+/// when what follows is not an opening quote (`r#type` is a raw identifier, `rest` a word).
+fn raw_string_hashes(rest: &[char]) -> Option<usize> {
+    let hashes = rest.iter().take_while(|c| **c == '#').count();
+    (rest.get(hashes) == Some(&'"')).then_some(hashes)
+}
+
+/// The identifiers (runs of letters, digits and `_`) of `code`, with their 1-based line.
+fn identifiers_with_lines(code: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        for word in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if !word.is_empty() {
+                found.push((n + 1, word));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_pin_of_the_licence_paths_sees_code_and_only_code() {
+    // the scanner behind `the_licence_paths_take_their_dates_from_the_database_not_from_the_application_clock`
+    // (VEZHA-180 QA): a mention in a comment, a doc comment, a block comment or a string is not
+    // a call; a call spaced out or split over lines still is; the test module is not scanned
+    let code = production_code_only(
+        "/// datetime::today()\n// today()\n/* a /* nested */ today() */\n\
+         let s = \"today() \\\" today()\"; let c = '\"'; let d = '\\''; let l: &'static str = \"\";\n\
+         let t = crate::datetime::\n    today ();\nlet u = 1; // today()\n\
+         let r1 = r#\"today() \"quoted\" today() \"#;\nlet r2 = r\"C:\\ today()\";\n\
+         let r3 = br##\"today() \"# today()\n today() \"##; let r4 = r#type;\n\
+         let after = today();\n\
+         #[cfg(test)]\nmod tests {}\n\n#[cfg(test)]\nmod more { fn f() { today(); } }\n",
+    );
+    let calls: Vec<usize> = identifiers_with_lines(&code)
+        .into_iter()
+        .filter(|(_, word)| *word == "today")
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(
+        calls,
+        vec![6, 12],
+        "only the spaced-out call and the real call after the raw strings: {code:?}"
+    );
+    assert!(
+        code.contains("crate::datetime::\n    today ();"),
+        "{code:?}"
+    );
+    assert!(
+        !code.contains("more"),
+        "the test module is cut off: {code:?}"
+    );
+}
+
+#[test]
+fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application_clock() {
+    // VEZHA-180: the code that issues the trial licence and counts the days left is
+    // production code that runs next to `CURRENT_DATE` checks; one application-clock date in
+    // it brings the defect back whenever the database's zone is not UTC. The DB tests above
+    // prove the behaviour; this keeps the call out of the two files. What is scanned is the
+    // production code of each file (comments and literals blanked out, the test module cut
+    // off: `grpc_modes.rs` has an inline one) for the identifiers of the application's clock,
+    // so `crate::datetime::today ()`, a `use ... today`, a function pointer and a call split
+    // over lines are all found, and a mention in a comment or a string is not.
+    for (file, source) in [
+        ("grpc_modes.rs", include_str!("grpc_modes.rs")),
+        ("alert_eval.rs", include_str!("alert_eval.rs")),
+    ] {
+        for (line, word) in identifiers_with_lines(&production_code_only(source)) {
+            assert!(
+                !matches!(word, "today" | "tomorrow" | "now_utc"),
+                "{file}:{line}: `{word}`: licence dates come from the database (CURRENT_DATE), not from the application's clock"
+            );
+        }
+    }
+    let grpc = include_str!("grpc_modes.rs");
+    let trial = grpc
+        .split("async fn issue_trial_license(")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn create_server_record(").next())
+        .expect("issue_trial_license");
+    let in_code: String = trial
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        in_code.matches("CURRENT_DATE").count(),
+        3,
+        "the trial's start, end (+ 30) and the assignment's activation use the database's date"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_trial_licence_and_its_assignment_are_written_together_or_not_at_all() {
+    // VEZHA-180 (QA): `issue_trial_license` is ONE statement (a data-modifying CTE), so an
+    // assignment that cannot be written takes the licence with it; the two statements it
+    // replaced left an orphan 30-day licence of the owner when the second one failed (a server
+    // that does not exist breaks the assignment's foreign key after the licence was inserted).
+    let world = World::create().await;
+    let owner = world.id("owner");
+    let count = |table: &'static str| {
+        let db = &world.db;
+        async move {
+            let sql = match table {
+                "licenses" => "SELECT count(*) FROM licenses WHERE customer_id = $1",
+                _ => {
+                    "SELECT count(*) FROM server_license_assignments sla JOIN licenses l ON l.id = sla.license_id WHERE l.customer_id = $1"
+                }
+            };
+            db.query_one(sql, &[&owner]).await.unwrap().get::<_, i64>(0)
+        }
+    };
+    let (licences, assignments) = (count("licenses").await, count("assignments").await);
+
+    let missing_server = Uuid::new_v4();
+    let refused = crate::grpc_modes::issue_trial_license(&world.db, missing_server, owner).await;
+    assert!(
+        refused.is_err(),
+        "a server that does not exist cannot get a licence"
+    );
+    assert_eq!(
+        (count("licenses").await, count("assignments").await),
+        (licences, assignments),
+        "a refused assignment leaves no orphan licence behind"
+    );
+
+    let server = world.id("s_total");
+    crate::grpc_modes::issue_trial_license(&world.db, server, owner)
+        .await
+        .expect("the trial of an existing server");
+    assert_eq!(
+        (count("licenses").await, count("assignments").await),
+        (licences + 1, assignments + 1),
+        "a licence and its assignment, together"
+    );
 }
 
 #[tokio::test]

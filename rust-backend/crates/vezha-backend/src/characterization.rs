@@ -1029,8 +1029,34 @@ async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
 /// A fresh `TestDb` seeded by the suite, an app on top of it, and whatever
 /// the env adds (agent binary and connection, metrics stand-in).
 pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs) -> Built {
+    build_database_app_in_zone(suite, env, dirs, None).await
+}
+
+/// `build_database_app` on a database whose time zone is `zone` (`ALTER DATABASE .. SET
+/// timezone`, so the app's pool and every probe connection get it; the database is this test's
+/// own, nothing leaks). `None` leaves the zone of the server, as before. The seed runs BEFORE
+/// the zone is set and in the server's zone, so a fixture date made from `CURRENT_DATE` is the
+/// server's: the licence-label tests of the web API write the dates they need over HTTP.
+pub(crate) async fn build_database_app_in_zone(
+    suite: &Suite,
+    env: Env,
+    dirs: &TestDirs,
+    zone: Option<&str>,
+) -> Built {
     let db = TestDb::create().await.expect("create the test database");
     let fixture = (suite.seed)(&db).await;
+    if let Some(zone) = zone {
+        let admin = crate::connect_postgres(db.url(), "characterization-zone")
+            .await
+            .expect("connect to set the database time zone");
+        admin
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{}\" SET timezone TO '{zone}'",
+                db.name()
+            ))
+            .await
+            .expect("set the database time zone");
+    }
     let stubs = start_stubs(env).await;
     let mut builder = builder_for(env, dirs, &stubs).database(db);
     if env == Env::Metrics {

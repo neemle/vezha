@@ -21,11 +21,13 @@ use axum::http::StatusCode;
 use futures_util::FutureExt;
 
 use super::characterization::{
-    Env, TestDirs, Who, assert_clean_environment, build_database_app, call, scalar,
+    Env, TestDirs, Who, assert_clean_environment, build_database_app, build_database_app_in_zone,
+    call, scalar,
 };
 use super::connect_postgres;
 use super::datetime::test_support::{from_micros, hour_utc, utc, ymd};
 use super::datetime::{self, Day, Timestamp};
+use super::grpc_ingress_tests::LICENCE_ZONES;
 use super::http_characterization_admin_tests::SUITE;
 use super::pg_test_harness::TestDb;
 
@@ -1076,9 +1078,11 @@ async fn date_values_round_trip_through_postgres_and_print_as_plain_dates() {
     assert_eq!(datetime::day_to_string(ymd(2020, 2, 29)), "2020-02-29");
 }
 
-/// The UTC date the backend writes licences with is the UTC date, whatever the
-/// database session zone is (VEZHA-180 is the CURRENT_DATE half of this: the
-/// licence checks use the session zone, and that mismatch is NOT fixed here).
+/// `datetime::today()` is the UTC date, whatever the database session zone is, while
+/// `CURRENT_DATE` follows the session zone. Since VEZHA-180 no licence write or check uses
+/// the application's date: the trial licence, the day counts and the `is_active` /
+/// `is_pending` labels of the web API are made by the database (`grpc_ingress_tests`,
+/// `alert_eval::tests`, the licence-label tests below); `today()` is test-only.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_backend_day_is_the_utc_day_and_current_date_follows_the_session_zone() {
@@ -1279,34 +1283,282 @@ async fn a_licence_created_by_the_api_reports_its_dates_in_the_pinned_formats() 
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_default_licence_start_is_tomorrow_in_utc() {
+async fn the_default_licence_start_is_the_databases_tomorrow_in_every_zone() {
+    // VEZHA-180: the default start of `POST licenses` is the day after the DATABASE's today
+    // (the date every licence check uses), not the day after the UTC date.
     assert_clean_environment();
-    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    for _ in 0..5 {
-        let before = datetime::tomorrow();
+    let mut other_day = 0;
+    for zone in LICENCE_ZONES {
+        let built =
+            build_database_app_in_zone(&SUITE, Env::Plain, &TestDirs::create(), Some(zone)).await;
+        let mut done = false;
+        for _ in 0..5 {
+            let before = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
+            let created = call(
+                &built,
+                Some(Who::Admin),
+                "POST",
+                "/api/platform-admin/licenses",
+                Some(r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12}"#),
+            )
+            .await;
+            let after = scalar(&built, "SELECT (CURRENT_DATE + 1)::text").await;
+            assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+            if before != after {
+                continue;
+            }
+            let body = created.json();
+            assert_eq!(body["startDate"], before, "zone {zone}");
+            let end = scalar(
+                &built,
+                &format!("SELECT (DATE '{before}' + interval '12 months')::date::text"),
+            )
+            .await;
+            assert_eq!(body["endDate"], end, "zone {zone}");
+            assert_eq!(body["isActive"], false, "zone {zone}: starts tomorrow");
+            if before != datetime::day_to_string(datetime::tomorrow()) {
+                other_day += 1;
+            }
+            done = true;
+            break;
+        }
+        assert!(done, "the database date changed on every attempt ({zone})");
+    }
+    assert!(
+        other_day >= 1,
+        "the zones must include one whose calendar day differs from UTC's right now"
+    );
+}
+
+/// The licence and assignment labels (`isActive`, `isPending`) of the web API are decided by
+/// the database's `CURRENT_DATE`, the date the ingress checks the same rows with (VEZHA-180):
+/// a licence the agent is admitted under must not be shown as inactive or pending, and one
+/// that is over must not be shown as active. One zone: `Ok(false)` when the database's day
+/// changed while it ran (the caller runs it again).
+async fn check_licence_labels_in(zone: &str) -> bool {
+    let built =
+        build_database_app_in_zone(&SUITE, Env::Plain, &TestDirs::create(), Some(zone)).await;
+    let day = |offset: i32| {
+        let built = &built;
+        async move { scalar(built, &format!("SELECT (CURRENT_DATE + {offset})::text")).await }
+    };
+    let (yesterday, today, tomorrow) = (day(-1).await, day(0).await, day(1).await);
+    let ctx = format!(
+        "zone {zone}: database date {today}, UTC date {}",
+        datetime::day_to_string(datetime::today())
+    );
+    let admin = Some(Who::Admin);
+    let create = |start: &str, months: i32| {
+        format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"{start}"}}"#
+        )
+    };
+
+    // (start, months, the label): a licence of one day (start = end) today, yesterday, tomorrow
+    let mut made = Vec::new();
+    for (start, months, label, what) in [
+        (&today, 0, true, "valid today only"),
+        (&yesterday, 0, false, "ended yesterday"),
+        (&tomorrow, 0, false, "starts tomorrow"),
+        (&yesterday, 1, true, "started yesterday, ends next month"),
+    ] {
         let created = call(
             &built,
-            Some(Who::Admin),
+            admin,
             "POST",
             "/api/platform-admin/licenses",
-            Some(r#"{"customerId":"{owner_user_id}","level":"Total","durationMonths":12}"#),
+            Some(&create(start, months)),
         )
         .await;
-        let after = datetime::tomorrow();
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-        if before != after {
-            continue;
-        }
-        let body = created.json();
-        assert_eq!(body["startDate"], datetime::day_to_string(before));
         assert_eq!(
-            body["endDate"],
-            datetime::day_to_string(datetime::add_months(before, 12))
+            created.status,
+            StatusCode::CREATED,
+            "{ctx}: {}",
+            created.text()
         );
-        assert_eq!(body["isActive"], false, "starts tomorrow");
-        return;
+        let body = created.json();
+        assert_eq!(body["isActive"], label, "{ctx}: created, {what}: {body}");
+        made.push((body["id"].as_str().unwrap().to_string(), label, what));
     }
-    panic!("the UTC date changed on every attempt");
+    // the customer's list says the same of each of them
+    let list = call(
+        &built,
+        admin,
+        "GET",
+        "/api/platform-admin/customers/{owner_user_id}/licenses",
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{ctx}: {}", list.text());
+    let list = list.json();
+    for (id, label, what) in &made {
+        let shown = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("{ctx}: licence {id} in {list}"));
+        assert_eq!(shown["isActive"], *label, "{ctx}: listed, {what}");
+    }
+    // pause and unpause answer with the label, cancel too
+    let (today_id, ..) = &made[0];
+    let paused = call(
+        &built,
+        admin,
+        "PUT",
+        &format!("/api/platform-admin/licenses/{today_id}/pause"),
+        Some(r#"{"reason":"test"}"#),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{ctx}: {}", paused.text());
+    assert_eq!(paused.json()["isActive"], false, "{ctx}: paused");
+    let unpaused = call(
+        &built,
+        admin,
+        "PUT",
+        &format!("/api/platform-admin/licenses/{today_id}/unpause"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        unpaused.status,
+        StatusCode::OK,
+        "{ctx}: {}",
+        unpaused.text()
+    );
+    assert_eq!(
+        unpaused.json()["isActive"],
+        true,
+        "{ctx}: unpaused, valid today only"
+    );
+    let cancelled = call(
+        &built,
+        admin,
+        "PUT",
+        &format!("/api/platform-admin/licenses/{today_id}/cancel"),
+        Some(r#"{"reason":"test"}"#),
+    )
+    .await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{ctx}: {}",
+        cancelled.text()
+    );
+    assert_eq!(cancelled.json()["isActive"], false, "{ctx}: cancelled");
+
+    // a licence issued to a server: the licence label and the assignment's pending label
+    let issue = |start: &str, end: &str| {
+        format!(r#"{{"level":"Total","startDate":"{start}","endDate":"{end}"}}"#)
+    };
+    let issued_today = call(
+        &built,
+        admin,
+        "POST",
+        "/api/platform-admin/servers/{server_id}/issue-license",
+        Some(&issue(&today, &today)),
+    )
+    .await;
+    assert_eq!(
+        issued_today.status,
+        StatusCode::CREATED,
+        "{ctx}: {}",
+        issued_today.text()
+    );
+    let issued_today = issued_today.json();
+    assert_eq!(issued_today["isActive"], true, "{ctx}: issued, valid today");
+    let issued_tomorrow = call(
+        &built,
+        admin,
+        "POST",
+        "/api/platform-admin/servers/{server_id}/issue-license",
+        Some(&issue(&tomorrow, &tomorrow)),
+    )
+    .await;
+    assert_eq!(
+        issued_tomorrow.status,
+        StatusCode::CREATED,
+        "{}",
+        issued_tomorrow.text()
+    );
+    let issued_tomorrow = issued_tomorrow.json();
+    assert_eq!(
+        issued_tomorrow["isActive"], false,
+        "{ctx}: issued, starts tomorrow"
+    );
+    for (path, who) in [
+        (
+            "/api/platform-admin/servers/{server_id}/license-assignments",
+            admin,
+        ),
+        (
+            "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+            admin,
+        ),
+    ] {
+        let rows = call(&built, who, "GET", path, None).await;
+        assert_eq!(rows.status, StatusCode::OK, "{ctx}: {}", rows.text());
+        let rows = rows.json();
+        for (licence, pending, what) in [
+            (&issued_today, false, "activates today"),
+            (&issued_tomorrow, true, "activates tomorrow"),
+        ] {
+            let row = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["licenseId"] == licence["id"])
+                .unwrap_or_else(|| panic!("{ctx}: an assignment of {licence} in {rows}"));
+            assert_eq!(row["isPending"], pending, "{ctx}: {path}: {what}: {row}");
+        }
+    }
+    // assigning a licence from the web: it activates on the database's tomorrow, pending
+    let assigned = call(
+        &built,
+        admin,
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+    )
+    .await;
+    assert_eq!(
+        assigned.status,
+        StatusCode::CREATED,
+        "{ctx}: {}",
+        assigned.text()
+    );
+    let assigned = assigned.json();
+    assert_eq!(assigned["activatesAt"], tomorrow, "{ctx}: {assigned}");
+    assert_eq!(assigned["isPending"], true, "{ctx}: {assigned}");
+
+    scalar(&built, "SELECT CURRENT_DATE::text").await == today
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_labels_of_the_web_api_follow_the_database_date_in_every_zone() {
+    assert_clean_environment();
+    let mut other_day = 0;
+    for zone in LICENCE_ZONES {
+        let mut done = false;
+        for _ in 0..3 {
+            if check_licence_labels_in(zone).await {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "the database date changed on every attempt ({zone})");
+        let built =
+            build_database_app_in_zone(&SUITE, Env::Plain, &TestDirs::create(), Some(zone)).await;
+        let today = scalar(&built, "SELECT CURRENT_DATE::text").await;
+        if today != datetime::day_to_string(datetime::today()) {
+            other_day += 1;
+        }
+    }
+    assert!(
+        other_day >= 1,
+        "the zones must include one whose calendar day differs from UTC's right now"
+    );
 }
 
 #[tokio::test]
