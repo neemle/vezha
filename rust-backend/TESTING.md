@@ -556,10 +556,15 @@ an agent that is really connected to the hub.
   (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`; there is no migration
   framework); the in-memory hydration of the legacy tables at start still reads three columns and
   nothing in enrolment reads the in-memory copy. A request retried after a closed connection
-  (`is_transient_closed`) takes one attempt: the statement that died took none; a retry after the code
-  was counted can only follow a right code, which the redeem deletes. Rolling deploy: an OLD business-api
-  replica that mints over a locked row does not reset the count, so a code it mints stays locked until
-  every replica runs the new build (a re-mint then fixes it). Tests (DB tier, `grpc_ingress_tests.rs`):
+  (`is_transient_closed`, which matches ANY database error of the request, not only a closed
+  connection) takes one attempt when the statement that died was the attempt statement: that statement
+  took none. A later statement of the same request that fails after a RIGHT code was compared (the redeem
+  deletes the row only at its end) makes the retry take a second attempt: it costs the legitimate caller
+  only, a wrong code never reaches a later statement. Rolling deploy: an OLD business-api replica that
+  mints over a locked row does not reset the count, so a code it mints stays locked until every replica
+  runs the new build (a re-mint then fixes it); an OLD enrollment replica beside a new one takes any
+  number of uncounted guesses and accepts the right code on a locked row, so the lock is only as strong
+  as the share of new-build enrollment replicas (`stack/DEPLOY.md`, "Updating"). Tests (DB tier, `grpc_ingress_tests.rs`):
   `five_wrong_guesses_lock_a_join_and_a_reconnect_code_and_the_right_code_is_then_refused` (was
   `otp_guessing_has_no_attempt_limit_and_the_right_code_still_works_afterwards`, flipped on purpose: the
   600 and 300 guesses stay, the right code is refused), `the_right_code_still_redeems_up_to_the_fifth_attempt_and_is_then_consumed`,
