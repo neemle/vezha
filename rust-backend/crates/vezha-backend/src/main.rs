@@ -7201,8 +7201,23 @@ async fn delete_notification_channel(
             .await
             .map_err(|err| db_error("failed to delete notification channel", err))?;
 
+        // VEZHA-201 (TL review): the channel's stored verification code goes with it. Nothing else
+        // ever removed it (an expired code is not purged), so every channel that was added, mailed
+        // and deleted left a row behind, re-read into memory at every start. Housekeeping after the
+        // delete that was asked for: a failure only leaves the row where it was.
+        if let Err(e) = client
+            .execute(
+                "DELETE FROM otps WHERE otp_type = 'email_verify' AND subject_id = $1",
+                &[&channel_id],
+            )
+            .await
+        {
+            warn!(%e, %channel_id, "failed to remove the verification code of a deleted channel");
+        }
+
         let mut store = state.store.write().await;
         store.notification_channels.remove(&channel_id);
+        store.otps.remove(&("email_verify".to_string(), channel_id));
         return Ok(StatusCode::NO_CONTENT);
     }
 
