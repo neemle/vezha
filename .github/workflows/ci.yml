@@ -104,6 +104,12 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/test-toolchain-pin.sh
 
+      # VEZHA-223: the agent test gate (scripts/ci/agent-tests.sh, job test-agent) against a fake
+      # cargo: floor met, below the floor, zero tests, a failing test, a timeout. No compile.
+      - name: Agent test gate self-test (fake cargo)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-agent-tests.sh
+
       - name: Install pinned Rust toolchain
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
@@ -139,6 +145,43 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: bash scripts/ci/clippy-gate.sh agent
+
+  # ── Agent tests (Rust, native on the runner) ────────────────────────
+  # VEZHA-223: no job ran the agent's `cargo test` (only its fmt, clippy and build), so the
+  # unit tests, including the Unix-only docker_input / fake-Docker-socket ones of VEZHA-196,
+  # ran by hand only. scripts/ci/agent-tests.sh runs them with a time bound and a floor on the
+  # passed count (ci/baselines/test-floor.txt, `agent <n>`); no Docker daemon, no database, no
+  # secret. Linux only: the Unix-only tests are compiled out elsewhere. See ci/README.md.
+  test-agent:
+    name: Agent tests (unit)
+    runs-on: ubuntu-latest
+    # The script bounds the test run itself (VEZHA_CI_AGENT_TIMEOUT, 15 min, with a clear
+    # message); the step limit sits just above it and the job limit above all steps.
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # the toolchain comes from ci/RUST_VERSION (VEZHA-190), like every other Rust job
+      - name: Install pinned Rust toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
+
+      - name: Install protoc (agent build script)
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+          key: agent-tests
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Agent tests (unit, with the zero-test floor)
+        timeout-minutes: 20
+        run: bash scripts/ci/agent-tests.sh
 
   # ── Frontend tests (Angular + Vitest) ───────────────────────────────
   test-frontend:
