@@ -8,7 +8,9 @@
 # the version through this script, so no workflow hard-codes it:
 #
 #   - id: rust-version
-#     run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
+#     run: |
+#       version=$(bash scripts/ci/rust-version.sh)    # an assignment, so `bash -e` stops on a failure
+#       echo "version=$version" >> "$GITHUB_OUTPUT"   # (echo "$(cmd)" would hide it and pass an empty version)
 #   - uses: dtolnay/rust-toolchain@<full commit sha>   # master
 #     with:
 #       toolchain: ${{ steps.rust-version.outputs.version }}

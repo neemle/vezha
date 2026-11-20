@@ -364,7 +364,9 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         id: rust-version
         shell: bash
-        run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
@@ -430,7 +432,9 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         id: rust-version
         shell: bash
-        run: echo "version=$(bash scripts/ci/rust-version.sh)" >> "$GITHUB_OUTPUT"
+        run: |
+          version=$(bash scripts/ci/rust-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
