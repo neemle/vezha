@@ -2962,7 +2962,13 @@ async fn breaker_stress_body() {
             let notices = lines.iter().filter(|l| l.starts_with("evicted")).count();
             assert!(notices <= 1, "{lines:?}");
             assert_eq!(cancel.is_cancelled(), notices == 1, "{lines:?}");
-            told_total += notices;
+            // Only the breaker's evictions count against its bound. A stream that was refused and
+            // is then told because the stream that owned the server ended is legitimately told
+            // too (the reason differs): in this test the stream's only sender is the hub's, which
+            // is still alive for the few instructions after `register` remembers it, so a racing
+            // end of the owner can find it open (this test failed once in twelve runs under 48 busy
+            // loops before it counted by reason). A real stream holds its own senders.
+            told_total += lines.iter().filter(|l| **l == evicted_line()).count();
         }
     }
     // the breaker allows 3 evictions per server per minute and the run is far shorter than a minute
