@@ -2417,7 +2417,7 @@ async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String
     Ok((record.get("name"), record.get("owner_id")))
 }
 
-async fn issue_trial_license(
+pub(crate) async fn issue_trial_license(
     client: &Client,
     server_id: Uuid,
     owner_id: Uuid,

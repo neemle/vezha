@@ -7097,7 +7097,128 @@ async fn a_fresh_agent_keeps_its_trial_through_the_policy_refresh_in_zones_a_day
         })
         .await;
         assert_eq!(days, vec![30.0], "{zone}: licence days in the telemetry");
+        // and the number is the DATABASE's own count of the days left: with the trial dates
+        // and the day count both made from the UTC date a database AHEAD of UTC still says 30
+        // here while its calendar says 29, so this is red at every hour on the unfixed code
+        let in_database: i32 = world
+            .db
+            .query_one(
+                "SELECT (l.end_date - CURRENT_DATE) FROM licenses l JOIN server_license_assignments a ON a.license_id = l.id WHERE a.server_id = $1",
+                &[&server],
+            )
+            .await
+            .expect("the trial licence")
+            .get(0);
+        assert_eq!(
+            days,
+            vec![f64::from(in_database)],
+            "{zone}: the telemetry's days are the database's count"
+        );
     }
+}
+
+/// `source` with its comments (`//`, `///`, nested `/* */`) and the contents of its string and
+/// character literals blanked out (newlines kept, so line numbers still match), and cut off at
+/// the top-level `#[cfg(test)] mod`: what is left is the production code a call can hide in.
+fn production_code_only(source: &str) -> String {
+    let source = source
+        .split("\n#[cfg(test)]\nmod ")
+        .next()
+        .expect("a split has a first part");
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let (c, next) = (chars[i], chars.get(i + 1).copied());
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 1;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                match (chars[i], chars.get(i + 1).copied()) {
+                    ('/', Some('*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    ('*', Some('/')) => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    (ch, _) => {
+                        if ch == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == '"' {
+            out.push_str("\"\"");
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'\n') {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '\'' && next == Some('\\') {
+            // a character literal with an escape: '\n', '\'', '\u{..}'
+            i += 3;
+            while i < chars.len() && chars[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+            out.push_str("''");
+        } else if c == '\'' && chars.get(i + 2) == Some(&'\'') {
+            i += 3;
+            out.push_str("''");
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The identifiers (runs of letters, digits and `_`) of `code`, with their 1-based line.
+fn identifiers_with_lines(code: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        for word in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if !word.is_empty() {
+                found.push((n + 1, word));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_pin_of_the_licence_paths_sees_code_and_only_code() {
+    // the scanner behind `the_licence_paths_take_their_dates_from_the_database_not_from_the_application_clock`
+    // (VEZHA-180 QA): a mention in a comment, a doc comment, a block comment or a string is not
+    // a call; a call spaced out or split over lines still is; the test module is not scanned
+    let code = production_code_only(
+        "/// datetime::today()\n// today()\n/* a /* nested */ today() */\n\
+         let s = \"today() \\\" today()\"; let c = '\"'; let d = '\\''; let l: &'static str = \"\";\n\
+         let t = crate::datetime::\n    today ();\nlet u = 1; // today()\n\
+         #[cfg(test)]\nmod tests {}\n\n#[cfg(test)]\nmod more { fn f() { today(); } }\n",
+    );
+    let calls: Vec<usize> = identifiers_with_lines(&code)
+        .into_iter()
+        .filter(|(_, word)| *word == "today")
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(calls, vec![6], "only the spaced-out call, on its own line: {code:?}");
+    assert!(code.contains("crate::datetime::\n    today ();"), "{code:?}");
+    assert!(!code.contains("more"), "the test module is cut off: {code:?}");
 }
 
 #[test]
@@ -7105,28 +7226,20 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
     // VEZHA-180: the code that issues the trial licence and counts the days left is
     // production code that runs next to `CURRENT_DATE` checks; one application-clock date in
     // it brings the defect back whenever the database's zone is not UTC. The DB tests above
-    // prove the behaviour; this keeps the call out of the two files. Comment lines are
-    // ignored; the test modules of both files are separate files.
+    // prove the behaviour; this keeps the call out of the two files. What is scanned is the
+    // production code of each file (comments and literals blanked out, the test module cut
+    // off: `grpc_modes.rs` has an inline one) for the identifiers of the application's clock,
+    // so `crate::datetime::today ()`, a `use ... today`, a function pointer and a call split
+    // over lines are all found, and a mention in a comment or a string is not.
     for (file, source) in [
         ("grpc_modes.rs", include_str!("grpc_modes.rs")),
         ("alert_eval.rs", include_str!("alert_eval.rs")),
     ] {
-        for (n, line) in source.lines().enumerate() {
-            let code = line.trim_start();
-            if code.starts_with("//") {
-                continue;
-            }
-            for banned in [
-                "datetime::today(",
-                "datetime::tomorrow(",
-                "OffsetDateTime::now_utc",
-            ] {
-                assert!(
-                    !code.contains(banned),
-                    "{file}:{}: `{banned}`: licence dates come from the database (CURRENT_DATE)",
-                    n + 1
-                );
-            }
+        for (line, word) in identifiers_with_lines(&production_code_only(source)) {
+            assert!(
+                !matches!(word, "today" | "tomorrow" | "now_utc" | "unix_now"),
+                "{file}:{line}: `{word}`: licence dates come from the database (CURRENT_DATE), not from the application's clock"
+            );
         }
     }
     let grpc = include_str!("grpc_modes.rs");
@@ -7144,6 +7257,47 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
         in_code.matches("CURRENT_DATE").count(),
         3,
         "the trial's start, end (+ 30) and the assignment's activation use the database's date"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_trial_licence_and_its_assignment_are_written_together_or_not_at_all() {
+    // VEZHA-180 (QA): `issue_trial_license` is ONE statement (a data-modifying CTE), so an
+    // assignment that cannot be written takes the licence with it; the two statements it
+    // replaced left an orphan 30-day licence of the owner when the second one failed (a server
+    // that does not exist breaks the assignment's foreign key after the licence was inserted).
+    let world = World::create().await;
+    let owner = world.id("owner");
+    let count = |table: &'static str| {
+        let db = &world.db;
+        async move {
+            let sql = match table {
+                "licenses" => "SELECT count(*) FROM licenses WHERE customer_id = $1",
+                _ => "SELECT count(*) FROM server_license_assignments sla JOIN licenses l ON l.id = sla.license_id WHERE l.customer_id = $1",
+            };
+            db.query_one(sql, &[&owner]).await.unwrap().get::<_, i64>(0)
+        }
+    };
+    let (licences, assignments) = (count("licenses").await, count("assignments").await);
+
+    let missing_server = Uuid::new_v4();
+    let refused = crate::grpc_modes::issue_trial_license(&world.db, missing_server, owner).await;
+    assert!(refused.is_err(), "a server that does not exist cannot get a licence");
+    assert_eq!(
+        (count("licenses").await, count("assignments").await),
+        (licences, assignments),
+        "a refused assignment leaves no orphan licence behind"
+    );
+
+    let server = world.id("s_total");
+    crate::grpc_modes::issue_trial_license(&world.db, server, owner)
+        .await
+        .expect("the trial of an existing server");
+    assert_eq!(
+        (count("licenses").await, count("assignments").await),
+        (licences + 1, assignments + 1),
+        "a licence and its assignment, together"
     );
 }
 
