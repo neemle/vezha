@@ -2720,6 +2720,51 @@ async fn a_docker_exec_whose_browser_stops_reading_is_closed_at_the_bound_and_st
     .await;
 }
 
+/// Through the real route and a real socket: a browser that keeps reading while the agent floods it
+/// (more frames than the channel and the kernel buffers hold, so the stream task of the agent waits
+/// for room along the way) gets every frame once and in order, keeps its tunnel under the DEFAULT
+/// bound and is sent no stop.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_terminal_browser_that_keeps_reading_gets_every_frame_once_in_order_and_keeps_its_tunnel()
+{
+    const FRAMES: u32 = 6000;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let hub = built.app.state.agent_hub.clone();
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    let mark = agent.mark();
+    let flood = async {
+        for n in 0..FRAMES {
+            let mut frame = vec![b'y'; 4096];
+            frame[..4].copy_from_slice(&n.to_be_bytes());
+            agent.send_terminal(&session, &frame, 1).await;
+        }
+    };
+    let reader = async {
+        for n in 0..FRAMES {
+            let frame = expect_binary(&mut ws, "a flooded frame").await;
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()),
+                n,
+                "a frame came out of order, twice, or not at all"
+            );
+        }
+    };
+    tokio::join!(flood, reader);
+    assert_eq!(hub.tunnel_count().await, 1, "a reading browser was cut off");
+    assert!(
+        !agent.received_since(mark).iter().any(|r| matches!(
+            r,
+            Received::Command {
+                command_type: 9,
+                ..
+            }
+        )),
+        "the hub stopped the session of a browser that was reading"
+    );
+}
+
 // ---- tunnels to an agent on ANOTHER node (the NATS relay) -------------------
 
 /// Opens a tunnel against an app whose agent is NOT in this node's hub but NATS
