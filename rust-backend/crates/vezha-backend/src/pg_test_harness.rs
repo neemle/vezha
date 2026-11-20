@@ -806,11 +806,12 @@ mod tests {
     /// and how to fix it (VEZHA-238); the need itself is the bound, not a lucky number.
     #[test]
     fn a_server_with_too_few_connections_is_refused_with_the_need_and_the_fix() {
-        assert_eq!(REQUIRED_MAX_CONNECTIONS, 100);
-        assert!(
-            REQUIRED_MAX_CONNECTIONS >= DB_TIER_PEAK_CONNECTIONS + DB_TIER_HEADROOM_CONNECTIONS,
-            "the need is the measured peak plus the headroom"
+        // The need is the measured peak plus the headroom, and it is 100: what the scripts pass.
+        assert_eq!(
+            REQUIRED_MAX_CONNECTIONS,
+            DB_TIER_PEAK_CONNECTIONS + DB_TIER_HEADROOM_CONNECTIONS
         );
+        assert_eq!(REQUIRED_MAX_CONNECTIONS, 100);
         assert!(max_connections_problem(REQUIRED_MAX_CONNECTIONS).is_none());
         assert!(max_connections_problem(REQUIRED_MAX_CONNECTIONS + 1).is_none());
         assert!(max_connections_problem(200).is_none());
