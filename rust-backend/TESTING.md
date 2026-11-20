@@ -822,8 +822,10 @@ contains a certificate, a key, the test identity secret or a port.
   database BEHIND UTC shows another day than UTC are the first 12 of every UTC day; to exercise them at any other
   time, run the test binary with the application's clock moved (libfaketime, `FAKETIME=+12h`, NOT applied to
   Postgres): the OTP-expiry and token tests that compare the database's `NOW()` with the application's clock fail
-  under such a shift whatever the code does (41 of 291 on the base, 42 on the fix), so compare the failing SETS of
-  two builds, not the count. Still on the UTC date, and NOT part of the fix (display only, they never decide
+  under such a shift whatever the code does (41 of 291 on the base, 37 of 295 on the fix at VEZHA-180), so compare the
+  failing SETS of two builds, not the count (under the shift `handshake_policy_refresh`, `telemetry_acceptance` and
+  `an_agent_enrols_with_a_web_otp_connects_with_its_secret_and_loses_it_on_a_reconnect` fail on the base and pass with the fix:
+  they fail on the base only because of the licence date). Still on the UTC date, and NOT part of the fix (display only, they never decide
   an ingest mode): the `is_active` / `is_pending` labels of the web API's licence responses
   (`license_response_from_row(.., datetime::today())`, `list_server_license_assignments`,
   `assign_license_to_server`, `cancel_license`), the default start of `create_license`
