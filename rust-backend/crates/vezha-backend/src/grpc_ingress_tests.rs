@@ -201,8 +201,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
     ),
     (
-        "a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration",
-        "SEVERITY MEDIUM (DoS across users, severity depends on the 2048-frame channel filling). `deliver_tunnel_data` awaits the send into a tunnel's channel while holding the read lock of the tunnel registry: when a consumer stops reading, its own agent's whole inbound loop stops (telemetry and command results), and a waiting writer then blocks every later reader, so registering ANY new tunnel for any server and delivering any OTHER agent's tunnel data waits until the stalled consumer drains. Another agent's telemetry or command results stall only when they queue on its own stream behind a tunnel frame (the test shows its telemetry alone progressing). Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
+        "a_stalled_tunnel_consumer_freezes_only_its_own_agent",
+        "SEVERITY LOW-MEDIUM (one agent, severity depends on the 2048-frame channel filling). A tunnel consumer that stops reading stops its OWN agent's whole inbound loop (telemetry and command results queue behind the tunnel frame that waits for room). `deliver_tunnel_data` used to wait for room while holding the read lock of the tunnel registry, so a waiting writer (a new tunnel registration, and since VEZHA-199 the sweep at the end of ANY agent's stream) froze every other agent's tunnel data and the registration of any tunnel; it now clones the sender and releases the lock first (VEZHA-199 QA), so only the stalled consumer's own agent waits. Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
     ),
     (
         "telemetry_acceptance",
@@ -6181,14 +6181,15 @@ async fn tunnel_data() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_registration() {
-    // `deliver_tunnel_data` awaits `tx.send` while holding the READ lock of the tunnel
-    // registry. A consumer that stops reading (a browser that stalls, with its channel
-    // full) stops its agent's whole inbound loop (telemetry, command results), and a
-    // tokio RwLock that has a waiting writer queues every later reader: registering ANY
-    // tunnel (a write) waits, and with it every other agent's tunnel data. Another
-    // agent's telemetry or command results are NOT touched unless they queue on that
-    // agent's own stream behind a tunnel frame.
+async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
+    // A consumer that stops reading (a browser that stalls, with its channel full) stops
+    // its agent's whole inbound loop (telemetry, command results): the frame that waits
+    // for room is awaited by that agent's stream task. `deliver_tunnel_data` used to wait
+    // while holding the READ lock of the tunnel registry, and a tokio RwLock that has a
+    // waiting writer queues every later reader, so registering ANY tunnel (a write), the
+    // sweep at the end of ANY stream (VEZHA-199) and every other agent's tunnel data
+    // waited with it. It now clones the sender and lets go of the lock before it waits
+    // (VEZHA-199 QA): only the stalled consumer's own agent is held.
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
@@ -6237,8 +6238,8 @@ async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_regi
         })
         .await;
     wait_sample(&hub, b, 903).await;
-    // but a TUNNEL frame of that agent queues behind the waiting writer, and its stream,
-    // telemetry included, waits behind that frame
+    // nor is a TUNNEL frame of that agent, nor the telemetry that follows it, nor a new
+    // tunnel registration: none of them waits for the stalled consumer of another agent
     agent_b.send_terminal("sb", b"for b", 1).await;
     agent_b
         .send_telemetry({
@@ -6247,30 +6248,22 @@ async fn a_stalled_tunnel_consumer_freezes_its_agent_and_every_other_tunnel_regi
             t
         })
         .await;
-    // absence, bounded in real time: while the consumer is stalled none of it completes
+    within("the registration", STEP, registering)
+        .await
+        .expect("registered while another agent's consumer is stalled");
+    assert_eq!(recv_exact(&mut rx_b, "b's frame").await, b"for b");
+    wait_sample(&hub, b, 902).await;
+    // while the stalled consumer's own agent is still held (absence, bounded in real time)
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let a_stalled = !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901);
-    let registration_stalled = !registering.is_finished();
-    let b_stalled = !hub.latest_telemetry(b).await.is_some_and(|t| t.seq == 902);
-    assert!(a_stalled, "the stalled tunnel's own agent made progress");
     assert!(
-        registration_stalled,
-        "a new tunnel registration made progress"
+        !hub.latest_telemetry(a).await.is_some_and(|t| t.seq == 901),
+        "the stalled tunnel's own agent made progress"
     );
-    assert!(
-        b_stalled,
-        "another agent's telemetry queued behind its own tunnel frame made progress"
-    );
-    // the consumer drains: everything that waited completes (the cause)
+    // the consumer drains: its agent's queued frames and telemetry complete (the cause)
     for _ in 0..3 {
         recv_exact(&mut rx_a, "a stalled frame").await;
     }
     wait_sample(&hub, a, 901).await;
-    within("the registration", STEP, registering)
-        .await
-        .expect("registered");
-    wait_sample(&hub, b, 902).await;
-    assert_eq!(recv_exact(&mut rx_b, "b's frame").await, b"for b");
 }
 
 #[tokio::test]

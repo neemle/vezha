@@ -1225,3 +1225,107 @@ async fn stale_tunnel_body() {
     assert!(hub.is_online(server).await);
     drop(keep);
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-199 QA: a tunnel consumer that stopped reading must not hold up the end of a stream.
+//
+// The end of a stream now sweeps `tunnel_senders` under the write lock, and `deliver_tunnel_data`
+// used to await `tx.send` while holding the READ lock: one browser that stopped reading (its
+// channel full) kept the sweep of EVERY other agent's stream end waiting, and (a tokio RwLock
+// queues readers behind a waiting writer) every other tunnel frame of every other agent with it.
+// On the base the stream end took only `connections` and `latest_telemetry`, so this dependency
+// is new with the tunnel sweep.
+// ---------------------------------------------------------------------------------------------
+
+/// A consumer that stopped reading: its channel of one is full and a second frame waits for room.
+/// Returns the guard, the receiving end and the waiting delivery.
+async fn stall_a_consumer(
+    hub: &Arc<AgentHub>,
+    server: Uuid,
+    session: &str,
+) -> (TunnelGuard, TunnelRx, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+    let guard = hub
+        .register_tunnel_guarded(server, session.to_string(), tx)
+        .await;
+    hub.deliver_tunnel_data(session, vec![0], server).await; // takes the only slot
+    let waiting = {
+        let (hub, session) = (hub.clone(), session.to_string());
+        tokio::spawn(async move { hub.deliver_tunnel_data(&session, vec![1], server).await })
+    };
+    // let the delivery reach the full channel (absence, bounded in real time)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the send found room in a full channel"
+    );
+    (guard, rx, waiting)
+}
+
+#[tokio::test]
+async fn a_stalled_tunnel_consumer_of_another_server_does_not_hold_up_the_end_of_a_stream() {
+    let hub = AgentHub::new();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (ga, _rx_a) = open_stream(&hub, a).await;
+    let (_gb, _rx_b) = open_stream(&hub, b).await;
+    let (a_guard, mut a_rx) = open_tunnel(&hub, a, "a-old").await;
+    let (_b_guard, mut b_rx, waiting) = stall_a_consumer(&hub, b, "b").await;
+
+    // A's stream ends while B's consumer is stalled: the cleanup and the close of A's tunnel
+    // must not wait for B's consumer
+    let five = Duration::from_secs(5);
+    assert!(
+        tokio::time::timeout(five, hub.deregister_if_current(a, ga))
+            .await
+            .expect("the end of A's stream waits for the stalled consumer of B's tunnel")
+    );
+    assert!(is_closed(&mut a_rx), "A's tunnel stayed open");
+    assert!(a_guard.agent_stream_ended());
+
+    // A reconnects: its new tunnel is registered and relays while B's consumer is still stalled
+    let (_ga2, _rx_a2) = open_stream(&hub, a).await;
+    let (fresh, mut fresh_rx) = tokio::time::timeout(five, open_tunnel(&hub, a, "a-new"))
+        .await
+        .expect("a new tunnel registration waits for the stalled consumer");
+    tokio::time::timeout(five, hub.deliver_tunnel_data("a-new", b"alive".to_vec(), a))
+        .await
+        .expect("another agent's tunnel frame waits for the stalled consumer");
+    assert_eq!(fresh_rx.recv().await.as_deref(), Some(&b"alive"[..]));
+    assert!(!fresh.agent_stream_ended());
+
+    // B's consumer reads again: the waiting frame goes through, nothing was lost
+    assert_eq!(b_rx.recv().await, Some(vec![0]));
+    tokio::time::timeout(five, waiting)
+        .await
+        .expect("the waiting delivery did not finish once there was room")
+        .expect("the waiting delivery panicked");
+    assert_eq!(b_rx.recv().await, Some(vec![1]));
+}
+
+#[tokio::test]
+async fn the_end_of_the_stream_of_a_stalled_tunnel_closes_it_once_its_consumer_reads_again() {
+    let hub = AgentHub::new();
+    let b = Uuid::new_v4();
+    let (gb, _rx_b) = open_stream(&hub, b).await;
+    let (guard, mut rx, waiting) = stall_a_consumer(&hub, b, "b").await;
+
+    // the stream of the stalled tunnel itself ends: the entry goes and the flag is set at once
+    let five = Duration::from_secs(5);
+    assert!(
+        tokio::time::timeout(five, hub.deregister_if_current(b, gb))
+            .await
+            .expect("the end of the stream waits for its own stalled consumer")
+    );
+    assert!(guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 0);
+
+    // the consumer reads what was queued, the waiting frame completes, and only then does the
+    // channel read closed (the delivery holds a sender until its frame is in)
+    assert_eq!(rx.recv().await, Some(vec![0]));
+    tokio::time::timeout(five, waiting)
+        .await
+        .expect("the waiting delivery did not finish once there was room")
+        .expect("the waiting delivery panicked");
+    assert_eq!(rx.recv().await, Some(vec![1]));
+    assert_eq!(rx.recv().await, None, "the channel did not close");
+}

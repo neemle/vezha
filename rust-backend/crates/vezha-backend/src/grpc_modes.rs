@@ -760,18 +760,29 @@ impl AgentHub {
         data: Vec<u8>,
         from_server_id: Uuid,
     ) {
-        let tunnels = self.tunnel_senders.read().await;
-        match tunnels.get(session_id) {
-            Some(tunnel) if tunnel.server_id == from_server_id => {
-                let _ = tunnel.tx.send(data).await;
+        // The sender is cloned and the read lock released BEFORE the send waits for room
+        // (VEZHA-199 QA): the end of a stream sweeps `tunnel_senders` under the WRITE lock
+        // ([`AgentHub::close_tunnels_of`]), and a consumer that stopped reading (a full
+        // channel) would otherwise hold that sweep, and with it every later reader of the
+        // registry (any other agent's tunnel frames), behind its pending send. A clone of the
+        // sender that outlives the sweep only delays the close of that one channel until the
+        // pending send finishes, which it does as soon as its consumer reads again or goes.
+        let tx = {
+            let tunnels = self.tunnel_senders.read().await;
+            match tunnels.get(session_id) {
+                Some(tunnel) if tunnel.server_id == from_server_id => Some(tunnel.tx.clone()),
+                Some(tunnel) => {
+                    warn!(
+                        %session_id, %from_server_id, expected = %tunnel.server_id,
+                        "tunnel_data from wrong server_id; dropping",
+                    );
+                    None
+                }
+                None => None,
             }
-            Some(tunnel) => {
-                warn!(
-                    %session_id, %from_server_id, expected = %tunnel.server_id,
-                    "tunnel_data from wrong server_id; dropping",
-                );
-            }
-            None => {}
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(data).await;
         }
     }
 }
