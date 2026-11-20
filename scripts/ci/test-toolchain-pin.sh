@@ -58,6 +58,8 @@ fresh; edit README.md 's/Rust 1\.100/Rust 1.99/';                           run 
 fresh; edit .github/workflows/ci.yml 's|rust-toolchain@df2a[0-9a-f]*|rust-toolchain@1.100.0|'; run "a dtolnay step selecting the toolchain by its ref" 1
 fresh; edit .github/workflows/ci.yml 's|toolchain: \${{ steps.rust-version.outputs.version }}|toolchain: "1.99.0"|'; run "a quoted hard-coded toolchain input" 1
 fresh; edit .github/workflows/ci.yml 's|toolchain: \${{ steps.rust-version.outputs.version }}|components: clippy|'; run "a dtolnay step without the toolchain input" 1
+# the agent test job (VEZHA-223) is read like every other job: a literal planted in it is found
+fresh; edit .github/workflows/ci.yml 's|^  test-agent:$|  test-agent:\n    env:\n      RUSTUP_TOOLCHAIN: 1.99.0|'; run "a toolchain literal in the agent test job" 1
 # innocuous text must not block an unrelated documentation edit
 fresh; printf '\nRust 1.75 added async fn in traits; Rust 1.0 shipped in 2015.\n' >>"$tmp/t/README.md"; run "README prose naming other Rust versions passes" 0
 fresh; printf '\n# needs Rust 1.75 or newer, see the docs\n' >>"$tmp/t/Dockerfile.tests"; run "a Dockerfile comment naming a Rust version passes" 0
