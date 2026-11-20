@@ -7,3 +7,6 @@
 # same commit that removes tests on purpose.
 plain 370
 db 320
+# agent (VEZHA-223): the host agent, `cargo test --locked` in agent/ (scripts/ci/agent-tests.sh), the
+# Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
+agent 58

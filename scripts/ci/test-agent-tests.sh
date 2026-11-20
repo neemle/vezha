@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Self-test of scripts/ci/agent-tests.sh (VEZHA-223): runs the script against a FAKE `cargo` that
+# prints canned `test result:` lines, and checks that the script passes when the floor is met and
+# fails on every way a "green" agent test job could be empty or broken.
+#
+#   test-agent-tests.sh
+#
+# Runs on the committed/working tree without touching it (a copy of the script and the floor file
+# live in a mktemp directory, removed on exit; no real cargo, no compile). Needs bash, awk, grep,
+# coreutils (`timeout`, `sleep`), Linux or macOS. Exit 0 when every case behaves as expected.
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# A copy of the tree the script reads: itself, the floor file, an agent/ directory to run in.
+fresh() {
+  rm -rf "$tmp/t"
+  mkdir -p "$tmp/t/scripts/ci" "$tmp/t/ci/baselines" "$tmp/t/agent" "$tmp/bin"
+  cp "$root/scripts/ci/agent-tests.sh" "$tmp/t/scripts/ci/"
+  cp "$root/ci/baselines/test-floor.txt" "$tmp/t/ci/baselines/"
+  rm -f "$tmp/out" "$tmp/args" "$tmp/pwd"
+}
+
+# The fake cargo: records its arguments and directory, prints $FAKE_OUT, exits $FAKE_RC; with
+# FAKE_HANG set it never returns (the timeout case).
+cat >"$tmp/bin-cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$FAKE_ARGS"
+pwd >"$FAKE_PWD"
+if [ -n "${FAKE_HANG:-}" ]; then exec sleep 120; fi
+cat "$FAKE_OUT"
+exit "${FAKE_RC:-0}"
+EOF
+mkdir -p "$tmp/bin"
+cp "$tmp/bin-cargo" "$tmp/bin/cargo"
+chmod +x "$tmp/bin/cargo"
+
+# cargo_prints LINES...: what the fake cargo prints on stdout
+cargo_prints() { printf '%s\n' "$@" >"$tmp/fake-out"; }
+result() { echo "test result: $1. $2 passed; $3 failed; ${4:-0} ignored; 0 measured; 0 filtered out; finished in 0.42s"; }
+
+floor=$(awk '$1 == "agent" && $2 ~ /^[0-9]+$/ { print $2 }' "$root/ci/baselines/test-floor.txt")
+if [ -z "$floor" ]; then
+  echo "test-agent-tests: no 'agent <number>' line in ci/baselines/test-floor.txt" >&2
+  exit 1
+fi
+
+failures=0
+# run NAME WANT_EXIT WANT_TEXT [ENV=VALUE...]: run the script in the copy against the fake cargo,
+# compare the exit status, and look for WANT_TEXT (fixed string; '-' = no text expected) in the output
+run() {
+  local name=$1 want=$2 text=$3 rc=0
+  shift 3
+  (cd "$tmp/t" && env PATH="$tmp/bin:$PATH" FAKE_OUT="$tmp/fake-out" FAKE_ARGS="$tmp/args" FAKE_PWD="$tmp/pwd" "$@" \
+    bash scripts/ci/agent-tests.sh >"$tmp/out" 2>&1) || rc=$?
+  if [ "$rc" -ne "$want" ]; then
+    echo "FAIL $name: script exit $rc, expected $want"
+    sed -e 's/^/     | /' "$tmp/out"
+    failures=$((failures + 1))
+  elif [ "$text" != "-" ] && ! grep -qF -- "$text" "$tmp/out"; then
+    echo "FAIL $name: exit $rc as expected, but the output lacks: $text"
+    sed -e 's/^/     | /' "$tmp/out"
+    failures=$((failures + 1))
+  else
+    echo "ok   $name"
+  fi
+}
+
+# --- the floor file itself: the backend's awk must still read its two tiers, and not the agent line
+floor_of() { awk -v tier="$1" '$1 == tier && $2 ~ /^[0-9]+$/ { print $2; found = 1 } END { exit !found }' "$root/ci/baselines/test-floor.txt"; }
+for tier in plain db agent; do
+  n=$(awk -v tier="$tier" '$1 == tier' "$root/ci/baselines/test-floor.txt" | wc -l)
+  v=$(floor_of "$tier" || true)
+  if [ "$n" -eq 1 ] && [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; then
+    echo "ok   test-floor.txt: exactly one '$tier <n>' line ($v)"
+  else
+    echo "FAIL test-floor.txt: '$tier' has $n line(s), parsed value '$v'"
+    failures=$((failures + 1))
+  fi
+done
+
+# --- behaviour of the script
+fresh; cargo_prints "running tests" "$(result ok "$floor" 0)"
+run "floor met exactly" 0 "OK: ${floor} passed (floor ${floor})"
+grep -q NOTICE "$tmp/out" && { echo "FAIL floor met exactly: a raise-it notice at the floor itself"; failures=$((failures + 1)); } || echo "ok   no notice at the floor"
+if [ "$(cat "$tmp/args")" = "test --locked" ] && [ "$(cat "$tmp/pwd")" = "$tmp/t/agent" ]; then
+  echo "ok   cargo was called as 'cargo test --locked' in agent/"
+else
+  echo "FAIL cargo call: args '$(cat "$tmp/args")', directory '$(cat "$tmp/pwd")'"
+  failures=$((failures + 1))
+fi
+
+fresh; cargo_prints "$(result ok $((floor + 2)) 0)"
+run "above the floor: passes and says to raise it" 0 "set 'agent $((floor + 2))'"
+
+fresh; cargo_prints "$(result ok $((floor - 20)) 0)" "$(result ok 15 0)" "$(result ok 5 0 1)" "$(result ok 0 0)"
+run "counts are summed over test binaries" 0 "OK: ${floor} passed (floor ${floor}) in 4 test binaries"
+
+fresh; cargo_prints "$(result ok $((floor - 1)) 0)"
+run "one test below the floor" 1 "below the committed floor of ${floor}"
+
+fresh; cargo_prints "$(result ok 0 0)"
+run "zero tests" 1 "ran 0 tests"
+
+fresh; cargo_prints "$(result ok 0 0)" "$(result ok 0 0 3)"
+run "zero tests, only ignored ones" 1 "ran 0 tests"
+
+fresh; cargo_prints "Finished test profile" "running 0 tests"
+run "no 'test result:' line at all" 1 "no 'test result:' line at all"
+
+fresh; cargo_prints "test tests::boom ... FAILED" "$(result FAILED $((floor - 1)) 1)"
+run "a failing test (cargo exits 101)" 1 "FAILED (exit 101)" FAKE_RC=101
+
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "a compile error (cargo exits 101, no test line)" 1 "FAILED (exit 101)" FAKE_RC=101
+
+fresh; cargo_prints "$(result FAILED "$floor" 1)"
+run "a failed count although cargo exited 0" 1 "failed although cargo exited 0"
+
+fresh; : >"$tmp/fake-out"
+run "the timeout: a hanging cargo is killed and fails" 1 "TIMED OUT after 2 s" FAKE_HANG=1 VEZHA_CI_AGENT_TIMEOUT=2
+
+fresh; cargo_prints "$(result ok "$floor" 0)"
+run "a zero timeout is refused" 2 "must be a positive number" VEZHA_CI_AGENT_TIMEOUT=0
+run "a non-numeric timeout is refused" 2 "must be a positive number" VEZHA_CI_AGENT_TIMEOUT=soon
+
+fresh; sed -e '/^agent /d' "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; cargo_prints "$(result ok "$floor" 0)"
+run "no agent line in the floor file" 1 "no 'agent <number>' line"
+
+fresh; sed -e 's/^agent .*/agent lots/' "$tmp/t/ci/baselines/test-floor.txt" >"$tmp/f" && cp "$tmp/f" "$tmp/t/ci/baselines/test-floor.txt"; cargo_prints "$(result ok "$floor" 0)"
+run "a non-numeric agent floor" 1 "no 'agent <number>' line"
+
+fresh; rm "$tmp/t/ci/baselines/test-floor.txt"; cargo_prints "$(result ok "$floor" 0)"
+run "no floor file" 1 "test-floor.txt is missing"
+
+fresh; rmdir "$tmp/t/agent"; cargo_prints "$(result ok "$floor" 0)"
+run "no agent/ directory" 1 "agent is missing"
+
+if [ "$failures" -ne 0 ]; then
+  echo "test-agent-tests: $failures case(s) failed" >&2
+  exit 1
+fi
+echo "test-agent-tests: all cases behave as expected"
