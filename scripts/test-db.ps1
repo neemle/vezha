@@ -155,10 +155,13 @@ switch ($Action) {
                     throw "Port ${HostAddr}:${Port} is already in use by something else. Free it, or set VEZHA_TEST_DB_PORT to another port."
                 }
                 Write-Host "Creating $Container from $Image ..."
+                # `-c max_connections=100` is passed to postgres: the DB tier peaks at about 60
+                # connections and needs at least 100 (VEZHA-238; the harness refuses a server below it).
+                # It is Postgres's default too, but a run must not depend on a default.
                 docker run -d --name $Container `
                     -p "${HostAddr}:${Port}:5432" `
                     -e POSTGRES_HOST_AUTH_METHOD=trust `
-                    $Image | Out-Null
+                    $Image -c max_connections=100 | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw 'docker run failed' }
             }
             'running' { Write-Host "$Container is already running." }

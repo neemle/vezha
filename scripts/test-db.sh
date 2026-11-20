@@ -116,10 +116,14 @@ case "$1" in
           exit 1
         fi
         echo "Creating ${CONTAINER} from ${IMAGE} ..."
+        # `-c max_connections=100` is passed to postgres: the DB tier peaks at about 60 connections and
+        # needs at least 100 (VEZHA-238; the harness refuses a server below it). It is Postgres's
+        # default too, but a run must not depend on a default. A container made by an older version
+        # of this script has the default (100) and needs no change.
         docker run -d --name "$CONTAINER" \
           -p "${HOST_ADDR}:${PORT}:5432" \
           -e POSTGRES_HOST_AUTH_METHOD=trust \
-          "$IMAGE" >/dev/null
+          "$IMAGE" -c max_connections=100 >/dev/null
         ;;
       running)
         echo "${CONTAINER} is already running."

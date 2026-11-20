@@ -3,9 +3,9 @@
 #
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
-#   plain  `cargo test --workspace`: every test that needs no database (~359 tests)
+#   plain  `cargo test --workspace`: every test that needs no database (~364 tests)
 #   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier
-#          (~305 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
+#          (~307 tests) against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
 # Every mode first asserts that no environment switch that changes what the tests record
@@ -23,7 +23,9 @@
 # Requirements for the db tier (TESTING.md section 2): VEZHA_TEST_DATABASE_URL is an
 # ADMIN URL (superuser, direct session connection, always the same database); plain
 # `cargo test`, not nextest; NO_PROXY must cover 127.0.0.1 or the in-process servers are
-# reached through a proxy and answer 401 (set here).
+# reached through a proxy and answer 401 (set here); a server with max_connections of at least
+# 100 (start-postgres.sh sets it; the harness refuses a lower one with one clear message, VEZHA-238)
+# and the tier fails when the harness reports a test database it could not remove.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
@@ -124,6 +126,14 @@ run_tier() {
   rc=${PIPESTATUS[0]}
   set -e
   echo "::endgroup::" 2>/dev/null || true
+  # VEZHA-238: a test database that its cleanup could not remove (after retries) is written to the
+  # log by the harness with this marker, even when the test itself passed. Never silent.
+  if [ "$name" = db ] && grep -qF 'pg_test_harness: LEAKED DATABASE' "$log_dir/${name}.log"; then
+    echo "backend-tests: ${name}: FAIL: the harness could not remove test database(s) (leaked; lines below)." >&2
+    grep -F 'pg_test_harness: LEAKED DATABASE' "$log_dir/${name}.log" >&2 || true
+    echo "  A server that is full or restarting during the run; see rust-backend/TESTING.md, \"Stale databases\"." >&2
+    return 1
+  fi
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "backend-tests: ${name}: FAIL: TIMED OUT after ${bound} s (exit ${rc})." >&2
     echo "  A test is hanging. For the db tier the usual cause is a Postgres that accepts TCP connections but never answers:" >&2
