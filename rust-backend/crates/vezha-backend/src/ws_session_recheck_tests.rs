@@ -760,6 +760,22 @@ fn rechecks(user: Uuid, server: Uuid) -> [SessionRecheck; 3] {
     ]
 }
 
+/// `session_tick_within` with an outer guard: a regression (no bound) FAILS the test here
+/// instead of hanging the plain tier until the operating system gives up on the socket.
+async fn tick_within(
+    state: &AppState,
+    user: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> SessionVerdict {
+    tokio::time::timeout(
+        StdDuration::from_secs(10),
+        session_tick_within(state, user, recheck, limit),
+    )
+    .await
+    .expect("the tick must give up by itself within its bound")
+}
+
 /// The tick gives up when its bound runs out, whatever it was waiting for, and keeps the session
 /// (the decision of a 503): the status statement of the account check, the first lookup of a gate
 /// and the connection a tick has to make first all end at the bound, for every kind of session.
@@ -769,14 +785,7 @@ async fn a_tick_that_gets_no_answer_gives_up_within_its_bound_and_keeps_every_ki
     let (state, user, server) = state_on(&fake).await;
     for recheck in rechecks(user, server) {
         let started = Instant::now();
-        // The outer guard makes a regression (no bound) FAIL here instead of hanging the plain
-        // tier until the operating system gives up on the socket.
-        let verdict = tokio::time::timeout(
-            StdDuration::from_secs(10),
-            session_tick_within(&state, user, &recheck, StdDuration::from_millis(300)),
-        )
-        .await
-        .expect("the tick must give up by itself within its bound");
+        let verdict = tick_within(&state, user, &recheck, StdDuration::from_millis(300)).await;
         let waited = started.elapsed();
         assert_eq!(verdict, KEEP, "a tick nobody answers keeps the session");
         assert!(
@@ -841,20 +850,14 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     let recheck = &rechecks(user, server)[1];
     let first = pool.generation();
     let limit = StdDuration::from_millis(200);
-    assert_eq!(
-        session_tick_within(&state, user, recheck, limit).await,
-        KEEP
-    );
+    assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
     assert_eq!(silent.accepted(), 1, "the tick used the pool's connection");
     assert_eq!(
         pool.generation(),
         first,
         "nothing is replaced inside the tick"
     );
-    assert_eq!(
-        session_tick_within(&state, user, recheck, limit).await,
-        KEEP
-    );
+    assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
     assert_eq!(
         silent.accepted(),
         2,
@@ -944,7 +947,7 @@ async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
     let tick = |user: Uuid| {
         let recheck = rechecks(user, server)[1].clone();
         let state = &state;
-        async move { session_tick_within(state, user, &recheck, limit).await }
+        async move { tick_within(state, user, &recheck, limit).await }
     };
     let (a, b) = tokio::join!(tick(first), tick(second));
     assert_eq!((a, b), (KEEP, KEEP));
