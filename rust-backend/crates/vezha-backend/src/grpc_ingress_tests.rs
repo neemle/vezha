@@ -6575,6 +6575,9 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
+    // (VEZHA-241 QA) this test is about a stall that lasts until the consumer reads: the default
+    // bound of 5 s would cut the tunnel off on a machine that is starved for that long
+    hub.set_tunnel_send_timeout(Duration::from_secs(3600));
     let (a, b) = (world.id("s_total"), world.id("s_360"));
     let agent_a = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
     let agent_b = FakeAgent::connect(&ingress, b, AgentScript::Obliging).await;
@@ -6879,6 +6882,10 @@ async fn an_evicted_stream_stuck_on_a_stalled_tunnel_consumer_still_ends_and_cle
     let world = World::create().await;
     let ingress = Ingress::start(&world.app.state).await;
     let hub = world.app.state.agent_hub.clone();
+    // (VEZHA-241 QA) the loop is stuck until the eviction cancels it, not until the bound of the
+    // wait for room (5 s) passes: on a machine that is starved for that long the stall would end
+    // by itself first and the test would see a loop that made progress
+    hub.set_tunnel_send_timeout(Duration::from_secs(3600));
     let server = world.id("s_total");
     let old = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
     wait_online(&hub, server).await;
