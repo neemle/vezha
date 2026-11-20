@@ -1864,3 +1864,57 @@ async fn a_command_for_a_tunnel_does_not_reach_a_newer_stream_before_the_sweep_h
     );
     assert!(guard.agent_stream_ended() && is_closed(&mut tunnel_rx));
 }
+
+/// A relay loop that reads its channel closed must already find the flag set (it then sends no
+/// stop command to the newer stream of the server): the sweep stores the flag BEFORE the sender
+/// goes. The window between the two orders is a few nanoseconds, so this runs the race many times
+/// with a receiver on its own OS thread that spins on `try_recv` and reads the flag the instant the
+/// channel reads closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set() {
+    bounded(
+        "a_receiver_that_reads_its_channel_closed_always_finds_the_flag_set",
+        flag_before_close_body(),
+    )
+    .await;
+}
+
+async fn flag_before_close_body() {
+    const ROUNDS: usize = 3000;
+    let mut late = 0;
+    for round in 0..ROUNDS {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (generation, _stream_rx) = open_stream(&hub, server).await;
+        let (guard, mut rx) = open_tunnel(&hub, server, "term").await;
+        let guard = Arc::new(guard);
+        let spinning = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (guard, spinning) = (guard.clone(), spinning.clone());
+            std::thread::spawn(move || {
+                spinning.store(true, std::sync::atomic::Ordering::SeqCst);
+                loop {
+                    match rx.try_recv() {
+                        Err(TryRecvError::Disconnected) => return guard.agent_stream_ended(),
+                        _ => std::hint::spin_loop(),
+                    }
+                }
+            })
+        };
+        while !spinning.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        // let the watcher settle into its loop, then end the stream (the sweep)
+        for _ in 0..(round % 7) {
+            tokio::task::yield_now().await;
+        }
+        assert!(hub.deregister_if_current(server, generation).await);
+        if !watcher.join().expect("watcher") {
+            late += 1;
+        }
+    }
+    assert_eq!(
+        late, 0,
+        "in {late} of {ROUNDS} rounds the receiver read its channel closed before the flag was set"
+    );
+}
