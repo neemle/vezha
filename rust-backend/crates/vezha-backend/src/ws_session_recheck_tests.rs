@@ -1097,7 +1097,10 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
         "the tick's statement to reach the dead end",
     )
     .await;
-    pool.force_reconnect().await;
+    // (a pool that waited for the stuck statement of the tick would never get here)
+    tokio::time::timeout(StdDuration::from_secs(5), pool.force_reconnect())
+        .await
+        .expect("the replacement must not wait for the statement stuck on the old connection");
     assert_eq!(pool.generation(), first + 1);
     let verdict = tokio::time::timeout(StdDuration::from_secs(10), tick)
         .await
