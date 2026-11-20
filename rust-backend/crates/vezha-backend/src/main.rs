@@ -162,11 +162,55 @@ struct SmtpConfig {
 }
 
 /// Auto-reconnecting Postgres client wrapper.
-/// Checks `is_closed()` before each use and reconnects if needed.
+/// Checks `is_closed()` before each use and reconnects if needed. A connection that a
+/// caller found STALLED (see [`PgPool::mark_stalled`]) is not handed out again either.
+///
+/// The pool holds ONE connection, shared by every caller. A caller gets a [`PgConn`], an
+/// `Arc` of it: no lock is held while a statement runs, so replacing the connection never
+/// waits for the statements in flight on the old one (VEZHA-218: on a connection that has
+/// stopped answering they may never end, and they must not hold the replacement back).
 #[derive(Clone)]
 struct PgPool {
     conn_str: String,
-    client: Arc<tokio::sync::RwLock<tokio_postgres::Client>>,
+    client: Arc<tokio::sync::RwLock<Arc<tokio_postgres::Client>>>,
+    /// Which connection the pool holds and whether it is known to be stalled (VEZHA-218).
+    health: Arc<PoolHealth>,
+}
+
+/// The identity of the connection a [`PgPool`] holds, as a number that changes with every
+/// replacement, and the identity of the one that stalled.
+struct PoolHealth {
+    /// Bumped, under the pool's write lock, each time the client is replaced. Starts at 1.
+    generation: std::sync::atomic::AtomicU64,
+    /// The generation a caller reported as stalled; 0 = none. A client whose generation is
+    /// this one is replaced by the next `get()` (and one whose generation is older is gone).
+    stalled: std::sync::atomic::AtomicU64,
+    /// One reconnect at a time: callers that find the connection unusable queue here and the
+    /// first one replaces it for all (the write lock of the client is held only for the swap).
+    reconnecting: tokio::sync::Mutex<()>,
+}
+
+impl PoolHealth {
+    fn new() -> Arc<PoolHealth> {
+        Arc::new(PoolHealth {
+            generation: std::sync::atomic::AtomicU64::new(1),
+            stalled: std::sync::atomic::AtomicU64::new(0),
+            reconnecting: tokio::sync::Mutex::new(()),
+        })
+    }
+}
+
+/// The connection a caller of [`PgPool::get`] uses: `Deref`s to the driver's client. Holds no
+/// lock of the pool, only a share of the connection, which stays open until the last holder
+/// is done with it, even when the pool has replaced it meanwhile.
+struct PgConn(Arc<tokio_postgres::Client>);
+
+impl std::ops::Deref for PgConn {
+    type Target = tokio_postgres::Client;
+
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.0
+    }
 }
 
 impl PgPool {
@@ -174,50 +218,97 @@ impl PgPool {
         let client = connect_postgres(conn_str, label).await?;
         Ok(Self {
             conn_str: conn_str.to_string(),
-            client: Arc::new(tokio::sync::RwLock::new(client)),
+            client: Arc::new(tokio::sync::RwLock::new(Arc::new(client))),
+            health: PoolHealth::new(),
         })
     }
 
-    /// Get a working client, reconnecting if the connection was lost.
-    async fn get(
-        &self,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, tokio_postgres::Client>, ApiError> {
+    /// Puts `new_client` in place of the connection of the pool (a brief write lock: no
+    /// statement runs under it).
+    async fn install(&self, new_client: tokio_postgres::Client) {
+        let mut guard = self.client.write().await;
+        *guard = Arc::new(new_client);
+        self.health
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The identity of the connection the pool holds now (it changes with every replacement).
+    fn generation(&self) -> u64 {
+        self.health
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A caller waited for a statement for as long as it was willing to and got no answer (a
+    /// database or a network that drops packets: the socket stays open, so `is_closed()` stays
+    /// false), and gave the statement up by dropping its future. That is safe for the protocol
+    /// (the driver discards the late answer) but leaves the connection behind a request that
+    /// may never be answered: every later statement on it queues there too. So the connection
+    /// the pool holds now is not handed out again: the next `get()` replaces it, for all
+    /// callers. The connection a waiting statement is on is the current one unless something
+    /// replaced it meanwhile (`force_reconnect`, rare): then the new one is condemned by
+    /// mistake and replaced once more, which costs a reconnect and nothing else. Returns
+    /// whether this is the FIRST report about that connection, so that an outage is logged
+    /// once, not once per caller.
+    fn mark_stalled(&self) -> bool {
+        let current = self.generation();
+        self.health
+            .stalled
+            .swap(current, std::sync::atomic::Ordering::SeqCst)
+            != current
+    }
+
+    /// Is the connection the pool holds one that must not be used again? Read under the
+    /// pool's lock (a replacement needs the write lock), so it is exact.
+    fn is_unusable(&self, client: &tokio_postgres::Client) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        client.is_closed()
+            || self.health.stalled.load(SeqCst) == self.health.generation.load(SeqCst)
+    }
+
+    /// Get a working client, reconnecting if the connection was lost or stalled.
+    async fn get(&self) -> Result<PgConn, ApiError> {
         // Fast path: connection alive
         {
-            let guard = self.client.read().await;
-            if !guard.is_closed() {
-                return Ok(guard);
+            let current = self.client.read().await;
+            if !self.is_unusable(&current) {
+                return Ok(PgConn(current.clone()));
             }
         }
-        // Slow path: reconnect
-        let mut guard = self.client.write().await;
-        if guard.is_closed() {
-            info!("reconnecting to database");
-            match connect_postgres(&self.conn_str, "reconnect").await {
-                Ok(new_client) => {
-                    *guard = new_client;
-                    info!("database reconnected");
-                }
-                Err(e) => {
-                    // The whole chain (`{e:#}`): the context says WHAT failed, the causes say WHY
-                    // (connection refused, a refused password, a missing database). The chain of a
-                    // connect error carries the driver's and the server's messages, never the
-                    // connection string or the password; a test pins it (VEZHA-182 TL review).
-                    error!(e = %format_args!("{e:#}"), "database reconnect failed");
-                    return Err(ApiError::internal(
-                        0x00090001,
-                        "database temporarily unavailable",
-                    ));
-                }
+        // Slow path: reconnect, one caller at a time
+        let _reconnecting = self.health.reconnecting.lock().await;
+        {
+            // somebody else may have replaced it while this caller waited its turn
+            let current = self.client.read().await;
+            if !self.is_unusable(&current) {
+                return Ok(PgConn(current.clone()));
             }
         }
-        drop(guard);
-        Ok(self.client.read().await)
+        info!("reconnecting to database");
+        match connect_postgres(&self.conn_str, "reconnect").await {
+            Ok(new_client) => {
+                self.install(new_client).await;
+                info!("database reconnected");
+            }
+            Err(e) => {
+                // The whole chain (`{e:#}`): the context says WHAT failed, the causes say WHY
+                // (connection refused, a refused password, a missing database). The chain of a
+                // connect error carries the driver's and the server's messages, never the
+                // connection string or the password; a test pins it (VEZHA-182 TL review).
+                error!(e = %format_args!("{e:#}"), "database reconnect failed");
+                return Err(ApiError::internal(
+                    0x00090001,
+                    "database temporarily unavailable",
+                ));
+            }
+        }
+        Ok(PgConn(self.client.read().await.clone()))
     }
 
     /// Get raw client reference (for code that holds its own lock).
     #[allow(dead_code)]
-    fn raw(&self) -> &Arc<tokio::sync::RwLock<tokio_postgres::Client>> {
+    fn raw(&self) -> &Arc<tokio::sync::RwLock<Arc<tokio_postgres::Client>>> {
         &self.client
     }
 
@@ -225,10 +316,10 @@ impl PgPool {
     /// Used as recovery after a transient query failure (e.g. "Closed"
     /// error from a connection that died mid-operation).
     pub async fn force_reconnect(&self) {
-        let mut guard = self.client.write().await;
+        let _reconnecting = self.health.reconnecting.lock().await;
         match connect_postgres(&self.conn_str, "force-reconnect").await {
             Ok(new_client) => {
-                *guard = new_client;
+                self.install(new_client).await;
                 info!("database force-reconnected");
             }
             Err(e) => {
@@ -3303,13 +3394,17 @@ async fn build_app_state_from(
         let pool = PgPool::new(connection, "business").await?;
         {
             let mut client_guard = pool.client.write().await;
-            client_guard
+            // the pool was created a line ago: nobody else shares the connection yet, which
+            // the transaction of the legacy-user sync needs (`&mut`)
+            let client = Arc::get_mut(&mut *client_guard)
+                .expect("the new pool's connection has no other holder at startup");
+            client
                 .batch_execute(BUSINESS_SCHEMA_SQL)
                 .await
                 .context("failed to ensure business database schema for business-api mode")?;
 
-            sync_legacy_users_into_app_users(&mut *client_guard).await?;
-            hydrate_store_from_business_db(&*client_guard, &mut store).await?;
+            sync_legacy_users_into_app_users(client).await?;
+            hydrate_store_from_business_db(client, &mut store).await?;
         }
         Some(pool)
     } else {
@@ -16491,12 +16586,15 @@ fn extract_streaming_token<'a>(
 ///    caller cannot reach all answer 403 or 404 and end the session. Platform admins and grant
 ///    holders are decided as at the upgrade (`AuthContext` is the one captured there).
 ///
-/// What does NOT end a session (VEZHA-96, VEZHA-139): a tick that cannot get an answer. The
-/// status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 (see
-/// [`LookupFailure::Surface`]). Both keep the session and ask again at the next tick, with NO
-/// bound, so a user revoked while this process cannot reach the database keeps the session for
-/// the length of the outage plus up to a minute (closing after N consecutive failed ticks
-/// instead is an open product decision, VEZHA-214). Only a 403 / 404 closes.
+/// What does NOT end a session (VEZHA-96, VEZHA-139, VEZHA-218): a tick that cannot get an
+/// answer. The status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 (see
+/// [`LookupFailure::Surface`]); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
+/// (a database that drops packets instead of refusing: the socket stays open and a statement
+/// waits for the operating system, minutes) is given up on and counts the same. All keep the
+/// session and ask again at the next tick, with NO bound on the number of such ticks, so a user
+/// revoked while this process cannot reach the database keeps the session for the length of the
+/// outage plus up to a minute (closing after N consecutive failed ticks instead is an open
+/// product decision, VEZHA-214). Only a 403 / 404 closes.
 ///
 /// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
 /// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
@@ -16541,8 +16639,72 @@ fn is_access_refusal(err: &ApiError) -> bool {
     err.status == StatusCode::FORBIDDEN || err.status == StatusCode::NOT_FOUND
 }
 
-/// One tick: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
+/// The longest one tick may take, connection acquisition and every query of it together
+/// (VEZHA-218). A tick that is not answered in this time is given up on, keeps the session and
+/// asks again at the next one (see `WS_REAUTH_INTERVAL`). Shorter than the interval, so a stuck
+/// tick never overlaps the next, and far longer than the primary-key lookups a tick makes on a
+/// healthy database (milliseconds) or the reconnect it may have to make first (bounded by
+/// `POSTGRES_CONNECT_TIMEOUT`, which is the same 10 s: a reconnect that the database does not
+/// answer is cut by the earlier of the two).
+const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+
+/// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
 async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck) -> SessionVerdict {
+    session_tick_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
+}
+
+/// `session_tick` with the bound as a parameter (the tests use a short one).
+///
+/// A database that drops packets (no RST: a firewall, a dead route, a failed-over node) does
+/// not fail a statement, it never answers it, and the single connection of the pool is shared:
+/// without this bound the tick waits for the operating system to give up on the socket, and the
+/// session it guards outlives its revocation for that long (VEZHA-218). On expiry the tick
+/// decides what it decides for a 503: KEEP, with a warning, and the next tick asks again.
+///
+/// The tick future is dropped when the bound runs out. That is safe for what it holds: its share
+/// of the connection is released, a statement in flight is cancelled by dropping (the driver
+/// discards the late answer and the protocol stays in step), and a reconnect in progress is
+/// abandoned before it replaces anything. What is NOT safe is asking the same connection again:
+/// the statement may sit unanswered in front of every later one, and the socket looks open. So
+/// the pool is told (`PgPool::mark_stalled`) and the next `get()`, the next tick's first step,
+/// replaces the connection instead of reusing it. The first tick after the database is
+/// reachable again therefore asks on a fresh connection, and a revoked session is closed there.
+async fn session_tick_within(
+    state: &AppState,
+    user_id: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> SessionVerdict {
+    match tokio::time::timeout(limit, ask_the_session_gates(state, user_id, recheck)).await {
+        Ok(verdict) => verdict,
+        Err(_elapsed) => {
+            // (the tick future is gone, its share of the connection with it)
+            let first_report = state.business_db.as_ref().is_none_or(PgPool::mark_stalled);
+            if first_report {
+                tracing::warn!(
+                    user_id = %user_id,
+                    bound = ?limit,
+                    "session re-check got no answer from the database within its bound; keeping the session, the connection is replaced and the next tick asks again",
+                );
+            } else {
+                // one warning per stalled connection, not one per open session and tick
+                tracing::debug!(
+                    user_id = %user_id,
+                    bound = ?limit,
+                    "session re-check got no answer from the database within its bound (still stalled)",
+                );
+            }
+            SessionVerdict::Keep
+        }
+    }
+}
+
+/// The unbounded body of a tick: the account status, then the gate of `recheck`.
+async fn ask_the_session_gates(
+    state: &AppState,
+    user_id: Uuid,
+    recheck: &SessionRecheck,
+) -> SessionVerdict {
     match reject_if_blocked_or_deleted(state, &user_id).await {
         Ok(()) => {}
         // VEZHA-96: the status could not be read at this tick (the check answers 503
