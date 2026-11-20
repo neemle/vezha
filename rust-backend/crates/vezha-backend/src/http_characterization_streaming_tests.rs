@@ -4382,6 +4382,58 @@ async fn tunnel_terminal_open_and_close_audit_rows_carry_the_user_the_server_the
     }
 }
 
+/// VEZHA-209: the terminal rows carry the address the proxy appended, never the first entry
+/// the caller wrote and never an oversized header. The server here is the real one over a
+/// loopback socket (`axum::serve` with connect info), so the peer is the test's 127.0.0.1.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_rows_ignore_a_forged_first_forwarded_entry_and_an_oversized_header()
+{
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let addr = built.socket().await.addr();
+    let agent = built.agent.as_ref().unwrap();
+    let proxy_appended = next_client_ip();
+    let huge = "z".repeat(8000);
+    let mut stored = Vec::new();
+    // (what the caller sends in X-Forwarded-For, the row it must leave)
+    for (forwarded, want) in [
+        (format!("6.6.6.6, {proxy_appended}"), proxy_appended.clone()),
+        // garbage as the proxy's entry: the TCP peer (the test's loopback), not the text
+        (huge.clone(), "127.0.0.1".to_string()),
+        ("not-an-address".to_string(), "127.0.0.1".to_string()),
+    ] {
+        let mut headers = auth(&built, Who::Owner);
+        headers.retain(|(name, _)| name != "x-forwarded-for");
+        headers.push(("x-forwarded-for".to_string(), forwarded));
+        let mark = agent.mark();
+        let WsOutcome::Open(mut ws, _) =
+            ws_connect(addr, &resolve(&built, TERMINAL_PATH), &headers).await
+        else {
+            panic!("the terminal handshake was refused");
+        };
+        agent.session_of(8, mark).await;
+        ws.send_close(1000, "bye").await;
+        stored.push(want);
+        let closed = stored.len().to_string();
+        wait_for_count(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+            &closed,
+        )
+        .await;
+    }
+    for action in ["TerminalOpen", "TerminalClose"] {
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT string_agg(COALESCE(ip, '-'), '|' ORDER BY created_at, id) FROM audit_log WHERE action = '{action}'"
+            ),
+        )
+        .await;
+        assert_eq!(rows, stored.join("|"), "{action}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_dashboard_counts_terminal_opens_of_the_last_24_hours_only() {

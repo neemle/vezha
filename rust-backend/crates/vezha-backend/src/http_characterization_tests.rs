@@ -136,7 +136,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "login_rate_limited / the XFF rotation case",
-        "the limiter keys on a client-supplied first X-Forwarded-For entry and fails open without an IP (VEZHA-64)",
+        "the limiter keys on the client address (the TRUSTED_PROXY_COUNTth X-Forwarded-For entry from the right, else the TCP peer: VEZHA-209; it was a client-supplied first entry, VEZHA-64) and fails open without an address",
     ),
     (
         "extractor error cases (400/415/422)",
@@ -865,28 +865,30 @@ async fn rate_limit_does_not_apply_to_refresh_cookie_oidc_exchange_or_logout() {
 }
 
 #[tokio::test]
-async fn rate_limit_keys_on_the_first_forwarded_for_entry_then_x_real_ip_and_fails_open_without_either()
+async fn rate_limit_keys_on_the_last_forwarded_for_entry_ignores_x_real_ip_and_fails_open_without_an_address()
  {
     assert_clean_environment();
+    // The harness plays one trusted proxy (TRUSTED_PROXY_COUNT=1): the key is the entry
+    // that proxy appended, the LAST one (VEZHA-209; before it, the first, which the
+    // client wrote). `client_ip_tests` covers the other counts and the forged cases.
     let app = TestApp::in_memory().await;
 
-    // First X-Forwarded-For entry is the key; what follows it is ignored...
+    // The last X-Forwarded-For entry is the key; what precedes it is ignored...
     let a = next_client_ip();
     let first = TestRequest::new("POST", "/api/auth/login")
         .json_body(EMPTY_LOGIN)
-        .client_ip(&format!("{a}, 203.0.113.1"));
-    let same_first_entry = TestRequest::new("POST", "/api/auth/login")
+        .client_ip(&format!("203.0.113.1, {a}"));
+    let same_last_entry = TestRequest::new("POST", "/api/auth/login")
         .json_body(EMPTY_LOGIN)
-        .client_ip(&format!("{a}, 203.0.113.2"));
+        .client_ip(&format!("203.0.113.2, {a}"));
     assert_eq!(app.fetch(first).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        app.fetch(same_first_entry).await.status,
+        app.fetch(same_last_entry).await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
 
-    // ...and because the entry is client-supplied, a client that rotates it
-    // is never limited (the limiter is only as good as the proxy that
-    // overwrites the header). Pinned as is, not endorsed.
+    // ...so rotating the part the client controls does not get a fresh bucket; only
+    // a different address in the proxy's entry does (a different client).
     for _ in 0..3 {
         assert_eq!(
             app.fetch(login(&next_client_ip())).await.status,
@@ -894,7 +896,7 @@ async fn rate_limit_keys_on_the_first_forwarded_for_entry_then_x_real_ip_and_fai
         );
     }
 
-    // X-Real-IP is used when there is no X-Forwarded-For.
+    // X-Real-IP is not read (a client can send it as easily as the other).
     let real = next_client_ip();
     let via_real_ip = || {
         TestRequest::new("POST", "/api/auth/login")
@@ -902,16 +904,15 @@ async fn rate_limit_keys_on_the_first_forwarded_for_entry_then_x_real_ip_and_fai
             .no_client_ip()
             .header("x-real-ip", &real)
     };
-    assert_eq!(
-        app.fetch(via_real_ip()).await.status,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        app.fetch(via_real_ip()).await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    for _ in 0..3 {
+        assert_eq!(
+            app.fetch(via_real_ip()).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
 
-    // With neither header the limiter fails open.
+    // With no address at all (no header, no peer: a request that did not come over a
+    // socket) the limiter fails open.
     for _ in 0..3 {
         let r = app
             .fetch(

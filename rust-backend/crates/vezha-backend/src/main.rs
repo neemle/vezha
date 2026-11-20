@@ -15,6 +15,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
+use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
 use pbkdf2::pbkdf2_hmac;
@@ -42,6 +43,9 @@ mod auth_tests;
 mod ca;
 #[cfg(test)]
 mod characterization;
+mod client_ip;
+#[cfg(test)]
+mod client_ip_tests;
 #[cfg(test)]
 mod cluster_fixture;
 mod datetime;
@@ -254,6 +258,9 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// Who counts as the caller of an HTTP request: the TCP peer, or an entry of
+    /// `X-Forwarded-For` counted from the right (`TRUSTED_PROXY_COUNT`, VEZHA-209).
+    client_ip: Arc<client_ip::ClientIpPolicy>,
 }
 
 #[derive(Clone)]
@@ -2831,6 +2838,7 @@ async fn run_business_api() -> Result<()> {
         });
     }
     let expose_swagger = should_expose_swagger_ui();
+    let trusted_proxy_count = state.client_ip.trusted_proxy_count();
 
     let app = build_router(state, expose_swagger);
 
@@ -2838,8 +2846,10 @@ async fn run_business_api() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
 
-    info!(%bind_addr, "business-api mode started");
-    axum::serve(listener, app)
+    info!(%bind_addr, trusted_proxy_count, "business-api mode started");
+    // With connect info, so the TCP peer is known to the client-address layer (VEZHA-209).
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("business-api server terminated with error")
@@ -3216,7 +3226,15 @@ fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router {
 
     // CSRF guard layered globally — it self-bypasses on safe methods,
     // bearer-auth requests, and the auth-flow exempt list.
+    //
+    // The client-address layer is the OUTERMOST one: it runs before everything else and
+    // is the only place that decides which address a request is attributed to (VEZHA-209).
+    let client_ip_policy = state.client_ip.clone();
     app.layer(axum::middleware::from_fn(csrf_guard))
+        .layer(axum::middleware::from_fn_with_state(
+            client_ip_policy,
+            client_ip::stamp_client_ip,
+        ))
         .with_state(state)
 }
 
@@ -3233,6 +3251,9 @@ struct AppConfig {
     smtp: Option<SmtpConfig>,
     geoip_path: Option<String>,
     agent_binary_dir: PathBuf,
+    /// `TRUSTED_PROXY_COUNT` (VEZHA-209): the number of reverse proxies in front of the
+    /// HTTP API; 0 (the default) trusts no forwarded header.
+    trusted_proxy_count: usize,
 }
 
 /// Directory the agent binaries are served from (fixed in the image).
@@ -3256,8 +3277,12 @@ impl AppConfig {
             }),
             _ => None,
         };
+        let trusted_proxy_count =
+            client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
+                .map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
+            trusted_proxy_count,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
@@ -3290,6 +3315,7 @@ async fn build_app_state_from(
         smtp,
         geoip_path,
         agent_binary_dir,
+        trusted_proxy_count,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3369,6 +3395,7 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
     }))
 }
 
@@ -12310,20 +12337,6 @@ async fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<AuthCont
     Ok(auth)
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
-}
-
 // ─────────────────────────────────────────────────────────────────
 // TASK-039-G — per-IP rate limit on unauthenticated auth endpoints.
 //
@@ -12354,10 +12367,14 @@ fn auth_rate_limit_map() -> &'static std::sync::Mutex<HashMap<(&'static str, Str
 /// for keying the bucket by endpoint so a login retry doesn't lock
 /// out a parallel register attempt from the same IP.
 ///
-/// Falls open if the IP can't be extracted (no x-forwarded-for, no
-/// x-real-ip, no peer info) — defensive: better to let a request
-/// through than to hard-block all unauthenticated traffic when the
-/// reverse-proxy header config is wrong on a fresh install.
+/// The client is the address `client_ip::stamp_client_ip` resolved: the TCP
+/// peer, or the `TRUSTED_PROXY_COUNT`th entry from the right of
+/// `X-Forwarded-For` (never a value the caller chose; VEZHA-209).
+///
+/// Falls open if there is no address (no peer information, which a served
+/// connection always has; only a request that did not come over a socket,
+/// as in the in-process tests, lacks it) - defensive: better to let a
+/// request through than to hard-block all unauthenticated traffic.
 fn enforce_auth_rate_limit(headers: &HeaderMap, route: &'static str) -> Result<(), ApiError> {
     let Some(ip) = extract_client_ip(headers) else {
         return Ok(());
