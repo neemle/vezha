@@ -280,7 +280,7 @@ async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_reset
     }
 }
 
-/// Collects what is logged at warn level or above on THIS thread.
+/// Collects what is logged at warn level or above.
 #[derive(Clone, Default)]
 struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -307,15 +307,40 @@ impl LogBuffer {
     }
 }
 
-fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buffer.clone())
-        .with_ansi(false)
-        .without_time()
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    (buffer, tracing::subscriber::set_default(subscriber))
+static WARNINGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+
+/// The process-wide capture of every warning (installed once, before the first event that
+/// matters). A capture scoped to the thread (`tracing::subscriber::set_default`) loses events
+/// when other tests, on other threads, reach the same `warn!` call site at the same time (the
+/// call site's cached interest is decided against the subscribers that exist at that moment):
+/// it passed quiet and failed under load (found by the flake analysis of VEZHA-165). A process-wide
+/// capture sees every event, so a test reads only the lines that name ITS subject, a UUID no
+/// other test uses. Nothing in the test process installs a global subscriber (`init_tracing`
+/// runs only in `main`).
+fn capture_warnings() -> &'static LogBuffer {
+    WARNINGS.get_or_init(|| {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other global tracing subscriber in the test process");
+        buffer
+    })
+}
+
+/// The warnings logged so far that name `subject`.
+fn warnings_about(subject: Uuid) -> String {
+    let subject = subject.to_string();
+    capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(&subject))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A code that is used up by wrong guesses is logged ONCE at warn (the guess that used it up),
@@ -324,6 +349,7 @@ fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
+    capture_warnings();
     let codes = Codes::create().await;
     let client = connect_postgres(codes.db.url(), "warn-probe")
         .await
@@ -334,16 +360,19 @@ async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
     for kind in [EnrolmentOtp::Join, EnrolmentOtp::Reconnect] {
         let subject = codes.subject(kind, 0);
         let stored = codes.stored_code(kind, 0);
-        let (log, guard) = capture_warnings();
         for guess in &wrong[..4] {
             assert!(!validate(&client, kind, subject, guess).await);
         }
-        assert_eq!(log.text(), "", "{kind:?}: four wrong guesses log nothing");
+        assert_eq!(
+            warnings_about(subject),
+            "",
+            "{kind:?}: four wrong guesses log nothing"
+        );
         assert!(
             !validate(&client, kind, subject, wrong[4]).await,
             "the fifth, wrong, guess"
         );
-        let text = log.text();
+        let text = warnings_about(subject);
         assert_eq!(
             text.lines().count(),
             1,
@@ -368,13 +397,15 @@ async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
             !validate(&client, kind, subject, &stored).await,
             "the right code is locked out"
         );
-        assert_eq!(log.text(), text, "{kind:?}: nothing more is logged");
-        drop(guard);
+        assert_eq!(
+            warnings_about(subject),
+            text,
+            "{kind:?}: nothing more is logged"
+        );
 
         // a code redeemed by the right guess as its fifth attempt logs nothing
         let subject = codes.subject(kind, 1);
         let stored = codes.stored_code(kind, 1);
-        let (log, guard) = capture_warnings();
         for guess in &wrong[..4] {
             assert!(!validate(&client, kind, subject, guess).await);
         }
@@ -382,8 +413,7 @@ async fn the_warning_for_a_used_up_code_names_the_subject_and_never_a_code() {
             validate(&client, kind, subject, &stored).await,
             "{kind:?}: the right code as the fifth attempt"
         );
-        assert_eq!(log.text(), "", "{kind:?}");
-        drop(guard);
+        assert_eq!(warnings_about(subject), "", "{kind:?}");
     }
 }
 
