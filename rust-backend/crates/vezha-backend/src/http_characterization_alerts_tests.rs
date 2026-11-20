@@ -4811,6 +4811,46 @@ async fn two_creates_that_both_pass_the_guard_are_repaired_by_taking_back_their_
     );
 }
 
+/// QA: the lock decision INSIDE the lifetime statement, through the route. With one lifetime
+/// attempt left and a fresh code (five per-code attempts), five guesses arrive at once: all of them
+/// can pass the early read of the lock (nothing is locked yet) and all of them take a per-code
+/// attempt, but exactly one gets the last lifetime attempt and is compared; the other four are
+/// refused 429 `0x0006001B` by the statement, never compared, and the lock stands. (A planted
+/// failure that let a statement-refused attempt through to the comparison survived every other test:
+/// the early read hides the statement in all but a race.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn five_parallel_guesses_with_one_lifetime_attempt_left_compare_exactly_one() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    for round in 0..12 {
+        run_sql(
+            &built,
+            "UPDATE notification_channels SET verify_failures = 24, verify_locked_until = NULL, \
+             verified = false WHERE id = '{viewer_channel_id}'",
+        )
+        .await;
+        rearm_viewer_code(&built).await;
+        let guesses: Vec<String> = (0..5).map(|i| format!("{:06}", 200_000 + i)).collect();
+        let answers = futures_util::future::join_all(
+            guesses
+                .iter()
+                .map(|guess| verify_with(&built, Who::Viewer, VERIFY_OTP, guess)),
+        )
+        .await;
+        let compared = answers.iter().filter(|a| is_refused_code(a)).count();
+        let locked = answers.iter().filter(|a| is_channel_locked(a)).count();
+        assert_eq!(
+            (compared, locked),
+            (1, 4),
+            "round {round}: {:?}",
+            answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+        );
+        assert_eq!(viewer_channel_column(&built, "verify_failures").await, "25");
+        assert_eq!(viewer_channel_column(&built, "verified").await, "false");
+    }
+}
+
 /// QA: who can lock what. send-otp and verify-otp answer another user's channel with 403 before
 /// anything is counted: a member can neither burn another member's lifetime attempts (lock the
 /// channel) nor make the platform mail its address through the other member's channel.
