@@ -209,9 +209,14 @@ async fn the_failure_is_logged_on_the_server() {
     assert_eq!(ours.len(), 1, "exactly one line from db(): {mine:?}");
     let line = ours[0];
     assert!(line.contains("ERROR"), "an operator-visible level: {line}");
+    // the line is the message and the pool's error, nothing else: no other field (a connection
+    // string, a host) can be added to it unnoticed (QA of VEZHA-182)
     assert!(
-        line.contains("database temporarily unavailable"),
-        "the error itself (the pool's, which logs its own cause as well): {line}"
+        line.ends_with(
+            "grpc: business database unavailable err=ApiError { status: 500, code: 589825, \
+             message: \"database temporarily unavailable\" }"
+        ),
+        "the error itself (the pool's, which logs its own cause as well), and nothing else: {line}"
     );
 }
 
