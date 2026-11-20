@@ -5,5 +5,5 @@
 #   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -- --ignored`
 # Raise a floor when tests are added (the gate prints the exact line); lower it only in the
 # same commit that removes tests on purpose.
-plain 308
+plain 309
 db 291

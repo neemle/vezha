@@ -3734,7 +3734,8 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     )
     .await;
     wait_hub_routes_to(&hub, server, &second).await;
-    let mark = second.mark();
+    // (every command the new stream ever received is checked below: the relay of a closed tunnel
+    // sends its stop right after the close, which can be before any mark taken here)
     // the OLD stream is still open (not ended), yet its three sockets close with the
     // registration of the newer one
     old.expect_all_closed("when the newer stream registered")
@@ -3755,9 +3756,10 @@ async fn tunnels_opened_on_the_old_stream_close_when_a_newer_stream_replaces_it(
     // the server is still online on the new stream, and nobody was told to stop anything
     assert!(hub.is_online(server).await);
     assert_eq!(hub.tunnel_count().await, 0);
-    assert_no_command_for(&second, mark, &old.sessions()).await;
+    assert_no_command_for(&second, 0, &old.sessions()).await;
 
     // what the user sees next: a new terminal on the new stream works
+    let mark = second.mark();
     let (mut again, session) = open_tunnel_on(&built, &second, Who::Owner, TERMINAL_PATH, 8).await;
     assert_ne!(session, old.terminal.1);
     again.send_binary(b"after the reconnect").await;
@@ -3804,7 +3806,6 @@ async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_strea
     old.expect_all_closed("when the newer stream registered")
         .await;
     assert_eq!(hub.tunnel_count().await, 3);
-    let mark = second.mark();
 
     let cleanups = hub.stream_cleanups();
     built.agent.as_mut().unwrap().disconnect();
@@ -3824,7 +3825,9 @@ async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_strea
         "1",
     )
     .await;
-    assert_no_command_for(&second, mark, &old.sessions()).await;
+    // (from the first command the new stream ever received: the stop of a closed tunnel goes
+    // out right after the close, before any mark taken after the registration)
+    assert_no_command_for(&second, 0, &old.sessions()).await;
 
     // when the new stream ends too, its tunnels close and the second close row is written
     drop(second);
@@ -3925,6 +3928,10 @@ async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_e
     second.disconnect();
     wait_for_stream_cleanups(&hub, cleanups + 2).await;
     assert_eq!(hub.tunnel_count().await, 3);
+    // nobody was told to stop the sessions of a stream that was replaced
+    assert_no_command_for(&second, 0, &first.sessions()).await;
+    assert_no_command_for(&third, 0, &first.sessions()).await;
+    assert_no_command_for(&third, 0, &on_second.sessions()).await;
     on_third
         .expect_all_relay(&third, "after two older streams ended")
         .await;

@@ -1581,6 +1581,16 @@ async fn the_first_registration_of_a_server_and_a_registration_after_its_stream_
 /// generation, and the sweep follows.
 #[tokio::test]
 async fn the_sweep_of_a_registration_leaves_a_tunnel_recorded_with_that_registration() {
+    // the steps wait on each other (a held registry): a lock-order inversion hangs them, so
+    // the body is bounded and fails instead
+    bounded(
+        "the_sweep_of_a_registration_leaves_a_tunnel_recorded_with_that_registration",
+        sweep_leaves_a_recorded_tunnel_body(),
+    )
+    .await;
+}
+
+async fn sweep_leaves_a_recorded_tunnel_body() {
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (first, _first_rx) = open_stream(&hub, server).await;
@@ -1821,6 +1831,15 @@ async fn a_command_for_a_tunnel_that_was_never_recorded_reaches_nobody() {
 /// reach the newer stream: it cannot rely on the flag, only on the generation.
 #[tokio::test]
 async fn a_command_for_a_tunnel_does_not_reach_a_newer_stream_before_the_sweep_has_run() {
+    // bounded for the same reason as the registration test above
+    bounded(
+        "a_command_for_a_tunnel_does_not_reach_a_newer_stream_before_the_sweep_has_run",
+        command_before_the_sweep_body(),
+    )
+    .await;
+}
+
+async fn command_before_the_sweep_body() {
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (first, _first_rx) = open_stream(&hub, server).await;
@@ -1917,4 +1936,30 @@ async fn flag_before_close_body() {
         late, 0,
         "in {late} of {ROUNDS} rounds the receiver read its channel closed before the flag was set"
     );
+}
+
+/// The three tunnel kinds (terminal, VNC, docker exec) start their session with
+/// `fire_command_on_tunnel`, which sends to the stream the tunnel was recorded on. The window of
+/// the race that call closes is the time between two statements, so no behavioural test can drive
+/// the call sites in `main.rs` (a plain `fire_command` there passed every test, planted failure
+/// `Ti` of the VEZHA-199 TL review): this pins the call sites by reading the source, like the
+/// guards of suite 6 do for the tests of other tickets.
+#[test]
+fn the_three_tunnel_kinds_start_their_session_through_fire_command_on_tunnel() {
+    let main = include_str!("main.rs");
+    assert_eq!(
+        main.matches("fire_command_on_tunnel(&tunnel_guard").count(),
+        3,
+        "a tunnel kind lost its start command through fire_command_on_tunnel (terminal, VNC, exec)"
+    );
+    for plain in [
+        "fire_command(server_id, 8, params)",
+        "fire_command(server_id, start_cmd, params)",
+        "fire_command(server_id, 16, params)",
+    ] {
+        assert!(
+            !main.contains(plain),
+            "a start command is sent to whichever stream is current again: {plain}"
+        );
+    }
 }
