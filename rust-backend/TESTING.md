@@ -876,7 +876,7 @@ accident). Now:
   round. `register_tunnel_guarded` holds the `tunnel_senders` write lock, reads the generation under the
   `connections` read lock and inserts, as one step; `deregister_if_current` takes `connections` and then
   `latest_telemetry`, releases both, and only then takes `tunnel_senders` for the sweep of its generation.
-  So an entry can never be added to a generation after that generation's sweep.
+  So an entry can never be added to a generation after that generation's sweep. The sweep takes the write lock, so no reader may hold the lock across a wait: `deliver_tunnel_data` clones the sender and releases the read lock before it waits for room in a full channel (VEZHA-199 QA; before, one browser that stopped reading held the end of every agent's stream, and every other agent's tunnel frames, behind its pending send).
 - **What closes what:** the end of stream G closes exactly the tunnels recorded with G (the three kinds,
   as many as there are, whether or not G still owned the registration), after the bytes already queued.
   Tunnels of a newer generation are untouched, so are tunnels of other servers. A tunnel opened while no
