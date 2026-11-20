@@ -24,7 +24,9 @@ The toolchain is pinned in `ci/RUST_VERSION` (the baselines are only valid for i
 has `permissions: contents: read`, uses no secret and no production credential or data; the only
 database is a throw-away container. Every script is bash (`#!/usr/bin/env bash`, `set -euo
 pipefail`, and a guard that says so when it is started with `sh`); the workflow calls them as
-`bash scripts/ci/<name>.sh`.
+`bash scripts/ci/<name>.sh`. `.gitattributes` checks out every `*.sh` with LF (VEZHA-190:
+`scripts/build-agent-*.sh` had been committed with CRLF, which fails `bash -n` and `shellcheck`), also
+on a Windows machine with `core.autocrlf=true`.
 
 **Rust version drift.** `ci/RUST_VERSION` (1.100.0) pins what these scripts run: tests,
 fmt, clippy and audit. Since VEZHA-52 the other pins follow it: the Dockerfiles use `rust:1.100`
@@ -265,8 +267,11 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
   fail on a test that has never run in CI before. Also, `release.yml` decides what to rebuild from
   `git ls-tree -r HEAD -- rust-backend/ proto/ Dockerfile.production`; the formatting commit
   changed the tree of `rust-backend/`, so the **next release rebuilds the server image** even
-  though nothing behavioural changed (expected). The pre-existing `actionlint` style note SC2129
-  in `release.yml` remains.
+  though nothing behavioural changed (expected). The `actionlint` style note SC2129 in `release.yml`
+  (the four `>> "$GITHUB_OUTPUT"` redirects of the hash step) is fixed (VEZHA-190: one `{ ...; } >>`
+  group, like the other steps of that file); `actionlint` 1.7.7 reports nothing for the workflows.
+  `shellcheck` still reports SC1007 (`CDPATH= cd`, `scripts/build-prod-image.sh`) and SC2034
+  (`scripts/test-db.sh:92`, unused loop variable), both outside this scope.
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).

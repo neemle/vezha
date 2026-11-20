@@ -85,10 +85,12 @@ jobs:
           frontend=$(git ls-tree -r HEAD -- frontend/ | sha256sum | head -c 16)
           agent_native=$(git ls-tree -r HEAD -- agent/ proto/ | sha256sum | head -c 16)
           agent_linux=$(git ls-tree -r HEAD -- agent/ proto/ docker/Dockerfile.agent-linux | sha256sum | head -c 16)
-          echo "server-hash=$server"               >> "$GITHUB_OUTPUT"
-          echo "frontend-hash=$frontend"           >> "$GITHUB_OUTPUT"
-          echo "agent-native-hash=$agent_native"   >> "$GITHUB_OUTPUT"
-          echo "agent-linux-hash=$agent_linux"     >> "$GITHUB_OUTPUT"
+          {
+            echo "server-hash=$server"
+            echo "frontend-hash=$frontend"
+            echo "agent-native-hash=$agent_native"
+            echo "agent-linux-hash=$agent_linux"
+          } >> "$GITHUB_OUTPUT"
           echo "HEAD hashes: server=$server frontend=$frontend agent-native=$agent_native agent-linux=$agent_linux"
 
       - name: Compare with previous tag

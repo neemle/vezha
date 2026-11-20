@@ -6,3 +6,8 @@ rust-backend/crates/vezha-backend/snapshots/**/*.snap text eol=lf
 # are always checked out with LF (a CRLF shebang line fails with "bash\r: No such file").
 scripts/ci/** text eol=lf
 ci/** text eol=lf
+
+# Every shell script runs on Linux or macOS, or inside a Linux container (VEZHA-190): a CRLF
+# checkout breaks bash (`case ... in\r`: syntax error) and shellcheck (SC1017). scripts/build-agent-*.sh
+# were committed with CRLF; this also renormalises them.
+*.sh text eol=lf
