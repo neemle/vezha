@@ -320,7 +320,7 @@ async fn a_code_is_never_given_out_more_than_five_times_while_a_mint_keeps_reset
 
 /// Collects what is logged at warn level or above.
 #[derive(Clone, Default)]
-struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -340,7 +340,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
 }
 
 impl LogBuffer {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
@@ -355,7 +355,7 @@ static WARNINGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
 /// capture sees every event, so a test reads only the lines that name ITS subject, a UUID no
 /// other test uses. Nothing in the test process installs a global subscriber (`init_tracing`
 /// runs only in `main`).
-fn capture_warnings() -> &'static LogBuffer {
+pub(crate) fn capture_warnings() -> &'static LogBuffer {
     WARNINGS.get_or_init(|| {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()

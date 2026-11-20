@@ -13378,12 +13378,24 @@ async fn send_email(
         &config.host,
     )?);
     let mailer = relay.port(config.port).credentials(creds).build();
+    // The log names the recipient's DOMAIN only: the address is a third party's personal data
+    // (any member can make the platform mail any address) and does not belong in log storage.
+    let recipient = mail_log_recipient(to);
     mailer.send(email).await.map_err(|e| {
-        error!(%to, %subject, %e, "failed to send email");
+        error!(recipient_domain = %recipient, %subject, %e, "failed to send email");
         ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))
     })?;
-    info!(%to, %subject, "email sent");
+    info!(recipient_domain = %recipient, %subject, "email sent");
     Ok(())
+}
+
+/// What the mail log says about a recipient: the domain after the last `@` (lower case, at most 255
+/// characters), or `-` when there is none. Never the local part, never a display name.
+fn mail_log_recipient(to: &str) -> String {
+    match to.trim().trim_end_matches('>').rsplit_once('@') {
+        Some((_, domain)) => domain.trim().to_lowercase().chars().take(255).collect(),
+        None => "-".to_string(),
+    }
 }
 
 fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
