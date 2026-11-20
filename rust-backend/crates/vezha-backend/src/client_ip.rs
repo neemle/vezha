@@ -119,12 +119,13 @@ impl ClientIpPolicy {
             return;
         }
         if self.warning_due(now) {
-            self.warnings_logged.fetch_add(1, Ordering::Relaxed);
-            warn!("{IGNORED_HEADER_WARNING}");
+            let occurrence = self.warnings_logged.fetch_add(1, Ordering::Relaxed) + 1;
+            warn!(occurrence, "{IGNORED_HEADER_WARNING}");
         }
     }
 
-    /// How many times the ignored-header warning was logged by this policy (for the tests).
+    /// How many times the ignored-header warning was logged by this policy.
+    #[cfg(test)]
     pub(crate) fn warnings_logged(&self) -> usize {
         self.warnings_logged.load(Ordering::Relaxed)
     }
@@ -228,10 +229,10 @@ pub(crate) async fn stamp_client_ip(
     let name = HeaderName::from_static(RESOLVED_HEADER);
     request.headers_mut().remove(&name);
     policy.warn_if_header_ignored(request.headers(), Instant::now());
-    if let Some(ip) = policy.resolve(request.headers(), peer) {
-        if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-            request.headers_mut().insert(name, value);
-        }
+    if let Some(ip) = policy.resolve(request.headers(), peer)
+        && let Ok(value) = HeaderValue::from_str(&ip.to_string())
+    {
+        request.headers_mut().insert(name, value);
     }
     next.run(request).await
 }

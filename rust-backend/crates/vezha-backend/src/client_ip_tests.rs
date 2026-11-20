@@ -588,6 +588,9 @@ async fn http_a_forwarded_header_with_a_count_of_zero_is_logged_once() {
 // the audit rows over a database
 // ---------------------------------------------------------------------------
 
+/// One request of the audit test: (X-Forwarded-For, X-Real-IP, peer, the stored `ip`, `-` = NULL).
+type AuditCase<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, &'a str);
+
 const WATCHES: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches";
 const ACKNOWLEDGE: &str = "/api/clusters/{cluster_id}/incidents/{incident_id}/acknowledge";
 
@@ -632,7 +635,7 @@ async fn db_the_audit_row_of_a_server_write_stores_the_trusted_address_and_nothi
     let huge_then_proxy = format!("{huge}, 203.0.113.12");
     let padded_chain = format!("{}203.0.113.14", "9.9.9.9, ".repeat(900));
     // (X-Forwarded-For, X-Real-IP, peer, what the row must hold)
-    let cases: Vec<(Option<&str>, Option<&str>, Option<&str>, &str)> = vec![
+    let cases: Vec<AuditCase> = vec![
         (Some("203.0.113.9"), None, None, "203.0.113.9"),
         (Some("6.6.6.6, 203.0.113.10"), None, None, "203.0.113.10"),
         (
