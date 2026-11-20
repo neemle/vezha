@@ -2348,6 +2348,56 @@ async fn evicting_a_stream_with_a_full_channel_does_not_wait_for_room_and_does_n
     .await;
 }
 
+/// The other side of the bound: a stalled agent that reads again WITHIN the bound still gets the
+/// stops and the notice (a bound of zero, "drop what finds no room", would lose them), in order,
+/// and the stream's channel then ends.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_agent_that_reads_again_within_the_bound_still_gets_the_stops_and_the_notice() {
+    bounded(
+        "a_stalled_agent_that_reads_again_within_the_bound_still_gets_the_stops_and_the_notice",
+        async {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (_old, mut old_rx) = open_full_stream(&hub, server).await;
+            let (_tunnel, _tunnel_rx) = open_tunnel_with_stop(&hub, server, "t", 9).await;
+            let (_new, _new_rx) = open_registered(&hub, server).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            // 4 s of the 5 s bound pass while the agent reads nothing ...
+            tokio::time::advance(EVICTION_SEND_TIMEOUT - Duration::from_secs(1)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            // ... then it reads: the command that filled the channel, the stop, the notice, the end
+            let mut lines = Vec::new();
+            while let Some(item) = old_rx.recv().await {
+                lines.push(match item.expect("ok").payload {
+                    Some(grpc::server_to_agent::Payload::Command(c)) => format!(
+                        "command {} {}",
+                        c.command_type,
+                        c.params.get("session_id").cloned().unwrap_or_default()
+                    ),
+                    Some(grpc::server_to_agent::Payload::SessionEvicted(_)) => {
+                        "evicted".to_string()
+                    }
+                    other => format!("other {other:?}"),
+                });
+            }
+            assert_eq!(
+                lines,
+                vec![
+                    "command 9 ".to_string(),
+                    "command 9 t".to_string(),
+                    "evicted".to_string()
+                ],
+                "the stops and the notice did not survive a stall shorter than the bound"
+            );
+        },
+    )
+    .await;
+}
+
 /// Nothing drains the stalled channel: at its bound the waiting notice is dropped and the hub must
 /// then hold no sender of the replaced stream any more (the stream can end, nothing leaks, and a
 /// notice is never queued late into a channel the agent has long given up on).
