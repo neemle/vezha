@@ -148,6 +148,18 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   and the `README.md` stack table use the same major.minor (`rust:1.100`); the `dtolnay/rust-toolchain`
   steps of `ci.yml` / `release.yml` read `ci/RUST_VERSION` themselves. `scripts/ci/check-toolchain-pin.sh`
   (see "One source" above) fails when they drift apart.
+- **`clippy::result_large_err` and `tonic::Status`** (VEZHA-190). `rust-backend/clippy.toml` sets
+  `large-error-threshold = 177`: `tonic::Status` is 176 bytes (clippy flags an Err variant of `>=` the
+  threshold; the default is 128), and boxing it would change the signatures the generated gRPC service
+  traits fix. That replaces the module-wide `#![allow(clippy::result_large_err)]` of `grpc_modes.rs` (23
+  sites), which also hid every future large error type of that module; now anything larger than a Status
+  is flagged everywhere in the backend. The agent (`agent/src/grpc/mod.rs`) and `fake_agent.rs` /
+  `mock-agent` still carry their own allows (the first because the agent has no clippy.toml, the others are
+  redundant now and can be dropped). A per-site allow on the 23 sites was not chosen: it would touch the
+  file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
+  (backend 171 in 26). A NEW `clippy.toml` is not tracked by cargo's fingerprint until a source file
+  changes (a warm `target/` keeps the old result): touch a source file or run `cargo clean -p vezha-backend`
+  when experimenting.
 - **Held-back dependency update.** `rust-backend/Cargo.lock` keeps `uuid` at 1.23.1 although
   1.29.x is semver-compatible: 1.29 reports the invalid-character position 0-based, which changes
   the recorded body of the `streaming/{live_telemetry,services,terminal}_invalid_server_id`

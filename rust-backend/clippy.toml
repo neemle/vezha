@@ -1,0 +1,14 @@
+# clippy configuration of the backend workspace (VEZHA-190).
+#
+# `tonic::Status` is 176 bytes and is the error type of every gRPC handler and of the helpers behind
+# them; clippy 1.100 flags `Result<_, Status>` with clippy::result_large_err (default threshold 128).
+# Boxing it would change the signatures that the generated service traits fix. The old answer was a
+# module-wide `#![allow(clippy::result_large_err)]` in grpc_modes.rs, which also hid every FUTURE
+# large error type of that module. This threshold tolerates exactly a Status-sized error and still
+# flags anything larger, in every module of the workspace.
+#
+# clippy flags an Err variant of `size >= large-error-threshold` bytes, so 177 = Status (176) + 1.
+# If tonic's Status grows, result_large_err returns at the Status sites: raise this value (and say
+# why here) or box the error. If it shrinks, nothing changes. 64-bit targets (the size is pointer-width
+# dependent; the backend is only built for x86_64 and aarch64).
+large-error-threshold = 177
