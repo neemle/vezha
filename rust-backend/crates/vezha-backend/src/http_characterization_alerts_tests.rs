@@ -4412,7 +4412,8 @@ fn the_verification_caps_are_the_agreed_numbers() {
     assert_eq!(super::EMAIL_UNVERIFIED_CHANNELS_PER_USER, 10);
     assert_eq!(super::EMAIL_VERIFY_LIFETIME_FAILURES, 25);
     assert_eq!(super::EMAIL_VERIFY_LOCK_SECONDS, 24 * 60 * 60);
-    assert!(
+    // checked when this compiles: an hour never allows more than a day
+    const _: () = assert!(
         super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_HOUR
             <= super::EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY
     );
