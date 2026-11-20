@@ -87,6 +87,11 @@ script is built like `backend-tests.sh`:
   root and as an ordinary user. `backend-tests.sh` reads only the `plain` and `db` lines of the floor file, so the
   `agent` line does not touch the backend tiers (the awk of its `floor_of` matches the first word exactly).
 
+`test-agent` is not a `needs` of any other job, like `lint-rust` and `audit-rust`: it is a check of its own, and it blocks
+a merge only if it is a required status check of the branch protection (a repository setting, not in this tree).
+`release.yml` does not run the agent tests either (its `test-backend` is the only gate of its agent builds); making
+the release wait for them is a separate change.
+
 `scripts/ci/test-agent-tests.sh` is the self-test of the script. It runs in `lint-rust`, next to the pin guard's
 self-test, because it needs no compile: it runs the script against a fake `cargo` that prints canned
 `test result:` lines and checks the exit status and the message for the floor met exactly (no notice),
