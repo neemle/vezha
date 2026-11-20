@@ -72,6 +72,42 @@ fn the_helper_that_compares_the_codes_is_the_constant_time_one() {
     }
 }
 
+const MAIN_SOURCE: &str = include_str!("main.rs");
+
+/// QA (VEZHA-165): the previous test pins that the enrolment path CALLS `constant_time_eq`, but
+/// a helper rewritten with an early exit on the first differing byte answers every case of that
+/// test the same way and would have passed. Timing cannot be observed through an answer, so the
+/// helper's source is pinned: the length check is the only `return`, the loop only accumulates,
+/// and the verdict is read once at the end.
+#[test]
+fn the_constant_time_helper_has_no_early_exit_besides_its_length_check() {
+    let start = MAIN_SOURCE
+        .find("fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {")
+        .expect("constant_time_eq exists in main.rs");
+    let end = MAIN_SOURCE[start..].find("\n}\n").expect("the helper ends") + start;
+    let body = &MAIN_SOURCE[start..end];
+    assert_eq!(
+        body.matches("return").count(),
+        1,
+        "only the length check may return early: {body}"
+    );
+    assert!(
+        body.contains("diff |= x ^ y;"),
+        "the loop must accumulate the difference: {body}"
+    );
+    assert!(
+        !body.contains("break")
+            && !body.contains("?;")
+            && !body.contains(".all(")
+            && !body.contains(".any("),
+        "no short-circuit in the comparison: {body}"
+    );
+    assert!(
+        body.trim_end().ends_with("diff == 0"),
+        "the verdict must be read once, at the end: {body}"
+    );
+}
+
 /// Two clusters, each with a server, an owner, and a stored code of each kind.
 struct Codes {
     db: TestDb,
