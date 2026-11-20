@@ -278,14 +278,25 @@ To update Vezha to a new version:
    (e.g. `ghcr.io/neemle/vezha:0.0.3`)
 2. Redeploy the stack in Portainer or run:
    ```bash
-   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_business-api
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_enrollment
+   docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_business-api
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_ingress
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_live-view
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_alert-evaluator
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_notifications
    docker service update --image ghcr.io/neemle/vezha:0.0.3 vezha_audit-export
    ```
+
+   **Join and reconnect codes (VEZHA-165).** A join or reconnect code takes 5 guesses and is then
+   locked; the count lives in the `attempts` column that the first start of the new image adds,
+   and only the new image counts it or resets it when a code is minted. Update `vezha_enrollment`
+   BEFORE `vezha_business-api` (as above), so that no old-image enrollment replica is left taking
+   uncounted guesses while codes are being minted. If you run more than one `enrollment` replica,
+   update it with `--update-parallelism 0` (all tasks at once): a rolling update leaves old and
+   new replicas side by side, and an old replica accepts any number of uncounted guesses and the
+   right code on a locked row. A code that an old `business-api` replica minted over a locked
+   one stays locked (its mint does not reset the count): once the update is finished, ask an
+   Admin to generate a new code.
 
 ---
 
