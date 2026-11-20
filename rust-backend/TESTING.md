@@ -58,6 +58,37 @@ cd rust-backend
 cargo test -p vezha-backend -- --ignored --test-threads 8
 ```
 
+**The server needs `max_connections` of at least 100** (VEZHA-238; Postgres's own default, and what
+`scripts/ci/start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` pass explicitly as
+`-c max_connections=100`, so no run depends on a default). The tier peaks at about 60 open connections
+at 8 threads (the six forty-connection race tests of VEZHA-102, VEZHA-165 and VEZHA-201 hold 40 each,
+one at a time, see `BULK_CONNECTIONS`). The harness reads `SHOW max_connections` once per process, when
+the first test database is created, and below the need (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`)
+every `TestDb::create` fails at once with the same message (`the disposable Postgres allows only
+max_connections=48, but the database test tier needs at least 100 ...`, with the fix) instead of
+`FATAL: sorry, too many clients already` in whichever test connects next. The forty-connection tests
+stay at forty (they are the evidence that the attempt limits hold under 40 concurrent connections;
+halving them would only move the cliff). Another server: `postgres -c max_connections=100` or
+`max_connections = 100` in `postgresql.conf`, and a restart. A container made by an older
+`test-db` script has the default, 100, and needs nothing. (The need is checked against
+`max_connections` itself: the test connections are the superuser's, which may also use the
+`superuser_reserved_connections` slots; replication slots, WAL senders and autovacuum workers
+do not count against it. A server that is so small that it refuses even the admin session of a
+creation, before the check can run, answers with `FATAL: sorry, too many clients already`; the
+harness adds the same pointer to that error: `the disposable Postgres has no free connection ...`.
+In a run at `max_connections=20`, 15 of the 309 tests met this instead of the refusal text.) The official `postgres:18` fallback of section 4 starts with the same
+default, 100; add `-c max_connections=100` after the image name there too if you want it explicit.
+
+`scripts/ci/test-db-capacity.sh [CAP]` (QA of VEZHA-238) proves the refusal against a REAL server
+with too few connections: it starts the pinned pg.lite with `-c max_connections=CAP` (default 20,
+or uses `VEZHA_LOWCAP_DATABASE_URL`), runs `backend-tests.sh db` and checks that the tier fails
+fast, with exactly one distinct refusal message, no bare `FATAL: sorry, too many clients already` (one that lacks the harness's pointer), no
+`LEAKED DATABASE` line, one closing message from the gate and no database or template left on the
+server. It is not in the CI workflow (it needs a second Postgres); run it when the harness or the
+gate changes. The pieces that need no server are plain tests in `pg_test_harness.rs`: the leak line
+reaches the raw stderr of a passing test (a child run of the test binary), and the gate script
+`backend-tests.sh` reacts to the leak line and to the refusal in a canned log (a fake `cargo`).
+
 `--test-threads 1` works too. Without `--ignored` they are skipped, and
 `cargo test` stays green with no server. Without `VEZHA_TEST_DATABASE_URL` an
 `--ignored` run fails with a message that points here.
@@ -234,13 +265,13 @@ How the runner behaves (details in the `characterization.rs` header):
   its snapshot tier and runs its 82 dedicated tests beside it (the longest wait in
   any of them is the 15 s SSE keep-alive). The whole `--ignored` run (all suites
   and the other database tests, `--test-threads 8`) is about 110-120 s on the
-  Windows development machine (320 since the TL test of VEZHA-231 in `grpc_ingress_tests.rs` (a connection lost in the cluster lookup after the counted code is one error and no retry); 319 since the 8 QA tests of VEZHA-231 in `grpc_ingress_tests.rs` (the attempt counter after a retry for a join and a reconnect, the failing server insert, the failing trial licence, a reconnect that dies in the redeem, parallel requests with a failing or a dying redeem, what the caller can tell, a lost answer through a relay); 311 since the enrolment-retry tests of VEZHA-231: 6 in `grpc_ingress_tests.rs` (a statement error and a constraint error after the server record are one error and one server, a connection lost after it is not retried and the pool recovers, a statement error in the code check is not retried, a connection that dies again on the retry is retried once only, the reconnect redeem takes one attempt); 305 since the licence-label test of the VEZHA-180 TL review: `the_licence_labels_of_the_web_api_follow_the_database_date_in_every_zone`, and the default-start test of `datetime_tests.rs` now runs in four zones; 304 since the atomicity test of the VEZHA-180 QA: `the_trial_licence_and_its_assignment_are_written_together_or_not_at_all`; 303 since the licence-clock tests of VEZHA-180: 3 more in `grpc_ingress_tests.rs` (a fresh enrolment and the day boundary in four database time zones, the policy refresh in two) and 1 in `alert_eval/tests.rs`; 299 tests since the call-cancelled test of the VEZHA-175 TL review; 298 since its refused-streams test (the refused streams are told to reconnect when the owner ends); 297 since the eviction tests of VEZHA-175: 2 more in `http_characterization_streaming_tests.rs` (the new stream untouched while the old one is evicted; the old sessions stopped before the notice, sockets closed), 4 in `grpc_ingress_tests.rs` (two live processes and the flap breaker, an unevicted older stream cannot publish, an evicted stream stuck on a stalled consumer, concurrent duplicates); 291 since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
+  Windows development machine (326 since the creator test of the VEZHA-238 TL review in `pg_test_harness.rs` (`both_creators_refuse_a_server_with_fewer_connections_than_asked_and_make_nothing`: both creators obey the capacity verdict, with a need of the test's own); 325 since the sweep-wiring test of the VEZHA-238 TL review in `pg_test_harness.rs` (`a_cleanup_that_works_sweeps_the_databases_an_earlier_cleanup_could_not_remove`: the guard's own cleanup sweeps the process-wide list); 324 since the two capacity tests of the VEZHA-238 QA in `pg_test_harness.rs`: `a_real_server_with_fewer_connections_than_asked_is_refused_alike_to_every_caller`, `a_failed_read_of_max_connections_is_an_error_of_its_own_and_is_not_remembered`; 322 since the two cleanup tests of VEZHA-238 in `pg_test_harness.rs`: `removing_a_database_twice_or_one_that_never_existed_is_harmless`, `a_database_a_cleanup_could_not_remove_is_removed_by_the_next_sweep`; 320 since the TL test of VEZHA-231 in `grpc_ingress_tests.rs` (a connection lost in the cluster lookup after the counted code is one error and no retry); 319 since the 8 QA tests of VEZHA-231 in `grpc_ingress_tests.rs` (the attempt counter after a retry for a join and a reconnect, the failing server insert, the failing trial licence, a reconnect that dies in the redeem, parallel requests with a failing or a dying redeem, what the caller can tell, a lost answer through a relay); 311 since the enrolment-retry tests of VEZHA-231: 6 in `grpc_ingress_tests.rs` (a statement error and a constraint error after the server record are one error and one server, a connection lost after it is not retried and the pool recovers, a statement error in the code check is not retried, a connection that dies again on the retry is retried once only, the reconnect redeem takes one attempt); 305 since the licence-label test of the VEZHA-180 TL review: `the_licence_labels_of_the_web_api_follow_the_database_date_in_every_zone`, and the default-start test of `datetime_tests.rs` now runs in four zones; 304 since the atomicity test of the VEZHA-180 QA: `the_trial_licence_and_its_assignment_are_written_together_or_not_at_all`; 303 since the licence-clock tests of VEZHA-180: 3 more in `grpc_ingress_tests.rs` (a fresh enrolment and the day boundary in four database time zones, the policy refresh in two) and 1 in `alert_eval/tests.rs`; 299 tests since the call-cancelled test of the VEZHA-175 TL review; 298 since its refused-streams test (the refused streams are told to reconnect when the owner ends); 297 since the eviction tests of VEZHA-175: 2 more in `http_characterization_streaming_tests.rs` (the new stream untouched while the old one is evicted; the old sessions stopped before the notice, sockets closed), 4 in `grpc_ingress_tests.rs` (two live processes and the flap breaker, an unevicted older stream cannot publish, an evicted stream stuck on a stalled consumer, concurrent duplicates); 291 since the race test of the VEZHA-199 QA: 1 more in `http_characterization_streaming_tests.rs`; 290 since the tunnel tests of VEZHA-199: 6 more in `http_characterization_streaming_tests.rs` (tunnels of an ended stream close, tunnels of a newer stream stay); 284 since the TL review of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs` (the +tag folding, the per-user daily cap, the stored code removed with its channel, the mail log by domain); 277 since the QA of VEZHA-201: 7 more in `http_characterization_alerts_tests.rs`; 270 since the email-verification abuse caps of VEZHA-201: 20 in `http_characterization_alerts_tests.rs`; 250 since the enrolment-code attempt limit of VEZHA-165: 8 in `grpc_ingress_tests.rs`, 3 in `enrolment_otp_tests.rs`; 239 since the whole-database refusal test of the VEZHA-197 QA, 238 since the OTP role tests of VEZHA-197, 232 since the id, service-name and tail tests of VEZHA-196, 226 since the agent-stop test of the VEZHA-139 QA, 225 since the session re-check tests of VEZHA-139, 203 since the container-logs role tests of VEZHA-141, 201 since the token-route test of the VEZHA-96 tech lead review, 200 since the missing-row test of the VEZHA-96 QA, 199 since the fail-closed status lookup of VEZHA-96, 198 since its pins, 193 since the refused-reply audit test of the VEZHA-104 tech lead review, 192 since the integrity and forensic role-gate and audit tests of VEZHA-104, 188 since their allowed-caller pins, 186 since the audit-log role tests of VEZHA-138, 183 since the re-arm race test of the VEZHA-102 tech lead review, 182 since the verify-otp attempt limit of VEZHA-102, 175 since its first pins, 173 since the VEZHA-153 reconnect tests, 171 since the role-gate tests of the VEZHA-137 QA, 169 since the service-control role tests of VEZHA-137, 167 since the licence-ownership tests of VEZHA-73,
   162 since the date-time tests of VEZHA-52 phase 3, 152 before: the suites' tiers, suite 4's and suite
   5's dedicated tests, suite 6's 50 database tests (about 9 s on their own at 8
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (370 tests since the 4 QA tests of VEZHA-231 in `grpc_modes/enrolment_retry_tests.rs` (the pool's refusal is answered at once, a closed connection whose reconnect fails, the SQLSTATEs of connecting and of the protocol, nothing of the class in the Display or the wire form); 366 since the 7 tests of VEZHA-231 in `grpc_modes/enrolment_retry_tests.rs` (the classifier against real driver errors, the retry policy with a counting step, a pin on where the retry sits); 359 since the scanner test of the VEZHA-180 QA (`the_pin_of_the_licence_paths_sees_code_and_only_code`: the source pin now blanks comments and literals, cuts the inline test module and looks for the identifiers `today`, `tomorrow`, `now_utc`, `unix_now`); 358 since the source pin of the licence paths of VEZHA-180; 357 tests since the TL review of VEZHA-182 (one more in `grpc_modes/db_outage_tests.rs`: the reconnect failure logs the connection error chain and never the connection string); 356 since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 354 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 346 since the 7 tests of the VEZHA-175 TL review in `agent_hub_tests.rs`; 339 since the 6 QA tests of VEZHA-175 in `agent_hub_tests.rs`; 333 since the 24 tests of VEZHA-175 in `agent_hub_tests.rs` (the eviction, the stops before the notice, a full channel and a stalled agent that reads again within the bound, the telemetry guard with its race run one step at a time, the flap breaker, two stress tests, a source pin); 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
+  the plain `cargo test` suite (380 tests since the five QA tests of VEZHA-238 in `pg_test_harness.rs` (an unreachable server is a connection error and no capacity message; a server with no free connection is explained; the leak line survives the capture of a passing test, with its child test; the gate script on canned logs); 375 since the five harness tests of VEZHA-238 in `pg_test_harness.rs`: the refusal of a server with too few connections, the pin of the two creators' capacity check, the pin of the scripts' `-c max_connections=100`, the retry helper, the cleanup that cannot connect; 370 tests since the 4 QA tests of VEZHA-231 in `grpc_modes/enrolment_retry_tests.rs` (the pool's refusal is answered at once, a closed connection whose reconnect fails, the SQLSTATEs of connecting and of the protocol, nothing of the class in the Display or the wire form); 366 since the 7 tests of VEZHA-231 in `grpc_modes/enrolment_retry_tests.rs` (the classifier against real driver errors, the retry policy with a counting step, a pin on where the retry sits); 359 since the scanner test of the VEZHA-180 QA (`the_pin_of_the_licence_paths_sees_code_and_only_code`: the source pin now blanks comments and literals, cuts the inline test module and looks for the identifiers `today`, `tomorrow`, `now_utc`, `unix_now`); 358 since the source pin of the licence paths of VEZHA-180; 357 tests since the TL review of VEZHA-182 (one more in `grpc_modes/db_outage_tests.rs`: the reconnect failure logs the connection error chain and never the connection string); 356 since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 354 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 346 since the 7 tests of the VEZHA-175 TL review in `agent_hub_tests.rs`; 339 since the 6 QA tests of VEZHA-175 in `agent_hub_tests.rs`; 333 since the 24 tests of VEZHA-175 in `agent_hub_tests.rs` (the eviction, the stops before the notice, a full channel and a stalled agent that reads again within the bound, the telemetry guard with its race run one step at a time, the flap breaker, two stress tests, a source pin); 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
 - Under CPU load the in-memory tier used to fail on its `/metrics` cases (`health_auth/metrics_with_admin_token`,
   `_with_user_token`, and `_with_garbage_token` with `0x0001001D` in place of `0x0001001E`): 3 runs of 5 of the
   whole plain tier under 48 busy loops, on the base too (VEZHA-182 TL review). The cause is not the cases: the suite
@@ -596,7 +627,7 @@ an agent that is really connected to the hub.
   columns on `notification_channels` and the `email_verification_sends` table, added by the start-up
   schema script only (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`; tested on an existing
   database with rows, twice). The clock is a parameter of the two statements, so the windows and the lock
-  expire in tests without waiting. The disposable Postgres allows 100 connections and the tier runs eight
+  expire in tests without waiting. The disposable Postgres allows 100 connections (set explicitly, and checked by the harness: section 2, VEZHA-238) and the tier runs eight
   tests at a time, so the tests that open 16 to 40 connections at once (the attempt races of VEZHA-102,
   VEZHA-165 and VEZHA-201) take turns through `pg_test_harness::BULK_CONNECTIONS`; without it
   `FATAL: sorry, too many clients already` hit whichever test connected next (seen while planting
@@ -1288,7 +1319,14 @@ async fn my_test() {
    dropped and rebuilt under the lock.
 5. When a `TestDb` is dropped - after success, an error or a panic - its database is
    removed on a separate thread with its own runtime (`DROP DATABASE ... WITH
-   (FORCE)`, so open connections do not block it).
+   (FORCE)`, so open connections do not block it). The removal is idempotent (a
+   database that is already gone is a success) and retried: the connection and the
+   statement up to 5 times, pausing 0.25 s, 0.5 s, ... between attempts (VEZHA-238).
+   A database that could not be removed after all attempts is written to the raw
+   stderr (it survives the capture of a passing test) as `pg_test_harness: LEAKED
+   DATABASE <name>: ... Remove it by hand: DROP DATABASE <name> WITH (FORCE);`, is
+   remembered, and is retried by the next cleanup that works in the same process.
+   `scripts/ci/backend-tests.sh` fails the database tier when its log holds that line.
 
 The smoke tests in `pg_test_harness.rs` prove: two tests running in parallel see
 only their own rows, the database is gone after a panicking test, and the template is
@@ -1297,7 +1335,8 @@ built exactly once under concurrent first use.
 ### Stale databases
 
 Databases are only left behind when a test process is killed hard (`kill -9`, power
-loss, closing the terminal mid-run). Find them:
+loss, closing the terminal mid-run) or when the server cannot be reached for the whole
+retry window of the cleanup (the `LEAKED DATABASE` line above). Find them:
 
 ```sql
 SELECT datname FROM pg_database WHERE datname LIKE 'vezha\_t\_%' ORDER BY datname;  -- leftovers
@@ -1307,7 +1346,18 @@ SELECT datname, datistemplate FROM pg_database WHERE datname LIKE 'vezha\_tpl\_%
 (Escape the underscores: `vezha_t_%` unescaped would also match `vezha_tpl_...`.)
 Remove a leftover with `DROP DATABASE <name> WITH (FORCE);`. An old template (from
 before a schema change) needs `ALTER DATABASE <name> IS_TEMPLATE false;` first. Or
-simply remove the whole container (`docker rm vezha-test-db`).
+simply remove the whole container (`docker rm vezha-test-db`). To remove every leftover
+test database at once (never while a test run is using the server):
+
+```sql
+SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM pg_database
+ WHERE datname ~ '^vezha_t_[0-9a-f]{32}$' \gexec
+```
+
+A leftover never poisons the next run: the names are fresh UUIDs, and a half-built template
+(never marked complete) is dropped and rebuilt by the next run. Only the disk is held until it
+is removed. Nothing sweeps leftovers of an earlier process: the in-process sweep of
+`pg_test_harness.rs` only repairs the leaks of its own run (VEZHA-238 QA).
 
 ## 4. Image: tag, digest, fallback
 

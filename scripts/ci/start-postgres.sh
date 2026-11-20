@@ -39,7 +39,12 @@ else
   args+=(-p "127.0.0.1:${port}:5432")
   host=127.0.0.1
 fi
-args+=("$IMAGE")
+# Everything after the image goes to postgres itself (pg.lite's entrypoint passes it on). The DB
+# tier peaks at about 60 connections and needs max_connections >= 100 (VEZHA-238): Postgres's default
+# is 100, but a run must not depend on a default, so it is set here. The harness
+# (pg_test_harness::REQUIRED_MAX_CONNECTIONS) refuses a server below it, and a test pins that this
+# value, scripts/test-db.sh and scripts/test-db.ps1 stay at or above it.
+args+=("$IMAGE" -c max_connections=100)
 
 echo "start-postgres: docker ${args[*]}" >&2
 docker "${args[@]}" >/dev/null

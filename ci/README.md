@@ -127,13 +127,26 @@ linux/amd64 and a linux/arm64 manifest), `POSTGRES_HOST_AUTH_METHOD=trust`, publ
 URL, the log step and the `docker stop` at the end (`if: always()`) all read those two values, and
 a re-run or a reused self-hosted runner cannot hit "name in use". Without `PG_CONTAINER` the script
 uses `vezha-ci-pg-<run id or pid>-<attempt>`.
+The server is started with `-c max_connections=100` (VEZHA-238): the tier peaks at about 60
+connections at 8 threads and needs 100, Postgres's default, which a run must not depend on. The
+harness checks `SHOW max_connections` once per process and fails every test database creation with
+one message that names the fix when it is below 100 (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`; `backend-tests.sh` repeats the message once at the end of the tier; a
+test pins that `start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` stay at or above
+it). A test database that the harness could not remove after retries is logged as `pg_test_harness:
+LEAKED DATABASE <name>` and `backend-tests.sh` fails the tier on that line (even when a later
+cleanup of the same run recovered the database: deliberately strict). Plain tests in
+`pg_test_harness.rs` run the real `backend-tests.sh` on canned logs (leak line, refusal, clean) and
+a child test process (the leak line reaches the raw stderr of a passing test);
+`scripts/ci/test-db-capacity.sh [CAP]` runs the whole tier against a real pg.lite started with a low
+`max_connections` (default 20) and checks one message, no bare `FATAL: sorry, too many clients` (one without the harness's pointer), no leak
+and no database left (not in the workflow: it needs a second Postgres).
 The image has no `pg_isready`, so `wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres` waits by TCP
 and then performs a Postgres protocol handshake (the port can be open while the server is still
 starting); it fails with a clear message after the timeout and never hangs.
 
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
-`ci/baselines/test-floor.txt` (`plain 370`, `db 320`; a higher count never fails and the script
+`ci/baselines/test-floor.txt` (`plain 380`, `db 326`; a higher count never fails and the script
 prints the line to raise the floor to). Each tier runs under GNU `timeout`
 (`VEZHA_CI_PLAIN_TIMEOUT` and `VEZHA_CI_DB_TIMEOUT`, 1200 s each), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
