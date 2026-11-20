@@ -1153,8 +1153,12 @@ async fn callers_that_find_the_connection_lost_share_one_reconnect() {
 /// A reconnect that fails leaves the pool usable: the lock of the reconnect is not kept, the old
 /// state is untouched, and the next caller after the database is back replaces the connection.
 /// A connection that is condemned but still OPEN is not handed out meanwhile either: the callers
-/// get the pool's error until a connection can be made (pinned as it is today: the TL may want
-/// the open connection as a fallback).
+/// get the pool's error until a connection can be made. That is DECIDED, not an accident (the TL
+/// review of VEZHA-218): a connection that a tick gave up on is suspect by definition, a
+/// statement on it may be answered never (a network that drops packets: the very case that
+/// condemns), and a caller that is answered with a 503 at once is better served than one that
+/// hangs behind it for as long as the operating system takes; a database that is only slow gets
+/// its connection replaced as soon as it can accept one.
 #[tokio::test]
 async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
@@ -1184,6 +1188,46 @@ async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
     assert_eq!(fake.accepted(), 1 + 3 + 1, "one successful reconnect");
     let err = fresh.query_opt("SELECT 1", &[]).await.unwrap_err();
     assert!(err.as_db_error().is_some(), "the new connection answers");
+}
+
+/// Callers that queue on a reconnect that FAILS share its failure (VEZHA-218 TL review): against a
+/// database that does not answer an attempt lasts the whole connect bound (10 s), and callers that
+/// each made an attempt of their own would be served one bound apart, the last one minutes late.
+/// 16 callers at once make ONE attempt and all get the pool's error; the next caller after it
+/// tries again, and the pool recovers when the database is back.
+#[tokio::test]
+async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    pool.get().await.unwrap();
+    assert!(pool.mark_stalled(pool.generation()));
+    fake.refuse_new_connections();
+    let before = fake.accepted();
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let pool = pool.clone();
+        callers.spawn(async move { pool.get().await.is_err() });
+    }
+    let mut failed = 0;
+    while let Some(done) = callers.join_next().await {
+        assert!(
+            done.unwrap(),
+            "a caller got a connection from a refusing database"
+        );
+        failed += 1;
+    }
+    assert_eq!(failed, 16);
+    assert_eq!(
+        fake.accepted(),
+        before + 1,
+        "one attempt for all the callers that waited for it"
+    );
+    assert!(pool.get().await.is_err());
+    assert_eq!(fake.accepted(), before + 2, "the next caller tries again");
+    fake.restore();
+    assert!(pool.get().await.is_ok(), "the pool recovers");
+    assert_eq!(fake.accepted(), before + 3);
 }
 
 /// Many open sessions whose ticks wait on the same stalled connection: ONE statement each on the

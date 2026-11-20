@@ -188,6 +188,13 @@ struct PoolHealth {
     /// One reconnect at a time: callers that find the connection unusable queue here and the
     /// first one replaces it for all (the write lock of the client is held only for the swap).
     reconnecting: tokio::sync::Mutex<()>,
+    /// Counts the reconnects of `get()` that FAILED. A caller that queued on `reconnecting`
+    /// while one of them ran gets its answer (the same error) instead of making an attempt of
+    /// its own: against a database that does not answer an attempt lasts the whole connect
+    /// bound (10 s), and callers that each made their own would be served one bound apart,
+    /// the last of them minutes late (VEZHA-218: a condemned connection makes every caller
+    /// try, and the database it stalled on is likely to be the one that does not answer).
+    connect_failures: std::sync::atomic::AtomicU64,
 }
 
 impl PoolHealth {
@@ -196,6 +203,7 @@ impl PoolHealth {
             generation: std::sync::atomic::AtomicU64::new(1),
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
+            connect_failures: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -297,6 +305,10 @@ impl PgPool {
             }
         }
         // Slow path: reconnect, one caller at a time
+        let failures_before = self
+            .health
+            .connect_failures
+            .load(std::sync::atomic::Ordering::SeqCst);
         let _reconnecting = self.health.reconnecting.lock().await;
         {
             // somebody else may have replaced it while this caller waited its turn
@@ -304,6 +316,19 @@ impl PgPool {
             if !self.is_unusable(&current) {
                 return Ok(Self::handed_out(&current, self.generation()));
             }
+        }
+        if self
+            .health
+            .connect_failures
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != failures_before
+        {
+            // the reconnect this caller waited for failed: that is its answer too (see
+            // `PoolHealth::connect_failures`); the next caller after it tries again
+            return Err(ApiError::internal(
+                0x00090001,
+                "database temporarily unavailable",
+            ));
         }
         info!("reconnecting to database");
         match connect_postgres(&self.conn_str, "reconnect").await {
@@ -317,6 +342,9 @@ impl PgPool {
                 // connect error carries the driver's and the server's messages, never the
                 // connection string or the password; a test pins it (VEZHA-182 TL review).
                 error!(e = %format_args!("{e:#}"), "database reconnect failed");
+                self.health
+                    .connect_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(ApiError::internal(
                     0x00090001,
                     "database temporarily unavailable",
@@ -16667,6 +16695,11 @@ fn is_access_refusal(err: &ApiError) -> bool {
 /// healthy database (milliseconds) or the reconnect it may have to make first (bounded by
 /// `POSTGRES_CONNECT_TIMEOUT`, which is the same 10 s: a reconnect that the database does not
 /// answer is cut by the earlier of the two).
+///
+/// The bound also discards a slow answer that would have come: while every tick takes longer than
+/// this, a revoked session is kept, where the late answer used to close it. That is the price of
+/// not waiting for the operating system on a socket that never answers, and it only exists in an
+/// outage (VEZHA-214: no bound on the number of kept ticks).
 const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
 /// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
