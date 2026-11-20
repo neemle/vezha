@@ -271,27 +271,84 @@ async fn a_failing_statement_answers_a_fixed_text_and_logs_the_database_error() 
     assert_eq!(status.message(), "[0x000C000D] database operation failed");
 }
 
+/// The CA initialisation site (`[0x000C0010]`, behind `db()`): a live connection whose statements
+/// fail. MintCert would fail earlier on this endpoint (the server lookup), so `ca()` is called
+/// directly. The answer is its own fixed text; the database error stays in the log (QA of VEZHA-182:
+/// the first version of these tests said no behaviour test can reach this site).
+#[tokio::test]
+async fn a_failing_ca_initialisation_answers_a_fixed_text_and_logs_the_error() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "vezha182-ca").await.unwrap();
+    let app = TestApp::in_memory().await;
+    let runtime = runtime_over(&app, pool);
+    let marker = Uuid::new_v4();
+
+    let status = async { runtime.ca().await.err() }
+        .instrument(tracing::error_span!("vezha182_probe", %marker))
+        .await
+        .expect("every statement fails, so the CA cannot be initialised");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "[0x000C0010] CA initialisation failed");
+    assert!(!status.message().contains("fault-endpoint-secret"));
+    assert!(
+        !is_transient_closed(&status),
+        "the join does not retry on this text"
+    );
+    let mine: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| line.contains(&marker.to_string()))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        mine.len() == 1
+            && mine[0].contains("ERROR")
+            && mine[0].contains("ensure_ca_credentials failed"),
+        "the failure is logged once, at ERROR: {mine:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // source pins
 // ---------------------------------------------------------------------------
 
 const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
 
-/// The production part of `grpc_modes.rs` (what precedes its first test module), without the
-/// comment lines.
+/// The production part of `grpc_modes.rs` (what precedes its first test module, and whatever is
+/// added after the last one), without the comment lines.
 fn production_source() -> String {
     let end = GRPC_MODES_SOURCE
         .find("#[cfg(test)]\nmod ip_resolution_tests {")
         .expect("the test module marker exists");
-    GRPC_MODES_SOURCE[..end]
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let resume_marker = "#[cfg(test)]\nmod db_outage_tests;";
+    let resume = GRPC_MODES_SOURCE
+        .find(resume_marker)
+        .expect("the declaration of this module exists")
+        + resume_marker.len();
+    assert!(
+        resume > end,
+        "this module is declared after the test module"
+    );
+    format!(
+        "{}\n{}",
+        &GRPC_MODES_SOURCE[..end],
+        &GRPC_MODES_SOURCE[resume..]
+    )
+    .lines()
+    .filter(|line| !line.trim_start().starts_with("//"))
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
-/// The constructors of `tonic::Status` that build an error answer.
+/// The constructors of `tonic::Status` that build an error answer (`from_error`, `with_details`
+/// and the like take the text, or the whole error, of the caller too).
 const STATUS_CONSTRUCTORS: &[&str] = &[
+    "from_error",
+    "with_details",
+    "with_details_and_metadata",
+    "with_metadata",
+    "from_header_map",
     "new",
     "cancelled",
     "unknown",
@@ -311,98 +368,199 @@ const STATUS_CONSTRUCTORS: &[&str] = &[
     "unauthenticated",
 ];
 
-/// The text between the parenthesis that opens `s` (`s` starts with it) and its mate; string
-/// literals are skipped, so a parenthesis inside a message does not count.
+/// The text between the parenthesis that opens `s` (`s` starts with it) and its mate; string and
+/// character literals are skipped, so a parenthesis or a quote inside one does not count.
 fn balanced(s: &str) -> Option<&str> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut depth = 0_usize;
-    let mut in_literal = false;
-    let mut escaped = false;
-    for (at, c) in s.char_indices() {
-        if in_literal {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_literal = false;
-            }
-            continue;
-        }
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
         match c {
-            '"' => in_literal = true,
+            '"' => {
+                // a string literal: up to the closing quote (an escaped quote does not close it)
+                i += 1;
+                while i < chars.len() && chars[i].1 != '"' {
+                    if chars[i].1 == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '\'' => {
+                if chars.get(i + 1).is_some_and(|&(_, next)| next == '\\') {
+                    // an escaped character literal: '\n', '\'', '\u{..}'
+                    i += 3;
+                    while i < chars.len() && chars[i].1 != '\'' {
+                        i += 1;
+                    }
+                } else if chars.get(i + 2).is_some_and(|&(_, close)| close == '\'') {
+                    // a plain one: 'x', '"', '('  (a lifetime has no closing quote)
+                    i += 2;
+                }
+            }
             '(' => depth += 1,
             ')' => {
-                depth -= 1;
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(&s[1..at]);
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
 
-/// Every `Status::<constructor>(..)` in `source` whose argument is anything but one plain string
-/// literal: a `format!` that interpolates something, an error turned into text, a variable. The
-/// argument text is returned.
+/// `text` is exactly one string literal with nothing to interpolate in it.
+fn is_plain_literal(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(',').trim();
+    text.len() >= 2
+        && text.starts_with('"')
+        && text.ends_with('"')
+        && !text[1..text.len() - 1].contains(['"', '{'])
+}
+
+/// Every use of a `Status` constructor in `source` whose text is anything but one plain string
+/// literal: a `format!` that interpolates something, an error turned into text, a variable, a
+/// concatenation, the constructor handed to `map_err` as a function (`.map_err(Status::internal)`),
+/// `Status::from_error(e)`. The argument text (or a description) is returned.
 fn dynamic_status_arguments(source: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = source;
     while let Some(at) = rest.find("Status::") {
         let after = &rest[at + "Status::".len()..];
+        // `ServerStatus::new(..)` is another type
+        let own_type = !rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
         let name_len = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
         let (name, tail) = after.split_at(name_len);
         rest = tail;
-        if !STATUS_CONSTRUCTORS.contains(&name) || !tail.starts_with('(') {
+        if !own_type || !STATUS_CONSTRUCTORS.contains(&name) {
+            continue;
+        }
+        if !tail.starts_with('(') {
+            found.push(format!("Status::{name} used as a function"));
             continue;
         }
         let Some(arguments) = balanced(tail) else {
+            // a scan that cannot read a call must not pass it
+            found.push(format!("Status::{name}( .. not readable by the scan"));
             continue;
         };
         let arguments = arguments.trim().trim_end_matches(',').trim();
-        let plain_literal = arguments.starts_with('"')
-            && arguments.ends_with('"')
-            && !arguments[1..arguments.len() - 1].contains(['"', '{']);
         // `Status::new(Code::X, "literal")` carries the code first
         let plain_with_code = name == "new"
             && arguments
                 .split_once(',')
-                .is_some_and(|(_, text)| text.trim().starts_with('"') && !text.contains('{'));
-        if !plain_literal && !plain_with_code {
+                .is_some_and(|(_, text)| is_plain_literal(text));
+        if !is_plain_literal(arguments) && !plain_with_code {
             found.push(arguments.to_string());
         }
     }
     found
 }
 
-/// Answers whose text is built from a value on purpose, and why that is safe or not this ticket's:
+/// Answers whose text is built from a value on purpose, EXACTLY as the call is written (whitespace
+/// ignored: a longer or different text is not allowed), and why that is safe or not this ticket's:
 /// * `0x000C000C` (`parse_uuid`): interpolates the NAME of a request field, a constant of the code,
 ///   never a value of the request or an error;
 /// * `0x000C0007` (`read_first_message`): the decode error of the first message, a nested `Debug`
 ///   of the tonic status. It is VEZHA-176's (error leaks in the hello path), not fixed here; delete
 ///   this entry when that ticket lands.
-const ALLOWED_DYNAMIC: &[&str] = &["0x000C000C", "0x000C0007"];
+const ALLOWED_DYNAMIC: &[&str] = &[
+    r#"format!("[0x000C000C] invalid {field_name}")"#,
+    r#"format!("[0x000C0007] failed to read first message: {e}")"#,
+];
+
+fn without_whitespace(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The dynamic arguments of `source` that are not on the allow-list.
+fn offending_arguments(source: &str) -> Vec<String> {
+    dynamic_status_arguments(source)
+        .into_iter()
+        .filter(|argument| {
+            !ALLOWED_DYNAMIC
+                .iter()
+                .any(|allowed| without_whitespace(allowed) == without_whitespace(argument))
+        })
+        .collect()
+}
 
 #[test]
 fn no_status_of_the_grpc_paths_carries_an_error_or_a_value() {
     let source = production_source();
-    let offending: Vec<String> = dynamic_status_arguments(&source)
-        .into_iter()
-        .filter(|argument| !ALLOWED_DYNAMIC.iter().any(|code| argument.contains(code)))
-        .collect();
+    let offending = offending_arguments(&source);
     assert!(
         offending.is_empty(),
         "an answer to an unauthenticated or agent caller must be a fixed text; log the error \
          instead (db_status is the pattern): {offending:#?}"
+    );
+    assert!(
+        !source.contains("Status as "),
+        "an alias of `Status` hides its constructors from the scan"
     );
     // the scan must see the places it is about (a regex that matches nothing passes everything)
     let all = dynamic_status_arguments(&source);
     assert!(
         all.iter().any(|argument| argument.contains("0x000C000C")),
         "the scan finds parse_uuid: {all:#?}"
+    );
+    assert_eq!(
+        ALLOWED_DYNAMIC.len(),
+        2,
+        "a new entry needs a review: what can reach the text, and who is the caller"
+    );
+}
+
+/// The same rule for every other production module of the crate (the modules `main.rs` declares
+/// without `#[cfg(test)]`): none of them builds a `tonic::Status` from a value, and a new module is
+/// picked up by the declaration in `main.rs`. Nothing is allowed there.
+#[test]
+fn no_other_production_module_builds_a_status_from_a_value() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(src.join("main.rs")).expect("main.rs is readable");
+    let lines: Vec<&str> = main.lines().collect();
+    let mut scanned = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let Some(name) = line
+            .strip_prefix("mod ")
+            .and_then(|rest| rest.strip_suffix(';'))
+        else {
+            continue;
+        };
+        if name == "grpc_modes" || (at > 0 && lines[at - 1].trim() == "#[cfg(test)]") {
+            continue;
+        }
+        let text = std::fs::read_to_string(src.join(format!("{name}.rs")))
+            .unwrap_or_else(|err| panic!("module {name} is readable: {err}"));
+        let offending = dynamic_status_arguments(&text);
+        assert!(
+            offending.is_empty(),
+            "{name}.rs builds a tonic Status from a value: {offending:#?}"
+        );
+        assert!(
+            !text.contains("Status as "),
+            "{name}.rs aliases `Status`, which hides its constructors from the scan"
+        );
+        scanned.push(name);
+    }
+    scanned.push("main");
+    let offending = dynamic_status_arguments(&main);
+    assert!(
+        offending.is_empty(),
+        "main.rs builds a tonic Status from a value: {offending:#?}"
+    );
+    assert!(
+        scanned.len() >= 6 && scanned.contains(&"ca") && scanned.contains(&"notify"),
+        "the scan must see the production modules: {scanned:?}"
     );
 }
 
@@ -418,6 +576,19 @@ fn the_scan_catches_what_it_is_for() {
         r#"Status::new(Code::Internal, format!("x {e}"))"#,
         // a parenthesis inside the literal must not end the scan early
         r#"Status::unknown(format!("(x {e:?})"))"#,
+        // QA of VEZHA-182: forms the first version of the scan did not see
+        r#"Status::new(Code::Internal, "x".to_owned() + &e.to_string())"#,
+        r#"Status::internal("x".to_owned() + &e.to_string())"#,
+        r#"x.map_err(|e| e.to_string()).map_err(Status::internal)"#,
+        r#"x.map_err(Status::from_error)"#,
+        r#"Status::from_error(Box::new(e))"#,
+        r#"Status::with_details(Code::Internal, e.to_string(), bytes)"#,
+        // a quote character literal must not hide the rest of the call
+        r#"Status::internal(format!("x {}", e.to_string().replace('"', "")))"#,
+        r#"Status::internal(format!("x {}", e.to_string().replace('(', "")))"#,
+        r#"Status::internal(format!("x {}", e.to_string().replace('\'', "")))"#,
+        // a call the scan cannot read is a failure, not a pass
+        r#"Status::internal(format!("x {e}")"#,
     ];
     for text in bad {
         assert_eq!(
@@ -430,13 +601,37 @@ fn the_scan_catches_what_it_is_for() {
         r#"Status::internal("[0x000C0001] database unavailable")"#,
         r#"Status::not_found("[0x000C0002] Invalid or expired OTP")"#,
         r#"Status::new(Code::Internal, "fixed")"#,
+        r#"Status::new(Code::Internal, "a, b")"#,
         "Status::internal(\n    \"[0x000C000B] two (lines)\",\n)",
         "fn db_status(err: tokio_postgres::Error) -> Status {",
+        // the lifetime of a reference is not a character literal
+        "fn f<'a>(x: &'a str) -> Status { Status::internal(\"fixed\") }",
+        "status.code() == Code::Internal",
+        // another type whose name ends in Status
+        "ServerStatus::new(e.to_string())",
     ];
     for text in good {
         assert!(
             dynamic_status_arguments(text).is_empty(),
             "must pass: {text}"
+        );
+    }
+    // the allow-list is the two calls as they are written, nothing around them
+    assert!(
+        offending_arguments(
+            r#"Status::internal(format!("[0x000C0007] failed to read first message: {e}"))"#
+        )
+        .is_empty()
+    );
+    for widened in [
+        r#"Status::internal(format!("[0x000C0007] failed to read first message: {e:?} {dsn}"))"#,
+        r#"Status::invalid_argument(format!("[0x000C000C] invalid {field_name}: {e}"))"#,
+        r#"Status::internal(format!("[0x000C0007] x {e}"))"#,
+    ] {
+        assert_eq!(
+            offending_arguments(widened).len(),
+            1,
+            "an allow-listed code does not allow another text: {widened}"
         );
     }
 }

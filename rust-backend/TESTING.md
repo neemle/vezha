@@ -203,7 +203,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
-| `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 8 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; a source scan of the production part of `grpc_modes.rs` fails on any `Status::<constructor>(..)` whose argument is not one plain string literal (allowed: `parse_uuid`'s field name; VEZHA-176's `0x000C0007`, to be removed when that ticket lands), with a self-test of the scan and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
+| `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 10 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name; VEZHA-176's `0x000C0007`, to be removed when that ticket lands), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -240,7 +240,7 @@ How the runner behaves (details in the `characterization.rs` header):
   threads), the evaluator tests, the notification worker tests and the 10 database
   tests of `datetime_tests.rs`; 127-129 s
   measured at 8 threads, about the same at 16);
-  the plain `cargo test` suite (317 tests since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
+  the plain `cargo test` suite (319 tests since the QA of VEZHA-182 (two more in `grpc_modes/db_outage_tests.rs`: the CA initialisation answer, the scan of the other production modules); 317 since the database-outage tests of VEZHA-182: 8 in `grpc_modes/db_outage_tests.rs`; 309 since the source pin of the start-command call sites of the VEZHA-199 TL review, 308 since the flag-before-close test of it, 307 since the first 9 tests of it in `agent_hub_tests.rs` (a registration closes the tunnels of the stream it replaces; a tunnel command goes to its own stream), 303 since the first 5 of them, 298 since the 12 tunnel tests of VEZHA-199 in `agent_hub_tests.rs` and the 5 of its QA (a stalled consumer, a guard and a panic, 50 servers), 281 before them, 276 before the five plain tests of VEZHA-201, its QA and its TL review) about 4 s.
 - A case can list `probe(label, SQL)` count queries; they run on their own
   connection before and after the call and the snapshot records
   `label: before -> after`. This is how the multi-step writes that run without a
@@ -842,12 +842,19 @@ internal error. The log is read from the process-wide capture of `enrolment_otp_
 thread-scoped capture loses events under load, see VEZHA-165) by a span with a UUID marker; the
 server task of a gRPC call is outside the test's span, so the log is checked on `db()` and
 `db_status` called directly, and the wire answer through the servers. A source scan of the
-production part of `grpc_modes.rs` fails on any `Status::<constructor>(..)` whose argument is
-not one plain string literal; it allows `parse_uuid` (the NAME of a request field, a constant) and
-the `0x000C0007` "failed to read first message" answer, which interpolates the decode error of
-the first message and is VEZHA-176's (the hello path), not changed here: delete that entry from
-`ALLOWED_DYNAMIC` when VEZHA-176 lands. No recorded snapshot changed: no existing case could make
-`db()` fail.
+production part of `grpc_modes.rs` fails on any use of a `Status` constructor whose text is
+not one plain string literal (also a concatenation, `.map_err(Status::internal)`,
+`Status::from_error(e)`, a call the scan cannot read); it allows two calls exactly as they are
+written: `parse_uuid` (the NAME of a request field, a constant) and the `0x000C0007` "failed to
+read first message" answer, which interpolates the decode error of the first message and is
+VEZHA-176's (the hello path), not changed here: delete that entry from `ALLOWED_DYNAMIC` when
+VEZHA-176 lands. The same rule, with no allowance, is applied to every other production module
+that `main.rs` declares (QA of VEZHA-182: `Status` is built nowhere else today). The CA
+initialisation site (`[0x000C0010]`) is tested on a live connection whose statements fail;
+the persist-secret (`0x000C0012`) and the cert-minting (`0x000C0011`) sites need a database that
+fails after the server lookup succeeded and are pinned only by the scan (`0x000C0012` was
+proved once by hand, against a real database with a failing trigger). No recorded
+snapshot changed: no existing case could make `db()` fail.
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
