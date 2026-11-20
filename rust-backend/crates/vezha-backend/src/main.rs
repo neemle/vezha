@@ -2015,7 +2015,17 @@ async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()>
 /// reconnects under the pool's write lock, so the requests queued behind it wait too. A
 /// refused connection or a "starting up" answer still fails at once; this only bounds a
 /// silence.
+#[cfg(not(test))]
 const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+/// The same bound in a test process, long enough never to fire by itself (VEZHA-228, the same
+/// reason and the same remedy as `OIDC_HTTP_TIMEOUT`): the database tier opens hundreds of
+/// connections, the test helpers' own among them, to a disposable server that shares the CPU
+/// with the test threads, and under CPU load a connect that waits for the postmaster longer
+/// than 10 s failed the case with `timed out after 10s connecting to ... database`
+/// (`auth-fixture`, in the `alerts` and `platform_admin` database tiers). The bound itself is
+/// tested through `connect_postgres_within` with its own short limit, not through this value.
+#[cfg(test)]
+const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 pub(crate) async fn connect_postgres(
     connection: &str,
