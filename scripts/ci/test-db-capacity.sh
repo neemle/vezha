@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of the database tier's capacity guard (VEZHA-238) against a REAL server with too few
 # connections: the whole tier (`backend-tests.sh db`, 8 test threads, hundreds of tests creating
-# databases at once) must fail FAST, with ONE refusal message, no "too many clients already", no leaked
+# databases at once) must fail FAST, with ONE refusal message, no bare "too many clients already", no leaked
 # database and a single closing message from the gate.
 #
 #   test-db-capacity.sh [CAP]            (CAP = max_connections of the low server; default 20)
@@ -72,8 +72,12 @@ check "the gate failed (exit ${rc})" test "$rc" -ne 0
 check "it failed fast (${took} s, bound ${bound} s)" test "$took" -le "$bound"
 check "exactly one distinct refusal message (${distinct})" test "$distinct" -eq 1
 check "the refusal names the server's cap (${cap})" grep -qF "allows only max_connections=${cap}," "$log"
-# The refusal text quotes "sorry, too many clients already"; a REAL server error is `FATAL: sorry, ...`.
-check "no real FATAL 'too many clients' error from the server" not grep -qE 'FATAL: +sorry, too many clients' "$log"
+# The refusal text quotes "sorry, too many clients already"; a REAL server error is `FATAL: sorry, ...`. With a cap
+# far below the need, a test can meet it on its first connection, before the check can run; it must then carry the
+# harness's pointer ("has no free connection"), so a bare FATAL is the failure.
+fatal=$(grep -cE 'FATAL: +sorry, too many clients' "$log" || true)
+explained=$(grep -c 'the disposable Postgres has no free connection' "$log" || true)
+check "every server FATAL 'too many clients' carries the capacity pointer (${fatal} FATAL, ${explained} explained)" test "$fatal" -le "$explained"
 check "no LEAKED DATABASE line" not grep -qF 'pg_test_harness: LEAKED DATABASE' "$log"
 check "the gate says its closing message once (${closing})" test "$closing" -eq 1
 check "no connection URL (no 'postgres://') in the refusal" not message_with_a_url

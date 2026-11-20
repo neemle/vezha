@@ -82,7 +82,7 @@ default, 100; add `-c max_connections=100` after the image name there too if you
 `scripts/ci/test-db-capacity.sh [CAP]` (QA of VEZHA-238) proves the refusal against a REAL server
 with too few connections: it starts the pinned pg.lite with `-c max_connections=CAP` (default 20,
 or uses `VEZHA_LOWCAP_DATABASE_URL`), runs `backend-tests.sh db` and checks that the tier fails
-fast, with exactly one distinct refusal message, no `FATAL: sorry, too many clients already`, no
+fast, with exactly one distinct refusal message, no bare `FATAL: sorry, too many clients already` (one that lacks the harness's pointer), no
 `LEAKED DATABASE` line, one closing message from the gate and no database or template left on the
 server. It is not in the CI workflow (it needs a second Postgres); run it when the harness or the
 gate changes. The pieces that need no server are plain tests in `pg_test_harness.rs`: the leak line

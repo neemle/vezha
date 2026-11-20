@@ -81,7 +81,7 @@ cleanup of the same run recovered the database: deliberately strict). Plain test
 `pg_test_harness.rs` run the real `backend-tests.sh` on canned logs (leak line, refusal, clean) and
 a child test process (the leak line reaches the raw stderr of a passing test);
 `scripts/ci/test-db-capacity.sh [CAP]` runs the whole tier against a real pg.lite started with a low
-`max_connections` (default 20) and checks one message, no `FATAL: sorry, too many clients`, no leak
+`max_connections` (default 20) and checks one message, no bare `FATAL: sorry, too many clients` (one without the harness's pointer), no leak
 and no database left (not in the workflow: it needs a second Postgres).
 The image has no `pg_isready`, so `wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres` waits by TCP
 and then performs a Postgres protocol handshake (the port can be open while the server is still
