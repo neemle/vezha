@@ -815,21 +815,40 @@ impl TunnelGuard {
     }
 }
 
+/// Removes `session_id` from the registry only when the entry is the one the guard that
+/// calls this registered (VEZHA-199 QA): a session id registered AGAIN replaced the entry,
+/// and the older guard's drop must not remove the newer registration. (The ids are fresh
+/// v4 UUIDs of the server, so this does not happen in production; the check costs one
+/// pointer comparison.)
+fn remove_own_entry(
+    tunnels: &mut HashMap<String, TunnelEntry>,
+    session_id: &str,
+    own: &Arc<AtomicBool>,
+) {
+    if tunnels
+        .get(session_id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.stream_ended, own))
+    {
+        tunnels.remove(session_id);
+    }
+}
+
 impl Drop for TunnelGuard {
     fn drop(&mut self) {
         // Fast path: synchronous `try_write` succeeds when nothing else
         // is holding the lock, which is the common case at session end.
         if let Ok(mut g) = self.senders.try_write() {
-            g.remove(&self.session_id);
+            remove_own_entry(&mut g, &self.session_id, &self.stream_ended);
             return;
         }
         // Slow path: lock is held; schedule a removal task. Only safe
         // if a tokio runtime is reachable from this thread.
         let senders = self.senders.clone();
         let session_id = std::mem::take(&mut self.session_id);
+        let own = self.stream_ended.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                senders.write().await.remove(&session_id);
+                remove_own_entry(&mut senders.write().await, &session_id, &own);
             });
         } else {
             warn!(
