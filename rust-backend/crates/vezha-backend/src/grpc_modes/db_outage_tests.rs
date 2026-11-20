@@ -581,7 +581,10 @@ fn no_status_of_the_grpc_paths_carries_an_error_or_a_value() {
     assert!(
         offending.is_empty(),
         "an answer to an unauthenticated or agent caller must be a fixed text; log the error \
-         instead (db_status is the pattern): {offending:#?}"
+         instead (db_status is the pattern). If the text MUST name a value (a validation error \
+         naming a request field, say) and no error, secret or request value can reach it, add \
+         the call EXACTLY as written to ALLOWED_DYNAMIC in this file with a comment saying why \
+         it is safe, raise the count asserted below, and get the entry reviewed: {offending:#?}"
     );
     assert!(
         !source.contains("Status as "),
@@ -593,10 +596,21 @@ fn no_status_of_the_grpc_paths_carries_an_error_or_a_value() {
         all.iter().any(|argument| argument.contains("0x000C000C")),
         "the scan finds parse_uuid: {all:#?}"
     );
+    // an entry whose call is gone is stale (VEZHA-176 removes the `0x000C0007` one): the test
+    // fails until the entry is deleted, so an allowance never outlives the code it was for
+    for allowed in ALLOWED_DYNAMIC {
+        assert!(
+            all.iter()
+                .any(|argument| without_whitespace(argument) == without_whitespace(allowed)),
+            "ALLOWED_DYNAMIC has an entry no call in the production source matches any more; \
+             delete it and lower the count below: {allowed}"
+        );
+    }
     assert_eq!(
         ALLOWED_DYNAMIC.len(),
         2,
-        "a new entry needs a review: what can reach the text, and who is the caller"
+        "a new entry needs a review: what can reach the text, and who is the caller (the count \
+         is raised in the same commit that adds the entry)"
     );
 }
 

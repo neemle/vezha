@@ -856,6 +856,16 @@ fails after the server lookup succeeded and are pinned only by the scan (`0x000C
 proved once by hand, against a real database with a failing trigger). No recorded
 snapshot changed: no existing case could make `db()` fail.
 
+How to add a reviewed exception to the scan: a `Status` text that must name a value (a validation
+error naming a request field, say) is added to `ALLOWED_DYNAMIC` as the exact call, with a comment
+that says what can reach the text and why that is safe, and the count asserted next to it is raised
+in the same commit; the scan ignores whitespace, so `cargo fmt` never invalidates an entry, and any
+other change of the text does. An entry whose call no longer exists fails the test (the allowance
+does not outlive its code: VEZHA-176 deletes the `0x000C0007` entry that way). The rule is strict
+on purpose: the cost of an entry is one reviewed line, the cost of a missed leak is an internal
+error in front of an unauthenticated caller; a narrower scan (only `{e}`-like names) would miss
+`{payload:?}`, a value bound to another name, and `to_string()` before the `format!`.
+
 What the operator sees (TL review): the answer is fixed, so the log is the only place the cause
 can be. `PgPool::get` (the reconnect) and `force_reconnect` used to log only the top-level
 context (`failed to connect to reconnect database`); they now log the whole chain (`{e:#}`):
