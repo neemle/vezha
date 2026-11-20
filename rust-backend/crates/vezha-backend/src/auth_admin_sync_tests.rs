@@ -16,6 +16,7 @@
 //! * the `db_*` tests (`#[ignore]`, see `rust-backend/TESTING.md`) drive the router
 //!   over a disposable Postgres and read the stored flag back.
 
+use super::enrolment_otp_tests::capture_warnings;
 use super::oidc_stub::*;
 use super::pg_test_harness::TestDb;
 use super::*;
@@ -50,44 +51,6 @@ fn assert_not_admin_but_authenticated(status: StatusCode, body: &serde_json::Val
         (StatusCode::FORBIDDEN, Some(ERR_NOT_ADMIN)),
         "{what}: {body}"
     );
-}
-
-/// Collects what is logged at warn level or above on THIS thread (the tests run on a
-/// current-thread runtime, so the whole call is on it).
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-    type Writer = LogBuffer;
-    fn make_writer(&'a self) -> LogBuffer {
-        self.clone()
-    }
-}
-
-impl LogBuffer {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
-fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buffer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    (buffer, tracing::subscriber::set_default(subscriber))
 }
 
 // ---------------------------------------------------------------------------
@@ -325,32 +288,51 @@ async fn an_unknown_verdict_does_not_poison_the_jwks_cache() {
 /// An `Unknown` verdict logs ONE warning (the second in the window is held back), at
 /// warn level, naming the consequence and the cause, with no token and no claim in it.
 /// A verified answer logs nothing.
+///
+/// The capture is the process-wide one of `enrolment_otp_tests` (a capture scoped to the
+/// thread loses events when other tests reach the same `warn!` call site at the same time:
+/// the flake class of VEZHA-165), so the test reads only the lines that name ITS subject:
+/// a JWKS URL with a query nobody else uses (the stub ignores the query).
 #[tokio::test]
 async fn an_unknown_verdict_logs_one_warning_without_the_token() {
+    let log = capture_warnings();
     let stub = OidcStub::start().await;
-    let oidc = stub.oidc_config();
+    let subject = Uuid::new_v4();
+    let jwks_url = format!(
+        "{}/protocol/openid-connect/certs?subject={subject}",
+        stub.issuer()
+    );
+    let config = || {
+        build_oidc_config_from(stub.settings(&[("OIDC_JWKS_URL", jwks_url.as_str())]))
+            .expect("config")
+    };
+    let lines_about_us = || -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|line| line.contains(&subject.to_string()))
+            .map(str::to_string)
+            .collect()
+    };
     let token = stub.mint(&TokenSpec::user("secret.person@vezha.test").admin());
 
-    let (log, _guard) = capture_warnings();
     assert_eq!(
-        verify_admin_role(&oidc, &token).await,
+        verify_admin_role(&config(), &token).await,
         AdminVerdict::Admin,
         "premise: a healthy lookup"
     );
-    assert!(log.text().is_empty(), "a verified answer is silent");
+    assert!(lines_about_us().is_empty(), "a verified answer is silent");
 
     stub.set_jwks_mode(JwksMode::Status(500));
-    let cold = stub.oidc_config();
+    let cold = config();
     for _ in 0..3 {
         assert_eq!(
             verify_admin_role(&cold, &token).await,
             AdminVerdict::Unknown
         );
     }
-    let text = log.text();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 1, "one warning for three lookups: {text}");
-    let line = lines[0];
+    let lines = lines_about_us();
+    assert_eq!(lines.len(), 1, "one warning for three lookups: {lines:?}");
+    let line = &lines[0];
     assert!(line.contains("WARN"), "{line}");
     assert!(
         line.contains("could not verify the admin role")
