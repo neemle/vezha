@@ -17,8 +17,6 @@
 //! Stays running until killed; use `--duration-secs N` for a
 //! self-terminating run.
 
-// generated tonic client: `Result<_, tonic::Status>` is flagged by clippy 1.100, the code is not ours
-#[allow(clippy::result_large_err)]
 mod proto {
     tonic::include_proto!("vezha.v1");
 }

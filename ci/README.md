@@ -153,9 +153,10 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   threshold; the default is 128), and boxing it would change the signatures the generated gRPC service
   traits fix. That replaces the module-wide `#![allow(clippy::result_large_err)]` of `grpc_modes.rs` (23
   sites), which also hid every future large error type of that module; now anything larger than a Status
-  is flagged everywhere in the backend. The agent (`agent/src/grpc/mod.rs`) and `fake_agent.rs` /
-  `mock-agent` still carry their own allows (the first because the agent has no clippy.toml, the others are
-  redundant now and can be dropped). A per-site allow on the 23 sites was not chosen: it would touch the
+  is flagged everywhere in the backend, `mock-agent` included. The agent (`agent/src/grpc/mod.rs`) still
+  carries its own allow on the generated client module (the agent has no clippy.toml). The former allows in
+  `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
+  gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
   file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
   (backend 171 in 26). A NEW `clippy.toml` is not tracked by cargo's fingerprint until a source file
   changes (a warm `target/` keeps the old result): touch a source file or run `cargo clean -p vezha-backend`
