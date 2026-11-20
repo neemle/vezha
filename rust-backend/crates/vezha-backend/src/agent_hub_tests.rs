@@ -4,6 +4,10 @@
 //! belongs to that generation. Before, the cleanup of an OLD stream removed the registration of
 //! the NEW stream the agent had reconnected with, and the hub showed a healthy agent offline.
 //!
+//! The tunnels of a stream (VEZHA-199) are in the second half of this file: each browser tunnel is
+//! recorded with the generation of the stream it was opened on, and the end of that stream closes
+//! it, owner of the registration or not, without touching the tunnels of a newer stream.
+//!
 //! These tests drive the hub directly (no database, no sockets), so they run in every
 //! `cargo test`. The same scenario through the real ingress gRPC server and the fake agent, with
 //! the terminal and the command path, is in `http_characterization_streaming_tests.rs`
@@ -21,9 +25,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 use uuid::Uuid;
 
-use crate::grpc_modes::{AgentHub, StreamGeneration};
+use crate::grpc_modes::{AgentHub, StreamGeneration, TunnelGuard};
 use crate::proto::v1 as grpc;
 
 type Rx = mpsc::Receiver<Result<grpc::ServerToAgent, tonic::Status>>;
@@ -678,4 +683,545 @@ async fn a_config_update_waiting_for_room_in_one_agents_channel_does_not_stall_o
         })
     };
     assert_the_hub_serves_other_servers_while_a_send_waits(&hub, slow, slow_rx, waiting_send).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-199: the tunnels (browser terminal, VNC, docker exec) of a stream end with that stream.
+//
+// The real agent stops every session when ITS stream ends, and the stream that replaced it
+// ignores the unknown session ids: a browser tunnel that outlived its stream stayed open and
+// dead. Each tunnel is recorded with the generation of the stream it was opened on
+// (`AgentHub::register_tunnel_guarded`); the cleanup of a stream, `deregister_if_current`,
+// closes the tunnels of ITS generation, whether or not it still owned the registration, and
+// never those of a newer one. "Closed" is what the relay loop of the WebSocket sees: the
+// receiving end of the tunnel channel reads closed once the bytes already queued are read.
+// ---------------------------------------------------------------------------------------------
+
+type TunnelRx = mpsc::Receiver<Vec<u8>>;
+
+/// A tunnel (one terminal / VNC / exec session) opened for `server` on the stream it is registered
+/// with now: its guard and the receiving end the relay loop reads.
+async fn open_tunnel(hub: &AgentHub, server: Uuid, session: &str) -> (TunnelGuard, TunnelRx) {
+    let (tx, rx) = mpsc::channel(16);
+    let guard = hub
+        .register_tunnel_guarded(server, session.to_string(), tx)
+        .await;
+    (guard, rx)
+}
+
+/// True when the relay loop would see its channel closed (nothing queued, no sender left).
+fn is_closed(rx: &mut TunnelRx) -> bool {
+    matches!(rx.try_recv(), Err(TryRecvError::Disconnected))
+}
+
+/// True when the channel is open and empty.
+fn is_open(rx: &mut TunnelRx) -> bool {
+    matches!(rx.try_recv(), Err(TryRecvError::Empty))
+}
+
+#[tokio::test]
+async fn the_end_of_the_only_stream_closes_its_tunnels_after_the_bytes_already_queued() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (generation, _rx) = open_stream(&hub, server).await;
+    let (guard, mut tunnel) = open_tunnel(&hub, server, "term").await;
+    hub.deliver_tunnel_data("term", b"last words".to_vec(), server)
+        .await;
+    hub.deliver_tunnel_data("term", b"more".to_vec(), server)
+        .await;
+    assert!(!guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 1);
+
+    assert!(hub.deregister_if_current(server, generation).await);
+
+    assert!(guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 0);
+    // the relay loop still reads what was queued, then sees the channel closed
+    assert_eq!(tunnel.recv().await.as_deref(), Some(&b"last words"[..]));
+    assert_eq!(tunnel.recv().await.as_deref(), Some(&b"more"[..]));
+    assert_eq!(tunnel.recv().await, None);
+    // bytes the agent sends for the session afterwards go nowhere (and nothing panics)
+    hub.deliver_tunnel_data("term", b"late".to_vec(), server)
+        .await;
+    drop(guard);
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+async fn the_end_of_a_replaced_stream_closes_its_tunnels_but_not_those_of_the_newer_stream() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, _old_rx) = open_stream(&hub, server).await;
+    // a terminal, a VNC and a docker-exec tunnel, all opened on the OLD stream
+    let (terminal, mut terminal_rx) = open_tunnel(&hub, server, "terminal").await;
+    let (vnc, mut vnc_rx) = open_tunnel(&hub, server, "vnc").await;
+    let (exec, mut exec_rx) = open_tunnel(&hub, server, "exec").await;
+    let (new, _new_rx) = open_stream(&hub, server).await;
+    // and one opened on the NEW stream
+    let (fresh, mut fresh_rx) = open_tunnel(&hub, server, "fresh").await;
+    assert_eq!(hub.tunnel_count().await, 4);
+
+    // the OLD stream ends after the new one replaced it: it no longer owns the registration
+    assert!(
+        !hub.deregister_if_current(server, old).await,
+        "the old stream does not own the registration"
+    );
+    for (name, guard, rx) in [
+        ("terminal", &terminal, &mut terminal_rx),
+        ("vnc", &vnc, &mut vnc_rx),
+        ("exec", &exec, &mut exec_rx),
+    ] {
+        assert!(is_closed(rx), "the {name} tunnel of the old stream is open");
+        assert!(guard.agent_stream_ended(), "{name}");
+    }
+    // the tunnel of the new stream is untouched and relays
+    assert!(
+        is_open(&mut fresh_rx),
+        "the tunnel of the NEW stream closed"
+    );
+    assert!(!fresh.agent_stream_ended());
+    hub.deliver_tunnel_data("fresh", b"hello".to_vec(), server)
+        .await;
+    assert_eq!(fresh_rx.recv().await.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(hub.tunnel_count().await, 1);
+    assert!(hub.is_online(server).await);
+
+    // the end of the new stream closes its own
+    assert!(hub.deregister_if_current(server, new).await);
+    assert!(is_closed(&mut fresh_rx));
+    assert!(fresh.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+async fn tunnels_close_when_the_old_stream_ends_before_the_new_one_registers() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, _old_rx) = open_stream(&hub, server).await;
+    let (terminal, mut terminal_rx) = open_tunnel(&hub, server, "terminal").await;
+    let (vnc, mut vnc_rx) = open_tunnel(&hub, server, "vnc").await;
+
+    assert!(hub.deregister_if_current(server, old).await);
+    assert!(!hub.is_online(server).await);
+    assert!(is_closed(&mut terminal_rx) && is_closed(&mut vnc_rx));
+    assert!(terminal.agent_stream_ended() && vnc.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 0);
+
+    // the agent comes back: a fresh tunnel works, the closed ones stay closed
+    let (_new, _new_rx) = open_stream(&hub, server).await;
+    let (fresh, mut fresh_rx) = open_tunnel(&hub, server, "fresh").await;
+    assert!(is_open(&mut fresh_rx) && !fresh.agent_stream_ended());
+    hub.deliver_tunnel_data("terminal", b"zombie".to_vec(), server)
+        .await;
+    hub.deliver_tunnel_data("fresh", b"alive".to_vec(), server)
+        .await;
+    assert_eq!(fresh_rx.recv().await.as_deref(), Some(&b"alive"[..]));
+    assert!(is_closed(&mut terminal_rx));
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+#[tokio::test]
+async fn three_overlapping_streams_each_close_only_their_own_tunnels_in_every_end_order() {
+    for order in END_ORDERS {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let mut generations = Vec::new();
+        let mut keep = Vec::new();
+        let mut tunnels = Vec::new(); // per stream: two tunnels
+        for stream in 0..3 {
+            let (generation, rx) = open_stream(&hub, server).await;
+            generations.push(generation);
+            keep.push(rx);
+            let a = open_tunnel(&hub, server, &format!("{stream}a")).await;
+            let b = open_tunnel(&hub, server, &format!("{stream}b")).await;
+            tunnels.push([a, b]);
+        }
+        assert_eq!(hub.tunnel_count().await, 6);
+        let mut ended = [false; 3];
+        for index in order {
+            hub.deregister_if_current(server, generations[index]).await;
+            ended[index] = true;
+            for (stream, pair) in tunnels.iter_mut().enumerate() {
+                for (guard, rx) in pair.iter_mut() {
+                    let what = format!("order {order:?}, stream {index} ended, tunnel of {stream}");
+                    assert_eq!(is_closed(rx), ended[stream], "{what}");
+                    assert_eq!(guard.agent_stream_ended(), ended[stream], "{what}");
+                }
+            }
+            assert_eq!(
+                hub.tunnel_count().await,
+                2 * ended.iter().filter(|e| !**e).count(),
+                "order {order:?} after stream {index}"
+            );
+        }
+        assert_eq!(hub.tunnel_count().await, 0, "order {order:?}");
+    }
+}
+
+#[tokio::test]
+async fn all_the_tunnels_of_a_stream_close_and_those_of_other_servers_stay() {
+    let hub = AgentHub::new();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (ga, _rx_a) = open_stream(&hub, a).await;
+    let (_gb, _rx_b) = open_stream(&hub, b).await;
+    let mut on_a = Vec::new();
+    for n in 0..12 {
+        on_a.push(open_tunnel(&hub, a, &format!("a{n}")).await);
+    }
+    let (b_guard, mut b_rx) = open_tunnel(&hub, b, "b0").await;
+    assert_eq!(hub.tunnel_count().await, 13);
+
+    assert!(hub.deregister_if_current(a, ga).await);
+
+    for (n, (guard, rx)) in on_a.iter_mut().enumerate() {
+        assert!(is_closed(rx), "tunnel a{n} is open");
+        assert!(guard.agent_stream_ended());
+    }
+    assert!(is_open(&mut b_rx), "a tunnel of ANOTHER server closed");
+    assert!(!b_guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+#[tokio::test]
+async fn the_hub_sends_no_stop_to_anyone_when_it_closes_the_tunnels_of_an_ended_stream() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (old, mut old_rx) = open_stream(&hub, server).await;
+    let (_t1, _r1) = open_tunnel(&hub, server, "terminal").await;
+    let (_new, mut new_rx) = open_stream(&hub, server).await;
+    let (_t2, _r2) = open_tunnel(&hub, server, "fresh").await;
+    hub.deregister_if_current(server, old).await;
+    assert_eq!(
+        commands_in(&mut old_rx),
+        0,
+        "a command went to the dead stream"
+    );
+    assert_eq!(
+        commands_in(&mut new_rx),
+        0,
+        "a command went to the new stream"
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_opened_while_no_stream_is_registered_is_not_recorded_and_reads_closed() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (guard, mut rx) = open_tunnel(&hub, server, "nobody").await;
+    assert!(guard.agent_stream_ended(), "nothing to run the session on");
+    assert!(is_closed(&mut rx));
+    assert_eq!(hub.tunnel_count().await, 0);
+    hub.deliver_tunnel_data("nobody", b"x".to_vec(), server)
+        .await;
+    drop(guard);
+    assert_eq!(hub.tunnel_count().await, 0);
+    // a server whose stream ended: the same
+    let (generation, _stream_rx) = open_stream(&hub, server).await;
+    assert!(hub.deregister_if_current(server, generation).await);
+    let (late, mut late_rx) = open_tunnel(&hub, server, "late").await;
+    assert!(late.agent_stream_ended() && is_closed(&mut late_rx));
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_guard_dropped_before_the_stream_ends_leaves_nothing_and_the_end_is_harmless() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (generation, _rx) = open_stream(&hub, server).await;
+    let (gone, gone_rx) = open_tunnel(&hub, server, "gone").await;
+    let (kept, mut kept_rx) = open_tunnel(&hub, server, "kept").await;
+    // the browser closed the first tunnel on its own
+    drop(gone_rx);
+    drop(gone);
+    assert_eq!(hub.tunnel_count().await, 1);
+    assert!(!kept.agent_stream_ended());
+    assert!(hub.deregister_if_current(server, generation).await);
+    assert!(is_closed(&mut kept_rx) && kept.agent_stream_ended());
+    // the end of the same stream again, and of a stream that never existed: no effect
+    assert!(!hub.deregister_if_current(server, generation).await);
+    assert!(!hub.deregister_if_current(server, generation + 1000).await);
+    drop(kept);
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_stale_cleanup_whatever_its_generation_closes_nothing_of_a_newer_generation() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (g1, _r1) = open_stream(&hub, server).await;
+    let (g2, _r2) = open_stream(&hub, server).await;
+    let (guard, mut rx) = open_tunnel(&hub, server, "on-g2").await;
+    // g1 ends twice, a never-issued generation and another server's id: all no-ops for g2's tunnel
+    hub.deregister_if_current(server, g1).await;
+    hub.deregister_if_current(server, g1).await;
+    hub.deregister_if_current(server, g2 + 7).await;
+    hub.deregister_if_current(Uuid::new_v4(), g2).await;
+    assert!(is_open(&mut rx) && !guard.agent_stream_ended());
+    assert_eq!(hub.tunnel_count().await, 1);
+}
+
+/// A deterministic generator (xorshift64): the model test below is a fixed sequence of random
+/// looking operations, the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+/// One stream of the model test: the server it belongs to, its generation and the receiving end of
+/// its channel (kept so the channel stays open).
+struct ModelStream {
+    server: usize,
+    generation: StreamGeneration,
+    _rx: Rx,
+}
+
+/// One tunnel of the model test.
+struct ModelTunnel {
+    session: String,
+    server: usize,
+    /// The stream it runs on: the owner of its server when it was opened (None: there was none).
+    stream: Option<usize>,
+    guard: Option<TunnelGuard>,
+    rx: TunnelRx,
+    /// The browser dropped it.
+    dropped: bool,
+}
+
+/// The tunnels of the hub against a reference model written without its data structure: a tunnel
+/// belongs to the stream that owned its server when it was opened (or to none, when the server had
+/// no stream: it is then closed at once); it is open until that stream's cleanup runs, whether or
+/// not that stream still owned the registration, until the browser drops it, and never because of
+/// any other stream. Random operations over three servers, a fixed sequence per seed.
+#[tokio::test]
+async fn random_lives_of_streams_and_tunnels_agree_with_the_reference_model() {
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let hub = AgentHub::new();
+        let servers = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let mut streams: Vec<ModelStream> = Vec::new();
+        let mut tunnels: Vec<ModelTunnel> = Vec::new();
+        let mut owner: [Option<usize>; 3] = [None; 3]; // the model: the stream that owns each server
+        let mut ended: Vec<bool> = Vec::new();
+        for step in 0..400 {
+            let what = format!("seed {seed} step {step}");
+            match rng.below(10) {
+                0 | 1 => {
+                    let server = rng.below(3);
+                    let (generation, rx) = open_stream(&hub, servers[server]).await;
+                    streams.push(ModelStream {
+                        server,
+                        generation,
+                        _rx: rx,
+                    });
+                    ended.push(false);
+                    owner[server] = Some(streams.len() - 1);
+                }
+                2..=5 => {
+                    let server = rng.below(3);
+                    let session = format!("s{step}");
+                    let (guard, rx) = open_tunnel(&hub, servers[server], &session).await;
+                    tunnels.push(ModelTunnel {
+                        session,
+                        server,
+                        stream: owner[server],
+                        guard: Some(guard),
+                        rx,
+                        dropped: false,
+                    });
+                }
+                6 | 7 if !streams.is_empty() => {
+                    // a stream's cleanup (again, for one that ended already)
+                    let index = rng.below(streams.len());
+                    let stream = &streams[index];
+                    let removed = hub
+                        .deregister_if_current(servers[stream.server], stream.generation)
+                        .await;
+                    assert_eq!(removed, owner[stream.server] == Some(index), "{what}");
+                    if owner[stream.server] == Some(index) {
+                        owner[stream.server] = None;
+                    }
+                    ended[index] = true;
+                }
+                8 if !tunnels.is_empty() => {
+                    // the browser drops one tunnel
+                    let index = rng.below(tunnels.len());
+                    tunnels[index].guard = None;
+                    tunnels[index].dropped = true;
+                }
+                _ if !tunnels.is_empty() => {
+                    // the agent sends bytes for one session
+                    let index = rng.below(tunnels.len());
+                    let t = &tunnels[index];
+                    hub.deliver_tunnel_data(&t.session, vec![step as u8], servers[t.server])
+                        .await;
+                }
+                _ => {}
+            }
+            // every tunnel, against the model
+            let mut open = 0;
+            for t in tunnels.iter_mut() {
+                if t.dropped {
+                    continue;
+                }
+                let model_open = t.stream.is_some_and(|stream| !ended[stream]);
+                let seen_open = match t.rx.try_recv() {
+                    Ok(_) | Err(TryRecvError::Empty) => true,
+                    Err(TryRecvError::Disconnected) => false,
+                };
+                if model_open {
+                    open += 1;
+                    assert!(seen_open, "{what}: tunnel {} closed too early", t.session);
+                } else {
+                    // closed by a stream end (or refused): reads closed once the queue is read
+                    while t.rx.try_recv().is_ok() {}
+                    assert!(
+                        is_closed(&mut t.rx),
+                        "{what}: tunnel {} is still open",
+                        t.session
+                    );
+                }
+                let guard = t.guard.as_ref().expect("a tunnel the browser kept");
+                assert_eq!(
+                    guard.agent_stream_ended(),
+                    !model_open,
+                    "{what}: flag of tunnel {}",
+                    t.session
+                );
+            }
+            assert_eq!(hub.tunnel_count().await, open, "{what}: tunnels in the hub");
+        }
+        // everyone ends: nothing is left in the hub
+        for stream in &streams {
+            hub.deregister_if_current(servers[stream.server], stream.generation)
+                .await;
+        }
+        assert_eq!(hub.tunnel_count().await, 0, "seed {seed}: leaked tunnels");
+    }
+}
+
+/// Stress 4 (VEZHA-199): tunnels opened while streams register and end concurrently, with every
+/// guard held to the end. When every stream has ended, no tunnel may be left in the hub and every
+/// receiver must read closed: a tunnel recorded with a generation whose sweep already ran (the
+/// generation read and the insert not one step) is never closed and stays in the count. All the
+/// hub's locks are involved at once (`register`, `register_tunnel_guarded`, the cleanup), so a
+/// lock-order inversion deadlocks here and fails through [`bounded`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tunnels_opened_while_streams_register_and_end_leave_no_tunnel_behind() {
+    bounded(
+        "tunnels_opened_while_streams_register_and_end_leave_no_tunnel_behind",
+        tunnel_churn_body(),
+    )
+    .await;
+}
+
+async fn tunnel_churn_body() {
+    const TASKS: usize = 8;
+    const ROUNDS: usize = 150;
+    let hub = AgentHub::new();
+    let servers = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut tasks = Vec::new();
+    for task in 0..TASKS {
+        let hub = hub.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut held: Vec<(TunnelGuard, TunnelRx)> = Vec::new();
+            for round in 0..ROUNDS {
+                let server = servers[(task + round) % 2];
+                let (generation, _stream_rx) = open_stream(&hub, server).await;
+                for n in 0..3 {
+                    held.push(open_tunnel(&hub, server, &format!("{task}-{round}-{n}")).await);
+                    tokio::task::yield_now().await;
+                }
+                hub.deliver_tunnel_data(&format!("{task}-{round}-0"), vec![1], server)
+                    .await;
+                if round % 3 == 0 {
+                    // the browser side leaves early
+                    held.remove(0);
+                }
+                tokio::task::yield_now().await;
+                hub.deregister_if_current(server, generation).await;
+                tokio::task::yield_now().await;
+            }
+            held
+        }));
+    }
+    let mut all = Vec::new();
+    for task in tasks {
+        all.extend(task.await.expect("a stress task panicked"));
+    }
+    // every stream ended; whichever generation each tunnel was recorded with has ended too
+    assert_eq!(hub.tunnel_count().await, 0, "tunnels leaked in the hub");
+    for (index, (guard, rx)) in all.iter_mut().enumerate() {
+        assert!(guard.agent_stream_ended(), "tunnel {index}: flag not set");
+        while rx.try_recv().is_ok() {}
+        assert!(is_closed(rx), "tunnel {index} is still open");
+    }
+    assert_eq!(hub.connected_count().await, 0);
+}
+
+/// Stress 5 (VEZHA-199): the race of VEZHA-153 the other way round. A registrar registers new
+/// streams of a server and opens a tunnel on each; stale cleanups (of every stream that was
+/// replaced) run constantly in parallel. The registrar's tunnel belongs to its CURRENT stream, so no
+/// stale cleanup may close it: a sweep by server id, or by "everything not of the cleaning stream's
+/// generation", would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_cleanups_never_close_a_tunnel_of_the_newest_stream_under_concurrency() {
+    bounded(
+        "stale_cleanups_never_close_a_tunnel_of_the_newest_stream_under_concurrency",
+        stale_tunnel_body(),
+    )
+    .await;
+}
+
+async fn stale_tunnel_body() {
+    const ROUNDS: usize = 600;
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let stale: Arc<std::sync::Mutex<Vec<StreamGeneration>>> = Arc::default();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cleaners = Vec::new();
+    for _ in 0..6 {
+        let (hub, stale, done) = (hub.clone(), stale.clone(), done.clone());
+        cleaners.push(tokio::spawn(async move {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let generations: Vec<StreamGeneration> = stale.lock().expect("lock").clone();
+                for generation in generations {
+                    hub.deregister_if_current(server, generation).await;
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    let mut previous: Option<StreamGeneration> = None;
+    let mut keep = Vec::new();
+    for round in 0..ROUNDS {
+        let (generation, rx) = open_stream(&hub, server).await;
+        keep.push(rx);
+        // the stream this one replaced is stale from now on: its cleanups may run at any time
+        if let Some(previous) = previous.replace(generation) {
+            stale.lock().expect("lock").push(previous);
+        }
+        let (guard, mut tunnel) = open_tunnel(&hub, server, &format!("t{round}")).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            assert!(
+                !guard.agent_stream_ended() && is_open(&mut tunnel),
+                "round {round}: a stale cleanup closed the tunnel of the newest stream"
+            );
+        }
+        hub.deliver_tunnel_data(&format!("t{round}"), vec![9], server)
+            .await;
+        assert_eq!(tunnel.recv().await, Some(vec![9]), "round {round}");
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    for cleaner in cleaners {
+        cleaner.await.expect("a cleaner panicked");
+    }
+    assert!(hub.is_online(server).await);
+    drop(keep);
 }

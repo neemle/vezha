@@ -8,7 +8,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
@@ -53,6 +53,20 @@ struct Registration {
     tx: AgentTx,
 }
 
+/// One browser tunnel (a terminal, VNC or docker-exec session) as the hub keeps it (VEZHA-199).
+struct TunnelEntry {
+    /// The server the session was opened for (TASK-039-B: only this agent may feed it).
+    server_id: Uuid,
+    /// The generation of the agent stream that owned `server_id` when the tunnel was
+    /// registered: the stream the session was started on. The real agent stops every
+    /// session when ITS stream ends, so this is the stream whose end ends the tunnel.
+    generation: StreamGeneration,
+    /// Where the agent's bytes for this session go; dropping it ends the relay loop.
+    tx: mpsc::Sender<Vec<u8>>,
+    /// Set just before the hub drops `tx` because the stream ended (see [`TunnelGuard`]).
+    stream_ended: Arc<AtomicBool>,
+}
+
 /// Shared registry for connected agents, telemetry, and command routing.
 pub struct AgentHub {
     /// One registration per server: the NEWEST stream. An older stream for the same
@@ -72,11 +86,24 @@ pub struct AgentHub {
     /// any agent that observed or guessed another server's
     /// (random-UUIDv4) command_id could poison its result.
     command_waiters: RwLock<HashMap<String, (Uuid, oneshot::Sender<grpc::CommandResult>)>>,
-    /// session_id → (server_id_the_session_was_opened_for, mpsc::Sender).
-    /// Same scope-key rationale as `command_waiters`. Wrapped in `Arc`
-    /// so a `TunnelGuard` can clear the entry on Drop even if the
-    /// streaming handler panicked.
-    tunnel_senders: Arc<RwLock<HashMap<String, (Uuid, mpsc::Sender<Vec<u8>>)>>>,
+    /// session_id → [`TunnelEntry`] (the server the session was opened for, the generation
+    /// of the stream that owns it, the sender). Same scope-key rationale as
+    /// `command_waiters`. Wrapped in `Arc` so a `TunnelGuard` can clear the entry on Drop
+    /// even if the streaming handler panicked.
+    ///
+    /// The end of an agent stream removes the entries of ITS generation
+    /// ([`AgentHub::deregister_if_current`]): dropping the sender is what tells the relay
+    /// loop of the browser WebSocket that the session is over (VEZHA-199).
+    ///
+    /// LOCK ORDER of the hub (VEZHA-199): `tunnel_senders` -> `connections` ->
+    /// `latest_telemetry`, and no lock is taken against that order. Only
+    /// [`AgentHub::register_tunnel_guarded`] holds two of the first pair at once
+    /// (`tunnel_senders` write, then `connections` read, so that reading the generation and
+    /// inserting the entry are one step as seen by a stream's end); only
+    /// [`AgentHub::deregister_if_current`] takes `connections` and then `latest_telemetry`.
+    /// The sweep of a generation's tunnels runs AFTER `connections` is released, never
+    /// inside it (that would be `connections` -> `tunnel_senders`, the inverted order).
+    tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     /// Tracks which servers have an active NATS relay.
     nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,
     /// Cached license days-until-expiry per server (updated by policy loop).
@@ -399,9 +426,17 @@ impl AgentHub {
     /// must never take a healthy new one offline (VEZHA-153). The check and the
     /// removal happen under the same write lock as [`AgentHub::register`].
     ///
+    /// The tunnels of THIS generation end with the stream, whether or not it still owned the
+    /// registration (VEZHA-199): the real agent stops all its sessions when its stream ends,
+    /// so a browser terminal / VNC / docker-exec tunnel opened on it would stay open and dead
+    /// (the newer stream ignores its session id). Their senders are dropped, which ends each
+    /// relay loop and closes its WebSocket ([`AgentHub::close_tunnels_of`]). Tunnels opened on
+    /// a newer generation are not touched, and no stop command is sent to anyone: the agent
+    /// already stopped the sessions.
+    ///
     /// Everything else the hub keeps per server (license days, cluster collectors,
-    /// remote on-demand config, viewer counts, the NATS relay, the command waiters
-    /// and tunnel senders) is not removed at stream end, with or without this check.
+    /// remote on-demand config, viewer counts, the NATS relay and the command waiters)
+    /// is not removed at stream end, with or without this check.
     pub async fn deregister_if_current(
         &self,
         server_id: Uuid,
@@ -422,17 +457,49 @@ impl AgentHub {
                 false
             }
         };
+        // `connections` is released here: the sweep takes `tunnel_senders` (lock order)
+        let closed_tunnels = self.close_tunnels_of(server_id, generation).await;
         if removed {
-            info!(%server_id, generation, "agent deregistered from hub");
+            info!(%server_id, generation, closed_tunnels, "agent deregistered from hub");
         } else {
             info!(
-                %server_id, generation,
+                %server_id, generation, closed_tunnels,
                 "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
             );
         }
         #[cfg(test)]
         self.stream_cleanups.fetch_add(1, Ordering::SeqCst);
         removed
+    }
+
+    /// Closes the tunnels that were registered on stream `generation` of `server_id`:
+    /// each entry is removed and its sender dropped, so the relay loop of the browser
+    /// socket sees its channel closed (after the bytes already queued) and ends. Tunnels
+    /// of other generations and of other servers stay. Returns how many were closed.
+    ///
+    /// Takes the `tunnel_senders` write lock only; the caller must not hold `connections`
+    /// or `latest_telemetry` (lock order, see `tunnel_senders`).
+    async fn close_tunnels_of(&self, server_id: Uuid, generation: StreamGeneration) -> usize {
+        let mut closed = 0;
+        self.tunnel_senders.write().await.retain(|_, tunnel| {
+            if tunnel.server_id == server_id && tunnel.generation == generation {
+                // before the sender goes: the relay must find the flag set when its
+                // channel reads closed (it then sends no stop to the agent)
+                tunnel.stream_ended.store(true, Ordering::SeqCst);
+                closed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        closed
+    }
+
+    /// TEST ONLY (VEZHA-199): how many tunnels the hub holds (a leak shows as a count that
+    /// does not return to zero).
+    #[cfg(test)]
+    pub(crate) async fn tunnel_count(&self) -> usize {
+        self.tunnel_senders.read().await.len()
     }
 
     /// TEST ONLY (VEZHA-153): the number of agent streams whose cleanup has run
@@ -542,19 +609,59 @@ impl AgentHub {
     /// `server_id` binds the session to the agent it was opened for
     /// (TASK-039-B). `deliver_tunnel_data` drops bytes from any other
     /// agent.
+    ///
+    /// The tunnel is recorded with the generation of the stream `server_id` is registered
+    /// with right now (VEZHA-199): when that stream ends the hub drops `tx` and the relay
+    /// loop ends. The generation is read and the entry inserted under one hold of the
+    /// `tunnel_senders` write lock (then `connections` read: the lock order), so a stream
+    /// that ends meanwhile either has its end sweep this entry or is not the generation
+    /// recorded; no entry can be added to a generation after its sweep.
+    ///
+    /// When no stream is registered for `server_id` there is nothing for the session to run
+    /// on: nothing is recorded, `tx` is dropped (the receiver reads closed at once) and the
+    /// guard reports [`TunnelGuard::agent_stream_ended`]. The callers check `is_online`
+    /// first; this is the race where the stream ended in between.
     pub async fn register_tunnel_guarded(
         &self,
         server_id: Uuid,
         session_id: String,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> TunnelGuard {
-        self.tunnel_senders
-            .write()
-            .await
-            .insert(session_id.clone(), (server_id, tx));
+        let stream_ended = Arc::new(AtomicBool::new(false));
+        {
+            // order: tunnel_senders, then connections
+            let mut tunnels = self.tunnel_senders.write().await;
+            let generation = self
+                .connections
+                .read()
+                .await
+                .get(&server_id)
+                .map(|registration| registration.generation);
+            match generation {
+                Some(generation) => {
+                    tunnels.insert(
+                        session_id.clone(),
+                        TunnelEntry {
+                            server_id,
+                            generation,
+                            tx,
+                            stream_ended: stream_ended.clone(),
+                        },
+                    );
+                }
+                None => {
+                    stream_ended.store(true, Ordering::SeqCst);
+                    warn!(
+                        %server_id, %session_id,
+                        "tunnel registered while no agent stream is registered for the server; not recorded",
+                    );
+                }
+            }
+        }
         TunnelGuard {
             senders: self.tunnel_senders.clone(),
             session_id,
+            stream_ended,
         }
     }
 
@@ -641,15 +748,20 @@ impl AgentHub {
     /// A docker-exec or terminal session_id learned by another agent
     /// can't be used to inject keystroke output into the legitimate
     /// session.
-    async fn deliver_tunnel_data(&self, session_id: &str, data: Vec<u8>, from_server_id: Uuid) {
+    pub(crate) async fn deliver_tunnel_data(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        from_server_id: Uuid,
+    ) {
         let tunnels = self.tunnel_senders.read().await;
         match tunnels.get(session_id) {
-            Some((expected, tx)) if *expected == from_server_id => {
-                let _ = tx.send(data).await;
+            Some(tunnel) if tunnel.server_id == from_server_id => {
+                let _ = tunnel.tx.send(data).await;
             }
-            Some((expected, _)) => {
+            Some(tunnel) => {
                 warn!(
-                    %session_id, %from_server_id, expected = %expected,
+                    %session_id, %from_server_id, expected = %tunnel.server_id,
                     "tunnel_data from wrong server_id; dropping",
                 );
             }
@@ -669,8 +781,21 @@ impl AgentHub {
 /// runtime handle is available; if Drop runs without one (e.g. shutdown
 /// teardown) we accept the rare leak rather than panic.
 pub struct TunnelGuard {
-    senders: Arc<RwLock<HashMap<String, (Uuid, mpsc::Sender<Vec<u8>>)>>>,
+    senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,
     session_id: String,
+    stream_ended: Arc<AtomicBool>,
+}
+
+impl TunnelGuard {
+    /// True when the hub closed this tunnel because the agent stream that owned it ended,
+    /// or because no stream was registered when it was opened (VEZHA-199). The relay then
+    /// sends no stop command: the agent stopped its sessions with the stream (and a stop
+    /// goes to whichever stream is registered NOW, which never ran the session).
+    /// Read it after the relay loop has ended: the hub sets the flag before it drops the
+    /// sender that ends the loop.
+    pub fn agent_stream_ended(&self) -> bool {
+        self.stream_ended.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for TunnelGuard {

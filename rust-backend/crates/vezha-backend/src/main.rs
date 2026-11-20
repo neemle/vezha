@@ -15740,12 +15740,18 @@ async fn run_terminal_local_with_audit(
     // RAII guard: clears tunnel_senders on drop (normal return OR panic
     // unwind). Replaces the explicit deregister_tunnel call below so a
     // panic in the relay loop can't leak the session entry.
-    let _tunnel_guard = hub
+    let tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 9, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    let fire_result = hub.fire_command(server_id, 8, params).await;
+    // no stream registered any more (it ended after the caller's `is_online`): nothing is
+    // started, so nothing is stopped below
+    let fire_result = if tunnel_guard.agent_stream_ended() {
+        Err("no agent stream is registered".to_string())
+    } else {
+        hub.fire_command(server_id, 8, params).await
+    };
     if let Err(ref err) = fire_result {
         tracing::warn!(
             %server_id, %session_id, error = %err,
@@ -15868,10 +15874,15 @@ async fn run_terminal_local_with_audit(
             "ws_terminal: relay loop exited",
         );
     }
-    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    let _ = hub.fire_command(server_id, 9, stop_params).await;
+    // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
+    // agent stopped its sessions with it, and a stop sent now would go to a newer stream
+    // that never ran this one. Otherwise tell the agent to stop.
+    if !tunnel_guard.agent_stream_ended() {
+        let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+        let _ = hub.fire_command(server_id, 9, stop_params).await;
+    }
     stop_guard.disarm();
-    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
+    // tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 async fn run_terminal_nats_with_audit(
@@ -16073,24 +16084,29 @@ async fn run_tunnel_local(
     // See run_terminal_local_with_audit for buffer-size rationale.
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
-    let _tunnel_guard = hub
+    let tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, stop_cmd, &session_id);
     let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    if hub
-        .fire_command(server_id, start_cmd, params)
-        .await
-        .is_err()
+    // (no stream registered any more: nothing is started, see run_terminal_local_with_audit)
+    if tunnel_guard.agent_stream_ended()
+        || hub
+            .fire_command(server_id, start_cmd, params)
+            .await
+            .is_err()
     {
         let _ = socket.close().await;
     } else {
         relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, kind).await;
     }
-    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
+    // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
+    if !tunnel_guard.agent_stream_ended() {
+        let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+        let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
+    }
     stop_guard.disarm();
-    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
+    // tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 async fn relay_local_loop(
@@ -16397,7 +16413,7 @@ async fn run_docker_exec_local(
     // See run_terminal_local_with_audit for buffer-size rationale.
     let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
     // RAII guard: see run_terminal_local_with_audit for rationale.
-    let _tunnel_guard = hub
+    let tunnel_guard = hub
         .register_tunnel_guarded(server_id, session_id.clone(), tunnel_tx)
         .await;
     let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 17, &session_id);
@@ -16405,15 +16421,18 @@ async fn run_docker_exec_local(
         ("session_id".to_string(), session_id.clone()),
         ("container_id".to_string(), container_id),
     ]);
-    if hub.fire_command(server_id, 16, params).await.is_err() {
+    if tunnel_guard.agent_stream_ended() || hub.fire_command(server_id, 16, params).await.is_err() {
         let _ = socket.close().await;
     } else {
         relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, "terminal").await;
     }
-    let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    let _ = hub.fire_command(server_id, 17, stop_params).await;
+    // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
+    if !tunnel_guard.agent_stream_ended() {
+        let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
+        let _ = hub.fire_command(server_id, 17, stop_params).await;
+    }
     stop_guard.disarm();
-    // _tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
+    // tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 /// WebSocket / SSE auth — cookie + Authorization header only

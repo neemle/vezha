@@ -170,12 +170,16 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW-MEDIUM (a business rule to confirm). Terminal, VNC and exec check the caller's role only, never the server's licence or its paused / ingest-ignored state: the paused, unlicensed db-01 gets a working terminal. Proof: test (VEZHA-146)",
     ),
     (
-        "tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keystroke / tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close",
-        "SEVERITY LOW. When the agent's stream ends the browser's socket stays open and keeps answering pings (the relay loop watches only its own channel, which the hub's tunnel registry keeps alive) until the user types, when the failed send ends it; and the agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything. A dead terminal looks connected. Proof: tests (VEZHA-147)",
+        "tunnel_terminal_an_exited_notification_is_relayed_as_an_empty_frame_and_does_not_close",
+        "SEVERITY LOW. The agent's own `exited` notification (action 4) is relayed as an empty binary frame without closing anything, so the socket of a terminal whose shell has exited stays open. (The other half of this finding, the browser's socket staying open and answering pings after the agent's STREAM ended until the user typed, a dead terminal that looked connected, is FIXED by VEZHA-199: the end of a stream closes the tunnels opened on it, `tunnel_terminal_closes_when_the_agent_goes_away`.) Proof: test (VEZHA-147)",
     ),
     (
         "tunnel_an_oversized_agent_message_tears_the_agent_connection_down",
-        "SEVERITY LOW-MEDIUM. One agent message above tonic's 4 MiB default decode limit (a VNC frame, a telemetry sample, terminal output) is a stream error: the hub deregisters the agent, every session and the telemetry stop, and the browser's socket stays open on a dead tunnel. No limit is configured on the ingress server. Proof: test (VEZHA-148)",
+        "SEVERITY LOW-MEDIUM. One agent message above tonic's 4 MiB default decode limit (a VNC frame, a telemetry sample, terminal output) is a stream error: the hub deregisters the agent and every session and the telemetry stop (the browser's sockets close with the stream since VEZHA-199; before, they stayed open on a dead tunnel). No limit is configured on the ingress server. Proof: test (VEZHA-148)",
+    ),
+    (
+        "code reading (run_terminal_nats_with_audit, run_tunnel_via_nats, run_nats_tunnel_sub)",
+        "SEVERITY LOW-MEDIUM. A tunnel relayed over NATS (the browser on one node, the agent's stream on another) is NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the 60 s session watchdog ends it, or when its relay gives up after 6 re-subscriptions to a silent subject (about 3 minutes of silence by code reading, not measured), whichever comes first: a user who types in the meantime gets nothing back. Follow-up: publish an end-of-stream message on `vezha.tunnel-out.{session}` for each relayed session, or a per-server `vezha.agent-gone.{server}` subject the relay watches. Proof: code reading (VEZHA-199)",
     ),
     (
         "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
@@ -1150,14 +1154,7 @@ async fn open_tunnel(
     start_cmd: i32,
 ) -> (WsClient, String) {
     let agent = built.agent.as_ref().expect("a fake agent");
-    let mark = agent.mark();
-    let addr = built.socket().await.addr();
-    let outcome = ws_connect(addr, &resolve(built, template), &auth(built, who)).await;
-    let WsOutcome::Open(ws, _) = outcome else {
-        panic!("the tunnel handshake was refused");
-    };
-    let session = agent.session_of(start_cmd, mark).await;
-    (*ws, session)
+    open_tunnel_on(built, agent, who, template, start_cmd).await
 }
 
 /// Waits until the fake agent has received a tunnel message that `pick` accepts.
@@ -1473,10 +1470,13 @@ async fn tunnel_terminal_client_close_stops_the_agent_session_and_writes_the_clo
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keystroke() {
+async fn tunnel_terminal_closes_when_the_agent_goes_away() {
+    // Before VEZHA-199 the browser's socket stayed open and answered pings after the agent's
+    // stream ended, until the user typed (the failed send ended it): a dead terminal that
+    // looked connected (VEZHA-147). Now the end of the stream closes it by itself.
     let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
     let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
-    // the agent's stream ends: the hub deregisters it
+    // the agent's stream ends: the hub deregisters it ...
     built.agent.as_mut().unwrap().disconnect();
     let hub = built.app.state.agent_hub.clone();
     let server = built.fixture.as_ref().unwrap().id("server_id");
@@ -1486,12 +1486,9 @@ async fn tunnel_terminal_stays_open_when_the_agent_goes_away_until_the_next_keys
         }
     })
     .await;
-    // ... and the browser's socket is NOT closed: it answers pings as before
-    assert!(ping_barrier(&mut ws).await.is_empty());
-    // the next keystroke fails to reach the agent, which ends the session
-    ws.send_binary(b"x").await;
+    // ... and the browser's socket closes with it, without a keystroke
     let end = ws
-        .expect_end("the session to end on the failed send", STEP)
+        .expect_end("the session to end with the agent's stream", STEP)
         .await;
     assert!(
         matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
@@ -2404,7 +2401,8 @@ async fn tunnel_an_oversized_agent_message_tears_the_agent_connection_down() {
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     // tonic's default limit for a message the SERVER decodes is 4 MiB: one agent
     // message above it is a stream error, the agent is deregistered and the
-    // browser's socket is left open on a dead tunnel
+    // browser's socket closes with the stream (it was left open on a dead tunnel
+    // until VEZHA-199)
     agent
         .send_terminal(&session, &vec![b'x'; 5 * 1024 * 1024], 1)
         .await;
@@ -2420,7 +2418,13 @@ async fn tunnel_an_oversized_agent_message_tears_the_agent_connection_down() {
         },
     )
     .await;
-    assert!(ping_barrier(&mut ws).await.is_empty());
+    let end = ws
+        .expect_end("the session to end with the agent's stream", STEP)
+        .await;
+    assert!(
+        matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+        "{end:?}"
+    );
 }
 
 // ---- vnc --------------------------------------------------------------------
@@ -3559,6 +3563,474 @@ async fn the_end_of_a_single_stream_still_deregisters_the_agent_and_its_telemetr
     .await;
     wait_hub_routes_to(&hub, server, &again).await;
     assert!(hub.is_online(server).await);
+}
+
+// ---- VEZHA-199: the tunnels of an agent stream end with the stream ---------------------------
+//
+// The real agent stops every session when ITS stream ends (`terminal_mgr.stop_all()`), and the
+// stream that replaces it ignores the session ids it never ran: a browser terminal / VNC /
+// docker-exec tunnel that outlived its stream stayed open and dead. Each tunnel is recorded
+// with the generation of the stream it was opened on; the end of that stream closes it, whether
+// or not it still owned the registration, and never touches the tunnels of a newer stream. The
+// hub-level rules are in `agent_hub_tests.rs`; here the whole path: real ingress, real routes,
+// sockets, audit rows.
+
+/// A tunnel opened for `agent`'s stream: the hub routes to it when the socket is opened, so the
+/// session id is the one in the start command `agent` receives.
+async fn open_tunnel_on(
+    built: &Built,
+    agent: &fake_agent::FakeAgent,
+    who: Who,
+    template: &str,
+    start_cmd: i32,
+) -> (WsClient, String) {
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    let outcome = ws_connect(addr, &resolve(built, template), &auth(built, who)).await;
+    let WsOutcome::Open(ws, _) = outcome else {
+        panic!("the tunnel handshake was refused");
+    };
+    let session = agent.session_of(start_cmd, mark).await;
+    (*ws, session)
+}
+
+/// The three kinds of browser tunnel, opened on `agent`'s stream.
+struct Tunnels {
+    terminal: (WsClient, String),
+    vnc: (WsClient, String),
+    exec: (WsClient, String),
+}
+
+impl Tunnels {
+    async fn open(built: &Built, agent: &fake_agent::FakeAgent) -> Tunnels {
+        Tunnels {
+            terminal: open_tunnel_on(built, agent, Who::Owner, TERMINAL_PATH, 8).await,
+            vnc: open_tunnel_on(built, agent, Who::Owner, VNC, 3).await,
+            exec: open_tunnel_on(built, agent, Who::Owner, CONTAINER_EXEC, 16).await,
+        }
+    }
+
+    fn sessions(&self) -> [&str; 3] {
+        [&self.terminal.1, &self.vnc.1, &self.exec.1]
+    }
+
+    /// Every socket of the set ends (plain close: no frame, or a close frame).
+    async fn expect_all_closed(&mut self, when: &str) {
+        for (name, ws) in [
+            ("terminal", &mut self.terminal.0),
+            ("vnc", &mut self.vnc.0),
+            ("docker exec", &mut self.exec.0),
+        ] {
+            let end = ws
+                .expect_end(&format!("the {name} socket to close {when}"), STEP)
+                .await;
+            assert!(
+                matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+                "{name}: {end:?}"
+            );
+        }
+    }
+
+    /// Every socket of the set is open and relays both ways through `agent`.
+    async fn expect_all_relay(&mut self, agent: &fake_agent::FakeAgent, when: &str) {
+        for (name, ws, session, vnc) in [
+            (
+                "terminal",
+                &mut self.terminal.0,
+                self.terminal.1.clone(),
+                false,
+            ),
+            ("vnc", &mut self.vnc.0, self.vnc.1.clone(), true),
+            ("docker exec", &mut self.exec.0, self.exec.1.clone(), false),
+        ] {
+            assert!(
+                ping_barrier(ws).await.is_empty(),
+                "{name} {when}: data before anything was sent"
+            );
+            let mark = agent.mark();
+            ws.send_binary(b"typed").await;
+            if vnc {
+                agent
+                    .wait_for(
+                        "the VNC input at the agent",
+                        mark,
+                        STEP,
+                        vnc_data(&session, b"typed".to_vec(), 2),
+                    )
+                    .await;
+                agent.send_vnc(&session, b"frame", 1).await;
+                assert_eq!(expect_binary(ws, "a VNC frame").await, b"frame", "{when}");
+            } else {
+                agent
+                    .wait_for(
+                        "the keystrokes at the agent",
+                        mark,
+                        STEP,
+                        terminal_data(&session, b"typed".to_vec(), 1),
+                    )
+                    .await;
+                agent.send_terminal(&session, b"$ ", 1).await;
+                assert_eq!(expect_binary(ws, "terminal output").await, b"$ ", "{when}");
+            }
+            assert!(
+                ping_barrier(ws).await.is_empty(),
+                "{name} {when}: the socket is not in sync"
+            );
+        }
+    }
+}
+
+/// No command at all reached `agent` since `mark` for any of `sessions`: the hub's closing of a
+/// dead stream's tunnels must not send a stop (the stream that ended already stopped its
+/// sessions; a newer stream never ran them). The wait is a bounded real one: it can only make
+/// the check pass late, never fail a correct run (the stop of a normal end goes out right after
+/// the relay loop).
+async fn assert_no_command_for(agent: &fake_agent::FakeAgent, mark: usize, sessions: &[&str]) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stray: Vec<Received> = agent
+        .received_since(mark)
+        .into_iter()
+        .filter(|r| match r {
+            Received::Command { params, .. } => params
+                .get("session_id")
+                .is_some_and(|id| sessions.contains(&id.as_str())),
+            _ => false,
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "commands for the sessions of a dead stream reached the agent: {stray:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnels_opened_on_the_old_stream_close_when_it_ends_after_a_newer_stream_replaced_it() {
+    // VEZHA-199: a terminal, a VNC and a docker-exec tunnel opened on the OLD stream. The agent
+    // reconnects (the new stream replaces the old one in the hub, which stays online), then the
+    // old stream ends: its cleanup does NOT own the registration any more, and the three
+    // browser sockets must still close (the real agent stopped all its sessions with that
+    // stream; the new stream ignores their ids).
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    for ws in [&mut old.terminal.0, &mut old.vnc.0, &mut old.exec.0] {
+        assert!(ping_barrier(ws).await.is_empty());
+    }
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "1",
+    )
+    .await;
+    assert_eq!(hub.tunnel_count().await, 3);
+
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &second).await;
+    // both streams are open, so nothing has closed yet
+    for ws in [&mut old.terminal.0, &mut old.vnc.0, &mut old.exec.0] {
+        assert!(ping_barrier(ws).await.is_empty());
+    }
+    let mark = second.mark();
+
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+
+    old.expect_all_closed("when the old stream ended").await;
+    assert_eq!(hub.tunnel_count().await, 0, "tunnels leaked in the hub");
+    // the audit trail of the terminal is complete: the normal exit path ran
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    // the server is still online on the new stream, and nobody was told to stop anything
+    assert!(hub.is_online(server).await);
+    assert_no_command_for(&second, mark, &old.sessions()).await;
+
+    // what the user sees next: a new terminal on the new stream works
+    let (mut again, session) = open_tunnel_on(&built, &second, Who::Owner, TERMINAL_PATH, 8).await;
+    assert_ne!(session, old.terminal.1);
+    again.send_binary(b"after the reconnect").await;
+    second
+        .wait_for(
+            "the keystrokes at the new stream",
+            mark,
+            STEP,
+            terminal_data(&session, b"after the reconnect".to_vec(), 1),
+        )
+        .await;
+    second.send_terminal(&session, b"$ ", 1).await;
+    assert_eq!(
+        expect_binary(&mut again, "the new agent's bytes").await,
+        b"$ "
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnels_opened_on_the_new_stream_stay_open_and_relay_when_the_old_stream_ends() {
+    // VEZHA-199, the VEZHA-153 race the other way round: the end of the OLD stream must close
+    // the tunnels of the old stream only. Tunnels of all three kinds on both streams.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    let second = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &second).await;
+    let mut fresh = Tunnels::open(&built, &second).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
+        "2",
+    )
+    .await;
+    assert_eq!(hub.tunnel_count().await, 6);
+    let mark = second.mark();
+
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+
+    old.expect_all_closed("when the old stream ended").await;
+    // the three tunnels of the new stream are open and relay both ways
+    fresh
+        .expect_all_relay(&second, "after the old stream ended")
+        .await;
+    assert_eq!(hub.tunnel_count().await, 3);
+    assert!(hub.is_online(server).await);
+    // exactly the old terminal wrote its close row; the new one is still open
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    assert_no_command_for(&second, mark, &old.sessions()).await;
+
+    // when the new stream ends too, its tunnels close and the second close row is written
+    drop(second);
+    fresh.expect_all_closed("when the new stream ended").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "2",
+    )
+    .await;
+    wait_for_offline(&hub, server).await;
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnels_close_when_the_old_stream_ends_before_the_new_one_registers() {
+    // VEZHA-199: the agent is offline for a moment: the stream ends first (owning the
+    // registration: the server goes offline), the new stream comes later. The tunnels of
+    // the first close at its end, and the new stream starts clean.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_offline(&hub, server).await;
+    old.expect_all_closed("when the only stream ended").await;
+    assert_eq!(hub.tunnel_count().await, 0);
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+
+    // a tunnel is refused while the agent is offline (as before): the socket closes at once
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut offline, _) = ws_connect(
+        addr,
+        &resolve(&built, TERMINAL_PATH),
+        &auth(&built, Who::Owner),
+    )
+    .await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    offline
+        .expect_end("the terminal of an offline server to close", STEP)
+        .await;
+
+    // the agent is back: its tunnels work, and the old sockets stay closed
+    let again = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &again).await;
+    let mut fresh = Tunnels::open(&built, &again).await;
+    fresh.expect_all_relay(&again, "on the new stream").await;
+    assert_eq!(hub.tunnel_count().await, 3);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn three_overlapping_reconnects_close_the_tunnels_of_each_stream_when_it_ends() {
+    // VEZHA-199: three streams, each opened while the previous one is still open (a flapping
+    // network), a set of tunnels on each; the first two end, then the third. Each end closes
+    // its own stream's tunnels only.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let ingress = built.ingress.as_ref().unwrap();
+    let mut first = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    let mut second = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
+    wait_hub_routes_to(&hub, server, &second).await;
+    let mut on_second = Tunnels::open(&built, &second).await;
+    let third = fake_agent::FakeAgent::connect(ingress, server, AgentScript::Obliging).await;
+    wait_hub_routes_to(&hub, server, &third).await;
+    let mut on_third = Tunnels::open(&built, &third).await;
+    assert_eq!(hub.tunnel_count().await, 9);
+
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    first.expect_all_closed("when the first stream ended").await;
+    assert_eq!(hub.tunnel_count().await, 6);
+    // the second stream's tunnels are still there (the stream is open, though replaced)
+    for ws in [
+        &mut on_second.terminal.0,
+        &mut on_second.vnc.0,
+        &mut on_second.exec.0,
+    ] {
+        assert!(ping_barrier(ws).await.is_empty());
+    }
+
+    second.disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 2).await;
+    on_second
+        .expect_all_closed("when the second stream ended")
+        .await;
+    assert_eq!(hub.tunnel_count().await, 3);
+    on_third
+        .expect_all_relay(&third, "after two older streams ended")
+        .await;
+    assert!(hub.is_online(server).await);
+
+    drop(third);
+    on_third
+        .expect_all_closed("when the newest stream ended")
+        .await;
+    wait_for_offline(&hub, server).await;
+    assert_eq!(hub.tunnel_count().await, 0);
+    // three terminals were opened and closed: one row each
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "3",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_end_of_a_single_stream_closes_all_its_tunnels_and_writes_the_close_audit_row() {
+    // VEZHA-199: the plain case (no reconnect): the stream ends and owns the registration.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let hub = built.app.state.agent_hub.clone();
+    let mut tunnels = Tunnels::open(&built, built.agent.as_ref().unwrap()).await;
+    tunnels
+        .expect_all_relay(built.agent.as_ref().unwrap(), "while the stream lives")
+        .await;
+    assert_eq!(hub.tunnel_count().await, 3);
+    built.agent.as_mut().unwrap().disconnect();
+    tunnels.expect_all_closed("when the stream ended").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(hub.tunnel_count().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_terminal_opened_on_the_new_stream_while_the_old_one_is_ending_stays_open() {
+    // VEZHA-199: the race itself, through the whole path. The agent reconnects over and over;
+    // each time the old stream is cut and a terminal is opened on the NEW stream in the same
+    // breath, so the old stream's cleanup runs while (or just before, or just after) the new
+    // terminal registers. Whenever the cleanup ran, the new terminal must be open and relay.
+    let (mut built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = built.app.state.agent_hub.clone();
+    let mut old_agent = fake_agent::FakeAgent::connect(
+        built.ingress.as_ref().unwrap(),
+        server,
+        AgentScript::Obliging,
+    )
+    .await;
+    wait_hub_routes_to(&hub, server, &old_agent).await;
+    let cleanups = hub.stream_cleanups();
+    built.agent.as_mut().unwrap().disconnect();
+    wait_for_stream_cleanups(&hub, cleanups + 1).await;
+    let addr = built.socket().await.addr();
+    for round in 0..8 {
+        let new_agent = fake_agent::FakeAgent::connect(
+            built.ingress.as_ref().unwrap(),
+            server,
+            AgentScript::Obliging,
+        )
+        .await;
+        wait_hub_routes_to(&hub, server, &new_agent).await;
+        let mark = new_agent.mark();
+        let cleanups = hub.stream_cleanups();
+        // cut the old stream and open a terminal on the new one, at once
+        old_agent.disconnect();
+        let WsOutcome::Open(mut ws, _) = ws_connect(
+            addr,
+            &resolve(&built, TERMINAL_PATH),
+            &auth(&built, Who::Owner),
+        )
+        .await
+        else {
+            panic!("round {round}: the terminal handshake was refused");
+        };
+        let session = new_agent.session_of(8, mark).await;
+        wait_for_stream_cleanups(&hub, cleanups + 1).await;
+        assert!(
+            ping_barrier(&mut ws).await.is_empty(),
+            "round {round}: the terminal of the new stream closed or spoke"
+        );
+        ws.send_binary(b"still here").await;
+        new_agent
+            .wait_for(
+                "the keystrokes at the new stream",
+                mark,
+                STEP,
+                terminal_data(&session, b"still here".to_vec(), 1),
+            )
+            .await;
+        new_agent.send_terminal(&session, b"$ ", 1).await;
+        assert_eq!(
+            expect_binary(&mut ws, "the new agent's bytes").await,
+            b"$ ",
+            "round {round}"
+        );
+        // the next round: this stream becomes the old one, and this terminal closes with it
+        old_agent = new_agent;
+    }
 }
 
 #[tokio::test]
