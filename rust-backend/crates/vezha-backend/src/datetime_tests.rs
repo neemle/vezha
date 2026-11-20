@@ -1076,9 +1076,11 @@ async fn date_values_round_trip_through_postgres_and_print_as_plain_dates() {
     assert_eq!(datetime::day_to_string(ymd(2020, 2, 29)), "2020-02-29");
 }
 
-/// The UTC date the backend writes licences with is the UTC date, whatever the
-/// database session zone is (VEZHA-180 is the CURRENT_DATE half of this: the
-/// licence checks use the session zone, and that mismatch is NOT fixed here).
+/// `datetime::today()` is the UTC date, whatever the database session zone is, while
+/// `CURRENT_DATE` follows the session zone. Since VEZHA-180 no licence write or check uses
+/// the application's date: the trial licence and the day counts are made by the database
+/// (`grpc_ingress_tests`, `alert_eval::tests`); `today()` is left for the labels of the web
+/// API's licence responses (`is_active`, `is_pending`).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_backend_day_is_the_utc_day_and_current_date_follows_the_session_zone() {

@@ -1475,7 +1475,14 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one() {
     let w = world().await;
-    let today = datetime::today();
+    // the days are counted on the database's calendar (VEZHA-180): the test server's zone is
+    // whatever the server runs in, so `today` is asked of the database, not of the clock
+    let today: Day = w
+        .biz
+        .query_one("SELECT CURRENT_DATE", &[])
+        .await
+        .unwrap()
+        .get(0);
     let days_to = |end: Day| datetime::days_between(end, today) as f64;
     async fn probe(w: &World, server: &str) -> TelemetryAccepted {
         let mut telemetry = w.telemetry(server, 1, &[("cpu.total", &[], 1.0)]);
@@ -1548,6 +1555,88 @@ async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one(
         probe(&w, "server_id").await.metrics.last().unwrap().value,
         -1.0,
         "ended licences are not 'days left'"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_license_metric_counts_whole_days_on_the_database_calendar_in_every_time_zone() {
+    // VEZHA-180: the licence filter compares with the database's CURRENT_DATE, so the days must
+    // be counted from it too (the evaluator counted from the UTC date: a day off for hours
+    // every day when the database's zone is not UTC). Each zone is set on the evaluator's own
+    // connection (`SET TIME ZONE`, a session setting); the licence ends `n` days from the
+    // database's today, expressed in SQL, and the answer must be exactly `n`.
+    let w = world().await;
+    let licence = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id)
+             VALUES ($1, $2, 'Level360', '2020-01-01', 12, CURRENT_DATE, $2)",
+            &[&licence, &w.id("owner_user_id")],
+        )
+        .await
+        .unwrap();
+    w.biz
+        .execute(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at)
+             VALUES (gen_random_uuid(), $1, $2, '2020-01-01')",
+            &[&w.id("server_id"), &licence],
+        )
+        .await
+        .unwrap();
+    let mut other_day = 0;
+    for zone in ["UTC", "Europe/Paris", "Etc/GMT+12", "Pacific/Kiritimati"] {
+        w.biz
+            .batch_execute(&format!("SET TIME ZONE '{zone}'"))
+            .await
+            .unwrap();
+        let (db_today, utc_today): (Day, Day) = {
+            let row = w
+                .biz
+                .query_one("SELECT CURRENT_DATE, (now() AT TIME ZONE 'UTC')::date", &[])
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        };
+        if db_today != utc_today {
+            other_day += 1;
+        }
+        for n in [0i32, 1, 10, 30] {
+            w.biz
+                .execute(
+                    "UPDATE licenses SET end_date = CURRENT_DATE + $2::int WHERE id = $1",
+                    &[&licence, &n],
+                )
+                .await
+                .unwrap();
+            let mut telemetry = w.telemetry("server_id", 1, &[]);
+            inject_license_metric(&w.biz, &mut telemetry).await;
+            // the server's own Total licence ends in 2099: the nearer licence wins
+            assert_eq!(
+                telemetry.metrics.last().unwrap().value,
+                f64::from(n),
+                "zone {zone}, a licence ending {n} days from the database's today"
+            );
+        }
+        // ended yesterday on the database's calendar: not counted, back to the 2099 licence
+        w.biz
+            .execute(
+                "UPDATE licenses SET end_date = CURRENT_DATE - 1 WHERE id = $1",
+                &[&licence],
+            )
+            .await
+            .unwrap();
+        let mut telemetry = w.telemetry("server_id", 1, &[]);
+        inject_license_metric(&w.biz, &mut telemetry).await;
+        assert_eq!(
+            telemetry.metrics.last().unwrap().value,
+            datetime::days_between(ymd(2099, 12, 31), db_today) as f64,
+            "zone {zone}: a licence that ended yesterday is not counted"
+        );
+    }
+    assert!(
+        other_day >= 1,
+        "the zones must include one whose calendar day differs from UTC's right now"
     );
 }
 

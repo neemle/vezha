@@ -134,7 +134,11 @@ pub(crate) fn unix_now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// The current date in UTC (NOT the database's `CURRENT_DATE`: VEZHA-180).
+/// The current date in UTC (NOT the database's `CURRENT_DATE`). Do not use it to WRITE or CHECK
+/// a licence date against the database: every licence check compares with `CURRENT_DATE`, which
+/// follows the database's time zone, so a licence date made from this one is off by a day for
+/// hours every day when that zone is not UTC (VEZHA-180: the trial licence and the day counts
+/// now come from `CURRENT_DATE` in SQL). It is for application-side labels only.
 pub(crate) fn today() -> Day {
     Day(OffsetDateTime::now_utc().date())
 }
