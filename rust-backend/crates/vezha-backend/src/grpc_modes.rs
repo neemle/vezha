@@ -255,6 +255,10 @@ pub struct AgentHub {
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
+    /// TEST ONLY (VEZHA-175): when set, every `store_telemetry` that passed its generation check
+    /// parks here until the test notifies it (see [`AgentHub::gate_stores`]).
+    #[cfg(test)]
+    store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -287,6 +291,8 @@ impl AgentHub {
             eviction_log: Mutex::new(EvictionLog::new(max_evictions)),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
+            #[cfg(test)]
+            store_gate: Mutex::new(None),
         })
     }
 
@@ -909,11 +915,44 @@ impl AgentHub {
         // TEST ONLY: a scheduling point between the check and the write, inside the critical
         // section (the read lock is held, so no registration can run in between). It gives the
         // stress test of VEZHA-175 a window to hit if the check and the write were ever split
-        // across two lock holds.
+        // across two lock holds, and a test can park the store here (`gate_stores`) to run the
+        // steps of that race one at a time.
         #[cfg(test)]
-        tokio::task::yield_now().await;
+        {
+            tokio::task::yield_now().await;
+            let gate = self
+                .store_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+        }
         self.latest_telemetry.write().await.insert(sid, sample);
         true
+    }
+
+    /// TEST ONLY (VEZHA-175): parks every `store_telemetry` that has passed its generation check
+    /// (and, in a correct hub, holds the `connections` read lock) until the returned `Notify` is
+    /// notified, once per parked store; [`AgentHub::ungate_stores`] removes the gate.
+    #[cfg(test)]
+    pub(crate) fn gate_stores(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self
+            .store_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate.clone());
+        gate
+    }
+
+    /// TEST ONLY (VEZHA-175): removes the gate of [`AgentHub::gate_stores`].
+    #[cfg(test)]
+    pub(crate) fn ungate_stores(&self) {
+        *self
+            .store_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {

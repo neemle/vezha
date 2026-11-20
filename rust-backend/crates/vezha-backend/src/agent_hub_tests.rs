@@ -2354,28 +2354,36 @@ async fn evicting_a_stream_with_a_full_channel_does_not_wait_for_room_and_does_n
 #[tokio::test(start_paused = true)]
 async fn an_eviction_that_never_finds_room_is_dropped_at_its_bound_and_the_old_channel_is_released()
 {
-    let hub = AgentHub::new();
-    let server = Uuid::new_v4();
-    let (old, mut old_rx) = open_full_stream(&hub, server).await;
-    let (_new, _new_rx) = open_registered(&hub, server).await;
-    assert!(old.cancel.is_cancelled());
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(EVICTION_SEND_TIMEOUT + Duration::from_secs(1)).await;
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
-    let (lines, closed) = drain(&mut old_rx);
-    assert_eq!(
-        lines,
-        vec!["command 9 ".to_string()],
-        "only what was queued before is left; the notice found no room and was dropped"
-    );
-    assert!(
-        closed,
-        "a sender of the replaced stream outlived the bound of the eviction"
-    );
+    // (bounded: a registration that waits for room in the full channel would hang this test on
+    // the paused clock, which advances only to wake a timer, and `bounded` is one)
+    bounded(
+        "an_eviction_that_never_finds_room_is_dropped_at_its_bound_and_the_old_channel_is_released",
+        async {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (old, mut old_rx) = open_full_stream(&hub, server).await;
+            let (_new, _new_rx) = open_registered(&hub, server).await;
+            assert!(old.cancel.is_cancelled());
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(EVICTION_SEND_TIMEOUT + Duration::from_secs(1)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            let (lines, closed) = drain(&mut old_rx);
+            assert_eq!(
+                lines,
+                vec!["command 9 ".to_string()],
+                "only what was queued before is left; the notice found no room and was dropped"
+            );
+            assert!(
+                closed,
+                "a sender of the replaced stream outlived the bound of the eviction"
+            );
+        },
+    )
+    .await;
 }
 
 // ---- the telemetry store is guarded by the generation -----------------------------------------
@@ -2491,6 +2499,55 @@ async fn late_store_body() {
         );
         assert!(hub.deregister_if_current(server, new).await);
     }
+}
+
+/// The same race with its steps run one at a time (the stress test above hits the window only
+/// by luck): a store that has passed its generation check is parked, a registration that wants
+/// to replace the stream is started, and it must WAIT for that store (the store holds the
+/// `connections` read lock from the check to the write). A store that checks under one lock hold
+/// and writes under another lets the registration, and the newer stream's first sample, run in
+/// between, and the old stream's sample then lands last.
+#[tokio::test]
+async fn a_registration_waits_for_a_store_that_has_passed_its_generation_check() {
+    bounded(
+        "a_registration_waits_for_a_store_that_has_passed_its_generation_check",
+        async {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (old, _old_rx) = open_stream(&hub, server).await;
+            let gate = hub.gate_stores();
+            let storing = {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    hub.store_telemetry(server, old, sample(server, 7)).await
+                })
+            };
+            // the store passes its check and parks at the gate (absence of progress, bounded)
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!storing.is_finished(), "the store did not park at the gate");
+            let registering = {
+                let hub = hub.clone();
+                tokio::spawn(async move { open_stream(&hub, server).await })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !registering.is_finished(),
+                "a registration replaced the stream while a store of it was between its check and its write"
+            );
+            // the store goes on: it stores (it was current when it checked), then the registration runs
+            hub.ungate_stores();
+            gate.notify_one();
+            assert!(storing.await.expect("store"));
+            let (new, _new_rx) = registering.await.expect("registration");
+            assert!(
+                !hub.store_telemetry(server, old, sample(server, 8)).await,
+                "the old stream stores again after it was replaced"
+            );
+            assert!(hub.store_telemetry(server, new, sample(server, 100)).await);
+            assert_eq!(seq_of(&hub, server).await, Some(100));
+        },
+    )
+    .await;
 }
 
 // ---- the flap breaker -------------------------------------------------------------------------
