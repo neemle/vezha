@@ -61,7 +61,17 @@ const ALL: Visible = { add: true, edit: true, reset: true, remove: true, snapsho
 const NONE: Visible = { add: false, edit: false, reset: false, remove: false, snapshot: false, diff: false };
 const MANAGER: Visible = { ...NONE, add: true, snapshot: true, diff: true };
 
-describe('IntegrityComponent: write controls per role (VEZHA-211)', () => {
+// Every case mounts the whole page (ng-zorro cards, tooltips, collapse): ~0.1-0.4 s warm, but the
+// FIRST mount in a worker pays the lazy-load and JIT cost, 3-10x a warm one, and under CPU load
+// (cargo beside containers, load average 20+) that crossed the 5 s default. So (1) the first
+// mount is done once in beforeAll, outside the budget of any assertion, and (2) the cases get a
+// ceiling that a loaded host cannot reach. Neither changes what is asserted. A hung case still
+// fails, at 20 s.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+const WAIT = { timeout: 15_000, interval: 10 };
+
+describe('IntegrityComponent: write controls per role (VEZHA-211)', { timeout: CASE_TIMEOUT_MS }, () => {
   let fixture: ComponentFixture<IntegrityComponent>;
   let serverService: Record<string, ReturnType<typeof vi.fn>>;
   let modal: { confirm: ReturnType<typeof vi.fn>; create: ReturnType<typeof vi.fn> };
@@ -94,11 +104,12 @@ describe('IntegrityComponent: write controls per role (VEZHA-211)', () => {
     fixture.componentRef.setInput('clusterId', 'c1');
     fixture.componentRef.setInput('serverId', 's1');
     fixture.detectChanges();
-    await vi.waitFor(() => expect(fixture.componentInstance.loading()).toBe(false));
+    await vi.waitFor(() => expect(fixture.componentInstance.loading()).toBe(false), WAIT);
     // open the watch (its snapshots load), so every per-watch control is on the page
     fixture.componentInstance.toggle(fixture.componentInstance.watches()[0]);
-    await vi.waitFor(() =>
-      expect(fixture.componentInstance.uiFor('w1')?.snapshots.length).toBe(2),
+    await vi.waitFor(
+      () => expect(fixture.componentInstance.uiFor('w1')?.snapshots.length).toBe(2),
+      WAIT,
     );
     fixture.detectChanges();
     return fixture.nativeElement as HTMLElement;
@@ -112,7 +123,16 @@ describe('IntegrityComponent: write controls per role (VEZHA-211)', () => {
     return out;
   }
 
-  beforeEach(() => {
+  beforeAll(async () => {
+    resetMocks();
+    await open(of({ role: 'Owner', isPlatformAdmin: false }));
+    fixture.destroy();
+    TestBed.resetTestingModule();
+  }, WARM_UP_TIMEOUT_MS);
+
+  beforeEach(resetMocks);
+
+  function resetMocks(): void {
     serverService = {
       getById: vi.fn().mockReturnValue(of(server)),
       listIntegrityWatches: vi.fn().mockReturnValue(of({ watches: [WATCH] })),
@@ -127,7 +147,7 @@ describe('IntegrityComponent: write controls per role (VEZHA-211)', () => {
       info: vi.fn(),
       warning: vi.fn(),
     };
-  });
+  }
 
   const CASES: { name: string; role: MyRole; expected: Visible }[] = [
     { name: 'an Owner', role: { role: 'Owner', isPlatformAdmin: false }, expected: ALL },

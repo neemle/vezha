@@ -23,7 +23,10 @@ interface ClosedStreamPage {
   licenseError(): boolean;
 }
 
-describe('live-telemetry pages whose stream ends CLOSED (VEZHA-221)', () => {
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+
+describe('live-telemetry pages whose stream ends CLOSED (VEZHA-221)', { timeout: CASE_TIMEOUT_MS }, () => {
   class FakeEventSource {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
@@ -88,22 +91,40 @@ describe('live-telemetry pages whose stream ends CLOSED (VEZHA-221)', () => {
     return fixture;
   }
 
-  beforeEach(() => {
+  function setUp(): void {
     FakeEventSource.instances = [];
     fetchMock = vi.fn();
     vi.useFakeTimers();
     vi.stubGlobal('EventSource', FakeEventSource);
     vi.stubGlobal('fetch', fetchMock);
-  });
+  }
 
-  afterEach(() => {
+  function tearDown(): void {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
+  }
+
+  beforeEach(setUp);
+  afterEach(tearDown);
 
   for (const page of pages) {
     describe(page.name, () => {
+      // The FIRST mount of each page in a worker pays the lazy-load and JIT cost, 3-10x a warm
+      // mount, and under CPU load (cargo beside containers, load average 20+) it crossed the 5 s
+      // default. Pay it once here, outside the budget of any assertion; the cases keep a ceiling
+      // a loaded host cannot reach. Neither changes what is asserted.
+      beforeAll(async () => {
+        setUp();
+        try {
+          fetchMock.mockResolvedValue(answer(200));
+          (await mount(page.component)).destroy();
+          TestBed.resetTestingModule();
+        } finally {
+          tearDown();
+        }
+      }, WARM_UP_TIMEOUT_MS);
+
       it('a 403 probe after CLOSED shows the revoked card and NOT the licence error', async () => {
         fetchMock.mockResolvedValue(answer(403));
         const fixture = await mount(page.component);
