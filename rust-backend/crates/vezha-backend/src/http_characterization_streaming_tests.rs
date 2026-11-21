@@ -135,7 +135,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "container_logs_viewer_is_denied / container_logs_manager_is_denied / container_logs_as_cluster_admin / container_logs_as_platform_admin / matrix_get_container_logs / matrix_get_container_logs_without_an_agent",
-        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (it is charset-validated since VEZHA-196, as is `tail`: see the entry below), a log read writes no audit row (VEZHA-142), and the UI offers the logs button to every role (a Viewer or Manager now sees `Failed to load logs`). Proof: snapshots and tests (VEZHA-141)",
+        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (it is charset-validated since VEZHA-196, as is `tail`: see the entry below), a log read now writes one metadata-only audit row and the UI offers Logs and Exec only from Admin and Start / Stop / Restart / Prune only from Manager, showing the server text of a 403 (VEZHA-217). Proof: snapshots and tests (VEZHA-141)",
     ),
     (
         "control_service_name_with_shell_metacharacters_is_refused_with_a_400 / control_container_id_with_a_space_and_an_option_is_refused_with_a_400 / container_logs_tail_that_is_not_a_number_is_refused_with_a_400 / container_exec_container_id_with_a_space_and_an_option_is_refused_with_a_400 / the dedicated tests named under Proof",
@@ -143,7 +143,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
-        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited among the routes of this suite (TerminalOpen / TerminalCommand / TerminalClose; the integrity and forensic writes of suite 4 have been audited since VEZHA-104, with `audit_server_write`, the helper these routes can use too). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test (VEZHA-142)",
+        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited among the routes of this suite (TerminalOpen / TerminalCommand / TerminalClose; the integrity and forensic writes of suite 4 have been audited since VEZHA-104, with `audit_server_write`, the helper these routes can use too). FIXED for container control, image pruning, container log reads, docker exec sessions and VNC sessions by VEZHA-217: an allowed call the agent did (control, prune, log read) writes one metadata-only row through `audit_server_write` (ContainerStart / ContainerStop / ContainerRestart / DockerImagesPrune / ContainerLogsRead with the container id and the tail, never the log content; `audit_log rows 3 -> 4` in those snapshots), a session writes an open and a close row (VncOpen / VncClose / DockerExecOpen / DockerExecClose) when an agent can be reached; no row for a denied caller, a failed agent or an offline agent, and a failing audit insert never fails the call. STILL OPEN: SERVICE control (start / stop / restart of a service) writes no audit row, and the rows of a session do not wait for the agent to confirm the start. Proof: snapshots and tests (VEZHA-142, VEZHA-217)",
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it",
@@ -790,20 +790,20 @@ fn docker_cases() -> Vec<Case> {
         case("control_container_restart_as_owner", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("control_container_start_as_cluster_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/start")
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_stop_as_platform_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/stop")
             .bearer_of(Who::Admin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_manager_can_restart_a_container", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_viewer_is_denied", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -830,16 +830,16 @@ fn docker_cases() -> Vec<Case> {
         case("container_logs_default_tail_is_1000", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("container_logs_as_cluster_admin", "GET", CONTAINER_LOGS)
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("container_logs_as_platform_admin", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("container_logs_manager_is_denied", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
@@ -866,12 +866,12 @@ fn docker_cases() -> Vec<Case> {
         case("prune_images_as_owner", "POST", PRUNE)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("prune_images_manager_can_prune_images", "POST", PRUNE)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("prune_images_viewer_is_denied", "POST", PRUNE)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -895,6 +895,16 @@ const AUDIT_OPEN: (&str, &str) = (
     "SELECT count(*) FROM audit_log WHERE action = 'TerminalOpen'",
 );
 const AUDIT_ALL: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log");
+/// The OPEN rows of VNC and docker exec sessions (VEZHA-217): written before the session starts, so
+/// they are there when the case sees the stop; the CLOSE rows come after it and would race the probe.
+const AUDIT_VNC_OPEN: (&str, &str) = (
+    "audit rows VncOpen",
+    "SELECT count(*) FROM audit_log WHERE action = 'VncOpen'",
+);
+const AUDIT_EXEC_OPEN: (&str, &str) = (
+    "audit rows DockerExecOpen",
+    "SELECT count(*) FROM audit_log WHERE action = 'DockerExecOpen'",
+);
 
 fn tunnel_cases() -> Vec<Case> {
     vec![
@@ -980,7 +990,7 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .own_db()
             .websocket_until_stop(0, 4)
-            .probes(&[AUDIT_ALL]),
+            .probes(&[AUDIT_VNC_OPEN]),
         case("vnc_as_platform_admin", "GET", VNC)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
@@ -1010,7 +1020,7 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .own_db()
             .websocket_until_stop(0, 17)
-            .probes(&[AUDIT_ALL]),
+            .probes(&[AUDIT_EXEC_OPEN]),
         case("container_exec_as_platform_admin", "GET", CONTAINER_EXEC)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
@@ -3327,8 +3337,15 @@ async fn tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container
     .await;
     assert_eq!(stopped, session);
     assert_one_local_stop(&built, stop_mark, 17, &session).await;
-    // no audit trail: neither the open, nor the typed bytes, nor the close
-    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%' OR action LIKE 'Docker%'").await, "0");
+    // no TERMINAL audit trail (typed bytes included); since VEZHA-217 (policy of VEZHA-142) the
+    // session itself leaves one open and one close row, metadata only (the container id)
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('DockerExecOpen', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%'").await, "0");
 }
 
 // ---- VEZHA-241 QA: a browser that stops reading ----------------------------------------------
@@ -6883,6 +6900,314 @@ async fn container_logs_refuse_a_manager_or_viewer_before_anything_is_published_
             "{who:?}"
         );
     }
+}
+
+// ---- audit rows of the sensitive allowed container actions (VEZHA-217, policy of VEZHA-142) ----
+
+/// The `audit_log` rows of the container actions this ticket audits.
+const CONTAINER_AUDIT_ROWS: &str = "SELECT count(*)::text FROM audit_log WHERE action IN \
+     ('ContainerLogsRead', 'ContainerStart', 'ContainerStop', 'ContainerRestart', 'DockerImagesPrune', \
+      'VncOpen', 'VncClose', 'DockerExecOpen', 'DockerExecClose')";
+
+/// The whole `audit_log` as one text per row (every column, the metadata included).
+const ALL_AUDIT_TEXT: &str =
+    "SELECT COALESCE(string_agg(audit_log::text, ' | '), '') FROM audit_log";
+
+/// Every audit row of `action`, as `metadata` JSON texts, oldest first.
+async fn audit_metadata(built: &Built, action: &str) -> Vec<serde_json::Value> {
+    let text = scalar(
+        built,
+        &format!(
+            "SELECT COALESCE(json_agg(metadata::jsonb ORDER BY created_at, id)::text, '[]') \
+             FROM audit_log WHERE action = '{action}'"
+        ),
+    )
+    .await;
+    serde_json::from_str(&text).expect("the metadata of the rows as JSON")
+}
+
+/// Plants a trigger that makes EVERY insert into `audit_log` fail, as a broken audit table would.
+async fn plant_failing_audit_table(built: &Built) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "audit-fault")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(
+            "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+             CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log \
+             FOR EACH ROW EXECUTE FUNCTION fail_audit();",
+        )
+        .await
+        .expect("plant the failing audit table");
+}
+
+async fn repair_audit_table(built: &Built) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "audit-fault")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("DROP TRIGGER fail_audit ON audit_log; DROP FUNCTION fail_audit();")
+        .await
+        .expect("remove the planted trigger");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    // Three allowed callers, an explicit tail and the default: one row per read.
+    let reads = [
+        (Who::ClusterAdmin, "?tail=25", 25),
+        (Who::Owner, "", 1000),
+        (Who::Admin, "?tail=0", 0),
+    ];
+    for (n, (who, query, tail)) in reads.iter().enumerate() {
+        let path = format!("{CONTAINER_LOGS}{query}");
+        let response = call(&built, Some(*who), "GET", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        // The caller really got the secret (the log is not hidden from an allowed reader) ...
+        assert_eq!(
+            response.json()["output"],
+            fake_agent::SECRET_LOG_LINE,
+            "{who:?}"
+        );
+        // ... and the row of this read is there, written before the answer.
+        let rows = audit_metadata(&built, "ContainerLogsRead").await;
+        assert_eq!(rows.len(), n + 1, "{who:?}: one row per read");
+        assert_eq!(
+            rows.last().unwrap(),
+            &serde_json::json!({ "container_id": "c0ffee0123", "tail": tail }),
+            "{who:?}: exactly the container id and the tail"
+        );
+    }
+    // The row is the Server shape of every other audit_server_write row, under the cluster
+    // that owns the server.
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'ContainerLogsRead' \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "3"
+    );
+    // The secret of the log line is in NO column of NO audit row (planted failure: put the
+    // output in the metadata and this fails).
+    let everything = scalar(&built, ALL_AUDIT_TEXT).await;
+    for canary in ["hunter2", "CANARY217", "sk_live", "password"] {
+        assert!(
+            !everything.contains(canary),
+            "{canary} reached the audit log: {everything}"
+        );
+    }
+}
+
+#[test]
+fn the_container_id_of_an_audit_row_is_capped_at_128_characters() {
+    // A direct check of the helper: the route validates the id (<= 128), the cap is the second
+    // line of defence for the row.
+    use super::audit_container_id;
+    assert_eq!(audit_container_id(&"a".repeat(300)).len(), 128);
+    assert_eq!(audit_container_id("c0ffee0123"), "c0ffee0123");
+    assert_eq!(audit_container_id(&"é".repeat(200)).chars().count(), 128);
+    assert_eq!(audit_container_id(&"b".repeat(128)), "b".repeat(128));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_actions_write_no_audit_row_for_a_denied_caller_or_an_agent_that_failed() {
+    // Denied callers: no row for a refused log read, control, prune, or tunnel upgrade.
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    for (who, _) in LOGS_DENIED {
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?}");
+    }
+    let response = call(&built, None, "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    for (who, _) in CONTROL_DENIED {
+        for path in [CONTAINER_RESTART, PRUNE] {
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} {path}");
+        }
+    }
+    // A Manager is refused the tunnels at the upgrade (Admin is the minimum).
+    let addr = built.socket().await.addr();
+    for path in [VNC, CONTAINER_EXEC] {
+        let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Manager)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{path}");
+    }
+    // A bad id is a 400 for an Admin and writes nothing either.
+    let bad =
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged/logs";
+    let response = call(&built, Some(Who::Owner), "GET", bad, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+
+    // An agent that answers success=false (a 200 with `success: false`): nothing was done,
+    // nothing is recorded, for the log read, the control and the prune alike.
+    let (failing, _dirs2) = agent_app(AgentScript::Failing).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&failing, Some(Who::Owner), method, path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        assert_eq!(response.json()["success"], false, "{path}");
+    }
+    assert_eq!(scalar(&failing, CONTAINER_AUDIT_ROWS).await, "0");
+    // The same calls against the answering agent DO write (the zero above is not a dead test).
+    let (obliging, _dirs3) = agent_app(AgentScript::Obliging).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&obliging, Some(Who::Owner), method, path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(scalar(&obliging, CONTAINER_AUDIT_ROWS).await, "3");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_control_and_prune_leave_one_metadata_only_audit_row_each() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for (action, row) in [
+        ("start", "ContainerStart"),
+        ("stop", "ContainerStop"),
+        ("restart", "ContainerRestart"),
+    ] {
+        let path = format!(
+            "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/c0ffee0123/{action}"
+        );
+        // The lowest role allowed (Manager) is audited like the others.
+        let response = call(&built, Some(Who::Manager), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{action}");
+        assert_eq!(
+            audit_metadata(&built, row).await,
+            vec![serde_json::json!({ "container_id": "c0ffee0123" })],
+            "{action}"
+        );
+    }
+    let response = call(&built, Some(Who::Manager), "POST", PRUNE, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        audit_metadata(&built, "DockerImagesPrune").await,
+        vec![serde_json::json!({})]
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE (action LIKE 'Container%' OR action = 'DockerImagesPrune') \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "4"
+    );
+    // An invalid action word is a 400 and writes nothing.
+    let bad = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/explode";
+    let response = call(&built, Some(Who::Manager), "POST", bad, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "4");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_write_never_fails_the_container_log_read_control_or_prune() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    plant_failing_audit_table(&built).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&built, Some(Who::Owner), method, path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: the audit failure failed the call: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["success"], true, "{path}");
+        assert_eq!(
+            response.json()["output"],
+            fake_agent::SECRET_LOG_LINE,
+            "{path}"
+        );
+    }
+    // The inserts really failed: nothing was recorded while the table was broken.
+    repair_audit_table(&built).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+    // Repaired, the same read writes its row again.
+    let response = call(&built, Some(Who::Owner), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn vnc_and_docker_exec_sessions_leave_an_open_and_a_close_row_without_what_is_typed() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // VNC
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'VncOpen'",
+        "1",
+    )
+    .await;
+    vnc.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'VncClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(
+        audit_metadata(&built, "VncOpen").await,
+        vec![serde_json::json!({})]
+    );
+    // Docker exec: the container id is the only metadata; a typed secret never reaches a row.
+    let (mut exec, _) = open_tunnel(&built, Who::Owner, CONTAINER_EXEC, 16).await;
+    exec.send_binary(b"echo hunter2-CANARY217\n").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'DockerExecOpen'",
+        "1",
+    )
+    .await;
+    exec.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'DockerExecClose'",
+        "1",
+    )
+    .await;
+    for action in ["DockerExecOpen", "DockerExecClose"] {
+        assert_eq!(
+            audit_metadata(&built, action).await,
+            vec![serde_json::json!({ "container_id": "c0ffee0123" })],
+            "{action}"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action IN ('VncOpen', 'VncClose', 'DockerExecOpen', 'DockerExecClose') \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "4"
+    );
+    let everything = scalar(&built, ALL_AUDIT_TEXT).await;
+    assert!(!everything.contains("CANARY217"), "{everything}");
 }
 
 /// One WRITE route of the directory-integrity and web-forensic features

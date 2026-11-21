@@ -50,7 +50,14 @@ pub(crate) enum AgentScript {
     Json,
     /// Never answers (the backend waits for its own 30 s timeout).
     Silent,
+    /// `success` with a log line that carries a secret ([`SECRET_LOG_LINE`]): what a container
+    /// log read must never copy into an audit row (VEZHA-217).
+    Secret,
 }
+
+/// The output of [`AgentScript::Secret`]; its canary words must never show up in an audit row.
+pub(crate) const SECRET_LOG_LINE: &str =
+    "2026-11-21T10:00:00Z app login password=hunter2-CANARY217 token=sk_live_CANARY217";
 
 /// One answer to a command.
 pub(crate) struct Answer {
@@ -79,6 +86,11 @@ pub(crate) fn answer_for(script: AgentScript, command: &grpc::Command) -> Option
             error: String::new(),
         }),
         AgentScript::Silent => None,
+        AgentScript::Secret => Some(Answer {
+            success: true,
+            output: SECRET_LOG_LINE.to_string(),
+            error: String::new(),
+        }),
     }
 }
 
