@@ -54,12 +54,8 @@ async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_th
     let accepted = fake.accepted();
 
     let policy_loop = tokio::spawn({
-        let (pool, hub, cancel, owner_out) = (
-            pool.clone(),
-            hub.clone(),
-            cancel.clone(),
-            owner_out.clone(),
-        );
+        let (pool, hub, cancel, owner_out) =
+            (pool.clone(), hub.clone(), cancel.clone(), owner_out.clone());
         async move {
             run_policy_loop(
                 &pool, &hub, server, None, None, &tx, cancel, owner_out, BOUND,
@@ -83,7 +79,10 @@ async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_th
         !policy_loop.is_finished(),
         "a tick out of time ends the tick, not the loop"
     );
-    assert!(!owner_out.is_cancelled(), "no verdict was read: no owner is out");
+    assert!(
+        !owner_out.is_cancelled(),
+        "no verdict was read: no owner is out"
+    );
 
     // the connection that did not answer is condemned: the next caller gets a new one
     let fresh = pool.get().await.expect("a new connection is made");
@@ -121,7 +120,8 @@ fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
         + start;
     let body = &grpc[start..end];
     assert_eq!(
-        body.matches("within_db_bound_on(pool, db_call_limit").count(),
+        body.matches("within_db_bound_on(pool, db_call_limit")
+            .count(),
         2,
         "the policy statement and the licence days are bounded"
     );
