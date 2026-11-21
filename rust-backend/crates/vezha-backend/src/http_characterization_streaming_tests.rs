@@ -73,7 +73,7 @@ const UNCOVERED_ROUTES: &[(&str, &str)] = &[];
 const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     (
         "historical-metrics-stream, historical-metrics and metrics-range against TimescaleDB (VEZHA-31)",
-        "the metrics database is a plain-Postgres stand-in (`seed_metrics`): `metric_samples` and `metric_samples_1m` are ordinary tables, so the handlers' SQL is recorded (chunking, coarsening by `intervalMinutes`, weighted averages, the swallowed chunk error) but not the continuous aggregate's real-time union of materialised and raw rows, its refresh lag, compression or retention. The extension is not faked. `historical-metrics` and `metrics-range` stay owned and recorded by suite 2 with the same limit",
+        "the metrics database is a plain-Postgres stand-in (`seed_metrics`): `metric_samples` and `metric_samples_1m` are ordinary tables, so the handlers' SQL is recorded (chunking, coarsening by `intervalMinutes`, weighted averages, the error event of a failed chunk) but not the continuous aggregate's real-time union of materialised and raw rows, its refresh lag, compression or retention. The extension is not faked. `historical-metrics` and `metrics-range` stay owned and recorded by suite 2 with the same limit",
     ),
     (
         "live-telemetry: the 15 s SSE keep-alive",
@@ -190,8 +190,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW (inconsistent rule, same as suite 2's metrics routes). The historical stream needs cluster Admin (`require_server_cluster_admin_db`, codes 0x00FF0004 / 0x00FF0005), the live stream any member: a Viewer watches live telemetry but not the history of the same server. Proof: snapshots (VEZHA-151)",
     ),
     (
-        "sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes / historical_stream_owner_four_hourly_chunks_then_done",
-        "SEVERITY LOW-MEDIUM. A chunk whose query fails is logged and sent as an EMPTY chunk (`metrics: []`), then the stream finishes normally: the client cannot tell 'no data' from 'the database failed'. The `done` event carries `chunk` = `totalChunks` (4 of 4, one past the last data chunk). With a business database but no metrics database the route answers 500 0x000E0003 instead of an empty stream. Proof: snapshots and test (VEZHA-150)",
+        "sse_historical_stream_ends_with_an_error_event_when_the_first_chunk_fails / sse_historical_stream_ends_with_an_error_event_when_a_middle_chunk_fails / sse_historical_stream_ends_with_an_error_event_when_the_last_chunk_fails / sse_historical_stream_ends_with_the_error_event_when_the_metrics_database_goes_away / historical_stream_owner_four_hourly_chunks_then_done",
+        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-150: a chunk whose query failed was logged and sent as an EMPTY chunk (`metrics: []`) and the stream finished normally, so the client could not tell 'no data' from 'the database failed' and drew a silent gap). A chunk that cannot be read (its query fails, or the pool has no metrics connection) now ENDS the stream with an SSE event named `error` (the name a browser's EventSource routes to `onerror`) whose data is `{\"error\": \"failed to read historical metrics\", \"code\": \"0x000E0005\"}`, with no later chunk and no `done`; the cause is logged without the parameters of the query. What stays pinned: the `done` event carries `chunk` = `totalChunks` (4 of 4, one past the last data chunk; kept on purpose, the history view reads `chunk` of data events only and a history with no data is 0 of 0), and with a business database but no metrics database the route answers 500 0x000E0003 instead of an empty stream. Proof: tests and the snapshot of the healthy stream (VEZHA-150)",
     ),
     (
         "control_service_agent_failure_is_a_200_with_success_false / control_container_agent_failure_is_a_200_with_success_false / container_logs_agent_failure_is_a_200_with_success_false / prune_images_agent_failure_is_a_200_with_success_false",
@@ -4636,13 +4636,152 @@ async fn sse_historical_stream_sends_one_event_per_hour_then_done_and_ends() {
     assert!(stream.next_event(STEP).await.is_none());
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes() {
+// ---- a chunk that cannot be read ends the historical stream (VEZHA-150) --------------
+//
+// Before VEZHA-150 a chunk whose query failed was logged and sent as an EMPTY chunk, and the
+// stream went on to the next chunk and to `done`: a client drew a silent gap. Now the stream ends
+// with an SSE event named `error` (the name the browser's EventSource routes to `onerror`) whose
+// data is `{"error": <fixed text>, "code": "0x000E0005"}`; no chunk and no `done` follow it.
+
+/// The detail the planted failure carries in its database error: it must never reach the log
+/// (which keeps severity, message and SQLSTATE) or the client.
+const PLANTED_DETAIL: &str = "planted-detail-9d41c7";
+
+/// Makes the chunk query number `fail_at` of the NEXT historical stream (counted from 1, one per
+/// chunk) fail with a database error whose message and detail say `planted`; every other chunk
+/// query reads the real rows. `metric_samples_1m` becomes a view over the real table that takes a
+/// number from a sequence once per query, whatever the query reads (a chunk with no rows counts
+/// too: the call sits on the preserved side of a left join).
+async fn plant_a_failing_chunk(built: &Built, fail_at: i64) {
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-plant")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE metric_samples_1m RENAME TO metric_samples_1m_real;
+             CREATE SEQUENCE history_calls;
+             CREATE FUNCTION history_chunk_call() RETURNS int LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('history_calls') = {fail_at} THEN
+                     RAISE EXCEPTION 'planted failure of chunk query {fail_at}'
+                         USING DETAIL = '{PLANTED_DETAIL}';
+                 END IF;
+                 RETURN 1;
+             END $$;
+             CREATE VIEW metric_samples_1m AS
+                 SELECT r.bucket, r.server_id, r.metric_key, r.avg_val, r.min_val, r.max_val,
+                        r.sample_count
+                 FROM (SELECT history_chunk_call() AS ok) g
+                 LEFT JOIN metric_samples_1m_real r ON g.ok = 1;"
+        ))
+        .await
+        .expect("plant the failure");
+}
+
+/// The error event: named `error`, the body of an API error with the fixed text and the code,
+/// and nothing of the database in it.
+fn assert_the_history_error_event(event: &[String]) {
+    assert!(
+        event.iter().any(|line| line == "event: error"),
+        "the failure is an event named `error`: {event:?}"
+    );
+    assert_eq!(
+        data_json(event),
+        serde_json::json!({"error": "failed to read historical metrics", "code": "0x000E0005"})
+    );
+    let text = event.join("\n");
+    for leaked in [
+        PLANTED_DETAIL,
+        "planted",
+        "metric_samples",
+        "SELECT",
+        "db error",
+    ] {
+        assert!(
+            !text.contains(leaked),
+            "`{leaked}` reached the client: {text}"
+        );
+    }
+}
+
+/// The history of web-01 has four hourly chunks, and the chunk query number `fail_at` fails: the
+/// chunks before it arrive as before, the error event follows them, and the stream ENDS (no later
+/// chunk, no `done`); the cause is in the log and the parameters of the query are not.
+async fn the_history_stream_ends_with_an_error_when_chunk_query(fail_at: i64) {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
-    // the continuous aggregate vanishes after the stream was authorised and the
-    // time range was read: every chunk query then fails
+    plant_a_failing_chunk(&built, fail_at).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let (log, _guard) = super::auth_db_outage_tests::capture_warnings();
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    let events = stream.read_to_end(STEP, 20).await;
+    let failed = usize::try_from(fail_at - 1).unwrap();
+    assert_eq!(events.len(), failed + 1, "{events:?}");
+    let buckets_of_chunk = [3, 1, 0, 0];
+    for (index, event) in events[..failed].iter().enumerate() {
+        assert_eq!(
+            event.len(),
+            1,
+            "a chunk is one unnamed data line: {event:?}"
+        );
+        let json = data_json(event);
+        assert_eq!(json["chunk"], index);
+        assert_eq!(json["totalChunks"], 4);
+        assert_eq!(json["done"], false);
+        assert_eq!(
+            json["metrics"].as_array().unwrap().len(),
+            buckets_of_chunk[index],
+            "{json}"
+        );
+    }
+    assert_the_history_error_event(&events[failed]);
+    assert!(stream.ended());
+    assert!(
+        stream.next_event(STEP).await.is_none(),
+        "nothing follows the error"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("historical stream chunk query failed"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("planted failure of chunk query {fail_at}")),
+        "the cause is in the log: {log}"
+    );
+    for parameter in [PLANTED_DETAIL, server.to_string().as_str()] {
+        assert!(!log.contains(parameter), "`{parameter}` was logged: {log}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_an_error_event_when_the_first_chunk_fails() {
+    the_history_stream_ends_with_an_error_when_chunk_query(1).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_an_error_event_when_a_middle_chunk_fails() {
+    // the third of four: two chunks with data arrive, then the error; the fourth is never read
+    the_history_stream_ends_with_an_error_when_chunk_query(3).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_an_error_event_when_the_last_chunk_fails() {
+    // the last chunk fails: the stream does not finish with `done` as if it were whole
+    the_history_stream_ends_with_an_error_when_chunk_query(4).await;
+}
+
+/// Every chunk query fails for real (the aggregate vanished after the stream was authorised and
+/// its range was read): the first failure ends the stream, the other chunk queries never run.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_with_a_vanished_aggregate_is_one_error_event() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
     let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
     let client = connect_postgres(metrics.url(), "metrics-break")
         .await
@@ -4653,11 +4792,339 @@ async fn sse_historical_stream_swallows_a_failing_chunk_query_and_still_finishes
         .expect("drop");
     let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
     let events = stream.read_to_end(STEP, 20).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_the_history_error_event(&events[0]);
+    assert!(stream.ended());
+}
+
+/// A healthy stream is what it was: four unnamed data events, one per hour, then `done` with
+/// `chunk` = `totalChunks` (4 of 4: the index after the last data chunk, kept on purpose, see
+/// the comment at the `done` event) and the end of the stream. No `error` event, no extra field.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_when_healthy_is_unnamed_data_events_then_done_with_no_error() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    let events = stream.read_to_end(STEP, 20).await;
     assert_eq!(events.len(), 5, "{events:?}");
-    for event in &events {
-        assert_eq!(data_json(event)["metrics"], serde_json::json!([]));
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.len(), 1, "one unnamed data line: {event:?}");
+        assert!(event[0].starts_with("data: {"), "{event:?}");
+        let json = data_json(event);
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["chunk", "done", "metrics", "totalChunks"]);
+        assert_eq!(json["chunk"], index);
+        assert_eq!(json["totalChunks"], 4);
+        assert_eq!(json["done"], index == 4);
     }
-    assert_eq!(data_json(&events[4])["done"], true);
+    assert_eq!(data_json(&events[4])["metrics"], serde_json::json!([]));
+    assert!(stream.ended());
+}
+
+/// The database goes away while a chunk query runs (every connection of the metrics database is
+/// terminated and no new one is accepted): the stream ends with the same error event, it neither
+/// hangs nor panics, and the cause is logged without the parameters of the query.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_the_error_event_when_the_metrics_database_goes_away() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 2).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let (log, _guard) = super::auth_db_outage_tests::capture_warnings();
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    for index in 0..2 {
+        let chunk = next_data_event(&mut stream, "a chunk before the outage").await;
+        assert_eq!(chunk["chunk"], index);
+    }
+    // the third chunk query is in flight, held at the gate
+    wait_for_chunk_query(&gate, 3).await;
+    // (from the admin database: a database cannot disallow connections from inside itself)
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let admin = connect_postgres(metrics.admin_url(), "history-outage")
+        .await
+        .expect("connect to the admin database");
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {name} ALLOW_CONNECTIONS false;
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}';",
+            name = metrics.name()
+        ))
+        .await
+        .expect("take the metrics database down");
+    let events = stream.read_to_end(STEP, 400).await;
+    assert!(stream.ended(), "the stream hangs: {events:?}");
+    assert_the_history_error_event(events.last().expect("the error event"));
+    assert!(
+        events[..events.len() - 1]
+            .iter()
+            .all(|event| data_json(event)["done"] == false),
+        "no `done` after an outage: {events:?}"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("historical stream chunk query failed"),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&server.to_string()),
+        "a parameter of the query was logged: {log}"
+    );
+}
+
+/// The pool has no connection to hand out BETWEEN two chunks (the `pool.get()` of a chunk, not
+/// its query): chunk query 3 is held at the gate; meanwhile the pool condemns its connection
+/// (`mark_stalled`, as a caller that gave up on a silent database does) and the database stops
+/// accepting new connections, WITHOUT cutting the one the held query runs on. Query 3 then
+/// finishes on its old connection and is delivered, and the `get()` of chunk 4 has to reconnect
+/// and cannot: the stream ends with the same single error event, no fourth chunk, no `done`,
+/// and the log names the pool's own answer, not a parameter of the query.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_the_error_event_when_the_pool_fails_between_chunks() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 2).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let (log, _guard) = super::auth_db_outage_tests::capture_warnings();
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    for index in 0..2 {
+        let chunk = next_data_event(&mut stream, "a chunk before the failure").await;
+        assert_eq!(chunk["chunk"], index);
+    }
+    // the third chunk query is in flight, held at the gate
+    wait_for_chunk_query(&gate, 3).await;
+    let pool = built
+        .app
+        .state
+        .metrics_db
+        .as_ref()
+        .expect("a metrics pool")
+        .clone();
+    assert!(
+        pool.mark_stalled(pool.generation()),
+        "the first report on the connection of the held query"
+    );
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let admin = connect_postgres(metrics.admin_url(), "history-no-connection")
+        .await
+        .expect("connect to the admin database");
+    // (no pg_terminate_backend: the held query must finish on its connection)
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {name} ALLOW_CONNECTIONS false",
+            name = metrics.name()
+        ))
+        .await
+        .expect("stop the metrics database accepting connections");
+    allow_chunks(&gate, 3).await;
+    let events = stream.read_to_end(STEP, 400).await;
+    assert!(stream.ended(), "the stream hangs: {events:?}");
+    assert_eq!(events.len(), 2, "chunk 3, then the error: {events:?}");
+    let third = data_json(&events[0]);
+    assert_eq!(third["chunk"], 2, "{third}");
+    assert_eq!(third["done"], false);
+    assert_the_history_error_event(&events[1]);
+    assert!(
+        stream.next_event(STEP).await.is_none(),
+        "nothing follows the error"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("historical stream chunk: no metrics connection"),
+        "the pool's own answer is logged: {log}"
+    );
+    assert!(
+        !log.contains("historical stream chunk query failed"),
+        "the failure was in the pool, not in a query: {log}"
+    );
+    assert!(
+        !log.contains(&server.to_string()),
+        "a parameter of the query was logged: {log}"
+    );
+}
+
+// ---- the bytes of the historical stream on the wire (VEZHA-150 QA) --------------------
+//
+// The tests above read the stream as events (lines between blank lines). These read it as BYTES
+// of the body, the way a browser's EventSource does, so that an extra field (`id:`, `retry:`), a
+// second terminating event, a changed key order or a changed separator cannot pass. The healthy
+// streams must be byte for byte what the integration tip sent before VEZHA-150 (the expected
+// text of the healthy tests was recorded from a build of that tip).
+
+/// Gives server-b (streamed by a platform admin; no samples in the fixture) one raw sample per
+/// `(timestamp, value)` and the 1-minute buckets the aggregate would hold for them.
+async fn seed_b01_history(built: &Built, samples: &[(&str, f64)]) {
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let values = samples
+        .iter()
+        .map(|(at, value)| format!("('{server}', 'cpu.total', {value}, '{at}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-wire")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES {values};
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT date_trunc('minute', recorded_at), server_id, metric_key,
+                        avg(metric_value), min(metric_value), max(metric_value), count(*)
+                 FROM metric_samples WHERE server_id = '{server}'
+                 GROUP BY date_trunc('minute', recorded_at), server_id, metric_key;"
+        ))
+        .await
+        .expect("seed the history of server-b");
+}
+
+/// The whole body of the historical stream of server-b as the server wrote it, and the response
+/// head's content type.
+async fn wire_of_b01_history(built: &Built) -> String {
+    let template = format!("{HISTORY_OF_B01}?intervalMinutes=1");
+    let response = open_sse(built, Who::Admin, &template)
+        .await
+        .read_body()
+        .await;
+    assert_eq!(
+        response
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    String::from_utf8(response.body.to_vec()).expect("an event stream is UTF-8")
+}
+
+/// The data event of chunk `index` of `total`, as the server writes it.
+fn wire_chunk(index: usize, total: usize, metrics: &str, done: bool) -> String {
+    format!(
+        "data: {{\"chunk\":{index},\"totalChunks\":{total},\"metrics\":[{metrics}],\"done\":{done}}}\n\n"
+    )
+}
+
+fn wire_bucket(at: &str, value: f64) -> String {
+    format!(
+        "{{\"bucket\":\"{at}\",\"metricKey\":\"cpu.total\",\"avg\":{value:?},\"min\":{value:?},\"max\":{value:?}}}"
+    )
+}
+
+/// A healthy history is written exactly as before VEZHA-150: no history, one chunk, three
+/// chunks with an empty one between, and 26 chunks (24 of them empty): the data events and
+/// the `done` event and nothing else, no `event:`, `id:` or `retry:` line.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_wire_bytes_of_a_healthy_history_are_unchanged() {
+    // no samples at all: only `done`, 0 of 0
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        wire_chunk(0, 0, "", true)
+    );
+
+    // one sample: one chunk, then `done` (1 of 1)
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(&built, &[("2026-03-10 10:07:30+00", 7.0)]).await;
+    let one = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        format!(
+            "{}{}",
+            wire_chunk(0, 1, &one, false),
+            wire_chunk(1, 1, "", true)
+        )
+    );
+
+    // three chunks, the middle one without data
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(
+        &built,
+        &[
+            ("2026-03-10 10:07:30+00", 7.0),
+            ("2026-03-10 12:30:00+00", 9.0),
+        ],
+    )
+    .await;
+    let first = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    let last = wire_bucket("2026-03-10T12:30:00+00:00", 9.0);
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        format!(
+            "{}{}{}{}",
+            wire_chunk(0, 3, &first, false),
+            wire_chunk(1, 3, "", false),
+            wire_chunk(2, 3, &last, false),
+            wire_chunk(3, 3, "", true)
+        )
+    );
+
+    // many chunks: a day and an hour apart
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(
+        &built,
+        &[
+            ("2026-03-10 10:07:30+00", 7.0),
+            ("2026-03-11 11:07:30+00", 8.0),
+        ],
+    )
+    .await;
+    let newest = wire_bucket("2026-03-11T11:07:00+00:00", 8.0);
+    let mut expected = wire_chunk(0, 26, &first, false);
+    for index in 1..25 {
+        expected.push_str(&wire_chunk(index, 26, "", false));
+    }
+    expected.push_str(&wire_chunk(25, 26, &newest, false));
+    expected.push_str(&wire_chunk(26, 26, "", true));
+    assert_eq!(wire_of_b01_history(&built).await, expected);
+}
+
+/// The failure is written as exactly one event, `event: error` then its `data:` line then the
+/// blank line, with no `id:` and no `retry:` (a `retry:` would change the reconnect delay of
+/// the browser) and NOTHING after it, whichever chunk failed: the chunks before it are the
+/// bytes of a healthy stream.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_wire_bytes_of_a_failed_chunk_end_with_exactly_one_error_event() {
+    let error_event = "event: error\ndata: {\"code\":\"0x000E0005\",\"error\":\"failed to read historical metrics\"}\n\n";
+    let first = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    let last = wire_bucket("2026-03-10T12:30:00+00:00", 9.0);
+    for fail_at in [1, 2, 3] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+        seed_b01_history(
+            &built,
+            &[
+                ("2026-03-10 10:07:30+00", 7.0),
+                ("2026-03-10 12:30:00+00", 9.0),
+            ],
+        )
+        .await;
+        plant_a_failing_chunk(&built, fail_at).await;
+        let before_the_failure = [
+            wire_chunk(0, 3, &first, false),
+            wire_chunk(1, 3, "", false),
+            wire_chunk(2, 3, &last, false),
+        ][..usize::try_from(fail_at - 1).unwrap()]
+            .concat();
+        assert_eq!(
+            wire_of_b01_history(&built).await,
+            format!("{before_the_failure}{error_event}"),
+            "chunk query {fail_at} failed"
+        );
+    }
 }
 
 #[tokio::test]

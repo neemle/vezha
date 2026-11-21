@@ -13988,6 +13988,27 @@ fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Time
     chunks
 }
 
+/// Code of the error event that ends the historical stream when a chunk cannot be read
+/// (VEZHA-150; the next free code of the 0x000E family after `0x000E0004`).
+const ERR_HISTORY_STREAM_CHUNK: u64 = 0x000E0005;
+
+/// The text of that event: fixed, never the database's own text and never SQL.
+const HISTORY_STREAM_CHUNK_ERROR: &str = "failed to read historical metrics";
+
+/// The event that ends a historical stream whose chunk failed (VEZHA-150): an SSE event NAMED
+/// `error` whose data has the body of an [`ApiError`] (`{"error": text, "code": "0x000E0005"}`).
+/// The name is what the browser's `EventSource` routes to its `onerror` handler (an unnamed
+/// event would reach `onmessage` and be read as a chunk), the handler the history view already
+/// has for a stream that ends without `done`: it keeps the partial chart and says it is not the
+/// whole history, or says the load failed when nothing was drawn.
+fn history_stream_error_event() -> SseEvent {
+    let body = serde_json::json!({
+        "error": HISTORY_STREAM_CHUNK_ERROR,
+        "code": format!("0x{:08X}", ERR_HISTORY_STREAM_CHUNK),
+    });
+    SseEvent::default().event("error").data(body.to_string())
+}
+
 async fn stream_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -14072,7 +14093,12 @@ async fn stream_historical_metrics(
             if idx > chunks.len() {
                 return None;
             }
-            // After processing all chunks, send the final done event
+            // After processing all chunks, send the final done event. Its `chunk` is `idx ==
+            // totalChunks`, the index one past the last data chunk, and it is kept as it is
+            // (VEZHA-150): the history view reads `chunk` of data events only (progress =
+            // (chunk + 1) / totalChunks) and ends on `done` without reading it, and a stream
+            // with no data has `chunk` 0 of 0, which a "last index" could not express. A stream
+            // that failed has no `done` at all: it ends with the error event.
             if idx == chunks.len() {
                 let chunk = HistoricalMetricsStreamChunk {
                     chunk: idx,
@@ -14096,7 +14122,16 @@ async fn stream_historical_metrics(
             // the RwLockReadGuard is released before we move pool.
             let metrics: Vec<MetricBucket> = {
                 let query_result = async {
-                    let met_client = pool.get().await.map_err(|_| ())?;
+                    let met_client = pool.get().await.map_err(|e| {
+                        // the pool's own answer: a fixed text and code, no SQL, no parameter
+                        error!(
+                            chunk = idx,
+                            total_chunks = total,
+                            code = %format!("0x{:08X}", e.code),
+                            "historical stream chunk: no metrics connection: {}",
+                            e.message
+                        );
+                    })?;
                     met_client
                         .query(
                             "SELECT \
@@ -14117,7 +14152,14 @@ async fn stream_historical_metrics(
                         )
                         .await
                         .map_err(|e| {
-                            error!(%e, "historical stream chunk query failed");
+                            // the cause WITHOUT the parameters (VEZHA-182, VEZHA-239: never the
+                            // Debug form, it carries the DETAIL); the client gets the fixed event
+                            error!(
+                                chunk = idx,
+                                total_chunks = total,
+                                error = %error_chain(&e),
+                                "historical stream chunk query failed"
+                            );
                         })
                 }
                 .await;
@@ -14132,7 +14174,18 @@ async fn stream_historical_metrics(
                             max: row.get("max_val"),
                         })
                         .collect(),
-                    Err(()) => vec![],
+                    // VEZHA-150: a chunk that cannot be read ENDS the stream with an error event.
+                    // Before, it was sent as an empty chunk and the stream went on to `done`: a
+                    // client drew a silent gap and could not tell it from an hour with no data.
+                    // The index after the `done` slot is past the end of the stream (`idx >
+                    // chunks.len()` above returns `None`), so nothing follows the error: no
+                    // more chunks and no `done`, as for a stream the watchdog cut.
+                    Err(()) => {
+                        return Some((
+                            Ok(history_stream_error_event()),
+                            (chunks.len() + 1, chunks, pool, sid, interval, total),
+                        ));
+                    }
                 }
             };
 
