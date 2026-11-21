@@ -813,7 +813,7 @@ an agent that is really connected to the hub.
   path); the `?token=` query on every stream; the dashboard cadence and its counts;
   SSE: first event after 1 s, a new sample 1 s later, the on-demand collector
   config updates the hub pushes (and the 5 s debounce), the historical stream's
-  chunks / done / end, the swallowed chunk error and the 15 s keep-alive; the hub
+  chunks / done / end, the error event of a failed chunk (VEZHA-150) and the 15 s keep-alive; the hub
   path of the forensic / integrity proxies with a live agent and the 30 s command
   timeout (504 0x000D0013); the tunnels to an agent on ANOTHER node over NATS.
 - **Added in the QA round:** two streams for one server (the old one ending
@@ -860,6 +860,36 @@ an agent that is really connected to the hub.
   union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
   The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
   feed no bucket query; `metrics-range` is not called by the frontend.
+- **Historical stream: a failed chunk ends the stream (VEZHA-150).** Found by VEZHA-48: a chunk whose
+  query failed was logged and sent as an EMPTY chunk (`metrics: []`), the next chunks and `done` followed,
+  and the history view drew a silent gap. Now a chunk that cannot be read (its query fails, or the metrics
+  pool has no connection: a database outage) ENDS the stream with an SSE event NAMED `error`, data
+  `{"error": "failed to read historical metrics", "code": "0x000E0005"}` (the fixed text and the body of an
+  API error: no database text, no SQL; 0x000E0005 is the next free code of the 0x000E family, none of the
+  `vezha*` branches uses it), and nothing follows it: no later chunk and no `done`, the same shape as a
+  stream the session watchdog cut. The cause is logged at error level through `error_chain` (severity,
+  message, SQLSTATE; never the query's parameters or the DETAIL). The event is NAMED because a browser's
+  EventSource delivers a named `error` event to `onerror`, the handler the history view already has for a
+  stream that ends without `done` (it keeps the partial chart and shows the "incomplete" notice, or
+  "Failed to load historical metrics." when nothing was drawn); an unnamed event would reach `onmessage`
+  and be read as a chunk. So no frontend change was needed. **`done.chunk` decision: kept** at
+  `chunk` = `totalChunks` (4 of 4). Evidence: `historical-view.component.ts` reads `chunk` of data
+  events only (progress = `(chunk + 1) / totalChunks`) and ends on `done` without reading `chunk` (it sets
+  the progress to 100), so no client treats it as the index of the last chunk or relies on it being
+  `totalChunks`; a history with no data is `chunk` 0 of 0, which "the last index" (total - 1) cannot
+  express; and the success path of the VEZHA-154 stream stays byte for byte what it was (the
+  `historical_stream_owner_four_hourly_chunks_then_done` snapshot is unchanged). The swagger spec has no
+  entry for the stream route, so it did not change. Snapshots: none re-recorded (the swallowed error was
+  pinned by a test, not by a snapshot; the empty chunks 3 and 4 of the healthy snapshot are real empty
+  hours). Tests: `sse_historical_stream_ends_with_an_error_event_when_{the_first,a_middle,the_last}_chunk_fails`
+  (a view over `metric_samples_1m` raises a planted error at the chunk query number N; also pins the
+  chunks before it, nothing after it, the log), `..._with_a_vanished_aggregate_is_one_error_event` (the
+  old swallow test, now with a real undefined-table error), `..._ends_with_the_error_event_when_the_metrics_database_goes_away`
+  (the database stops accepting connections and its sessions are terminated while a chunk query is held:
+  the same event, no hang), `..._when_healthy_is_unnamed_data_events_then_done_with_no_error`; the 2400-chunk
+  cap stays pinned by `..._of_a_very_old_sparse_history_is_bounded`. Not proven separately: the
+  `pool.get()` branch (the pool has no connection BETWEEN two chunks) shares the one error arm with the
+  failed query and needs a fault endpoint for the metrics pool, which the harness does not have.
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control
