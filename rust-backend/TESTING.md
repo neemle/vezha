@@ -738,7 +738,9 @@ an agent that is really connected to the hub.
 - **Added in the QA round:** two streams for one server (the old one ending
   deregistered the new one until VEZHA-153; since then it leaves it alone, see
   `a_reconnecting_agent_stays_online_when_its_old_stream_ends`), the terminal audit parser (backspace, Ctrl+C, escape
-  sequences, a pasted block that cannot be split) and the whole open / close audit
+  sequences; since VEZHA-156 a pasted block is split into one row per line, an ESC before Enter ends
+  the line, a line over 8 KiB is cut into marked rows, and one writer task per session keeps the rows
+  in typing order and before the `TerminalClose` row) and the whole open / close audit
   row, the dashboard's 24 h window (rows 2 h and 30 h old), the 1 s first event and
   the 5 s collector-stop debounce (a lower bound of 4.5 s plus the step cap), the web-stats viewer flags,
   the NATS relay of the service / container / logs / prune commands and of the

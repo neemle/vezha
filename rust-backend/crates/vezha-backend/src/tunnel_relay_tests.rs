@@ -68,6 +68,7 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             user_email: String::new(),
             cmd_buf: String::new(),
             in_escape: false,
+            writer: None,
         };
         crate::run_terminal_session_with_audit(state.hub, None, state.server, socket, audit).await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
