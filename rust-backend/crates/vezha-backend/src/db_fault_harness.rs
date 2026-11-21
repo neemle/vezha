@@ -13,18 +13,29 @@
 //!   what a database that is down looks like to the pool (the client sees its
 //!   connection close, the reconnect in `PgPool::get` is refused);
 //!   [`FaultyPostgres::restore`] lets connections through again, so a test can
-//!   assert the recovery on the SAME pool.
+//!   assert the recovery on the SAME pool. [`FaultyPostgres::blackhole`] is the
+//!   other way a database can be unreachable (VEZHA-218): nothing is refused or
+//!   closed, every byte of every connection, the live ones and the new ones, is
+//!   read and dropped, as by a firewall that drops packets. The client's socket
+//!   stays open and a statement on it is never answered. `restore` lets NEW
+//!   connections through again; the connections that were swallowed stay dead
+//!   (their packets are gone for good), which is what a client sees once the
+//!   network is back but its old socket is not.
 //! * [`FaultyPostgres::answering_every_query_with_an_error`] needs no server at
 //!   all: it speaks just enough of the Postgres wire protocol to let a client
 //!   connect and answers every statement with an `ErrorResponse`. That is what a
 //!   live connection whose statements fail (timeout, lock, missing relation)
 //!   looks like, and it is deterministic. The plain test tier uses it.
+//! * [`FaultyPostgres::never_answering_a_query`] is the same fake server that
+//!   answers the startup and then swallows every statement without a word: a
+//!   connection that is open and a database that does not answer, with no
+//!   server at all. The plain test tier uses it for the blackhole.
 //!
 //! Nothing here touches production code.
 
 use super::*;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What the endpoint does with a connection it accepts.
@@ -33,15 +44,35 @@ enum Role {
     Forward(String),
     /// Speak the protocol just far enough to answer every statement with an error.
     ErrorOnEveryQuery,
+    /// Speak the protocol just far enough to connect, then swallow every statement.
+    SilentOnEveryQuery,
+    /// Like `SilentOnEveryQuery`, but every statement is answered (with the error) once the
+    /// test calls `release` (VEZHA-218 QA: an answer that is slow, not absent).
+    HeldUntilReleased,
 }
+
+/// What the endpoint does with a NEW connection (`Shared::mode`).
+const MODE_UP: u8 = 0;
+/// Accept and close at once.
+const MODE_CUT: u8 = 1;
+/// Accept and swallow everything, never connect upstream, never answer.
+const MODE_BLACKHOLE: u8 = 2;
 
 struct Shared {
     role: Role,
-    up: AtomicBool,
-    /// Connections accepted so far, up or down.
+    /// `MODE_UP`, `MODE_CUT` or `MODE_BLACKHOLE`.
+    mode: AtomicU8,
+    /// Connections accepted so far, up, cut or blackholed.
     accepted: AtomicUsize,
-    /// One task per accepted connection, aborted by `cut`.
-    connections: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Chunks of bytes read from a client (or a server) and dropped on purpose: by a
+    /// blackhole, or by a fake server that never answers. A test reads it to know that a
+    /// statement really reached the dead end.
+    swallowed: AtomicUsize,
+    /// `true` once `release` was called (`Role::HeldUntilReleased`).
+    release: tokio::sync::watch::Sender<bool>,
+    /// One entry per accepted connection: its task (aborted by `cut`) and the switch a
+    /// blackhole flips to make a relayed connection stop relaying.
+    connections: Mutex<Vec<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
 }
 
 pub(crate) struct FaultyPostgres {
@@ -56,7 +87,7 @@ pub(crate) struct FaultyPostgres {
 impl Drop for FaultyPostgres {
     fn drop(&mut self) {
         self.acceptor.abort();
-        for handle in self.shared.connections.lock().unwrap().drain(..) {
+        for (handle, _) in self.shared.connections.lock().unwrap().drain(..) {
             handle.abort();
         }
     }
@@ -93,11 +124,34 @@ impl FaultyPostgres {
         Self::serve(listener, addr, Role::ErrorOnEveryQuery, url)
     }
 
+    /// An endpoint that lets a client connect and never answers a statement.
+    pub(crate) async fn never_answering_a_query() -> FaultyPostgres {
+        let (listener, addr) = bind().await;
+        let url = format!("postgres://postgres@{addr}/silent");
+        Self::serve(listener, addr, Role::SilentOnEveryQuery, url)
+    }
+
+    /// An endpoint that lets a client connect, holds every statement and answers the held and
+    /// the later ones (with an error) once [`release`](Self::release) is called: a database
+    /// that is slow, as opposed to one that never answers.
+    pub(crate) async fn answering_after_release() -> FaultyPostgres {
+        let (listener, addr) = bind().await;
+        let url = format!("postgres://postgres@{addr}/held");
+        Self::serve(listener, addr, Role::HeldUntilReleased, url)
+    }
+
+    /// Lets a [`answering_after_release`](Self::answering_after_release) endpoint answer.
+    pub(crate) fn release(&self) {
+        self.shared.release.send_replace(true);
+    }
+
     fn serve(listener: TcpListener, addr: SocketAddr, role: Role, url: String) -> FaultyPostgres {
         let shared = Arc::new(Shared {
             role,
-            up: AtomicBool::new(true),
+            mode: AtomicU8::new(MODE_UP),
             accepted: AtomicUsize::new(0),
+            swallowed: AtomicUsize::new(0),
+            release: tokio::sync::watch::channel(false).0,
             connections: Mutex::new(Vec::new()),
         });
         let acceptor = tokio::spawn(accept_loop(listener, shared.clone()));
@@ -132,16 +186,46 @@ impl FaultyPostgres {
         let mut connections = self.shared.connections.lock().unwrap();
         // under the lock, so the accept loop cannot register a connection that
         // this call would miss
-        self.shared.up.store(false, Ordering::SeqCst);
-        for handle in connections.drain(..) {
+        self.shared.mode.store(MODE_CUT, Ordering::SeqCst);
+        for (handle, _) in connections.drain(..) {
             handle.abort();
         }
     }
 
+    /// New connections are accepted and closed at once (a server at its connection limit, a
+    /// listener that is going away) while the live ones are left alone, until
+    /// [`restore`](Self::restore). Unlike [`cut`](Self::cut) nothing that is open is closed.
+    pub(crate) fn refuse_new_connections(&self) {
+        let _connections = self.shared.connections.lock().unwrap();
+        // under the lock, like `cut`
+        self.shared.mode.store(MODE_CUT, Ordering::SeqCst);
+    }
+
+    /// The network drops every packet (VEZHA-218): no connection is closed and none is
+    /// refused. Every relayed connection stops relaying (what the client sends is read and
+    /// dropped, what the server sends is read and dropped) and every new one is accepted,
+    /// read and never answered, until [`restore`](Self::restore). Only a forwarding
+    /// endpoint relays, so only there is anything to swallow on the live connections.
+    pub(crate) fn blackhole(&self) {
+        let connections = self.shared.connections.lock().unwrap();
+        // under the lock, like `cut`
+        self.shared.mode.store(MODE_BLACKHOLE, Ordering::SeqCst);
+        for (_, frozen) in connections.iter() {
+            frozen.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// The database is back: new connections go through again. Connections cut
-    /// before stay closed (the pool reconnects on its next use).
+    /// before stay closed (the pool reconnects on its next use), connections
+    /// swallowed by a blackhole stay swallowed (their packets are gone).
     pub(crate) fn restore(&self) {
-        self.shared.up.store(true, Ordering::SeqCst);
+        self.shared.mode.store(MODE_UP, Ordering::SeqCst);
+    }
+
+    /// Chunks the endpoint has read and dropped on purpose (a blackhole, or a fake that
+    /// never answers). A statement that reached the dead end counts at least one.
+    pub(crate) fn swallowed(&self) -> usize {
+        self.shared.swallowed.load(Ordering::SeqCst)
     }
 }
 
@@ -160,24 +244,92 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         };
         shared.accepted.fetch_add(1, Ordering::SeqCst);
         let mut connections = shared.connections.lock().unwrap();
-        if !shared.up.load(Ordering::SeqCst) {
-            drop(connections);
-            drop(socket); // accepted and closed: what a dead server looks like
-            continue;
-        }
-        let handle = match &shared.role {
-            Role::Forward(upstream) => tokio::spawn(forward(socket, upstream.clone())),
-            Role::ErrorOnEveryQuery => tokio::spawn(answer_with_errors(socket)),
+        let frozen = Arc::new(AtomicBool::new(false));
+        let handle = match shared.mode.load(Ordering::SeqCst) {
+            MODE_CUT => {
+                drop(connections);
+                drop(socket); // accepted and closed: what a dead server looks like
+                continue;
+            }
+            // accepted and swallowed: what a network that drops packets looks like
+            MODE_BLACKHOLE => {
+                frozen.store(true, Ordering::SeqCst);
+                tokio::spawn(swallow(socket, shared.clone()))
+            }
+            _ => match &shared.role {
+                Role::Forward(upstream) => tokio::spawn(forward(
+                    socket,
+                    upstream.clone(),
+                    frozen.clone(),
+                    shared.clone(),
+                )),
+                Role::ErrorOnEveryQuery => tokio::spawn(answer_with_errors(socket, None, false)),
+                Role::SilentOnEveryQuery => {
+                    tokio::spawn(answer_with_errors(socket, Some(shared.clone()), false))
+                }
+                Role::HeldUntilReleased => {
+                    tokio::spawn(answer_with_errors(socket, Some(shared.clone()), true))
+                }
+            },
         };
-        connections.push(handle);
+        connections.push((handle, frozen));
     }
 }
 
-async fn forward(mut client: tokio::net::TcpStream, upstream: String) {
-    let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+/// Reads and drops everything the client sends, forever: the connection is open and nobody
+/// answers (the endpoint is blackholed).
+async fn swallow(mut socket: tokio::net::TcpStream, shared: Arc<Shared>) {
+    let mut buf = [0_u8; 8192];
+    while let Ok(n) = socket.read(&mut buf).await {
+        if n == 0 {
+            return;
+        }
+        shared.swallowed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Relays between the client and the upstream server until one side closes, unless the
+/// connection is `frozen` (a blackhole): then every chunk, in both directions, is read and
+/// dropped, and neither side is told anything (not even that the other one closed).
+async fn forward(
+    client: tokio::net::TcpStream,
+    upstream: String,
+    frozen: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) {
+    let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
         return;
     };
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    tokio::join!(
+        pump(&mut client_read, &mut server_write, &frozen, &shared),
+        pump(&mut server_read, &mut client_write, &frozen, &shared),
+    );
+}
+
+async fn pump(
+    from: &mut tokio::net::tcp::OwnedReadHalf,
+    to: &mut tokio::net::tcp::OwnedWriteHalf,
+    frozen: &AtomicBool,
+    shared: &Shared,
+) {
+    let mut buf = [0_u8; 8192];
+    loop {
+        match from.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if frozen.load(Ordering::SeqCst) {
+                    shared.swallowed.fetch_add(1, Ordering::SeqCst);
+                } else if to.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    if !frozen.load(Ordering::SeqCst) {
+        let _ = to.shutdown().await;
+    }
 }
 
 /// `ErrorResponse` (severity ERROR, SQLSTATE 57014, a message that must never
@@ -208,8 +360,14 @@ fn error_then_ready() -> Vec<u8> {
 /// A Postgres server that accepts any startup and fails every statement. The
 /// client (`tokio_postgres`, `NoTls`) sends no SSL request; after the startup
 /// message every frontend message is `tag, length, body`, and a statement ends
-/// with `Sync` (`S`), which is where the error is answered.
-async fn answer_with_errors(mut socket: tokio::net::TcpStream) {
+/// with `Sync` (`S`), which is where the error is answered. With `silent` the statement is
+/// swallowed instead (counted in `Shared::swallowed`) and nothing is ever answered, unless
+/// `held`: then the statement is answered (with the error) once `Shared::release` is true.
+async fn answer_with_errors(
+    mut socket: tokio::net::TcpStream,
+    silent: Option<Arc<Shared>>,
+    held: bool,
+) {
     let mut len = [0_u8; 4];
     if socket.read_exact(&mut len).await.is_err() {
         return;
@@ -239,6 +397,19 @@ async fn answer_with_errors(mut socket: tokio::net::TcpStream) {
         let mut body = vec![0_u8; (i32::from_be_bytes(len) as usize).saturating_sub(4)];
         if socket.read_exact(&mut body).await.is_err() {
             return;
+        }
+        if tag[0] == b'S'
+            && let Some(shared) = &silent
+        {
+            shared.swallowed.fetch_add(1, Ordering::SeqCst);
+            if !held {
+                continue;
+            }
+            // a slow database: the statement is answered once the test lets it
+            let mut released = shared.release.subscribe();
+            if released.wait_for(|open| *open).await.is_err() {
+                return;
+            }
         }
         // Terminate, or Sync (the end of a statement) whose answer cannot be sent
         if tag[0] == b'X'
@@ -315,6 +486,79 @@ mod tests {
         assert!(pool.get().await.is_err(), "the reconnect is refused");
         fake.restore();
         assert!(pool.get().await.is_ok(), "the same pool reconnects");
+    }
+
+    /// A blackholed endpoint (VEZHA-218) closes and refuses nothing: the bytes of a live
+    /// connection are dropped in both directions, a NEW connection is accepted and never
+    /// answered, and after `restore` only new connections are relayed again (the swallowed
+    /// ones stay dead). Proved with a plain echo server behind it.
+    #[tokio::test]
+    async fn a_blackholed_endpoint_drops_every_packet_and_restore_relays_new_connections_only() {
+        async fn echoes(socket: &mut tokio::net::TcpStream, text: &[u8]) -> bool {
+            socket.write_all(text).await.unwrap();
+            let mut got = vec![0_u8; text.len()];
+            matches!(
+                tokio::time::timeout(StdDuration::from_millis(400), socket.read_exact(&mut got))
+                    .await,
+                Ok(Ok(_)) if got == text
+            )
+        }
+        let (listener, upstream) = bind().await;
+        let echo = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = socket.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+        let endpoint = FaultyPostgres::forwarding(&format!("postgres://u@{upstream}/db")).await;
+        let mut live = tokio::net::TcpStream::connect(endpoint.addr())
+            .await
+            .unwrap();
+        assert!(echoes(&mut live, b"one").await, "relayed while up");
+        assert_eq!(endpoint.swallowed(), 0);
+
+        endpoint.blackhole();
+        assert!(
+            !echoes(&mut live, b"two").await,
+            "a live connection is swallowed"
+        );
+        let mut during = tokio::net::TcpStream::connect(endpoint.addr())
+            .await
+            .unwrap();
+        assert!(
+            !echoes(&mut during, b"three").await,
+            "a new one is swallowed"
+        );
+        assert!(endpoint.swallowed() >= 2, "{}", endpoint.swallowed());
+        // nothing was closed: a read times out, it does not see an end of stream
+        let mut probe = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(200), live.read(&mut probe))
+                .await
+                .is_err(),
+            "a blackhole sends no FIN and no RST"
+        );
+
+        endpoint.restore();
+        let mut after = tokio::net::TcpStream::connect(endpoint.addr())
+            .await
+            .unwrap();
+        assert!(
+            echoes(&mut after, b"four").await,
+            "a new connection is relayed again"
+        );
+        assert!(
+            !echoes(&mut live, b"five").await,
+            "a swallowed connection stays dead"
+        );
+        assert!(
+            !echoes(&mut during, b"six").await,
+            "so does one accepted in the hole"
+        );
+        assert_eq!(endpoint.accepted(), 3);
+        echo.abort();
     }
 
     /// A database that accepts the TCP connection and never answers (what a

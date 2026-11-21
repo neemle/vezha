@@ -1798,7 +1798,7 @@ impl GrpcRuntimeState {
     /// The caller of every unauthenticated gRPC method (Enrollment, the AgentControl handshake)
     /// gets a FIXED text: the pool's error is logged here and never put in the status (VEZHA-182;
     /// the `Debug` of the error used to be the answer). Same pattern as `db_status`.
-    async fn db(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Client>, Status> {
+    async fn db(&self) -> Result<crate::PgConn, Status> {
         self.business_db.get().await.map_err(|err| {
             error!(?err, "grpc: business database unavailable");
             Status::internal("[0x000C0001] database unavailable")

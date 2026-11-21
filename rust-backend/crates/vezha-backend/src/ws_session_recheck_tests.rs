@@ -19,6 +19,13 @@
 //! * the database tier: the same table on Postgres (membership, roles, grants with and without the
 //!   legacy grants table, blocked, deleted, a deleted or moved server), and an outage: a tick
 //!   that cannot reach the database keeps the session, the next one that can ends it.
+//!
+//! A database whose packets are DROPPED (VEZHA-218) answers nothing instead of refusing: every
+//! tick is bounded (`SESSION_TICK_TIMEOUT`), expiry keeps the session like a 503, and the
+//! connection that stalled is replaced, so the first tick after the network is back closes a
+//! revoked session. The plain tests use a fake server that connects and never answers
+//! (`FaultyPostgres::never_answering_a_query`), the database tests a blackholing proxy in front
+//! of the real Postgres (`FaultyPostgres::blackhole`).
 
 use super::db_fault_harness::FaultyPostgres;
 use super::http_harness::TestApp;
@@ -718,6 +725,613 @@ async fn the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session() {
 }
 
 // ---------------------------------------------------------------------------
+// plain tier: a database that drops packets (VEZHA-218)
+// ---------------------------------------------------------------------------
+//
+// A database that REFUSES a connection fails a tick at once (a 503, the session is kept). A
+// database whose packets are DROPPED answers nothing: the socket stays open, a statement is
+// never answered, and without a bound the tick waits for the operating system (minutes) while
+// the session it guards outlives its revocation. `FaultyPostgres::never_answering_a_query` is
+// that database without a server: it connects and swallows every statement.
+
+/// A state whose business pool is connected to `fake`, and a user and server nobody knows.
+async fn state_on(fake: &FaultyPostgres) -> (AppState, Uuid, Uuid) {
+    let pool = PgPool::new(fake.url(), "tick-bound-test").await.unwrap();
+    let mut state = (*TestApp::in_memory().await.state).clone();
+    state.business_db = Some(pool);
+    (state, Uuid::new_v4(), Uuid::new_v4())
+}
+
+fn rechecks(user: Uuid, server: Uuid) -> [SessionRecheck; 3] {
+    let auth = AuthContext {
+        user_id: user,
+        is_admin: false,
+    };
+    [
+        SessionRecheck::Account,
+        SessionRecheck::RemoteControl {
+            server_id: server,
+            auth: auth.clone(),
+        },
+        SessionRecheck::ServerAccess {
+            server_id: server,
+            auth,
+        },
+    ]
+}
+
+/// `session_tick_within` with an outer guard: a regression (no bound) FAILS the test here
+/// instead of hanging the plain tier until the operating system gives up on the socket.
+async fn tick_within(
+    state: &AppState,
+    user: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> SessionVerdict {
+    tokio::time::timeout(
+        StdDuration::from_secs(10),
+        session_tick_within(state, user, recheck, limit),
+    )
+    .await
+    .expect("the tick must give up by itself within its bound")
+}
+
+/// The tick gives up when its bound runs out, whatever it was waiting for, and keeps the session
+/// (the decision of a 503): the status statement of the account check, the first lookup of a gate
+/// and the connection a tick has to make first all end at the bound, for every kind of session.
+#[tokio::test]
+async fn a_tick_that_gets_no_answer_gives_up_within_its_bound_and_keeps_every_kind_of_session() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, user, server) = state_on(&fake).await;
+    for recheck in rechecks(user, server) {
+        let started = Instant::now();
+        let verdict = tick_within(&state, user, &recheck, StdDuration::from_millis(300)).await;
+        let waited = started.elapsed();
+        assert_eq!(verdict, KEEP, "a tick nobody answers keeps the session");
+        assert!(
+            waited >= StdDuration::from_millis(300) && waited < StdDuration::from_secs(5),
+            "waited {waited:?}"
+        );
+    }
+    assert!(
+        fake.swallowed() >= 3,
+        "every tick's statement reached the silent database: {}",
+        fake.swallowed()
+    );
+}
+
+/// The bound is a named constant, shorter than the interval (a stuck tick never overlaps the
+/// next), and a REFUSAL does not wait for it and is not taken for a stall: a pool whose database
+/// is down answers the tick at once, with the verdict it always had, and the connection is not
+/// marked.
+#[tokio::test]
+async fn the_tick_bound_is_named_and_a_refused_connection_does_not_wait_for_it() {
+    assert_eq!(SESSION_TICK_TIMEOUT, StdDuration::from_secs(10));
+    assert!(
+        SESSION_TICK_TIMEOUT < WS_REAUTH_INTERVAL,
+        "a stuck tick must not run into the next one"
+    );
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, user, server) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    assert!(pool.get().await.is_err(), "premise: the database refuses");
+    let generation = pool.generation();
+    for recheck in rechecks(user, server) {
+        let started = Instant::now();
+        let verdict = session_tick_within(&state, user, &recheck, StdDuration::from_secs(60)).await;
+        assert_eq!(verdict, KEEP);
+        assert!(
+            started.elapsed() < StdDuration::from_secs(5),
+            "a refusal must not wait for the bound: {:?}",
+            started.elapsed()
+        );
+    }
+    assert_eq!(pool.generation(), generation, "nothing was replaced");
+    assert_eq!(
+        pool.health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a refusal is not a stall"
+    );
+}
+
+/// What the pool does with the connection after a tick: one that did not answer in time is
+/// replaced by the next `get()` (a statement may sit unanswered in front of every later one, on
+/// a socket that looks open), one that ANSWERED, even with an error, is kept.
+#[tokio::test]
+async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_kept() {
+    // stalled: replaced
+    let silent = FaultyPostgres::never_answering_a_query().await;
+    let (state, user, server) = state_on(&silent).await;
+    let pool = state.business_db.clone().unwrap();
+    let recheck = &rechecks(user, server)[1];
+    let first = pool.generation();
+    let limit = StdDuration::from_millis(200);
+    assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
+    assert_eq!(silent.accepted(), 1, "the tick used the pool's connection");
+    assert_eq!(
+        pool.generation(),
+        first,
+        "nothing is replaced inside the tick"
+    );
+    assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
+    assert_eq!(
+        silent.accepted(),
+        2,
+        "the next tick asked on a new connection"
+    );
+    assert_eq!(pool.generation(), first + 1);
+    // the new connection stalled that tick as well: it is the one marked now, and a caller
+    // that only looks at the pool (no tick) gets a third one
+    assert_eq!(
+        pool.health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        first + 1
+    );
+    assert!(pool.get().await.is_ok());
+    assert_eq!(
+        silent.accepted(),
+        3,
+        "a stalled connection is not handed out"
+    );
+    assert_eq!(pool.generation(), first + 2);
+    // and a connection nobody reported is handed out again and again
+    assert!(pool.get().await.is_ok());
+    assert!(pool.get().await.is_ok());
+    assert_eq!(silent.accepted(), 3);
+
+    // answered, with an error: kept
+    let failing = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, user, server) = state_on(&failing).await;
+    let pool = state.business_db.clone().unwrap();
+    let generation = pool.generation();
+    for recheck in rechecks(user, server) {
+        for _ in 0..2 {
+            let verdict =
+                session_tick_within(&state, user, &recheck, StdDuration::from_secs(30)).await;
+            assert_eq!(verdict, KEEP);
+        }
+    }
+    assert_eq!(
+        failing.accepted(),
+        1,
+        "an answered connection is not replaced"
+    );
+    assert_eq!(pool.generation(), generation);
+}
+
+/// The replacement of a stalled connection does not wait for the statements that are stuck on it
+/// (a request of the application that began before the network dropped holds a share of the
+/// connection for as long as it waits, which on a silent socket is minutes): in a pool that held
+/// a lock for the length of a statement the revoked session would outlive its revocation for as
+/// long as ANY request was stuck. The stuck statement is left alone.
+#[tokio::test]
+async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replacement() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    let stuck_on = pool.get().await.unwrap();
+    let stuck_generation = pool.generation();
+    let stuck = tokio::spawn(async move { stuck_on.query_opt("SELECT 1", &[]).await.map(|_| ()) });
+    wait_until(
+        || fake.swallowed() >= 1,
+        "the request's statement to reach the dead end",
+    )
+    .await;
+    assert!(pool.mark_stalled(stuck_generation), "the first report");
+    let replacement = tokio::time::timeout(StdDuration::from_secs(5), pool.get())
+        .await
+        .expect("the replacement must not wait for the stuck statement")
+        .expect("a new connection");
+    assert_eq!(fake.accepted(), 2, "the stalled connection was replaced");
+    drop(replacement);
+    assert!(
+        !stuck.is_finished(),
+        "the stuck statement is still waiting on the old connection"
+    );
+    stuck.abort();
+}
+
+/// An outage is logged once, not once per open session: two sessions whose ticks wait on the same
+/// connection give up together and only the first one warns (the second is at debug).
+#[tokio::test]
+async fn sessions_that_wait_on_the_same_stalled_connection_log_one_warning() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, _, server) = state_on(&fake).await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let limit = StdDuration::from_millis(300);
+    let tick = |user: Uuid| {
+        let recheck = rechecks(user, server)[1].clone();
+        let state = &state;
+        async move { tick_within(state, user, &recheck, limit).await }
+    };
+    let (a, b) = tokio::join!(tick(first), tick(second));
+    assert_eq!((a, b), (KEEP, KEEP));
+    let warnings: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| line.contains(&first.to_string()) || line.contains(&second.to_string()))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning per outage: {warnings:#?}");
+    assert!(
+        warnings[0].contains("no answer from the database within its bound")
+            && warnings[0].contains("keeping the session"),
+        "{warnings:#?}"
+    );
+}
+
+/// The real watchdog, both wrappers, on a database that connects and never answers, on a paused
+/// clock and with the production bound: the first tick (61 s) hangs on its statement, 11 more
+/// seconds and it gives up, the session is still there, and the watchdog is not stuck: the next
+/// tick (60 s later) asks on a NEW connection, which is what a loop that was still waiting on the
+/// first tick could never do.
+#[tokio::test]
+async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_next() {
+    for kind in [Kind::Tunnel, Kind::Stream] {
+        let fake = FaultyPostgres::never_answering_a_query().await;
+        let (state, user, server) = state_on(&fake).await;
+        let state = Arc::new(state);
+        let auth = AuthContext {
+            user_id: user,
+            is_admin: false,
+        };
+        let task = match kind {
+            Kind::Tunnel => tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                user,
+                SessionRecheck::RemoteControl {
+                    server_id: server,
+                    auth,
+                },
+                std::future::pending::<()>(),
+            )),
+            Kind::Stream => tokio::spawn(session_watchdog(
+                state.clone(),
+                user,
+                SessionRecheck::ServerAccess {
+                    server_id: server,
+                    auth,
+                },
+            )),
+        };
+        // let the watchdog create its interval before the clock moves
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+        let_the_watchdog_run().await;
+        wait_until(|| fake.swallowed() >= 1, "the first tick's statement").await;
+        assert_eq!(
+            fake.accepted(),
+            1,
+            "{kind:?}: the first tick is on the pool's connection"
+        );
+        assert!(
+            !task.is_finished(),
+            "{kind:?}: a tick that waits ends nothing"
+        );
+
+        // the bound runs out
+        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert!(!task.is_finished(), "{kind:?}: expiry keeps the session");
+
+        // the next tick: a new connection, its statement swallowed again, the bound again
+        let_the_watchdog_run().await;
+        wait_until(|| fake.accepted() >= 2, "the next tick on a new connection").await;
+        wait_until(|| fake.swallowed() >= 2, "the next tick's statement").await;
+        advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert!(
+            !task.is_finished(),
+            "{kind:?}: an outage that lasts keeps the session (VEZHA-214)"
+        );
+        task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// plain tier: QA of VEZHA-218
+// ---------------------------------------------------------------------------
+
+/// Which connection a report condemns. A tick that began on a connection and gives up after the
+/// pool has replaced it (another tick's bound ran out earlier, or the enrolment retry reconnected)
+/// reports THAT connection, which is gone: the replacement is not condemned for it, and a stale
+/// report cannot undo the condemnation of a newer connection.
+#[tokio::test]
+async fn a_report_about_a_replaced_connection_does_not_condemn_its_replacement() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    pool.get().await.unwrap();
+    let old = pool.generation();
+    pool.force_reconnect().await;
+    assert_eq!(pool.generation(), old + 1);
+    assert!(
+        pool.mark_stalled(old),
+        "the first report about the old connection"
+    );
+    assert!(
+        !pool.mark_stalled(old),
+        "the second report about it is not a first one"
+    );
+    pool.get().await.unwrap();
+    let current = pool.generation();
+    assert_eq!(current, old + 1);
+    assert_eq!(fake.accepted(), 2, "the replacement was not condemned");
+
+    // the newer connection is condemned (a first report); a late report about the old one
+    // must not take that back
+    assert!(pool.mark_stalled(current));
+    assert!(!pool.mark_stalled(old));
+    pool.get().await.unwrap();
+    assert_eq!(pool.generation(), current + 1);
+    assert_eq!(fake.accepted(), 3, "the condemned connection was replaced");
+
+    // 0 = unknown: the connection the pool holds now, once
+    assert!(pool.mark_stalled(0));
+    assert!(!pool.mark_stalled(0));
+}
+
+/// The same, through a real tick: it is waiting on the first connection when something replaces
+/// it (`force_reconnect`, as the enrolment retry does), its bound runs out, and the connection
+/// that was put in place meanwhile is left alone.
+#[tokio::test]
+async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, user, server) = state_on(&fake).await;
+    let state = Arc::new(state);
+    let pool = state.business_db.clone().unwrap();
+    let first = pool.generation();
+    let recheck = rechecks(user, server)[1].clone();
+    let tick = tokio::spawn({
+        let state = state.clone();
+        async move { session_tick_within(&state, user, &recheck, StdDuration::from_millis(600)).await }
+    });
+    wait_until(
+        || fake.swallowed() >= 1,
+        "the tick's statement to reach the dead end",
+    )
+    .await;
+    // (a pool that waited for the stuck statement of the tick would never get here)
+    tokio::time::timeout(StdDuration::from_secs(5), pool.force_reconnect())
+        .await
+        .expect("the replacement must not wait for the statement stuck on the old connection");
+    assert_eq!(pool.generation(), first + 1);
+    let verdict = tokio::time::timeout(StdDuration::from_secs(10), tick)
+        .await
+        .expect("the tick must give up by itself within its bound")
+        .unwrap();
+    assert_eq!(verdict, KEEP);
+    assert_eq!(pool.generation(), first + 1);
+    pool.get().await.unwrap();
+    assert_eq!(pool.generation(), first + 1);
+    assert_eq!(
+        fake.accepted(),
+        2,
+        "the tick condemned the connection it asked, which was gone: the new one stays"
+    );
+}
+
+/// Callers that find the connection lost queue on one reconnect and share its result: 32 at
+/// once make ONE new connection (a reconnect storm would make 32), all get the same one.
+#[tokio::test]
+async fn callers_that_find_the_connection_lost_share_one_reconnect() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    fake.restore();
+    let before = fake.accepted();
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let pool = pool.clone();
+        // the identity of the connection a caller got
+        callers.spawn(async move {
+            pool.get()
+                .await
+                .map(|connection| Arc::as_ptr(&connection.0) as usize)
+        });
+    }
+    let mut generations = Vec::new();
+    while let Some(done) = callers.join_next().await {
+        generations.push(done.unwrap().expect("a caller got a connection"));
+    }
+    assert_eq!(generations.len(), 32);
+    assert!(
+        generations.iter().all(|g| *g == generations[0]),
+        "{generations:?}"
+    );
+    assert_eq!(fake.accepted(), before + 1, "one reconnect for all callers");
+}
+
+/// A reconnect that fails leaves the pool usable: the lock of the reconnect is not kept, the old
+/// state is untouched, and the next caller after the database is back replaces the connection.
+/// A connection that is condemned but still OPEN is not handed out meanwhile either: the callers
+/// get the pool's error until a connection can be made. That is DECIDED, not an accident (the TL
+/// review of VEZHA-218): a connection that a tick gave up on is suspect by definition, a
+/// statement on it may be answered never (a network that drops packets: the very case that
+/// condemns), and a caller that is answered with an error at once is better served than one that
+/// hangs behind it for as long as the operating system takes; a database that is only slow gets
+/// its connection replaced as soon as it can accept one.
+#[tokio::test]
+async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    let first = pool.get().await.unwrap();
+    let first_generation = pool.generation();
+    assert!(pool.mark_stalled(first_generation));
+    fake.refuse_new_connections();
+    for _ in 0..3 {
+        let refused = tokio::time::timeout(StdDuration::from_secs(5), pool.get())
+            .await
+            .expect("a refused reconnect answers at once, the reconnect lock is not kept");
+        assert!(
+            refused.is_err(),
+            "the condemned connection is not handed out"
+        );
+    }
+    assert!(!first.is_closed(), "premise: the old socket is still open");
+    assert_eq!(pool.generation(), first_generation, "nothing was replaced");
+    assert_eq!(fake.accepted(), 1 + 3, "every caller tried to reconnect");
+
+    fake.restore();
+    // (`first` is still held here: a replacement that waited for its holders would hang this)
+    let fresh = tokio::time::timeout(StdDuration::from_secs(5), pool.get())
+        .await
+        .expect("the replacement must not wait for the holder of the old connection")
+        .expect("the pool recovers");
+    assert_eq!(pool.generation(), first_generation + 1);
+    assert!(pool.get().await.is_ok());
+    assert_eq!(fake.accepted(), 1 + 3 + 1, "one successful reconnect");
+    let err = fresh.query_opt("SELECT 1", &[]).await.unwrap_err();
+    assert!(err.as_db_error().is_some(), "the new connection answers");
+}
+
+/// Callers that queue on a reconnect that FAILS share its failure (VEZHA-218 TL review): against a
+/// database that does not answer an attempt lasts the whole connect bound (10 s), and callers that
+/// each made an attempt of their own would be served one bound apart, the last one minutes late.
+/// 16 callers at once make ONE attempt and all get the pool's error; the next caller after it
+/// tries again, and the pool recovers when the database is back.
+#[tokio::test]
+async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone().unwrap();
+    pool.get().await.unwrap();
+    assert!(pool.mark_stalled(pool.generation()));
+    fake.refuse_new_connections();
+    let before = fake.accepted();
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let pool = pool.clone();
+        callers.spawn(async move { pool.get().await.is_err() });
+    }
+    let mut failed = 0;
+    while let Some(done) = callers.join_next().await {
+        assert!(
+            done.unwrap(),
+            "a caller got a connection from a refusing database"
+        );
+        failed += 1;
+    }
+    assert_eq!(failed, 16);
+    assert_eq!(
+        fake.accepted(),
+        before + 1,
+        "one attempt for all the callers that waited for it"
+    );
+    assert!(pool.get().await.is_err());
+    assert_eq!(fake.accepted(), before + 2, "the next caller tries again");
+    fake.restore();
+    assert!(pool.get().await.is_ok(), "the pool recovers");
+    assert_eq!(fake.accepted(), before + 3);
+}
+
+/// Many open sessions whose ticks wait on the same stalled connection: ONE statement each on the
+/// one connection (no connection per session), the bound runs out for all, ONE warning per stalled
+/// connection, and the next round makes ONE reconnect for all 24 (a storm would make 24), whose
+/// own stall is again one warning.
+#[tokio::test]
+async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, _, server) = state_on(&fake).await;
+    let users: Vec<Uuid> = (0..24).map(|_| Uuid::new_v4()).collect();
+    let mine = |log: &str| {
+        log.lines()
+            .filter(|line| users.iter().any(|user| line.contains(&user.to_string())))
+            .count()
+    };
+    let round = || async {
+        let ticks = users.iter().map(|user| {
+            let recheck = rechecks(*user, server)[1].clone();
+            let state = &state;
+            async move { tick_within(state, *user, &recheck, StdDuration::from_millis(500)).await }
+        });
+        futures_util::future::join_all(ticks).await
+    };
+    let verdicts = round().await;
+    assert!(verdicts.iter().all(|v| *v == KEEP));
+    assert_eq!(
+        fake.accepted(),
+        1,
+        "all 24 ticks used the pool's one connection"
+    );
+    assert!(fake.swallowed() >= 24, "{}", fake.swallowed());
+    assert_eq!(
+        mine(&log.text()),
+        1,
+        "one warning for the stalled connection"
+    );
+
+    let verdicts = round().await;
+    assert!(verdicts.iter().all(|v| *v == KEEP));
+    assert_eq!(fake.accepted(), 2, "one reconnect for 24 ticks");
+    assert_eq!(
+        mine(&log.text()),
+        2,
+        "the second connection stalled too: one more warning, not 24"
+    );
+}
+
+/// A slow answer is not a stall, an absent one is. At `SESSION_TICK_TIMEOUT - 1 s` of the
+/// production bound the database answers (with an error: a tick that could not read the status,
+/// a 503, keeps the session) and the connection is NOT condemned; `+ 1 s` after the bound the tick
+/// has given up, the connection is condemned and replaced, and the late answer changes nothing.
+/// A paused clock jumps the time, the answer is real I/O.
+#[tokio::test]
+async fn an_answer_just_inside_the_bound_is_not_a_stall_and_none_just_after_it_is() {
+    for in_time in [true, false] {
+        let fake = FaultyPostgres::answering_after_release().await;
+        let (state, user, server) = state_on(&fake).await;
+        let state = Arc::new(state);
+        let pool = state.business_db.clone().unwrap();
+        let first = pool.generation();
+        let recheck = rechecks(user, server)[1].clone();
+        let tick = tokio::spawn({
+            let state = state.clone();
+            async move { session_tick(&state, user, &recheck).await }
+        });
+        wait_until(|| fake.swallowed() >= 1, "the statement to be held").await;
+        if in_time {
+            advance_the_clock(SESSION_TICK_TIMEOUT - StdDuration::from_secs(1)).await;
+            assert!(!tick.is_finished(), "9 s: the tick still waits");
+            fake.release();
+        } else {
+            advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+        }
+        let verdict = tokio::time::timeout(StdDuration::from_secs(10), tick)
+            .await
+            .expect("the tick ends")
+            .unwrap();
+        assert_eq!(verdict, KEEP, "in_time={in_time}");
+        let stalled = pool
+            .health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if in_time {
+            assert_eq!(stalled, 0, "an answer, even a late one, is not a stall");
+            assert!(pool.get().await.is_ok());
+            assert_eq!(fake.accepted(), 1, "the connection is kept");
+            assert_eq!(pool.generation(), first);
+        } else {
+            assert_eq!(stalled, first, "no answer in the bound: condemned");
+            fake.release(); // the late answer is discarded
+            assert!(pool.get().await.is_ok());
+            assert_eq!(fake.accepted(), 2, "and replaced");
+            assert_eq!(pool.generation(), first + 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // database tier
 // ---------------------------------------------------------------------------
 
@@ -1043,11 +1657,240 @@ async fn db_an_outage_keeps_a_removed_members_stream_until_a_tick_can_ask_again(
     outage_then_revocation(Kind::Stream).await;
 }
 
+/// The database is unreachable because its packets are DROPPED, not refused (VEZHA-218): the
+/// connection of the pool stays open, a statement on it is never answered. A member is removed
+/// meanwhile. Every tick that cannot be answered gives up at its bound and keeps the session;
+/// the first tick after the network is back asks on a fresh connection (the old socket is dead
+/// for good) and closes the revoked session. `Tunnel` is the WebSocket wrapper, `Stream` the
+/// bare future the SSE stream is cut by. Production bounds, paused clock.
+async fn blackhole_then_revocation(kind: Kind) {
+    let (db, client, users, cluster, _other, server) = DatabaseWorld::seed(false).await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let (user, auth) = (
+        users["admin"],
+        AuthContext {
+            user_id: users["admin"],
+            is_admin: false,
+        },
+    );
+    let task = match kind {
+        Kind::Tunnel => tokio::spawn(run_ws_with_session_watchdog(
+            app.state.clone(),
+            user,
+            SessionRecheck::RemoteControl {
+                server_id: server,
+                auth,
+            },
+            std::future::pending::<()>(),
+        )),
+        Kind::Stream => tokio::spawn(session_watchdog(
+            app.state.clone(),
+            user,
+            SessionRecheck::ServerAccess {
+                server_id: server,
+                auth,
+            },
+        )),
+    };
+    // let the watchdog create its interval before the clock moves
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    // the member is removed WHILE the network drops every packet
+    endpoint.blackhole();
+    client
+        .batch_execute(&format!(
+            "DELETE FROM cluster_members WHERE cluster_id = '{cluster}' AND user_id = '{user}'"
+        ))
+        .await
+        .unwrap();
+
+    // the first tick: its statement goes into the black hole and the tick waits ...
+    let_the_watchdog_run().await;
+    wait_until(
+        || endpoint.swallowed() >= 1,
+        "the first tick's statement to be swallowed",
+    )
+    .await;
+    assert!(
+        !task.is_finished(),
+        "{kind:?}: a tick that waits ends nothing"
+    );
+    // ... until its bound runs out; it keeps the session (it used to wait for the operating
+    // system, which gives up on a silent socket after many minutes)
+    advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "{kind:?}: a tick nobody answers must not end the session"
+    );
+
+    // the next tick needs a new connection (the old one is condemned) and the network still
+    // drops everything: it is cut at its bound as well, the session is still kept
+    let attempts = endpoint.accepted();
+    let_the_watchdog_run().await;
+    wait_until(
+        || endpoint.accepted() > attempts,
+        "the next tick to try a new connection",
+    )
+    .await;
+    advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "{kind:?}: the outage lasts, so does the session (no bound: VEZHA-214)"
+    );
+
+    // the network is back: the next tick can reach the database and closes the revoked session
+    endpoint.restore();
+    let_the_watchdog_run().await;
+    wait_until(
+        || task.is_finished(),
+        "the removed member's session to end at the first tick that can ask",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_blackhole_cannot_hold_a_removed_admins_tunnel_past_the_first_tick_that_can_ask() {
+    blackhole_then_revocation(Kind::Tunnel).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_blackhole_cannot_hold_a_removed_members_stream_past_the_first_tick_that_can_ask() {
+    blackhole_then_revocation(Kind::Stream).await;
+}
+
+/// The tick itself, on the pool the application uses, through a network that drops packets: the
+/// statement in flight is cancelled at the bound (the tick keeps the session in the time it was
+/// given, whichever kind it is), the cancelled connection is not asked again, and the very next
+/// tick after the network heals, on the SAME pool, asks on a new connection and ends the session
+/// of the member who was removed meanwhile: the answers of the table, not a stale one. A healthy
+/// member is kept by the same tick.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_connection() {
+    let (db, client, users, cluster, _other, server) = DatabaseWorld::seed(false).await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let pool = app.state.business_db.clone().unwrap();
+    let recheck = |name: &str, member: bool| {
+        let auth = AuthContext {
+            user_id: users[name],
+            is_admin: false,
+        };
+        if member {
+            SessionRecheck::ServerAccess {
+                server_id: server,
+                auth,
+            }
+        } else {
+            SessionRecheck::RemoteControl {
+                server_id: server,
+                auth,
+            }
+        }
+    };
+    let limit = StdDuration::from_millis(500);
+    // healthy network: the tick answers (the admin is an Admin)
+    assert_eq!(
+        session_tick_within(&app.state, users["admin"], &recheck("admin", false), limit).await,
+        KEEP
+    );
+    let first_connection = pool.generation();
+    client
+        .batch_execute(&format!(
+            "DELETE FROM cluster_members WHERE cluster_id = '{cluster}' AND user_id = '{}'",
+            users["admin"]
+        ))
+        .await
+        .unwrap();
+    endpoint.blackhole();
+
+    // cancelled at the bound, for the gate of each kind of session
+    for member in [false, true] {
+        let started = Instant::now();
+        let verdict = tokio::time::timeout(
+            StdDuration::from_secs(25),
+            session_tick_within(&app.state, users["admin"], &recheck("admin", member), limit),
+        )
+        .await
+        .expect("the tick must give up by itself within its bound");
+        let waited = started.elapsed();
+        assert_eq!(
+            verdict, KEEP,
+            "member={member}: the removal is not seen yet"
+        );
+        assert!(
+            waited >= limit && waited < StdDuration::from_secs(5),
+            "member={member}: waited {waited:?}"
+        );
+    }
+    assert!(
+        endpoint.swallowed() >= 1,
+        "the statement reached the black hole"
+    );
+    assert_eq!(
+        pool.generation(),
+        first_connection,
+        "still the first connection"
+    );
+
+    // the network heals: the same pool, the next tick
+    endpoint.restore();
+    for member in [false, true] {
+        let verdict = tokio::time::timeout(
+            StdDuration::from_secs(25),
+            session_tick_within(
+                &app.state,
+                users["admin"],
+                &recheck("admin", member),
+                StdDuration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("a tick on a healed network answers");
+        assert_eq!(
+            verdict, END,
+            "member={member}: the removed admin is refused"
+        );
+    }
+    assert!(
+        pool.generation() > first_connection,
+        "the condemned connection was replaced"
+    );
+    // someone who still has access is kept by the same pool
+    assert_eq!(
+        session_tick_within(
+            &app.state,
+            users["owner"],
+            &recheck("owner", false),
+            StdDuration::from_secs(10)
+        )
+        .await,
+        KEEP
+    );
+}
+
 /// Moves the clock past the 60 s re-authentication interval without waiting (the watchdog's
 /// database access is real I/O: the clock is paused for the jump only).
 async fn let_the_watchdog_run() {
+    advance_the_clock(StdDuration::from_secs(61)).await;
+}
+
+/// Moves the clock forward by `by` without waiting (paused for the jump only, the I/O of the
+/// watchdog is real).
+async fn advance_the_clock(by: StdDuration) {
     tokio::time::pause();
-    tokio::time::advance(StdDuration::from_secs(61)).await;
+    tokio::time::advance(by).await;
     tokio::time::resume();
 }
 

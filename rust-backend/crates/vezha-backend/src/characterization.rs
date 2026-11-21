@@ -1032,6 +1032,51 @@ pub(crate) async fn build_database_app(suite: &Suite, env: Env, dirs: &TestDirs)
     build_database_app_in_zone(suite, env, dirs, None).await
 }
 
+/// `build_database_app` whose BUSINESS pool connects through a `FaultyPostgres::forwarding`
+/// endpoint (VEZHA-218 QA): a test can drop every packet to the database (`blackhole`) under the
+/// real router, the real sockets and the fake agent. Everything else (the fixture, the probe
+/// connections of the tests) talks to the real database directly. Only `Env::Plain` and
+/// `Env::Agent(_)` are supported (the others need stubs this helper does not start).
+pub(crate) async fn build_database_app_behind_faults(
+    suite: &Suite,
+    env: Env,
+    dirs: &TestDirs,
+) -> (
+    Built,
+    std::sync::Arc<crate::db_fault_harness::FaultyPostgres>,
+) {
+    assert!(
+        matches!(env, Env::Plain | Env::Agent(_)),
+        "{env:?} is not supported behind a fault endpoint"
+    );
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = (suite.seed)(&db).await;
+    let endpoint =
+        std::sync::Arc::new(crate::db_fault_harness::FaultyPostgres::forwarding(db.url()).await);
+    let stubs = start_stubs(env).await;
+    let app = builder_for(env, dirs, &stubs)
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let (mut ingress, mut agent) = (None, None);
+    if let Env::Agent(script) = env {
+        let (i, a) =
+            fake_agent::connect_with_telemetry(&app.state, fixture.id("server_id"), script).await;
+        (ingress, agent) = (Some(i), Some(a));
+    }
+    let built = Built {
+        app,
+        fixture: Some(fixture),
+        agent_rx: None,
+        mail: stubs.mail,
+        nats: stubs.nats,
+        agent,
+        ingress,
+        socket: Default::default(),
+    };
+    (built, endpoint)
+}
+
 /// `build_database_app` on a database whose time zone is `zone` (`ALTER DATABASE .. SET
 /// timezone`, so the app's pool and every probe connection get it; the database is this test's
 /// own, nothing leaks). `None` leaves the zone of the server, as before. The seed runs BEFORE
