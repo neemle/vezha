@@ -1,6 +1,14 @@
 <div class="page-container">
   @if (loading()) {
     <app-loading-spinner [message]="'common.loadingServerInfo' | translate" />
+  } @else if (accessRevoked()) {
+    <div class="error-card">
+      <nz-card>
+        <span nz-icon nzType="lock" class="error-icon"></span>
+        <h2>{{ 'accessRevoked.title' | translate }}</h2>
+        <p>{{ 'accessRevoked.hint' | translate }}</p>
+      </nz-card>
+    </div>
   } @else if (licenseError()) {
     <div class="error-card">
       <nz-card>
