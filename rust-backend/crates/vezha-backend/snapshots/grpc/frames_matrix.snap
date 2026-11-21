@@ -1,36 +1,38 @@
 gRPC AgentControl/AgentStream: frames the agent sends after the Hello. Each non-fatal
 frame is followed by a marker telemetry sample: the marker's arrival in the hub proves the
 frame before it was read and the stream kept going. Messages over 4 MiB: suite 5
-(`tunnel_an_oversized_agent_message_tears_the_agent_connection_down`). Heartbeat, user
-session and removable storage events are read and DROPPED: the proto documents them as
-accepted in IGNORE mode, nothing stores or forwards them.
+(`tunnel_an_oversized_agent_message_tears_the_agent_connection_down`). Since VEZHA-173 no
+frame is dropped without a counter (the counter that moved is in the row): heartbeat, user
+session and removable storage events are read and COUNTED, none is stored (the product has
+no table or view for them); a heartbeat also refreshes `servers.last_seen_at` (bounded:
+`agent_frames_tests`). A message that cannot be read ends the stream with a fixed status.
 
 telemetry sample (the control)
   -> read as telemetry: the hub holds it (2 metrics); stream open and agent registered: true
 
 command result for a command id nobody sent
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (unmatched_command_results +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 HeartbeatEvent
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (heartbeats +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 UserSessionEvent
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (user_session_events +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 RemovableStorageEvent
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (removable_storage_events +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 an AgentToServer with no payload
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (empty_frames +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 a second Hello for ANOTHER server
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (repeated_hellos +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 terminal data for a session nobody opened
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (unrouted_tunnel_frames +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 VNC data for a session nobody opened
-  -> read and dropped: the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
+  -> read and counted (unrouted_tunnel_frames +1): the next message (a marker telemetry sample) is processed, no other effect; stream open and agent registered: true
 
 a valid telemetry sample followed by an UNKNOWN protobuf field (tag 99)
   -> read as telemetry: the hub holds it (2 metrics); stream open and agent registered: true
@@ -39,7 +41,7 @@ a 1.5 MB telemetry sample with 50 000 metrics (under the 4 MiB limit)
   -> read as telemetry: the hub holds it (10000 metrics); stream open and agent registered: true
 
 bytes that are not protobuf in the middle of a stream
-  -> the server ends the stream normally; the agent is deregistered from the hub; no status tells it why
+  -> the stream fails with Internal "[0x000C0018] agent message could not be read"; the agent is deregistered from the hub
 
 a truncated message in the middle of a stream
-  -> the server ends the stream normally; the agent is deregistered from the hub; no status tells it why
+  -> the stream fails with Internal "[0x000C0018] agent message could not be read"; the agent is deregistered from the hub

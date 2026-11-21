@@ -480,6 +480,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
+| `src/grpc_modes/agent_frames.rs`, `src/grpc_modes/agent_frames_tests.rs`, `src/grpc_ingress_tests/agent_frames_tests.rs` | (VEZHA-173) the frames of the agent stream that nothing consumes (counted), the bounded `last_seen_at` refresh of a stream and the status of an unreadable message: the rules against a pool on a fake database (plain tier) and the refresh through the real stream with a trigger counting the statements (database tier); see "What the agent stream does with each frame" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name; VEZHA-176's `0x000C0007`, to be removed when that ticket lands), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
@@ -1530,6 +1531,41 @@ contains a certificate, a key, the test identity secret or a port.
   What is left open is the last `PINNED_QUESTIONABLE` entry of VEZHA-172 (the unauthenticated NATS subject, VEZHA-210;
   the evaluator's per-metric window restarting after a dropped frame, kept on purpose; the NATS `max_payload`
   of 1 MiB, a deployment setting that `stack/stack.yml` does not carry, which the 900 000 byte budget relies on, owner note).
+- **What the agent stream does with each frame** (VEZHA-173; `src/grpc_modes/agent_frames.rs`,
+  `src/grpc_modes/agent_frames_tests.rs` (plain tier), `src/grpc_ingress_tests/agent_frames_tests.rs` (database tier),
+  `frames_matrix`). Read from `proto/vezha/v1/agent_control.proto`, `agent/src/grpc/stream.rs`, `agent/src/events`,
+  `agent/src/terminal`, `agent/src/vnc` and the stream handler (`run_agent_loop`, `handle_agent_message`). The
+  application has NO heartbeat of its own besides the one below (the transport's keep-alive is an HTTP/2 PING).
+
+  | Frame (`AgentToServer` payload) | What the agent sends, and when | What the backend does with it |
+  |---|---|---|
+  | `Hello` (1) | once, first | admission, policy, `servers` row (version, arch, IP, GUI, `last_seen_at`); a SECOND hello on the stream is counted (`repeated_hellos`), logged at warn (one line a second for the process) and dropped |
+  | `TelemetrySample` (2) | every 1 s while the server is admitted as ACTIVE; none in IGNORE | ingress screening (VEZHA-172), then hub, Redis, NATS; an ACCEPTED sample also refreshes `servers.last_seen_at` (bounded, below) |
+  | `HeartbeatEvent` (3) | every 10 s in IGNORE mode only (nothing in ACTIVE: the telemetry is the sign of life) | refreshes `servers.last_seen_at` (bounded, below); counted (`heartbeats`); stores nothing |
+  | `UserSessionEvent` (4) | when the 5 s poll sees a login or logout (Linux only; macOS and Windows polls are stubs) | counted (`user_session_events`), one debug line a second for the process, no field of the frame logged; NOT stored: no table, route or view of the product holds login events (the specification asks for them, and for `removable_storage_change` incidents; adding the store is a separate ticket: it needs a migration) |
+  | `RemovableStorageEvent` (5) | when the 5 s poll sees a mount or unmount (Linux only) | counted (`removable_storage_events`), as above; NOT stored |
+  | `CommandResult` (6) | one per command it was sent | delivered to the waiting command, only if it came from the server the command was sent to; a result nobody waits for (timed out, never sent) is counted (`unmatched_command_results`); one from another server is logged at warn (as before) |
+  | `TerminalData` (8) | output of a terminal session | NATS relay (only for a session recorded for this agent, VEZHA-174) and the tunnel of the session on this node; a frame naming no session is counted (`unrouted_tunnel_frames`) |
+  | `VncData` (7) | JPEG frames of a VNC session | as `TerminalData` |
+  | no payload | never | counted (`empty_frames`), logged at warn, dropped |
+  | an unreadable message | never (a broken peer) | the stream ENDS with the fixed status `Internal "[0x000C0018] agent message could not be read"`, counted (`unreadable_frames`); the log has the gRPC code only (no decoder text, no peer bytes) |
+
+  The handler's `match` over the payload has no catch-all arm (a test pins it): a frame kind added to the proto
+  must be decided, and the ones nothing uses are counted, never dropped without a counter. The counters live in the
+  hub (`AgentFrameCounters`; process lifetime, read by tests as `agent_frame_stats()`).
+
+  `servers.last_seen_at` while an agent is connected (the online count of the cluster statistics falls back to it
+  when the metrics database cannot answer): one statement at most per 30 s per STREAM (`LAST_SEEN_REFRESH_INTERVAL`,
+  the first one 30 s after the stream began, the hello having written it), started by the first accepted telemetry
+  sample or heartbeat after the window, on the runtime's clock (tests move it with `jump_clock` or
+  `tokio::time::advance`). It never runs inline: the read loop spawns a detached task that runs
+  `UPDATE servers SET last_seen_at = NOW() WHERE id = $1` under `LAST_SEEN_UPDATE_BOUND` (1 s). It respects the pool
+  (VEZHA-214): nothing is tried while the pool is in its hold-off after a failed reconnect
+  (`last_seen_skipped_cooling`), and it never reconnects (a pool without a usable connection is skipped,
+  `last_seen_skipped_unavailable`: the stream's policy loop, every 30 s, is what reconnects the pool); a statement
+  that fails or is not answered in time is counted (`last_seen_failed`) and logged (one line a second for the
+  process) and not retried before the next window. The statements counted by a trigger on `servers` (not by the
+  code under test) are the proof of the bound in `many_frames_make_few_statements`.
 - **Commands, tunnels, relay** (`command_round_trip`, `tunnel_data`, `nats_relay`):
   success, an agent error, 104 params, odd command types, 20 at once, the 30 s
   timeout on the paused clock, a late result, a result from another agent

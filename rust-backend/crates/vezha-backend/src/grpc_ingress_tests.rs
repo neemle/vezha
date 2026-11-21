@@ -60,6 +60,7 @@ use super::proto::v1 as grpc;
 use super::snapshot::{Normalizer, recorded_names, snapshots_dir, verify_snapshot};
 use super::socket_harness::{STEP, within};
 
+mod agent_frames_tests;
 mod telemetry_ingest_tests;
 
 const SUITE: &str = "grpc";
@@ -139,8 +140,8 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "the refresh is proved (`handshake_policy_refresh`); what the AGENT does with `ingest_mode = Ignore` (drop its own telemetry, send heartbeats) is the agent's contract, not the backend's",
     ),
     (
-        "frames the agent sends that the backend does not read at all: `HeartbeatEvent`, `UserSessionEvent`, `RemovableStorageEvent`",
-        "the ingress drops them (`handle_agent_message` ignores every payload it does not know); `frames_matrix` records that each one leaves the stream and the hub untouched, which is all there is to observe (see PINNED_QUESTIONABLE)",
+        "what the backend does with the content of `UserSessionEvent` and `RemovableStorageEvent` (nothing: no store, no incident)",
+        "the ingress reads and COUNTS them (VEZHA-173, `handle_agent_message`); `frames_matrix` records that each one moves its counter and leaves the stream and the hub untouched, which is all there is to observe (see PINNED_QUESTIONABLE)",
     ),
 ];
 
@@ -203,8 +204,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW (was MEDIUM: VEZHA-172 validates telemetry at the ingress, `telemetry_ingest`: a non-finite value is dropped alone, an agent's `license.*` metric is dropped, a repeated or lower sequence number within a stream is dropped, a stream is limited to 5 samples a second with a burst of 30, one sample is capped (10 000 metrics and 900 000 bytes of metric JSON, the last ones cut, the system metrics come first so the web ones go first; 5 000 entries per list, key, label and id lengths, no control character in a metric key) and non-finite numbers are dropped from every list too; what is left is listed here). (a) The sequence rule and the bucket are per stream: an agent that reconnects for every frame starts a fresh expectation and a full bucket each time (the connection side is limited by the handshake and the flap breaker, not here). (b) The bucket is read when the stream's loop reads a frame: when the hub stalls (Redis, NATS) for longer than 30 s, the frames queued meanwhile are read back to back and those over 30 are dropped (they are stale). (c) The NATS subject `vezha.telemetry.accepted` has no authentication (see `nats_relay`): anything that can publish there can still feed the evaluator any other metric, and the evaluator window keys and `metric_samples` rows are not bounded by the ingress for such a publisher; the evaluator itself now removes every `license.*` metric of a message before it adds its own (one stored licence row per sample), so a licence state cannot be forged there. (d) The per-metric windows of the evaluator restart after a gap of the sequence number, so a metric that is dropped from a sample (a NaN) or a sample that is rate limited restarts that metric's window (decided at the TL review: kept, because the evaluator treats ANY gap as a restart on purpose, so a dropped frame behaves like a missed sample; before VEZHA-172 a single NaN lost the whole sample and restarted every window, and only an agent above 5 samples a second, or one sending bad values, is affected; changing the window rule belongs with VEZHA-115). (e) OWNER NOTE: the 900 000 byte budget assumes the NATS `max_payload` of 1 MiB; `stack/stack.yml` does not set it, so a deployment that lowers it loses samples above the new value silently (the publish error is ignored), and a tunnel frame (a VNC JPEG frame of a very large screen) over 1 MiB is also lost silently; neither is limited by this module. Proof: code reading, test (VEZHA-172)",
     ),
     (
-        "frames_matrix / code reading (last_seen_at is written only by the hello)",
-        "SEVERITY LOW. HeartbeatEvent, UserSessionEvent and RemovableStorageEvent are read and dropped (the proto says events are accepted in IGNORE mode), so no removable-storage incident can come from an agent through this path and a heartbeat refreshes nothing; `servers.last_seen_at` is written only by the hello, so it does not move while the agent stays connected. A malformed frame in the middle of a stream ends it with a normal end and no status. Proof: snapshot (the frames), code reading (last_seen_at) (VEZHA-173)",
+        "frames_matrix",
+        "SEVERITY LOW (was LOW: VEZHA-173 refreshes `servers.last_seen_at` on accepted telemetry and on heartbeats at most once per 30 s per stream, ends a stream whose message cannot be read with the fixed status `[0x000C0018]`, and counts every frame kind it does not use; what is left is listed here). (a) UserSessionEvent and RemovableStorageEvent are read and COUNTED but not stored or shown: the specification asks for login events and `removable_storage_change` incidents and nothing in the product holds them (no table, route or view, and this ticket adds no migration), so no removable-storage incident can come from an agent through this path. (b) A stream that sends only events, or only telemetry the ingress drops, refreshes nothing. (c) The refresh never reconnects a pool (it uses the connection the pool holds, and is skipped while the pool is cooling down), so after a database restart `last_seen_at` waits for the stream's policy loop (every 30 s) or any other caller to reconnect it. (d) Every stream refreshes on its own clock: N connected agents make about N / 30 statements a second on the one pooled connection. Proof: snapshot (the frames) (VEZHA-173)",
     ),
     (
         "nats_relay",
@@ -6941,6 +6942,48 @@ async fn telemetry_acceptance() {
     let _keep = (&agent, &burst_agent, &ignored, &t.metrics);
 }
 
+/// The counters of the frame kinds that moved between two readings, as `name +n, name +n`
+/// (VEZHA-173); empty when none did.
+fn frame_counts_since(
+    before: &crate::grpc_modes::AgentFrameStats,
+    after: &crate::grpc_modes::AgentFrameStats,
+) -> String {
+    [
+        ("heartbeats", before.heartbeats, after.heartbeats),
+        (
+            "user_session_events",
+            before.user_session_events,
+            after.user_session_events,
+        ),
+        (
+            "removable_storage_events",
+            before.removable_storage_events,
+            after.removable_storage_events,
+        ),
+        ("empty_frames", before.empty_frames, after.empty_frames),
+        (
+            "repeated_hellos",
+            before.repeated_hellos,
+            after.repeated_hellos,
+        ),
+        (
+            "unmatched_command_results",
+            before.unmatched_command_results,
+            after.unmatched_command_results,
+        ),
+        (
+            "unrouted_tunnel_frames",
+            before.unrouted_tunnel_frames,
+            after.unrouted_tunnel_frames,
+        ),
+    ]
+    .iter()
+    .filter(|(_, b, a)| a != b)
+    .map(|(name, b, a)| format!("{name} +{}", a - b))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// A raw stream, hello sent, welcome read, registered in the hub.
 async fn raw_agent(world: &World, ingress: &Ingress, server: &str) -> OpenStream {
     let id = world.id(server);
@@ -7071,6 +7114,7 @@ async fn frames_matrix() {
             }) => Some(t),
             _ => None,
         };
+        let counts_before = hub.agent_frame_stats();
         stream.send_raw(bytes).await;
         let effect = if let Some(t) = carries_telemetry {
             // a telemetry frame: it must show up in the hub as the sample it is
@@ -7083,7 +7127,15 @@ async fn frames_matrix() {
             seq += 1;
             stream.send(telemetry_frame(server, seq)).await;
             wait_sample(&hub, server, seq).await;
-            "read and dropped: the next message (a marker telemetry sample) is processed, no other effect".to_string()
+            // VEZHA-173: no frame is dropped without a counter; the row says which one moved
+            let counted = frame_counts_since(&counts_before, &hub.agent_frame_stats());
+            assert!(
+                !counted.is_empty(),
+                "{label}: read and dropped with no counter moving"
+            );
+            format!(
+                "read and counted ({counted}): the next message (a marker telemetry sample) is processed, no other effect"
+            )
         };
         rows.push(format!(
             "{label}\n  -> {effect}; stream open and agent registered: {}",
@@ -7111,23 +7163,36 @@ async fn frames_matrix() {
     for (label, name, bytes) in fatal {
         let mut stream = raw_agent(&world, &ingress, name).await;
         stream.send_raw(bytes).await;
-        let ended = match stream.next(STEP).await {
-            Inbound::Closed => "the server ends the stream normally".to_string(),
-            Inbound::Failed(status) => format!("the stream fails with {:?}", status.code()),
-            other => format!("{other:?}"),
+        // VEZHA-173: the stream ends with a status that says (in a fixed text) that a message
+        // could not be read; nothing of the decoder or of the bytes is in it
+        let ended = loop {
+            match stream.next(STEP).await {
+                Inbound::Message(_) => continue,
+                Inbound::Closed => break "the server ends the stream normally".to_string(),
+                Inbound::Failed(status) => {
+                    break format!(
+                        "the stream fails with {:?} {:?}",
+                        status.code(),
+                        status.message()
+                    );
+                }
+                other => break format!("{other:?}"),
+            }
         };
         wait_offline(&hub, world.id(name)).await;
         rows.push(format!(
-            "{label}\n  -> {ended}; the agent is deregistered from the hub; no status tells it why"
+            "{label}\n  -> {ended}; the agent is deregistered from the hub"
         ));
     }
     let text = format!(
         "gRPC AgentControl/AgentStream: frames the agent sends after the Hello. Each non-fatal\n\
          frame is followed by a marker telemetry sample: the marker's arrival in the hub proves the\n\
          frame before it was read and the stream kept going. Messages over 4 MiB: suite 5\n\
-         (`tunnel_an_oversized_agent_message_tears_the_agent_connection_down`). Heartbeat, user\n\
-         session and removable storage events are read and DROPPED: the proto documents them as\n\
-         accepted in IGNORE mode, nothing stores or forwards them.\n\n{}",
+         (`tunnel_an_oversized_agent_message_tears_the_agent_connection_down`). Since VEZHA-173 no\n\
+         frame is dropped without a counter (the counter that moved is in the row): heartbeat, user\n\
+         session and removable storage events are read and COUNTED, none is stored (the product has\n\
+         no table or view for them); a heartbeat also refreshes `servers.last_seen_at` (bounded:\n\
+         `agent_frames_tests`). A message that cannot be read ends the stream with a fixed status.\n\n{}",
         rows.join("\n\n")
     );
     record("frames_matrix", &world.norm().text(&text));
