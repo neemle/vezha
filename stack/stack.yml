@@ -170,6 +170,10 @@ services:
       AUDIT_DB_RETENTION_DAYS: ${VEZHA_AUDIT_DB_RETENTION_DAYS}
       TIMESCALE_RETENTION_DAYS: ${VEZHA_TIMESCALE_RETENTION_DAYS}
       TIMESCALE_CHUNK_INTERVAL_DAYS: ${VEZHA_TIMESCALE_CHUNK_INTERVAL_DAYS}
+      # VEZHA-209: REQUIRED for a correct client address in the login rate limit and the audit
+      # log. Uncomment together with VEZHA_TRUSTED_PROXY_COUNT in stack.env (Traefik facing the
+      # clients directly = 1; see DEPLOY.md, "Client address behind Traefik").
+      # TRUSTED_PROXY_COUNT: ${VEZHA_TRUSTED_PROXY_COUNT}
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"

@@ -12,9 +12,12 @@
 //! # Facts about the production stack that the harness is built around
 //! (all read from `main.rs` and confirmed by the suite)
 //!
-//! * **Client IP.** `extract_client_ip` takes the FIRST entry of
-//!   `X-Forwarded-For`, else `X-Real-IP`. There is no peer-address fallback.
-//!   The handlers never read `ConnectInfo`, and `oneshot` carries none anyway.
+//! * **Client IP.** The `client_ip` layer resolves it (VEZHA-209): with
+//!   `TRUSTED_PROXY_COUNT` N the Nth entry from the RIGHT of `X-Forwarded-For`,
+//!   else the TCP peer (`ConnectInfo`, which `oneshot` carries none of unless a
+//!   test adds the extension); `X-Real-IP` is not read. The production default
+//!   is 0; the harness sets 1 (one proxy: the one entry the harness sends is the
+//!   client), and a test can choose its own with `config_value`.
 //! * **Auth rate limit.** `enforce_auth_rate_limit` is a PROCESS-GLOBAL static
 //!   (`AUTH_RATE_LIMIT`): one request per 5 s per `(route label, client IP)`,
 //!   for `login`, `refresh` and `register` only (`refresh-cookie`,
@@ -343,6 +346,9 @@ impl TestAppBuilder {
                 "OIDC_ISSUER_URL" => Some(stub.issuer().to_string()),
                 "OIDC_CLIENT_ID" => Some(CLIENT_ID.to_string()),
                 "KEYCLOAK_ADMIN" => Some("stub-admin".to_string()),
+                // The harness plays ONE reverse proxy that puts the client address in
+                // X-Forwarded-For (VEZHA-209); the production default is 0.
+                "TRUSTED_PROXY_COUNT" => Some("1".to_string()),
                 _ => None,
             }
         })

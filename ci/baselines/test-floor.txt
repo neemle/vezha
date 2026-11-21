@@ -5,8 +5,8 @@
 #   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -- --ignored`
 # Raise a floor when tests are added (the gate prints the exact line); lower it only in the
 # same commit that removes tests on purpose.
-plain 431
-db 343
+plain 463
+db 351
 # agent (VEZHA-223): the host agent, `cargo test --locked` in agent/ (scripts/ci/agent-tests.sh), the
 # Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
 agent 87
