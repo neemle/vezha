@@ -261,13 +261,52 @@ impl Enrollment {
     /// [`Enrollment::start`] on a database pool of the caller's (its own
     /// connection: how a second replica of the service reaches the database).
     pub(crate) async fn start_with_pool(state: &AppState, pool: crate::PgPool) -> Enrollment {
-        let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
+        Self::start_with_pool_and_guard(state, pool, None).await
+    }
+
+    /// [`Enrollment::start`] with a lock-out protection of the caller's (VEZHA-230: its limits,
+    /// its `TRUSTED_PROXY_COUNT`, and a clock the test can move), which the caller keeps a
+    /// handle of.
+    pub(crate) async fn start_with_guard(
+        state: &AppState,
+        guard: Arc<crate::grpc_modes::EnrolmentGuard>,
+    ) -> Enrollment {
+        let pool = state
+            .business_db
+            .clone()
+            .expect("the enrollment server needs the business database");
+        Self::start_with_pool_and_guard(state, pool, Some(guard)).await
+    }
+
+    async fn start_with_pool_and_guard(
+        state: &AppState,
+        pool: crate::PgPool,
+        guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
+    ) -> Enrollment {
+        let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
             None,
             None,
             None,
-        ));
+        );
+        // Without a guard of the caller's the server runs as it did when VEZHA-165 pinned it: a
+        // used-up code stays locked (a cooldown of a day) and no peer is limited. The tests that
+        // count thousands of wrong guesses from one loopback address, or lock a code and look
+        // at it later, are about the per-code limit; the lock-out protection of VEZHA-230 has
+        // its own tests (`enrolment_lockout_tests`), which pass their own guard.
+        let guard = guard.unwrap_or_else(|| {
+            Arc::new(crate::grpc_modes::EnrolmentGuard::new(
+                crate::grpc_modes::EnrolmentLimits {
+                    lock_cooldown_seconds: 86_400,
+                    peer_failure_limit: 0,
+                    peer_window_seconds: 600,
+                },
+                0,
+            ))
+        });
+        runtime = runtime.with_enrolment_guard(guard);
+        let runtime = Arc::new(runtime);
         let (addr, tx, task) = start_on_free_port("enrollment", |addr, rx| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
@@ -341,15 +380,37 @@ impl EnrollmentClient {
         Req: prost::Message + Send + Sync + 'static,
         Resp: prost::Message + Default + Send + Sync + 'static,
     {
+        self.unary_forwarded(path, request, None).await
+    }
+
+    /// [`Self::unary`] with an `x-forwarded-for` header on the request, as a reverse proxy
+    /// in front of the server would add it (VEZHA-230).
+    async fn unary_forwarded<Req, Resp>(
+        &self,
+        path: &'static str,
+        request: Req,
+        forwarded_for: Option<&str>,
+    ) -> Result<Resp, tonic::Status>
+    where
+        Req: prost::Message + Send + Sync + 'static,
+        Resp: prost::Message + Default + Send + Sync + 'static,
+    {
         let mut client = tonic::client::Grpc::new(self.channel.clone());
         within("the gRPC client to be ready", STEP, client.ready())
             .await
             .expect("the gRPC client is ready");
+        let mut request = tonic::Request::new(request);
+        if let Some(value) = forwarded_for {
+            request.metadata_mut().insert(
+                "x-forwarded-for",
+                value.parse().expect("a header value"),
+            );
+        }
         let response = within(
             path,
             STEP,
             client.unary(
-                tonic::Request::new(request),
+                request,
                 axum::http::uri::PathAndQuery::from_static(path),
                 tonic::codec::ProstCodec::<Req, Resp>::default(),
             ),
@@ -372,6 +433,34 @@ impl EnrollmentClient {
     ) -> Result<grpc::ReconnectWithOtpResponse, tonic::Status> {
         self.unary("/vezha.v1.Enrollment/ReconnectWithOtp", request)
             .await
+    }
+
+    /// `JoinWithOtp` as seen by the server behind a proxy that wrote `forwarded_for`.
+    pub(crate) async fn join_with_otp_via(
+        &self,
+        request: grpc::JoinWithOtpRequest,
+        forwarded_for: &str,
+    ) -> Result<grpc::JoinWithOtpResponse, tonic::Status> {
+        self.unary_forwarded(
+            "/vezha.v1.Enrollment/JoinWithOtp",
+            request,
+            Some(forwarded_for),
+        )
+        .await
+    }
+
+    /// `ReconnectWithOtp` as seen by the server behind a proxy that wrote `forwarded_for`.
+    pub(crate) async fn reconnect_with_otp_via(
+        &self,
+        request: grpc::ReconnectWithOtpRequest,
+        forwarded_for: &str,
+    ) -> Result<grpc::ReconnectWithOtpResponse, tonic::Status> {
+        self.unary_forwarded(
+            "/vezha.v1.Enrollment/ReconnectWithOtp",
+            request,
+            Some(forwarded_for),
+        )
+        .await
     }
 
     pub(crate) async fn mint_cert(
