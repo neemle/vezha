@@ -141,6 +141,11 @@ mod telemetry_redaction_tests;
 mod terminal_audit_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+mod vacuum_gate;
+#[cfg(test)]
+mod vacuum_gate_tests;
+#[cfg(test)]
+mod vacuum_route_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
@@ -554,6 +559,9 @@ struct AppState {
     /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
     /// reach the database after which a non-administrator's session ends; 0 = no bound.
     session_unanswered_tick_limit: u32,
+    /// Single flight, run bound and minimum interval of `POST /api/platform-admin/vacuum-metrics`
+    /// (VEZHA-83, see `vacuum_gate`). One per process.
+    metrics_vacuum: Arc<vacuum_gate::VacuumGate>,
 }
 
 #[derive(Clone)]
@@ -3982,6 +3990,7 @@ async fn build_app_state_from(
         dev_upgrade_url_from_headers,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
         session_unanswered_tick_limit,
+        metrics_vacuum: vacuum_gate::VacuumGate::production(),
     }))
 }
 
@@ -11154,15 +11163,81 @@ async fn admin_vacuum_metrics(
         .metrics_db
         .as_ref()
         .ok_or_else(|| ApiError::internal(0x00080029, "metrics DB not available"))?;
-    let pool_clone = met_pool.clone();
-    tokio::spawn(async move {
-        if let Ok(client) = pool_clone.get().await {
-            let _ = client.execute("VACUUM FULL metric_samples", &[]).await;
-            info!("VACUUM FULL metric_samples completed");
-        }
-    });
+    // One run at a time, bounded, not back to back (VEZHA-83): a refused call spawns nothing. The
+    // run owns the gate's permit, ends in a logged and counted outcome and gives the gate back on
+    // every way out; the 202 below is the answer of the call that started it.
+    let conn_str = met_pool.conn_str.clone();
+    state
+        .metrics_vacuum
+        .spawn(move |limits| vacuum_full_metric_samples(conn_str, limits))
+        .map_err(|refusal| match refusal {
+            vacuum_gate::Refusal::AlreadyRunning => {
+                ApiError::conflict(0x0008003C, "a metrics vacuum is already running")
+            }
+            vacuum_gate::Refusal::TooSoon => {
+                ApiError::too_many_requests(0x0008003D, "a metrics vacuum ran recently")
+            }
+        })?;
 
     Ok(StatusCode::ACCEPTED)
+}
+
+/// `VACUUM FULL metric_samples` on a connection of its own (VEZHA-83). The pool of the metrics
+/// database is ONE shared connection and a server runs one statement at a time per connection, so
+/// on it a long `VACUUM FULL` would queue every other metrics statement behind it; here it is a
+/// new connection (bounded connect), outside any transaction (`VACUUM` cannot run inside one),
+/// that is closed when the run ends, however it ends (dropping the client closes it). The
+/// database enforces the bounds itself (`statement_timeout`, `lock_timeout`); the gate's tokio
+/// timeout around this future is the backstop. The errors carry the database's text, never a
+/// parameter (the statement has none).
+async fn vacuum_full_metric_samples(
+    conn_str: String,
+    limits: vacuum_gate::VacuumLimits,
+) -> Result<(), vacuum_gate::RunError> {
+    use vacuum_gate::RunError;
+
+    const CONNECT_LIMIT: StdDuration = StdDuration::from_secs(10);
+    let client = connect_postgres_within(&conn_str, "metrics-vacuum", CONNECT_LIMIT)
+        .await
+        .map_err(|e| RunError::Failed(format!("{e:#}")))?;
+    // a timeout of 0 means "none" to the server: never send one
+    let ms = |d: StdDuration| d.as_millis().max(1);
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}; SET lock_timeout = {}",
+            ms(limits.run_limit),
+            ms(limits.lock_wait_limit)
+        ))
+        .await
+        .map_err(|e| {
+            RunError::Failed(format!(
+                "could not set the run bounds: {}",
+                vacuum_error_text(&e)
+            ))
+        })?;
+    match client.execute("VACUUM FULL metric_samples", &[]).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => Err(RunError::TimedOut),
+        Err(e) => Err(RunError::Failed(vacuum_error_text(&e))),
+    }
+}
+
+/// What the database said, for the log: severity, message and SQLSTATE of its error (the driver's
+/// own `Display` of a database error is just "db error"). Never the error's detail or hint, which
+/// may quote data; the statement has no parameters in any case.
+fn vacuum_error_text(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!(
+            "{}: {} (SQLSTATE {})",
+            db.severity(),
+            db.message(),
+            db.code().code()
+        ),
+        None => match std::error::Error::source(e) {
+            Some(source) => format!("{e}: {source}"),
+            None => e.to_string(),
+        },
+    }
 }
 
 /// Query parameters for the Prometheus scrape endpoint.
