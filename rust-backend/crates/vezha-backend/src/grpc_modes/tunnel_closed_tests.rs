@@ -19,6 +19,9 @@ use crate::nats_stub::{NatsStub, Published};
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 
+/// The cases of the QA of VEZHA-240 (a child module: it uses this module's rig).
+mod qa;
+
 /// How soon the `closed` messages must be on NATS after a stream's end.
 const SHORT_BOUND: Duration = Duration::from_secs(3);
 

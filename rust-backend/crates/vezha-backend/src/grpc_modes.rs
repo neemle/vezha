@@ -1305,21 +1305,29 @@ impl AgentHub {
                 let subject =
                     format!("vezha.tunnel-out.{session_id}.{TUNNEL_OUT_CLOSED_KIND}.{server_id}");
                 if nats.publish(subject, Vec::new().into()).await.is_err() {
-                    return;
+                    return false;
                 }
                 self.tunnel_relay
                     .closed_published
                     .fetch_add(1, Ordering::Relaxed);
             }
+            true
         })
         .await;
-        if published.is_err() {
-            warn!(
+        match published {
+            Ok(true) => {}
+            // (VEZHA-240 QA: a failed publish was silent; the other way to lose messages is logged)
+            Ok(false) => warn!(
+                %server_id, sessions = sessions.len(),
+                "publishing the closed messages of an ended agent stream failed (NATS connection \
+                 closed); the browser nodes of the rest give up on their own",
+            ),
+            Err(_) => warn!(
                 %server_id, sessions = sessions.len(),
                 bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(),
                 "publishing the closed messages of an ended agent stream took too long; the \
                  browser nodes of the rest give up on their own",
-            );
+            ),
         }
     }
 
