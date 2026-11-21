@@ -1769,12 +1769,26 @@ distinguishable from a wrong proof).
 * The local cache (`src/nonce_cache.rs`, `NonceCache`): one `Mutex`, check and insert in one step, so
   of two identical hellos at the same moment exactly one is admitted. An entry lives until
   `timestamp + 120 s + 30 s` (not `arrival + 150 s`: a proof dated 100 s ahead is accepted for 220 s).
-  Bounds: 200 000 entries in all (about 26 MB), 512 per server (an agent that reconnects every 5 s
-  holds about 30); expired entries are purged at every insert, a full cache drops the entry that
+  Bounds: 200 000 entries in all (MEASURED with a counting allocator, VEZHA-159 QA: 136 bytes an
+  entry over 1 000 servers, about 27 MB; 326 bytes an entry in the worst shape, one nonce for each of
+  200 000 servers, about 65 MB), 512 per server (an agent that reconnects every 5 s
+  holds about 30); the nonce is stored as a 16 byte digest whatever its length; entries are ordered
+  by expiry too, so a purge costs what it removes and an eviction O(log n) (only a server at its own
+  cap scans its own 512); expired entries are purged at every insert, a full cache drops the entry that
   expires first and counts it (`evicted_live`, one log line per doubling): that nonce can be
   replayed once more inside its own window, nothing else is weakened. Only VERIFIED proofs are
   remembered: a flood of invalid hellos cannot fill it or burn a nonce before its owner uses it.
   The clock is injected (`NonceCache::with_clock`), the window edges are unit tests with no sleeping.
+  The clock is the wall clock of the proof's window (`datetime::unix_now`): an entry is kept until an
+  ABSOLUTE second, so a clock stepped back neither frees an entry early nor makes it immortal; a clock
+  stepped forward and back again (a glitch of more than 150 s) forgets entries that a replay could
+  then use inside the window (not defended: it needs a wall-clock glitch and a held capture).
+  RESTART: the local memory is per process and empty after a restart, so a capture inside the window
+  is admitted once more by a restarted ingress unless Redis holds it (pinned by
+  `after_a_restart_only_the_redis_layer_still_refuses_the_capture`). The production stack gives
+  `MODE=ingress` a Redis (`REDIS_CONNECTION`), so there the shared layer is the one that covers
+  replicas and restarts, as long as Redis keeps its keys (a Redis that is flushed or restarted
+  without its data loses them: the same window).
 * The shared layer (same file, `ReplayGuard`): when the ingress has a Redis connection the pair is
   also written with `SET vezha:hello-nonce:<server>:<digest> 1 NX EX <seconds left>`, bounded to
   500 ms; a `nil` answer is a replay MADE ON ANOTHER REPLICA and is refused. It FAILS OPEN: an
@@ -1801,7 +1815,16 @@ the hello's timestamp, 100 000 distinct verified nonces held at the per-server c
 `a_flood_of_hellos_with_an_invalid_proof_leaves_the_nonce_memory_empty`, the Redis layer
 (`a_replay_made_on_another_replica_is_refused_through_redis`,
 `a_redis_that_fails_or_hangs_does_not_stop_a_hello`), and the `handshake_identity_matrix` /
-`handshake_matrix` rows.
+`handshake_matrix` rows. QA (VEZHA-159) added: the cost of an insert at a full cache against a small
+one, the measured memory (counting allocator), a megabyte nonce kept as a digest, clock steps, nonce
+texts that differ in case, whitespace or Unicode form, 100 rounds of 16 threads on one pair, the Redis
+key, the TTL (the seconds left, never 0), local-new/Redis-seen and local-seen/Redis-untouched, a Redis
+error and the pause (`nonce_cache_tests`); and in the database tier `a_replay_in_another_spelling_of_the_same_hello_is_still_refused`
+(upper-case HMAC, upper-case/simple/braced/URN server id),
+`of_four_identical_hellos_in_flight_exactly_one_is_admitted_in_a_hundred_rounds`,
+`after_a_restart_only_the_redis_layer_still_refuses_the_capture`,
+`a_huge_nonce_is_remembered_once_and_an_unsigned_one_leaves_no_trace`; in the agent
+`two_signings_of_the_same_inputs_have_different_nonces_and_proofs` (two real signings differ).
 
 #### Owner / protocol decision, NOT implemented here: the MAC does not cover the other fields
 
@@ -1827,6 +1850,32 @@ the proto, so it is an owner decision. Proposal (versioned MAC, v1 stays until t
    `servers.identity_mac_version_seen`, written by a migration, never by hand) a v1 hello for it is
    refused, so an attacker cannot strip the new field.
 4. The nonce memory stays and is the same for both versions (the key is the nonce).
+
+QA review of the proposal (VEZHA-159): the construction is sound (a key of its own, a tag, length
+prefixes, a count before the repeated field). What it still needs before it is built:
+
+* The order of step 3 is right and the ticket text ("agent update first") is wrong: an agent that
+  sends v2 to a server that does not know it is refused, so the server goes first. During the
+  server rollout a replica that is still old refuses a v2 hello: the agent must learn that the server
+  understands v2 (a `supported_mac_versions` in `Welcome`, kept per endpoint) and send v1 until it
+  has seen it, or fall back to v1 once after an identity refusal; the proposal has neither.
+* The sticky `identity_mac_version_seen` has no way back: an agent rolled back to an old binary, or
+  reinstalled from an old installer, is refused for ever. Say who resets it and how (an audited owner
+  action; no direct database edit is allowed). Write it once per server (compare before writing), not
+  per hello.
+* `VEZHA_HELLO_MAC_MIN_VERSION` is a per-process environment value: two replicas with different values
+  disagree; read it from one place and fail closed when it is unparsable.
+* Signing the public IP protects it in transit only. A compromised agent holds the secret and can
+  still sign any address, so the geo decision should rest on the peer address the ingress observed,
+  not on the field.
+* A field added to `Hello` later is unsigned again unless something fails: build the MAC input by
+  destructuring `grpc::Hello` without `..` (a new field does not compile until it is covered), and keep
+  one golden vector file that the agent (prost 0.14) and the backend (prost 0.13) both check, because
+  the two implement the format separately.
+* The v1 payload joins its fields with `|` and does not escape them (a session id containing `|`
+  could be re-split into another nonce with the same proof). The agent's session id is a UUID, so it
+  cannot be used against a real agent, and v2's length prefixes remove it; until then do not accept a
+  `|` in `session_id` or the nonce (a one line check, after VEZHA-176 has landed).
 
 ### Agent text is stored bounded and clean (VEZHA-169)
 
