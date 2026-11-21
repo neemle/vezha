@@ -15,8 +15,8 @@
 //! that many bytes are queued and NOT YET SENT (bytes in flight are not counted), and it is
 //! reported writable again as soon as the backlog has dropped to half of it. With the limit at
 //! [`NOTSENT_LOWAT`] the relay's send completes each time about one frame has been taken by the
-//! network, so "no room for the bound" now means "the browser took less than a frame in the
-//! bound", which is what the policy says. The option does not cap the send buffer or the
+//! network, so "no room for the bound" now means "the browser took about a frame in the bound,
+//! plus what its own TCP stack holds back", which is what the policy says. The option does not cap the send buffer or the
 //! throughput: data in flight does not count against it, and a fast reader never has more than a
 //! few segments queued.
 //!
@@ -33,10 +33,13 @@ use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
 
 /// How many bytes may sit in a browser socket, written but not yet sent, before the socket stops
-/// being writable (and half of it before it is writable again): 128 KiB, a few dozen frames of
-/// 4 KiB. Large enough that a fast browser is never held up, small enough that a slow one frees
-/// a slot of the tunnel channel at the pace it reads.
-pub(crate) const NOTSENT_LOWAT: u32 = 128 * 1024;
+/// being writable (and half of it before it is writable again): 32 KiB, eight frames of 4 KiB.
+/// Large enough that a fast browser is never held up (data in flight does not count, and the
+/// writer is woken again at 16 KiB), small enough that a slow one frees a slot of the tunnel
+/// channel at the pace it reads. Measured on the real stack: with 16 KiB the floor of a steady
+/// reader was a little lower than with 128 KiB (a reader of 10 frames/s kept its session for 35 s
+/// where it lost it after 10 s), the rest of the floor is the client's own chunking.
+pub(crate) const NOTSENT_LOWAT: u32 = 32 * 1024;
 
 /// A `TcpListener` whose accepted sockets carry [`NOTSENT_LOWAT`].
 pub(crate) struct BrowserListener {

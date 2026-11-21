@@ -1155,12 +1155,17 @@ accident). Now:
   about HALF of its send buffer (4 MiB at most) drained: a steady reader under 400 KB/s kept one frame waiting
   for tens of seconds and was cut off (30 frames/s of 4 KiB at 5.7 s, 100 frames/s at 18.7 s on the real stack).
   The listener of the business API (`browser_socket.rs`, `BrowserListener`) therefore sets `TCP_NOTSENT_LOWAT`
-  (128 KiB) on every accepted socket (Linux; the WebSocket upgrade happens inside hyper, the socket is not
+  (32 KiB) on every accepted socket (Linux; the WebSocket upgrade happens inside hyper, the socket is not
   reachable from the handler): the socket is writable only while fewer bytes than that are queued and not yet
   sent, and again as soon as the backlog is half of it. The relay's send then completes about once per frame
   the network takes, so the wait for room tracks the browser's reading to within the chunks the reader itself
-  works in (a client that reads the socket in 128 KiB pieces frees a slot every 128 KiB / its rate): with the
-  5 s bound a reader is kept down to roughly 40 KB/s (10 frames/s) and cut off below. Options weighed and
+  works in (a client that reads the socket in 64 KiB pieces frees a slot every 64 KiB / its rate): MEASURED on the real stack (release
+  binaries, loopback, a client that reads 64 KiB pieces, the 5 s bound, a `yes` flood): 30 frames/s of 4 KiB
+  (110 KB/s), 50, 70, 100 and 150 frames/s kept their sessions for 60 s each (before: 30 and 50 were stopped at
+  5.7 s and 10.2 s); 15 frames/s (35 KB/s) kept it for 45 s, 20 frames/s (52 KB/s) was stopped at 31.8 s, 10 and
+  5 frames/s (24 and 11 KB/s) at 5.5 s. So the floor under a SUSTAINED flood is some tens of KB/s (about the
+  client's chunk divided by the bound, and a client stack that opens its window in larger chunks has a higher
+  one); a bound of 10 s would halve it. Options weighed and
   rejected: counting bytes at the socket (the kernel signals writability as coarsely as it does, so a counting
   wrapper sees nothing finer), `TCP_INFO` acked bytes (Linux only as well, and the socket is unreachable the
   same way), a smaller `SO_SNDBUF` (stops the autotuning and caps the throughput of a fast link), a much longer
