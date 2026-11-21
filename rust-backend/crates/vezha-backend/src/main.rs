@@ -85,6 +85,9 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod license_duration;
+#[cfg(test)]
+mod license_duration_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -12393,6 +12396,23 @@ async fn delete_process_favorite(
 
 // ── TASK-029-F: Platform admin license lifecycle ────────────────
 
+/// The 400 of a refused licence duration: a fixed text per cause, never the value (VEZHA-130).
+fn license_duration_error(refusal: license_duration::DurationRefusal) -> ApiError {
+    match refusal {
+        license_duration::DurationRefusal::MonthsOutOfRange => ApiError::bad_request(
+            0x0008003A,
+            format!(
+                "durationMonths must be between {} and {}",
+                license_duration::MIN_DURATION_MONTHS,
+                license_duration::MAX_DURATION_MONTHS
+            ),
+        ),
+        license_duration::DurationRefusal::EndDateOutOfRange => {
+            ApiError::bad_request(0x0008003B, "license end date is out of range")
+        }
+    }
+}
+
 async fn create_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -12404,6 +12424,8 @@ async fn create_license(
     if !is_valid_license_level(&payload.level) {
         return Err(ApiError::bad_request(0x0008002A, "invalid license level"));
     }
+    // a client-controlled count: checked before anything else is touched (VEZHA-130)
+    license_duration::months(payload.duration_months).map_err(license_duration_error)?;
 
     let Some(ref pool) = state.business_db else {
         return Err(ApiError::internal(0x0008002B, "DB required"));
@@ -12422,7 +12444,9 @@ async fn create_license(
             .map_err(|e| db_error("failed to read the database date", e))?
             .get::<_, Day>(0)
     };
-    let end_date = datetime::add_months(start_date, payload.duration_months as u32);
+    // a start date near the last supported date can still push the end date out of range
+    let end_date = license_duration::end_date(start_date, payload.duration_months)
+        .map_err(license_duration_error)?;
 
     let id = Uuid::new_v4();
     client

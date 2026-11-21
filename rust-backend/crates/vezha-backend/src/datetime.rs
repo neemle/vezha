@@ -21,9 +21,10 @@
 //!   year); different handlers use different ones, and the parsers below are
 //!   transcriptions of chrono's scanners, checked against it on a few hundred
 //!   thousand generated inputs when the crate was replaced;
-//! * `add_months` clamps the day to the end of the target month and PANICS when
-//!   the result is out of range (VEZHA-79: the licence endpoint casts a negative
-//!   `durationMonths` to `u32`, so it panics instead of answering 400);
+//! * `add_months` clamps the day to the end of the target month and answers
+//!   `None` when the result is out of range (it panicked until VEZHA-130: the
+//!   licence endpoint cast a negative `durationMonths` to `u32`; it now
+//!   validates the duration and answers 400);
 //! * the arithmetic helpers panic on overflow, as the operators they replace,
 //!   and a duration is bounded like chrono's (`i64::MAX / 1000` seconds);
 //! * a leap second (`:60`) has no `time` representation: it is read as the
@@ -284,13 +285,10 @@ pub(crate) fn days_between(later: Day, earlier: Day) -> i64 {
 }
 
 /// `day` plus `months` calendar months; the day of the month is clamped to the
-/// last day of the target month (31 Jan + 1 month = 28/29 Feb). PANICS when the
-/// result leaves the supported range (VEZHA-79).
-pub(crate) fn add_months(day: Day, months: u32) -> Day {
-    checked_add_months(day, months).expect("`NaiveDate + Months` out of range")
-}
-
-fn checked_add_months(day: Day, months: u32) -> Option<Day> {
+/// last day of the target month (31 Jan + 1 month = 28/29 Feb). `None` when the
+/// result leaves the supported range, for any input (it used to panic, VEZHA-79;
+/// the licence route refuses such a duration with a 400 since VEZHA-130).
+pub(crate) fn add_months(day: Day, months: u32) -> Option<Day> {
     if months == 0 {
         return Some(day);
     }

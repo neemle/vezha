@@ -158,10 +158,6 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a bug --------------------------------------------------
     (
-        "a_negative_or_absurd_licence_duration_panics_the_handler (dedicated test, no snapshot)",
-        "BUG: POST /api/platform-admin/licenses casts durationMonths with `as u32` and adds it to the start date with `datetime::add_months` (a panicking month addition, as chrono's `NaiveDate + Months` was before VEZHA-52 phase 3), which panics when out of range: -1, 4,000,000 and i32::MAX months all panic the handler. The router has no panic-catching layer, so the request's connection is torn down without a response instead of a 400 (the in-process router lets the panic reach the test; the torn-down connection is inferred from the missing layer, not observed on a live server) (VEZHA-79)",
-    ),
-    (
         "delete_customer_keycloak_*_fails_after_the_row_is_tombstoned / block_customer_keycloak_*_fails_after_the_row_is_blocked / unblock_customer_keycloak_*",
         "block, unblock and delete UPDATE app_users FIRST and call Keycloak afterwards, with no transaction and no compensation: when Keycloak fails (token endpoint 500/401, user call 500, provider unreachable) the answer is a 500 but the row is already blocked / unblocked / tombstoned and Keycloak is not. A retried block or unblock converges; a retried DELETE answers 404 'customer not found' (delete_customer_that_is_already_deleted), so the Keycloak account of a tombstoned customer can then never be removed through the API. A Keycloak 404 is treated as success (VEZHA-80; the pool connection held across both Keycloak calls is VEZHA-97, code reading only)",
     ),
@@ -221,7 +217,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "create_license_zero_months_ends_the_day_it_starts / create_license_for_a_blocked_customer_is_accepted",
-        "no validation of durationMonths (0 gives a licence that ends the day it starts) or of the customer's state (blocked and deleted customers can be given licences); CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-79, VEZHA-92)",
+        "durationMonths is validated only for a range since VEZHA-130 (0 to 1200, else 400 0x0008003A; 0 gives a licence that ends the day it starts) and there is no check of the customer's state (blocked and deleted customers can be given licences); CODE READING ONLY, no case omits startDate: the start date defaults to tomorrow, so a licence created without startDate is never active on the day it is made (VEZHA-79, VEZHA-92)",
     ),
     (
         "create_geo_block_duplicate_is_accepted / create_geo_block_accepts_any_code / create_geo_block_for_a_deleted_user_is_accepted / create_global_geo_block_total_type_and_any_code / delete_geo_block_of_another_customer_is_accepted_by_id_alone",
@@ -2546,43 +2542,123 @@ async fn a_licence_ends_the_calendar_months_after_it_starts() {
     }
 }
 
-/// A negative `durationMonths` is cast with `as u32` before it reaches
-/// `datetime::add_months`, which panics when out of range (as chrono's `NaiveDate + Months` did). The
-/// production router has no panic-catching layer, so a panic in the handler
-/// aborts that request's task (no response), where the in-process router lets
-/// the panic reach the test. The panic text on stderr is expected.
+/// VEZHA-130: `durationMonths` used to be cast with `as u32` and added to the start date with a
+/// month addition that panicked out of range, so -1, i32::MIN and i32::MAX tore the connection
+/// down without a response. The duration is limited to 0 to 1200 months now: anything else is a
+/// 400 with a fixed text (the value is never echoed), nothing is written, and the router no
+/// longer panics.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_negative_or_absurd_licence_duration_panics_the_handler() {
+async fn a_licence_duration_outside_the_range_is_a_400_and_writes_nothing() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let licenses_before = scalar(&built, "SELECT count(*)::text FROM licenses").await;
-    // -1 and i32::MIN wrap to a huge u32; 4,000,000 months (333,333 years) and
-    // i32::MAX run past the last date the facade can represent (the year 262142).
-    for months in [-1_i64, i64::from(i32::MIN), 4_000_000, i64::from(i32::MAX)] {
-        let body = format!(
+    let create = |months: i64| {
+        format!(
             r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"2020-01-01"}}"#
-        );
+        )
+    };
+    let expected_text = "durationMonths must be between 0 and 1200";
+    for months in [
+        -1_i64,
+        i64::from(i32::MIN),
+        -1200,
+        1201,
+        4_000_000,
+        i64::from(i32::MAX),
+    ] {
         let outcome = std::panic::AssertUnwindSafe(call(
             &built,
             Some(Who::Admin),
             "POST",
             LICENSES,
-            Some(&body),
+            Some(&create(months)),
         ))
         .catch_unwind()
         .await;
-        assert!(
-            outcome.is_err(),
-            "{months} months: expected the handler to panic, got {:?}",
-            outcome.map(|r| (r.status, r.text()))
+        let refused = outcome.unwrap_or_else(|_| panic!("{months} months panicked the handler"));
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{months} months: {}",
+            refused.text()
         );
+        let body = refused.json();
+        assert_eq!(body["code"], "0x0008003A", "{months} months");
+        // one fixed text for every value: the input is never echoed
+        assert_eq!(body["error"], expected_text, "{months} months");
     }
     assert_eq!(
         scalar(&built, "SELECT count(*)::text FROM licenses").await,
         licenses_before,
-        "the panic happens before the INSERT"
+        "a refused duration writes nothing"
     );
+    // both ends of the range are accepted (0: a licence that ends the day it starts)
+    for (months, end) in [(0, "2020-01-01"), (1200, "2120-01-01")] {
+        let created = call(
+            &built,
+            Some(Who::Admin),
+            "POST",
+            LICENSES,
+            Some(&create(months)),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        assert_eq!(created.json()["endDate"], end, "{months} months");
+    }
+}
+
+/// VEZHA-130: a start date so late that start + duration leaves the supported dates (the year
+/// 262142) is a 400 with its own code, not a panic; the last month that fits is accepted.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_that_would_end_past_the_last_supported_date_is_a_400() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let licenses_before = scalar(&built, "SELECT count(*)::text FROM licenses").await;
+    let create = |months: i64, start: &str| {
+        format!(
+            r#"{{"customerId":"{{owner_user_id}}","level":"Total","durationMonths":{months},"startDate":"{start}"}}"#
+        )
+    };
+    for (months, start) in [
+        (12, "+262142-01-31"),
+        (1, "+262142-12-31"),
+        (1200, "+262100-01-01"),
+    ] {
+        let refused = call(
+            &built,
+            Some(Who::Admin),
+            "POST",
+            LICENSES,
+            Some(&create(months, start)),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{months} months from {start}: {}",
+            refused.text()
+        );
+        let body = refused.json();
+        assert_eq!(body["code"], "0x0008003B", "{months} months from {start}");
+        assert_eq!(body["error"], "license end date is out of range");
+    }
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM licenses").await,
+        licenses_before,
+        "a refused end date writes nothing"
+    );
+    let created = call(
+        &built,
+        Some(Who::Admin),
+        "POST",
+        LICENSES,
+        Some(&create(11, "+262142-01-31")),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    assert_eq!(created.json()["endDate"], "+262142-12-31");
 }
 
 #[tokio::test]
