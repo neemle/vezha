@@ -94,6 +94,9 @@ mod http_harness;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
+mod licence_resolver;
+#[cfg(test)]
+mod licence_resolver_tests;
 mod license_duration;
 #[cfg(test)]
 mod license_duration_tests;
@@ -14909,8 +14912,12 @@ fn is_valid_geo_level(level: &str) -> bool {
     matches!(level, "Continent" | "Country" | "Region" | "City")
 }
 
+/// The levels the admin API accepts (`create_license`, `update_user_license`): decided by the
+/// ONE level parser the resolver uses (VEZHA-162), so a spelling accepted here is always a
+/// level the ingress and the gates understand. The set is unchanged: `Total`, `Level360`,
+/// `Level720`, `Free`.
 fn is_valid_license_level(level: &str) -> bool {
-    matches!(level, "Total" | "Level360" | "Level720" | "Free")
+    licence_resolver::parse_level_text(level).is_some_and(|t| t.admin_api)
 }
 
 fn is_valid_ip_policy(policy: &str) -> bool {
@@ -15234,25 +15241,16 @@ async fn resolve_effective_license_level(
 
 /// The effective license level of a server: `Ok(None)` when no license is active (the server
 /// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
+/// Decided by the same loader and resolver as the agent handshake (VEZHA-162): a paused, deleted,
+/// not-yet-active, expired or unknown-level licence does not count, the highest level wins, and
+/// the level is told in its one spelling (`360`, `720`, `Total`), whatever spelling the row
+/// stores (`Level720` is `720`: the UI compares the bare form, BUG-002).
 async fn try_effective_license_level(
     client: &tokio_postgres::Client,
     server_id: Uuid,
 ) -> Result<Option<String>, tokio_postgres::Error> {
-    let row = client
-        .query_opt(
-            "SELECT l.level FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-               AND sla.deactivated_at IS NULL \
-               AND l.is_active = true \
-               AND l.deleted_at IS NULL \
-               AND l.start_date <= CURRENT_DATE \
-               AND l.end_date >= CURRENT_DATE \
-             ORDER BY sla.activates_at DESC LIMIT 1",
-            &[&server_id],
-        )
-        .await?;
-    Ok(row.map(|r| r.get::<_, String>("level")))
+    let held = grpc_modes::load_licence_of_server(client, server_id).await?;
+    Ok(held.licence.map(|l| l.level.canonical().to_string()))
 }
 
 fn server_to_response(server: &Server) -> ServerResponse {
