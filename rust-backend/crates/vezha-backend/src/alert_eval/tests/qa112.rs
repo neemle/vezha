@@ -9,6 +9,9 @@
 
 use super::*;
 
+/// A metric of a message: key, labels, value.
+type Point<'a> = (&'a str, &'a [(&'a str, &'a str)], f64);
+
 fn dim_of(mount: &str) -> String {
     compute_dim_hash(&labels(&[("mount", mount)]))
 }
@@ -352,7 +355,7 @@ impl<'a> Driver<'a> {
             let n = self.sent;
             let mounts: Vec<[(&str, &str); 1]> =
                 self.tracks.iter().map(|(m, _)| [("mount", *m)]).collect();
-            let message: Vec<(&str, &[(&str, &str)], f64)> = self
+            let message: Vec<Point<'_>> = self
                 .tracks
                 .iter()
                 .zip(&mounts)
@@ -554,7 +557,7 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
         let rules = [disk, cpu];
         let mounts: Vec<[(&str, &str); 1]> = points.iter().map(|(m, _)| [("mount", *m)]).collect();
         for seq in 1..=3u64 {
-            let mut message: Vec<(&str, &[(&str, &str)], f64)> = points
+            let mut message: Vec<Point<'_>> = points
                 .iter()
                 .zip(&mounts)
                 .map(|((_, v), pair)| ("disk.used_pct", &pair[..], *v))
