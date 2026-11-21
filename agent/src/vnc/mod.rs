@@ -243,6 +243,9 @@ impl VncManager {
     #[cfg(windows)]
     async fn start_rdp(&self, session_id: &str, login: rdp::Login) {
         let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        // Identifies THIS bridge when it ends (see `clear_rdp_input`); weak, so it
+        // does not keep the input channel open.
+        let bridge = rdp_tx.downgrade();
         let (cancel, quality, fps) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(session_id) else { return };
@@ -272,9 +275,7 @@ impl VncManager {
                     rdp::run(sid.clone(), tx, login, quality, fps, cancel, rdp_rx).await;
                     // Bridge ended (error, wrong password, viewer left): allow
                     // the viewer to try another login on the same WebSocket.
-                    if let Some(entry) = sessions.write().await.get_mut(&sid) {
-                        entry.rdp_input = None;
-                    }
+                    clear_rdp_input(&mut sessions.write().await, &sid, &bridge);
                 });
             });
         if let Err(e) = spawned {
@@ -304,6 +305,13 @@ impl VncManager {
         // below (RDP bytes, RDP login, local injection, even when injection is
         // compiled out): the viewer is there if it is sending.
         if !self.touch_at(session_id, Instant::now()).await {
+            return;
+        }
+        // An empty frame is the viewer's keepalive (the SPA sends one every 20 s,
+        // like the terminals): it has stamped the activity above and is not an
+        // input event, so it goes no further: not to a running RDP bridge, not to
+        // the local injector.
+        if data.is_empty() {
             return;
         }
         #[cfg(windows)]
@@ -378,6 +386,28 @@ async fn end_session(
     teardown(entry);
     tracing::info!("VNC session {}: {}", how, session_id);
     notify_stopped(tx, session_id).await;
+}
+
+/// A bridge that ended frees its viewer to log in again by clearing the
+/// session's `rdp_input`, but only if that is still the sender of THIS bridge.
+/// A start for the same id replaces the session (`register_session`), and the
+/// old bridge thread can end after the replacement has started a bridge of its
+/// own: clearing unconditionally would cut the replacement's input route
+/// (VEZHA-222 TL). `bridge` is a weak handle to the bridge's own sender.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn clear_rdp_input(
+    sessions: &mut HashMap<String, VncSessionEntry>,
+    session_id: &str,
+    bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
+) {
+    let Some(entry) = sessions.get_mut(session_id) else { return };
+    let ours = match (&entry.rdp_input, bridge.upgrade()) {
+        (Some(current), Some(mine)) => current.same_channel(&mine),
+        _ => false,
+    };
+    if ours {
+        entry.rdp_input = None;
+    }
 }
 
 /// The synchronous half of ending a session: stop the capture loop and the RDP

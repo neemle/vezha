@@ -36,6 +36,13 @@ import { Server } from '../../core/models/server.model';
  *   viewer → agent: JSON text messages | [0x02]+PCM s16le microphone
  */
 
+/**
+ * How often the viewer sends the empty keepalive frame. Far below the agent's
+ * 30 min idle bound (agent `VNC_IDLE_EVICT_AFTER`), and the same cadence as the
+ * terminals, so it also keeps the upstream leg warm.
+ */
+export const VNC_CLIENT_KEEPALIVE_MS = 20_000;
+
 const TAG_FRAME = 0x01;
 const TAG_AUDIO = 0x02;
 const TAG_STATUS = 0x03;
@@ -270,11 +277,13 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         // terminal's 75 s here. (An idle RDP desktop sends no frames,
         // so Windows sessions get the generous threshold instead.)
         staleThresholdMs: this.isWindows() ? 120_000 : 15_000,
-        // VNC protocol interprets every Binary frame as an input
-        // event (mouse / key). Disable the empty-frame client
-        // keepalive — the never-idle downstream video flow already
-        // keeps middleboxes warm.
-        clientKeepaliveMs: 0,
+        // Empty-frame client keepalive (VEZHA-222). The agent reaps a VNC
+        // session after 30 min without any message from the backend, and a
+        // viewer that only watches sends no input. A zero-length frame
+        // stamps the agent's activity and goes no further: the agent returns
+        // before the input layer (RFB injector / RDP bridge), and the backend
+        // relays it like any binary frame.
+        clientKeepaliveMs: VNC_CLIENT_KEEPALIVE_MS,
         onOpen: () => {
           this.connected.set(true);
           // After a reconnect the agent has a fresh session: log in again

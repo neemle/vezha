@@ -597,3 +597,111 @@ async fn dropped_manager_never_announces_after_the_drop() {
         );
     }
 }
+
+impl VncManager {
+    /// Install an RDP input route on a session (what `start_rdp` does) and
+    /// return the weak handle its bridge thread keeps.
+    async fn attach_rdp(
+        &self,
+        id: &str,
+    ) -> (
+        mpsc::WeakUnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let bridge = rdp_tx.downgrade();
+        self.sessions.write().await.get_mut(id).unwrap().rdp_input = Some(rdp_tx);
+        (bridge, rdp_rx)
+    }
+
+    async fn has_rdp(&self, id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|e| e.rdp_input.is_some())
+    }
+
+    async fn clear_rdp(&self, id: &str, bridge: &mpsc::WeakUnboundedSender<Vec<u8>>) {
+        clear_rdp_input(&mut self.sessions.write().await, id, bridge);
+    }
+}
+
+/// A bridge that ends frees its own session's viewer to log in again.
+#[tokio::test(start_paused = true)]
+async fn ended_bridge_clears_its_own_rdp_input() {
+    let (tx, _rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.register_session("s", 50, 10).await;
+    let (bridge, _in) = mgr.attach_rdp("s").await;
+    assert!(mgr.has_rdp("s").await);
+
+    mgr.clear_rdp("s", &bridge).await;
+    assert!(!mgr.has_rdp("s").await, "the ended bridge must free the viewer");
+
+    // A session that is gone is not an error.
+    mgr.clear_rdp("nobody", &bridge).await;
+}
+
+/// The Windows race QA could not run: the old bridge thread of a replaced
+/// session ends AFTER the replacement started its own bridge. It must not cut
+/// the replacement's input route.
+#[tokio::test(start_paused = true)]
+async fn old_bridge_ending_after_a_replace_leaves_the_replacements_rdp_input() {
+    let (tx, _rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.register_session("s", 50, 10).await;
+    let (old_bridge, old_in) = mgr.attach_rdp("s").await;
+
+    // Replace: the old entry (and with it the old sender) is torn down, and the
+    // replacement starts a bridge of its own.
+    mgr.register_session("s", 50, 10).await;
+    drop(old_in);
+    let (new_bridge, mut new_in) = mgr.attach_rdp("s").await;
+
+    // The old thread only now finishes and runs its cleanup.
+    mgr.clear_rdp("s", &old_bridge).await;
+    assert!(
+        mgr.has_rdp("s").await,
+        "the old bridge must not clear the replacement's rdp_input"
+    );
+    // ...and the replacement's route still delivers.
+    let route = mgr
+        .sessions
+        .read()
+        .await
+        .get("s")
+        .unwrap()
+        .rdp_input
+        .clone()
+        .unwrap();
+    route.send(b"x".to_vec()).unwrap();
+    assert_eq!(new_in.recv().await.unwrap(), b"x".to_vec());
+
+    // The replacement's own end still clears it.
+    mgr.clear_rdp("s", &new_bridge).await;
+    assert!(!mgr.has_rdp("s").await);
+}
+
+/// The viewer's keepalive (an empty frame) stamps activity, so a watch-only
+/// viewer that sends one every 20 s outlives the bound that an orphan does not.
+#[tokio::test(start_paused = true)]
+async fn empty_keepalive_frames_keep_a_watch_only_session_alive() {
+    let (tx, mut rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.register_session("watcher", 50, 10).await;
+    mgr.register_session("orphan", 50, 10).await;
+
+    // Two hours of watching: only empty frames, every 20 s, for one session.
+    for _ in 0..(2 * 60 * 3) {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        mgr.handle_input("watcher", b"").await;
+    }
+    assert!(mgr.last_activity("watcher").await.is_some(), "watcher was reaped");
+    assert!(
+        mgr.last_activity("orphan").await.is_none(),
+        "the orphan was not reaped"
+    );
+    assert_eq!(started_stopped(&mut rx, "watcher"), (0, 0));
+    assert_eq!(started_stopped(&mut rx, "orphan"), (0, 1));
+}
