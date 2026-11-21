@@ -2588,13 +2588,10 @@ async fn a_token_without_the_realm_role_claim_does_not_end_the_sockets_of_a_plat
     let fixture = built.fixture.as_ref().unwrap();
     let victim = fixture.id("platform_admin_user_id");
     let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
-    let silent_token = built.app.stub.mint(
-        &fixture
-            .auth
-            .platform_admin
-            .token_spec()
-            .no_realm_access(),
-    );
+    let silent_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec().no_realm_access());
     let withdrawn_token = built
         .app
         .stub

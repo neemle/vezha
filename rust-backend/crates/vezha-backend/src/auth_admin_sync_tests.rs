@@ -1106,9 +1106,7 @@ async fn db_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() 
 #[tokio::test]
 async fn app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() {
     let app = TestApp::in_memory().await;
-    let admin = app
-        .stub
-        .mint(&TokenSpec::user("root@vezha.test").admin());
+    let admin = app.stub.mint(&TokenSpec::user("root@vezha.test").admin());
     assert_eq!(
         app.request("GET", ADMIN_ROUTE, Some(&admin)).await.0,
         StatusCode::OK
