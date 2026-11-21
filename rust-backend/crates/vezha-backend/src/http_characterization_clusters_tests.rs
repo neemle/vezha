@@ -139,7 +139,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
 /// Pinned behaviour that looks wrong. Snapshots record it as is; changing it is
 /// a deliberate decision. Each entry names the snapshots that show it.
 const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
-    // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500), 67 (licence
+    // Tracker: umbrella VEZHA-65; defects VEZHA-66 (alias 500: fixed in VEZHA-169), 67 (licence
     // left deactivated on failure), 68 (otps rows left behind), 69 ({cluster_id}
     // ignored in the path), 70 (invitations), 71 (dropped response fields),
     // 73 (foreign licence: fixed, only the platform-admin exemption stays pinned), 74 (upgrade sidecar/500/debug text), 75 (stats and
@@ -153,10 +153,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "onlineServers is 1 without a metrics database (last_seen_at) and 2 with one (metric samples); a paused, ingest-ignored server counts as online; with a business DB but no metrics DB the metrics routes answer 200 empty (VEZHA-75)",
     ),
     // ---- looks like a bug ---------------------------------------------------
-    (
-        "update_server_empty_alias_clears_it",
-        "BUG: PUT .../servers/{id} with {\"alias\":\"\"} (the UI's way to clear an alias) answers 500 0x00FF0002: the `alias = NULL` statement has 3 placeholders but the call binds 4 parameters, so Postgres refuses it. Clearing an alias has never worked through this route",
-    ),
     (
         "assign_unknown_license_as_platform_admin_fails_after_deactivating_the_current_one",
         "POST .../license-assignments runs UPDATE (deactivate the active assignment) then INSERT without a transaction: for a platform admin (who is not subject to the licence-ownership check of VEZHA-73) a licenseId that does not exist fails the INSERT with 500 0x00FF0002 AFTER the server lost its active licence (ACTIVE assignments 1 -> 0). Should be 404/400 and atomic (VEZHA-67). Cluster owners and Admins no longer reach this: an unknown id is denied like a foreign one (404 0x00080039)",
@@ -2033,6 +2029,101 @@ async fn a_removed_member_loses_access_on_the_next_request() {
     );
     let servers = call(&built, Some(Who::Viewer), "GET", SERVERS, None).await;
     assert_eq!(servers.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_still_apply() {
+    // VEZHA-169 (found by QA, the pinned VEZHA-66 defect): the `alias = NULL` statement has three
+    // placeholders and the call bound four parameters, so every attempt answered 500
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    const DB: &str = "/api/clusters/{cluster_id}/servers/{db_server_id}";
+    const ALIAS: &str = "SELECT COALESCE(alias, '<null>') FROM servers WHERE id = '{db_server_id}'";
+    const NAME_AND_MODE: &str =
+        "SELECT name || '/' || ingest_mode FROM servers WHERE id = '{db_server_id}'";
+    assert_eq!(scalar(&built, ALIAS).await, "primary db");
+    let name_and_mode = scalar(&built, NAME_AND_MODE).await;
+
+    // an empty alias alone: 200, the alias is NULL, nothing else moved
+    let cleared = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"alias":""}"#),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    assert!(cleared.json()["alias"].is_null(), "{}", cleared.text());
+    assert_eq!(scalar(&built, ALIAS).await, "<null>");
+    assert_eq!(scalar(&built, NAME_AND_MODE).await, name_and_mode);
+
+    // the other fields of the same call are bound too (name = $2, ingest_mode = $3)
+    let set = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"alias":"again"}"#),
+    )
+    .await;
+    assert_eq!(set.json()["alias"], "again", "{}", set.text());
+    assert_eq!(scalar(&built, ALIAS).await, "again");
+    let both = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"name":"db-renamed","ingestMode":"Ignore","alias":""}"#),
+    )
+    .await;
+    assert_eq!(both.status, StatusCode::OK, "{}", both.text());
+    assert_eq!(both.json()["name"], "db-renamed");
+    assert!(both.json()["alias"].is_null());
+    assert_eq!(scalar(&built, ALIAS).await, "<null>");
+    assert_eq!(scalar(&built, NAME_AND_MODE).await, "db-renamed/Ignore");
+
+    // an alias that is empty once cleaned (invisible characters only) clears it as well
+    let set = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"alias":"third"}"#),
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.text());
+    let blank = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"alias":" ​\u0000ㅤ "}"#),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::OK, "{}", blank.text());
+    assert_eq!(scalar(&built, ALIAS).await, "<null>");
+
+    // a body without an alias leaves the alias alone
+    call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"alias":"kept"}"#),
+    )
+    .await;
+    let rename = call(
+        &built,
+        Some(Who::ClusterAdmin),
+        "PUT",
+        DB,
+        Some(r#"{"name":"db-2"}"#),
+    )
+    .await;
+    assert_eq!(rename.status, StatusCode::OK, "{}", rename.text());
+    assert_eq!(scalar(&built, ALIAS).await, "kept");
 }
 
 #[tokio::test]

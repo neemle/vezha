@@ -19,7 +19,7 @@ use base64::Engine;
 use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
-use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_hello_text};
+use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -11735,10 +11735,10 @@ async fn update_server(
     let mut payload = payload;
     payload.name = payload
         .name
-        .map(|n| sanitize_hello_text(&n, SERVER_LABEL_MAX_BYTES));
+        .map(|n| sanitize_label_text(&n, SERVER_LABEL_MAX_BYTES));
     // Normalize empty alias (also one that is empty once cleaned) to None
     let alias_value: Option<Option<String>> = payload.alias.take().map(|a| {
-        let clean = sanitize_hello_text(&a, SERVER_LABEL_MAX_BYTES);
+        let clean = sanitize_label_text(&a, SERVER_LABEL_MAX_BYTES);
         if clean.is_empty() { None } else { Some(clean) }
     });
 
@@ -11775,18 +11775,27 @@ async fn update_server(
                        agent_version, arch"
         };
 
-        let updated = client
-            .query_one(
-                sql,
-                &[
-                    &server_id,
-                    &payload.name,
-                    &payload.ingest_mode,
-                    &alias_param,
-                ],
-            )
-            .await
-            .map_err(|e| db_error("failed to update server", e))?;
+        // The set-null statement has three placeholders (id, name, ingest_mode): passing the
+        // alias as a fourth parameter made the driver refuse it and the call answered 500
+        // (VEZHA-169), so an empty alias never cleared.
+        let updated = if set_alias_null {
+            client
+                .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
+                .await
+        } else {
+            client
+                .query_one(
+                    sql,
+                    &[
+                        &server_id,
+                        &payload.name,
+                        &payload.ingest_mode,
+                        &alias_param,
+                    ],
+                )
+                .await
+        }
+        .map_err(|e| db_error("failed to update server", e))?;
         let server = server_from_row(&updated);
         let mut store = state.store.write().await;
         store.servers.insert(server.id, server.clone());

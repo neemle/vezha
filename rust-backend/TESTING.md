@@ -1756,6 +1756,22 @@ on the accepted and the refused paths and asserts no line holds it (the refused 
 control: its line is there). Not covered: a value echoed at info or debug level (the capture is
 warn and up).
 
+TL additions: (1) `PUT .../servers/{id}` with `"alias":""` (or an alias that is empty once cleaned)
+now clears the alias: the `alias = NULL` statement has three placeholders and the call bound four
+parameters, so it answered 500 (VEZHA-66, pinned until now); the snapshot
+`update_server_empty_alias_clears_it` flipped to 200 with `"alias": null`, the pin is gone from
+`PINNED_QUESTIONABLE`, and the test
+`an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_still_apply` reads the row back.
+(2) The sanitiser also drops the invisible format characters that make one name read as another:
+U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180E, U+200B..U+200D, U+2060..U+206F, U+3164,
+U+FFA0 and the tag characters U+E0000..U+E007F; every one has a test. The variation selectors
+U+FE00..U+FE0F (emoji presentation) are kept. A zero width joiner is dropped from the agent's text
+(a hostname is an ASCII DNS name) and kept in the admin's name and alias only between two emoji
+(`sanitize_label_text`), so family and profession emoji survive a rename. Known cost: a zero width
+non-joiner in a Persian or Indic name is dropped too, and a subdivision flag shows as the plain
+black flag. Not covered: other blank-looking code points (U+2800 braille blank, the spaces of
+U+2000..U+200A inside a name are kept), and confusable letters of other scripts.
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed

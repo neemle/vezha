@@ -337,5 +337,4 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
     });
   }
-
 }
