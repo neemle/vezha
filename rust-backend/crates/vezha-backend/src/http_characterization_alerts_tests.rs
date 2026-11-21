@@ -270,10 +270,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots (VEZHA-131)",
     ),
     (
-        "an_incident_notifies_every_verified_channel_of_the_rules_creator_not_its_target_or_channel_list (dedicated test)",
-        "an incident's notifications ignore the rule's `channelsJson` and `targetUserId`: `send_notification_requests` sends to ALL verified channels of the rule's creator (`rule.user_id`). In the test a rule made by the owner, targeting the manager (who has a verified email of their own) and asking for Telegram only, produced a request for the owner's email AND the owner's Telegram chat and none for the manager. The evaluator does not even load `target_user_id`. Proven by the dedicated test (VEZHA-132)",
-    ),
-    (
         "alert_eval::tests::a_still_breaching_incident_is_closed_when_the_window_is_warming_up_after_a_reconnect",
         "auto-resolve closes an incident when the CURRENT message did not trigger its rule; after an agent reconnect (new session) the window needs three samples before it reports an average, so a metric that is still far past the threshold closes an incident older than the rule's cooldown on the first message of the new session (it is reopened later when the window is warm). The same follows for a message that simply does not carry the metric (code reading, not exercised). Proven by the evaluator test for the reconnect case (VEZHA-133)",
     ),
@@ -7181,12 +7177,12 @@ async fn the_resend_guard_lasts_two_minutes_from_the_send_and_a_code_is_valid_fo
     );
 }
 
-/// Incident notifications go to the verified channels of the RULE'S CREATOR,
-/// whatever `channelsJson` and `targetUserId` say.
+/// Incident notifications go to the TARGET of the rule, through the channels its `channelsJson`
+/// lists, and to nothing of the rule's creator (VEZHA-132; they used to go to every verified
+/// channel of the creator whatever `channelsJson` and `targetUserId` said).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_its_target_or_channel_list()
- {
+async fn an_incident_notifies_the_rules_target_through_the_listed_channels_and_not_its_creator() {
     use super::alert_pipeline::{Pipeline, wait_for};
 
     assert_clean_environment();
@@ -7197,11 +7193,12 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
         "DELETE FROM incidents WHERE server_id = '{server_id}'",
     )
     .await;
-    // the manager has a verified email of their own
+    // the manager has a verified email and a verified Telegram chat of their own
     run_sql(
         &built,
         "INSERT INTO notification_channels (id, user_id, type, config_json, verified) VALUES \
-         (gen_random_uuid(), '{manager_user_id}', 'Email', '{\"email\":\"manager@vezha.test\"}', true)",
+         (gen_random_uuid(), '{manager_user_id}', 'Email', '{\"email\":\"manager@vezha.test\"}', true), \
+         ('00000000-0000-4000-8000-000000000132', '{manager_user_id}', 'Telegram', '{\"chat_id\":132}', true)",
     )
     .await;
     let pipeline = Pipeline::start(
@@ -7209,8 +7206,8 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
         built.app.metrics_db.as_ref().unwrap().url(),
     )
     .await;
-    // created by the OWNER, targeting the MANAGER, and asking for Telegram only
-    let body = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":5,"critEnabled":false,"cooldownSeconds":60,"channelsJson":"[\"telegram\"]","targetUserId":"{manager_user_id}"}"#;
+    // created by the OWNER, targeting the MANAGER, and listing the manager's Telegram channel
+    let body = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":5,"critEnabled":false,"cooldownSeconds":60,"channelsJson":"[\"00000000-0000-4000-8000-000000000132\"]","targetUserId":"{manager_user_id}"}"#;
     let created = call(&built, Some(Who::Owner), "POST", RULES, Some(body)).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     for seq in 1..=3u64 {
@@ -7227,19 +7224,19 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
     })
     .await;
     let requests = pipeline.nats.published_on("vezha.notification.request");
-    let owner = built
+    let manager = built
         .fixture
         .as_ref()
         .unwrap()
-        .id("owner_user_id")
+        .id("manager_user_id")
         .to_string();
     let mut sent: Vec<(String, String)> = requests
         .iter()
         .map(|p| {
             let json = p.json();
             assert_eq!(
-                json["user_id"], owner,
-                "every request is addressed to the creator"
+                json["user_id"], manager,
+                "every request is addressed to the target"
             );
             (
                 json["channel_type"].as_str().unwrap().to_string(),
@@ -7250,14 +7247,8 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
     sent.sort();
     assert_eq!(
         sent,
-        [
-            (
-                "Email".to_string(),
-                r#"{"email":"owner@vezha.test"}"#.to_string()
-            ),
-            ("Telegram".to_string(), r#"{"chat_id":424242}"#.to_string()),
-        ],
-        "both of the creator's verified channels, although the rule asks for Telegram, and none of the target's"
+        [("Telegram".to_string(), r#"{"chat_id":132}"#.to_string())],
+        "the one channel the rule lists, of the target; not the target's other verified email and none of the creator's"
     );
     drop(pipeline);
 }
