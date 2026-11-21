@@ -7087,7 +7087,7 @@ async fn integrity_read_routes_give_a_viewer_the_same_answer_whatever_the_ids_an
                 "watch-1/diff/report-1".to_string(),
                 "watch-1/diff/..%2Fx".to_string(),
                 format!("watch-1/diff/{long}"),
-                "watch-1/diff/report-1/chunk?offset=abc".to_string(),
+                "watch-1/diff/report-1/chunk?offset=9".to_string(),
             ],
         ),
     ];
