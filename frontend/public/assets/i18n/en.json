@@ -609,6 +609,7 @@
     "errorReport": "7-day Error Report",
     "errorReportHint": "Scan access logs for 4xx/5xx errors over the last 7 days and download a PDF of the IPs and endpoints they hit.",
     "errorReportTotalOnly": "Available on the Total plan.",
+    "errorReportManagerOnly": "Requires the Manager, Admin or Owner role in the cluster.",
     "errorReportStarting": "Starting scan…",
     "errorReportScanning": "Scanning access logs…",
     "errorReportDownloading": "Downloading report…",
