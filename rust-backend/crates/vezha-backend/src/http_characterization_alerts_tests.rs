@@ -7066,7 +7066,7 @@ async fn list_equals_the_old_queries(
             compared += 1;
         }
     }
-    assert!(compared >= 15,"{label}: only {compared} pages compared");
+    assert!(compared >= 15, "{label}: only {compared} pages compared");
     // the default window (no query at all)
     let response = call(
         built,
