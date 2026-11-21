@@ -17,6 +17,10 @@ use uuid::Uuid;
 
 use crate::datetime::{self, Day, Timestamp};
 pub(crate) use crate::enrolment_guard::{EnrolmentGuard, EnrolmentLimits};
+use crate::hello_text::{
+    AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
+    stored_hello_text,
+};
 use crate::proto::v1 as grpc;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;
@@ -2640,9 +2644,15 @@ impl EnrollmentGrpcService {
 
         let db = self.state.db().await?;
         let (cluster_name, owner_id) = fetch_cluster_info(&db, cluster_id).await?;
-        let hostname = non_empty_or(payload.hostname.clone(), "unknown");
+        // The client's text is bounded and cleaned only now, once the code is accepted, and never
+        // logged (VEZHA-169): a hostname with nothing left takes the default name.
+        let hostname = non_empty_or(
+            sanitize_hello_text(&payload.hostname, HOSTNAME_MAX_BYTES),
+            "unknown",
+        );
+        let os = sanitize_hello_text(&payload.os, OTHER_TEXT_MAX_BYTES);
         let server_id = Uuid::new_v4();
-        create_server_record(&db, server_id, cluster_id, &hostname, payload.os.as_str()).await?;
+        create_server_record(&db, server_id, cluster_id, &hostname, &os).await?;
         consume_join_otp(&db, cluster_id).await?;
 
         if let Err(err) = issue_trial_license(&db, server_id, owner_id).await {
@@ -3036,16 +3046,12 @@ async fn resolve_admission(
     }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
-    let agent_ver: Option<&str> = if hello.agent_version.is_empty() {
-        None
-    } else {
-        Some(&hello.agent_version)
-    };
-    let arch: Option<&str> = if hello.arch.is_empty() {
-        None
-    } else {
-        Some(&hello.arch)
-    };
+    //
+    // The client's text is bounded and cleaned here, AFTER the HMAC above was checked over the
+    // raw signed bytes, and never logged (VEZHA-169); nothing left means "not sent".
+    let agent_ver: Option<String> =
+        stored_hello_text(&hello.agent_version, AGENT_VERSION_MAX_BYTES);
+    let arch: Option<String> = stored_hello_text(&hello.arch, OTHER_TEXT_MAX_BYTES);
     // `last_ip` — prefer the agent's self-reported public IP over the
     // raw gRPC peer (the peer is the ingress proxy in hosted deploys).
     let record_ip: Option<String> = effective_ip_for_record(hello, peer_ip, forwarded_ip);

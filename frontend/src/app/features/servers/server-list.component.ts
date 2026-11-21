@@ -214,8 +214,10 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   upgradeAgent(server: Server): void {
     this.modal.confirm({
       nzTitle: 'Upgrade Agent',
-      nzContent: `Upgrade agent on "${server.name || server.hostname}" from `
-        + `${server.agentVersion ?? 'unknown'} to ${server.latestAgentVersion}? `
+      // VEZHA-169: nz-modal renders a string `nzContent` as HTML, and the server name, hostname
+      // and agent version are text the agent sent: escape every one of them.
+      nzContent: `Upgrade agent on "${this.escapeHtml(server.name || server.hostname)}" from `
+        + `${this.escapeHtml(server.agentVersion ?? 'unknown')} to ${this.escapeHtml(server.latestAgentVersion)}? `
         + 'The agent will download the new binary, verify its checksum, and restart.',
       nzOkText: 'Upgrade',
       nzOnOk: () => {
@@ -236,7 +238,8 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   confirmDelete(server: Server): void {
     this.modal.confirm({
       nzTitle: 'Delete Server',
-      nzContent: `Are you sure you want to delete "${server.name || server.hostname}"? This cannot be undone.`,
+      // VEZHA-169: a string `nzContent` is rendered as HTML (see upgradeAgent)
+      nzContent: `Are you sure you want to delete "${this.escapeHtml(server.name || server.hostname)}"? This cannot be undone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => this.deleteServer(server.id),
@@ -332,5 +335,14 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
         }
       },
     });
+  }
+
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 }

@@ -71,6 +71,9 @@ mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
+mod hello_text;
+#[cfg(test)]
+mod hello_text_tests;
 #[cfg(test)]
 mod http_characterization_admin_tests;
 #[cfg(test)]
