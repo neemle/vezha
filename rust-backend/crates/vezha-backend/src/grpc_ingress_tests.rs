@@ -167,10 +167,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The IP that geo blocks and the effective IP use is asserted by the client: the agent's own `agent_public_ip` wins over the proxy's `x-forwarded-for`, which wins over the real peer; a header is trusted from any caller (nothing strips it) so an agent in a blocked country says it is elsewhere and is admitted. The check also fails OPEN: no GeoIP database loaded, an IPv6 address against an IPv4 database, an address with no record, and a block table that cannot be read (the query error is swallowed) all admit. Block codes are compared as typed (`de` never matches `DE`). Proof: snapshot rows (the spoof, the no-database row and the dropped tables are rows) (VEZHA-161)",
     ),
     (
-        "handshake_licence_matrix",
-        "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows (VEZHA-162)",
-    ),
-    (
         "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
         "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
@@ -5129,7 +5125,7 @@ async fn handshake_licence_matrix() {
         ("licence 360", "s_360"),
         ("licence 720", "s_720"),
         (
-            "licence level the ingress does not know (`Bogus`)",
+            "licence level the ingress does not know (`Bogus`: licenses nothing, no expiry)",
             "s_bogus",
         ),
         ("no licence assigned", "s_nolic"),
@@ -5142,16 +5138,16 @@ async fn handshake_licence_matrix() {
         ("licence is_active = false", "s_inactive"),
         ("licence soft-deleted (deleted_at)", "s_lic_deleted"),
         (
-            "licence PAUSED by an admin (paused_at set, is_active still true)",
+            "licence PAUSED by an admin (paused_at set, is_active still true: does not licence)",
             "s_lic_paused",
         ),
         ("assignment deactivated yesterday", "s_assign_deactivated"),
         (
-            "assignment that activates in 5 days (activates_at is not compared)",
+            "assignment that activates in 5 days (not yet active: does not licence)",
             "s_assign_future",
         ),
         (
-            "two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the NEWEST assignment wins)",
+            "two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the HIGHEST level wins, not the newest)",
             "s_two",
         ),
         (
@@ -10570,6 +10566,8 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
     for (file, source) in [
         ("grpc_modes.rs", include_str!("grpc_modes.rs")),
         ("alert_eval.rs", include_str!("alert_eval.rs")),
+        // the pure licence resolver takes its date as an argument (VEZHA-162)
+        ("licence_resolver.rs", include_str!("licence_resolver.rs")),
     ] {
         for (line, word) in identifiers_with_lines(&production_code_only(source)) {
             assert!(
@@ -12340,3 +12338,1042 @@ fn the_geoip_builder_produces_a_database_the_reader_accepts() {
 
 #[cfg(test)]
 mod hello_text_db_tests;
+
+// ---------------------------------------------------------------------------
+// VEZHA-162: the licence the handshake tells, through the real stream and database
+// ---------------------------------------------------------------------------
+
+/// Replaces every licence assignment of the seeded server `server` (owner `owner`) with `lics`.
+async fn give_licences(world: &World, server: &str, lics: &[Lic]) {
+    let server_id = world.id(server);
+    let owner = world.id("owner");
+    let root = world.id("root");
+    world
+        .exec(&format!(
+            "DELETE FROM server_license_assignments WHERE server_id = '{server_id}'"
+        ))
+        .await;
+    for lic in lics {
+        let (license, assignment) = (Uuid::new_v4(), Uuid::new_v4());
+        let deactivated = lic
+            .deactivated
+            .map(|d| format!("CURRENT_DATE + ({d})"))
+            .unwrap_or_else(|| "NULL".to_string());
+        world
+            .exec(&format!(
+                "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_active, deleted_at, paused_at)
+                   VALUES ('{license}', '{owner}', '{}', CURRENT_DATE + ({}), 1, CURRENT_DATE + ({}), '{root}', {}, {}, {});
+                 INSERT INTO server_license_assignments (id, server_id, license_id, activates_at, deactivated_at)
+                   VALUES ('{assignment}', '{server_id}', '{license}', CURRENT_DATE + ({}), {deactivated});",
+                lic.level,
+                lic.start,
+                lic.end,
+                lic.is_active,
+                if lic.deleted { "NOW()" } else { "NULL" },
+                if lic.paused { "NOW()" } else { "NULL" },
+                lic.activates,
+            ))
+            .await;
+    }
+}
+
+/// What a Welcome says about the licence, on one line: the ingest mode, the reasons, the level
+/// and the expiry as an offset from the database's today.
+fn licence_line(world: &World, welcome: &grpc::Welcome) -> String {
+    let expires = match &welcome.license_expires_at {
+        None => "none".to_string(),
+        Some(ts) => world.day_offset(datetime::test_support::day_of(
+            datetime::from_unix(ts.seconds, 0).expect("a timestamp"),
+        )),
+    };
+    format!(
+        "ingest={} ignore=[{}] licence={} expires={expires}",
+        enum_name::<grpc::IngestMode>(welcome.ingest_mode),
+        welcome
+            .ignore_reasons
+            .iter()
+            .map(|r| enum_name::<grpc::IgnoreReason>(*r))
+            .collect::<Vec<_>>()
+            .join(", "),
+        enum_name::<grpc::LicenseLevel>(welcome.effective_license),
+    )
+}
+
+const UNLICENSED: &str = "ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none";
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_handshake_tells_the_licence_the_resolver_decides() {
+    // VEZHA-162: every case gives the server its licence assignments and says hello. A licence
+    // an admin paused, one that is not yet active, an unknown level and a lower level that was
+    // assigned later must not licence what they did before; the expiry told is the winner's.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let cases: Vec<(&str, Vec<Lic>, &str)> = vec![
+        (
+            "paused by an admin: not licensed",
+            vec![Lic { paused: true, ..OK }],
+            UNLICENSED,
+        ),
+        (
+            "paused Total beside a valid 360: the 360",
+            vec![
+                Lic { paused: true, ..OK },
+                Lic {
+                    level: "360",
+                    end: 12,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=LicenseLevel360 expires=+12d",
+        ),
+        (
+            "activates in 5 days: not yet active",
+            vec![Lic { activates: 5, ..OK }],
+            UNLICENSED,
+        ),
+        (
+            "activates tomorrow: not yet active",
+            vec![Lic { activates: 1, ..OK }],
+            UNLICENSED,
+        ),
+        (
+            "activates today: active",
+            vec![Lic { activates: 0, ..OK }],
+            "ingest=Active ignore=[] licence=Total expires=+30d",
+        ),
+        (
+            "a Total that activates in the future beside a current 720: the 720",
+            vec![
+                Lic { activates: 5, ..OK },
+                Lic {
+                    level: "720",
+                    end: 20,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=LicenseLevel720 expires=+20d",
+        ),
+        (
+            "Total assigned 100 days ago (ends +10), 360 assigned 10 days ago (ends +50): the Total, with ITS expiry",
+            vec![
+                Lic {
+                    activates: -100,
+                    end: 10,
+                    ..OK
+                },
+                Lic {
+                    level: "360",
+                    activates: -10,
+                    end: 50,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=Total expires=+10d",
+        ),
+        (
+            "the same two assigned the other way round: still the Total",
+            vec![
+                Lic {
+                    level: "360",
+                    activates: -100,
+                    end: 50,
+                    ..OK
+                },
+                Lic {
+                    activates: -10,
+                    end: 10,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=Total expires=+10d",
+        ),
+        (
+            "360 newest, 720, Total oldest: the Total",
+            vec![
+                Lic {
+                    activates: -90,
+                    ..OK
+                },
+                Lic {
+                    level: "720",
+                    activates: -40,
+                    ..OK
+                },
+                Lic {
+                    level: "360",
+                    activates: -1,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=Total expires=+30d",
+        ),
+        (
+            "two 720: the one that ends last, though it was assigned first",
+            vec![
+                Lic {
+                    level: "720",
+                    activates: -90,
+                    end: 40,
+                    ..OK
+                },
+                Lic {
+                    level: "720",
+                    activates: -1,
+                    end: 10,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=LicenseLevel720 expires=+40d",
+        ),
+        (
+            "an unknown level: not licensed, and no expiry",
+            vec![Lic {
+                level: "Bogus",
+                ..OK
+            }],
+            UNLICENSED,
+        ),
+        (
+            "the API's `Level360` spelling is the 360 level (QA: it was an unknown level)",
+            vec![Lic {
+                level: "Level360",
+                ..OK
+            }],
+            "ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d",
+        ),
+        (
+            "the API's `Level720` spelling is the 720 level",
+            vec![Lic {
+                level: "Level720",
+                ..OK
+            }],
+            "ingest=Active ignore=[] licence=LicenseLevel720 expires=+30d",
+        ),
+        (
+            "`Free` licenses nothing (a known level with no entitlement)",
+            vec![Lic {
+                level: "Free",
+                ..OK
+            }],
+            UNLICENSED,
+        ),
+        (
+            "an unknown level that ends last beside a 360: the 360, with ITS expiry",
+            vec![
+                Lic {
+                    level: "Bogus",
+                    end: 400,
+                    activates: -1,
+                    ..OK
+                },
+                Lic {
+                    level: "360",
+                    end: 5,
+                    ..OK
+                },
+            ],
+            "ingest=Active ignore=[] licence=LicenseLevel360 expires=+5d",
+        ),
+        (
+            "paused, expired and not yet active together: not licensed",
+            vec![
+                Lic { paused: true, ..OK },
+                Lic {
+                    start: -60,
+                    end: -1,
+                    ..OK
+                },
+                Lic { activates: 3, ..OK },
+            ],
+            UNLICENSED,
+        ),
+        (
+            "ends today: still licensed",
+            vec![Lic { end: 0, ..OK }],
+            "ingest=Active ignore=[] licence=Total expires=today",
+        ),
+        (
+            "ended yesterday: not licensed",
+            vec![Lic {
+                start: -60,
+                end: -1,
+                ..OK
+            }],
+            UNLICENSED,
+        ),
+    ];
+    // every case runs, and every wrong one is listed
+    let mut wrong: Vec<String> = Vec::new();
+    for (label, lics, expected) in cases {
+        give_licences(&world, "s_nolic", &lics).await;
+        let welcome = hello_of(&world, &ingress, world.id("s_nolic")).await;
+        let told = licence_line(&world, &welcome);
+        if told != expected {
+            wrong.push(format!(
+                "{label}\n    told:     {told}\n    expected: {expected}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} case(s) told the wrong licence:\n  {}",
+        wrong.len(),
+        wrong.join("\n  ")
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_paused_while_the_agent_is_connected_stops_it_at_the_next_policy_refresh() {
+    // VEZHA-162: the 30 s refresh resolves the licence with the same function as the hello:
+    // an admin pausing the licence of a connected agent turns it Ignore at the next refresh.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_nolic");
+    give_licences(&world, "s_nolic", &[OK]).await;
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(
+        licence_line(&world, &welcome),
+        "ingest=Active ignore=[] licence=Total expires=+30d"
+    );
+    wait_online(&hub, server).await;
+    world
+        .exec(&format!(
+            "UPDATE licenses SET paused_at = NOW() WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{server}')"
+        ))
+        .await;
+    jump_clock(Duration::from_secs(35)).await;
+    let policy = within("the policy refresh", STEP, async {
+        loop {
+            match stream.next(STEP).await {
+                Inbound::Message(grpc::ServerToAgent {
+                    payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(policy)),
+                }) => return policy,
+                Inbound::Message(_) => {}
+                other => panic!("expected the policy refresh, got {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        policy.ingest_mode,
+        grpc::IngestMode::Ignore as i32,
+        "{policy:?}"
+    );
+    assert_eq!(
+        policy.ignore_reasons,
+        vec![grpc::IgnoreReason::LicenseExpired as i32],
+        "{policy:?}"
+    );
+    assert_eq!(policy.effective_license, 0, "{policy:?}");
+    assert!(policy.license_expires_at.is_none(), "{policy:?}");
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-162, QA round: the spellings of a level, the day boundary in every zone, 50
+// assignments against an independent oracle, a licence that changes while the agent is
+// connected, the HTTP gates and metrics that must agree with the handshake
+// ---------------------------------------------------------------------------
+
+/// What the handshake must tell for these licences, decided here by a plain loop that shares
+/// nothing with the resolver: the rank of a level spelling, the filters, the winner.
+fn oracle_line(lics: &[Lic]) -> String {
+    let rank = |level: &str| match level {
+        "360" | "Level360" => Some(1),
+        "720" | "Level720" => Some(2),
+        "Total" => Some(3),
+        _ => None, // Free entitles to nothing; any other text is unknown
+    };
+    let mut best: Option<(i32, i32)> = None;
+    for l in lics {
+        let in_force = l.is_active
+            && !l.paused
+            && !l.deleted
+            && l.deactivated.is_none()
+            && l.activates <= 0
+            && l.start <= 0
+            && l.end >= 0;
+        let Some(r) = rank(l.level) else { continue };
+        if in_force && best.is_none_or(|b| (r, l.end) > b) {
+            best = Some((r, l.end));
+        }
+    }
+    match best {
+        None => UNLICENSED.to_string(),
+        Some((r, end)) => format!(
+            "ingest=Active ignore=[] licence={} expires={}",
+            ["", "LicenseLevel360", "LicenseLevel720", "Total"][r as usize],
+            match end {
+                0 => "today".to_string(),
+                n => format!("+{n}d"),
+            }
+        ),
+    }
+}
+
+/// The days the licence-days metric must say for `lics`: the nearest end among the licences that
+/// licence the server today (a known level that entitles to something), -1 when none.
+fn oracle_days(lics: &[Lic]) -> f64 {
+    lics.iter()
+        .filter(|l| {
+            l.is_active
+                && !l.paused
+                && !l.deleted
+                && l.deactivated.is_none()
+                && l.activates <= 0
+                && l.start <= 0
+                && l.end >= 0
+                && matches!(l.level, "360" | "720" | "Total" | "Level360" | "Level720")
+        })
+        .map(|l| f64::from(l.end))
+        .fold(None, |best: Option<f64>, d| {
+            Some(best.map_or(d, |b| b.min(d)))
+        })
+        .unwrap_or(-1.0)
+}
+
+/// Moves the clock past one 30 s policy refresh and returns the update it sends.
+async fn next_policy_update(stream: &mut OpenStream) -> grpc::PolicyUpdate {
+    jump_clock(Duration::from_secs(35)).await;
+    let mut last = within("the policy refresh", STEP, async {
+        loop {
+            match stream.next(STEP).await {
+                Inbound::Message(grpc::ServerToAgent {
+                    payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(policy)),
+                }) => return policy,
+                Inbound::Message(_) => {}
+                other => panic!("expected the policy refresh, got {other:?}"),
+            }
+        }
+    })
+    .await;
+    // a jump of 35 s against a period of 30 s leaves a tick behind now and then (the interval
+    // catches up in a burst): the update of that tick was made right after this change too, but
+    // one that was sent before it must not be taken for this change's answer, so read until
+    // the stream is quiet and keep the last
+    loop {
+        match stream.next(Duration::from_millis(300)).await {
+            Inbound::Message(grpc::ServerToAgent {
+                payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(policy)),
+            }) => last = policy,
+            Inbound::Message(_) => {}
+            Inbound::Silent => return last,
+            other => panic!("expected a quiet stream, got {other:?}"),
+        }
+    }
+}
+
+fn policy_line(world: &World, policy: &grpc::PolicyUpdate) -> String {
+    licence_line(
+        world,
+        &grpc::Welcome {
+            ingest_mode: policy.ingest_mode,
+            ignore_reasons: policy.ignore_reasons.clone(),
+            effective_license: policy.effective_license,
+            license_expires_at: policy.license_expires_at,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_boundaries_are_the_databases_calendar_in_every_zone() {
+    // VEZHA-162 QA: activates_at (a DATE), start_date, end_date and deactivated_at are all
+    // compared with the database's CURRENT_DATE of the statement that read them, so the day a
+    // licence begins and ends does not depend on the zone of the database session, and the
+    // licence-days metric (the same loader) agrees with the Welcome in every zone.
+    let table: Vec<(&str, Lic)> = vec![
+        ("activates today", Lic { activates: 0, ..OK }),
+        ("activates tomorrow", Lic { activates: 1, ..OK }),
+        ("starts today", Lic { start: 0, ..OK }),
+        ("starts tomorrow", Lic { start: 1, ..OK }),
+        ("ends today", Lic { end: 0, ..OK }),
+        (
+            "ends yesterday",
+            Lic {
+                start: -9,
+                end: -1,
+                ..OK
+            },
+        ),
+        ("ends tomorrow", Lic { end: 1, ..OK }),
+        (
+            "deactivated today",
+            Lic {
+                deactivated: Some(0),
+                ..OK
+            },
+        ),
+        (
+            "deactivated yesterday",
+            Lic {
+                deactivated: Some(-1),
+                ..OK
+            },
+        ),
+        (
+            // VEZHA-162 gap (3): `deactivated_at` is a date but ANY value deactivates, a future
+            // one included (as before the change): recorded here, an owner decision
+            "deactivated_at set to a FUTURE date still deactivates",
+            Lic {
+                deactivated: Some(5),
+                ..OK
+            },
+        ),
+        (
+            "Level720 ends today",
+            Lic {
+                level: "Level720",
+                end: 0,
+                ..OK
+            },
+        ),
+    ];
+    let mut other_day = 0;
+    for zone in LICENCE_ZONES {
+        let world = World::create_in_zone(zone).await;
+        if world.today != datetime::today() {
+            other_day += 1;
+        }
+        let ingress = Ingress::start(&world.app.state).await;
+        let mut wrong = Vec::new();
+        for (label, lic) in &table {
+            give_licences(&world, "s_nolic", &[*lic]).await;
+            let welcome = hello_of(&world, &ingress, world.id("s_nolic")).await;
+            let told = licence_line(&world, &welcome);
+            let expected = oracle_line(&[*lic]);
+            if told != expected {
+                wrong.push(format!("{label}: told {told}, expected {expected}"));
+            }
+            let days =
+                crate::grpc_modes::compute_license_days(&world.db, world.id("s_nolic")).await;
+            if days != oracle_days(&[*lic]) {
+                wrong.push(format!(
+                    "{label}: the metric says {days}, expected {}",
+                    oracle_days(&[*lic])
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "zone {zone}:\n  {}", wrong.join("\n  "));
+    }
+    assert!(other_day > 0, "a zone with another calendar day than UTC");
+}
+
+/// A deterministic pseudo-random sequence (xorshift), so a failing seed reproduces.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn fifty_assignments_of_mixed_levels_and_dates_are_resolved_like_the_oracle() {
+    // VEZHA-162 QA: 50 assignments per server of every level spelling, date and flag combination,
+    // through the real stream, against `oracle_line` (a loop that shares no code with the
+    // resolver); the metric must say the winner's days. Two zones, six seeds each.
+    const LEVELS: [&str; 8] = [
+        "360", "720", "Total", "Level360", "Level720", "Free", "Bogus", "360",
+    ];
+    for zone in ["UTC", "Pacific/Kiritimati"] {
+        let world = World::create_in_zone(zone).await;
+        let ingress = Ingress::start(&world.app.state).await;
+        let mut licensed = 0;
+        for seed in 1..=6u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed * 7919));
+            let lics: Vec<Lic> = (0..50)
+                .map(|_| {
+                    let start = rng.next(81) as i32 - 60;
+                    Lic {
+                        level: LEVELS[rng.next(8) as usize],
+                        start,
+                        end: start + rng.next(90) as i32 - 5,
+                        is_active: rng.next(8) != 0,
+                        deleted: rng.next(10) == 0,
+                        paused: rng.next(6) == 0,
+                        activates: start + rng.next(30) as i32 - 5,
+                        deactivated: (rng.next(6) == 0).then(|| rng.next(20) as i32 - 10),
+                    }
+                })
+                .collect();
+            give_licences(&world, "s_nolic", &lics).await;
+            let started = std::time::Instant::now();
+            let welcome = hello_of(&world, &ingress, world.id("s_nolic")).await;
+            let elapsed = started.elapsed();
+            let told = licence_line(&world, &welcome);
+            let expected = oracle_line(&lics);
+            assert_eq!(told, expected, "zone {zone} seed {seed}");
+            assert_eq!(
+                crate::grpc_modes::compute_license_days(&world.db, world.id("s_nolic")).await,
+                oracle_days(&lics),
+                "the metric, zone {zone} seed {seed}"
+            );
+            // one statement, not one per assignment: a whole hello with 50 rows stays quick
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "a hello with 50 assignments took {elapsed:?}"
+            );
+            if expected != UNLICENSED {
+                licensed += 1;
+            }
+        }
+        assert!(
+            licensed >= 2,
+            "the seeds must include licensed and unlicensed outcomes ({licensed} of 6)"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_owners_two_servers_each_get_their_own_licence() {
+    // VEZHA-162 QA: the resolver is per server. A paused Total on one owner's server does not
+    // touch the other owner's server, and a licence that belongs to ANOTHER customer but is
+    // assigned to a server (a platform admin can do that) licenses it.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    give_licences(&world, "s_nolic", &[Lic { paused: true, ..OK }]).await;
+    give_licences(
+        &world,
+        "s_geo2",
+        &[Lic {
+            level: "720",
+            end: 7,
+            ..OK
+        }],
+    )
+    .await;
+    // s_geo2's licence belongs to owner_ignore, a third customer
+    world
+        .exec(&format!(
+            "UPDATE licenses SET customer_id = '{}' WHERE id IN (SELECT license_id FROM server_license_assignments WHERE server_id = '{}')",
+            world.id("owner_ignore"),
+            world.id("s_geo2")
+        ))
+        .await;
+    let a = licence_line(
+        &world,
+        &hello_of(&world, &ingress, world.id("s_nolic")).await,
+    );
+    let b = licence_line(
+        &world,
+        &hello_of(&world, &ingress, world.id("s_geo2")).await,
+    );
+    let c = licence_line(&world, &hello_of(&world, &ingress, world.id("s_360")).await);
+    assert_eq!(a, UNLICENSED, "the paused one");
+    assert_eq!(
+        b, "ingest=Active ignore=[] licence=LicenseLevel720 expires=+7d",
+        "another customer's licence assigned here"
+    );
+    assert_eq!(
+        c, "ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d",
+        "an untouched server"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_licence_that_expires_pauses_or_returns_while_connected_is_followed_at_each_refresh() {
+    // VEZHA-162 QA: on ONE stream that stays open, the 30 s refresh follows the licence both
+    // ways: it expires (Ignore), is extended (Active again: the agent reads only the ingest
+    // mode of the update, so it resumes telemetry on that very message), is paused and unpaused,
+    // activates later. The licence-days the hub holds for the live view follows too. The clock
+    // that drives the refresh is the paused tokio clock; the licence dates are the database's.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_nolic");
+    give_licences(&world, "s_nolic", &[OK]).await;
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(
+        licence_line(&world, &welcome),
+        "ingest=Active ignore=[] licence=Total expires=+30d"
+    );
+    wait_online(&hub, server).await;
+    let licence_sql =
+        format!("SELECT license_id FROM server_license_assignments WHERE server_id = '{server}'");
+    let steps: Vec<(&str, String, &str, f64)> = vec![
+        (
+            "the licence ends yesterday",
+            format!(
+                "UPDATE licenses SET start_date = CURRENT_DATE - 40, end_date = CURRENT_DATE - 1 WHERE id IN ({licence_sql})"
+            ),
+            UNLICENSED,
+            -1.0,
+        ),
+        (
+            "it is extended by five days: the same stream is Active again",
+            format!("UPDATE licenses SET end_date = CURRENT_DATE + 5 WHERE id IN ({licence_sql})"),
+            "ingest=Active ignore=[] licence=Total expires=+5d",
+            5.0,
+        ),
+        (
+            "an admin pauses it",
+            format!("UPDATE licenses SET paused_at = NOW() WHERE id IN ({licence_sql})"),
+            UNLICENSED,
+            -1.0,
+        ),
+        (
+            "an admin unpauses it",
+            format!("UPDATE licenses SET paused_at = NULL WHERE id IN ({licence_sql})"),
+            "ingest=Active ignore=[] licence=Total expires=+5d",
+            5.0,
+        ),
+        (
+            "its assignment is moved to tomorrow",
+            format!(
+                "UPDATE server_license_assignments SET activates_at = CURRENT_DATE + 1 WHERE server_id = '{server}'"
+            ),
+            UNLICENSED,
+            -1.0,
+        ),
+        (
+            "its assignment activates today",
+            format!(
+                "UPDATE server_license_assignments SET activates_at = CURRENT_DATE WHERE server_id = '{server}'"
+            ),
+            "ingest=Active ignore=[] licence=Total expires=+5d",
+            5.0,
+        ),
+        (
+            "it is cancelled (is_active = false)",
+            format!("UPDATE licenses SET is_active = false WHERE id IN ({licence_sql})"),
+            UNLICENSED,
+            -1.0,
+        ),
+    ];
+    for (label, sql, expected, days) in steps {
+        world.exec(&sql).await;
+        let policy = next_policy_update(&mut stream).await;
+        assert_eq!(policy_line(&world, &policy), expected, "{label}");
+        assert_eq!(
+            hub.get_license_days(server).await,
+            Some(days),
+            "the live view's licence days: {label}"
+        );
+        assert!(hub.is_online(server).await, "{label}: the stream stays up");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_with_no_licence_is_told_ignore_and_later_recovers_on_the_same_stream() {
+    // VEZHA-162 QA (the open question of the ticket, and the agent's side): an unlicensed server
+    // is told the existing unlicensed state (Ignore / LicenseExpired, no level, no expiry); the
+    // agent (agent/src/grpc/stream.rs) reads only `ingest_mode`, stops telemetry on Ignore and
+    // goes back to it on the next PolicyUpdate that says Active; the server sends one every 30 s
+    // whatever changed, so a licence attached later is picked up without a reconnect.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_nolic");
+    give_licences(&world, "s_nolic", &[]).await;
+    let mut stream = ingress
+        .open_stream(Some(hello_message(default_hello(server))), &[])
+        .await
+        .expect("open");
+    let welcome = stream.welcome().await;
+    assert_eq!(licence_line(&world, &welcome), UNLICENSED);
+    wait_online(&hub, server).await;
+    let idle = next_policy_update(&mut stream).await;
+    assert_eq!(policy_line(&world, &idle), UNLICENSED, "still nothing");
+    give_licences(
+        &world,
+        "s_nolic",
+        &[Lic {
+            level: "Level720",
+            ..OK
+        }],
+    )
+    .await;
+    let attached = next_policy_update(&mut stream).await;
+    assert_eq!(
+        policy_line(&world, &attached),
+        "ingest=Active ignore=[] licence=LicenseLevel720 expires=+30d",
+        "a licence attached while connected licenses the agent at the next refresh"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_unknown_level_is_warned_about_once_per_owner_and_the_text_is_never_logged() {
+    // VEZHA-162 QA: one warning per owner (ids and a count), however many hellos and refreshes
+    // repeat it, one more for another owner, and the level text itself never reaches the log.
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let secret_level: &'static str = "Zq9-NotALevel-7f3a";
+    for server in ["s_nolic", "s_geo2"] {
+        give_licences(
+            &world,
+            server,
+            &[Lic {
+                level: secret_level,
+                ..OK
+            }],
+        )
+        .await;
+    }
+    for _ in 0..3 {
+        for server in ["s_nolic", "s_geo2"] {
+            let welcome = hello_of(&world, &ingress, world.id(server)).await;
+            assert_eq!(licence_line(&world, &welcome), UNLICENSED);
+        }
+    }
+    let lines_of = |owner: &str| -> Vec<String> {
+        let owner = world.id(owner).to_string();
+        log.text()
+            .lines()
+            .filter(|l| l.contains(&owner) && l.contains("licence assignment with a level"))
+            .map(str::to_string)
+            .collect()
+    };
+    // s_nolic belongs to `owner` (c_main), s_geo2 to `owner_geo2`
+    assert_eq!(lines_of("owner").len(), 1, "{:?}", lines_of("owner"));
+    assert_eq!(
+        lines_of("owner_geo2").len(),
+        1,
+        "{:?}",
+        lines_of("owner_geo2")
+    );
+    assert!(
+        !log.text().contains(secret_level),
+        "the level text must never be logged"
+    );
+    assert!(
+        lines_of("owner")[0].contains("unknown=1"),
+        "a count is logged"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_total_gate_the_shown_level_and_the_metric_follow_the_handshake_resolver() {
+    // VEZHA-162 QA: the HTTP side had its own copies of the old rules (the level shown in the
+    // server list and detail, and the gate `require_total_license` of the forensics routes: a
+    // PAUSED Total still passed it; an assignment not yet active passed it; the newest row won
+    // whatever its level; `Level720` was shown with the spelling the UI does not compare). Now
+    // they take the licence from the loader the handshake uses. Per case: the level shown, does
+    // the Total gate pass, the licence-days metric.
+    let world = World::create().await;
+    let server = world.id("s_nolic");
+    let cases: Vec<(&str, Vec<Lic>, Option<&str>, bool)> = vec![
+        ("a valid Total", vec![OK], Some("Total"), true),
+        (
+            "a paused Total (the gate let it through before)",
+            vec![Lic { paused: true, ..OK }],
+            None,
+            false,
+        ),
+        (
+            "a Total that activates in 5 days (the gate let it through before)",
+            vec![Lic { activates: 5, ..OK }],
+            None,
+            false,
+        ),
+        (
+            "an old Total and a newer 360 (the newest row won before: 360, gate closed)",
+            vec![
+                Lic {
+                    activates: -100,
+                    ..OK
+                },
+                Lic {
+                    level: "360",
+                    activates: -10,
+                    ..OK
+                },
+            ],
+            Some("Total"),
+            true,
+        ),
+        (
+            "Level720 is shown as 720, the spelling the UI compares (BUG-002)",
+            vec![Lic {
+                level: "Level720",
+                ..OK
+            }],
+            Some("720"),
+            false,
+        ),
+        (
+            "Level360 is shown as 360",
+            vec![Lic {
+                level: "Level360",
+                ..OK
+            }],
+            Some("360"),
+            false,
+        ),
+        (
+            "an unknown level is shown as nothing (it was shown as typed)",
+            vec![Lic {
+                level: "Bogus",
+                ..OK
+            }],
+            None,
+            false,
+        ),
+        (
+            "Free is shown as nothing",
+            vec![Lic {
+                level: "Free",
+                ..OK
+            }],
+            None,
+            false,
+        ),
+        (
+            "a Total that ends today still passes",
+            vec![Lic { end: 0, ..OK }],
+            Some("Total"),
+            true,
+        ),
+        (
+            "an expired Total does not",
+            vec![Lic {
+                start: -9,
+                end: -1,
+                ..OK
+            }],
+            None,
+            false,
+        ),
+        (
+            "a deleted Total does not",
+            vec![Lic {
+                deleted: true,
+                ..OK
+            }],
+            None,
+            false,
+        ),
+        (
+            "a cancelled Total does not",
+            vec![Lic {
+                is_active: false,
+                ..OK
+            }],
+            None,
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, lics, shown, gate_passes) in cases {
+        give_licences(&world, "s_nolic", &lics).await;
+        let level = crate::try_effective_license_level(&world.db, server)
+            .await
+            .expect("the lookup works");
+        let gate = crate::require_total_license(&world.app.state, server).await;
+        if level.as_deref() != shown {
+            wrong.push(format!("{label}: shown {level:?}, expected {shown:?}"));
+        }
+        if gate.is_ok() != gate_passes {
+            wrong.push(format!(
+                "{label}: the Total gate {}, expected {}",
+                if gate.is_ok() { "passed" } else { "refused" },
+                if gate_passes { "pass" } else { "refuse" }
+            ));
+        }
+        let days = crate::grpc_modes::compute_license_days(&world.db, server).await;
+        if days != oracle_days(&lics) {
+            wrong.push(format!(
+                "{label}: the metric says {days}, expected {}",
+                oracle_days(&lics)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_metric_counts_only_licences_that_licence_the_server() {
+    // VEZHA-162 QA: `compute_license_days` and the alert evaluator's `license.days_until_expiry`
+    // took MIN(end_date) over every open licence: a paused, a not-yet-active or an unknown-level
+    // licence counted. They still count to the NEAREST end (an existing, pinned meaning: whether
+    // it should be the winner's, as in the Welcome, is an owner decision) but only among the
+    // licences that licence the server today.
+    let world = World::create().await;
+    let server = world.id("s_nolic");
+    let cases: Vec<(&str, Vec<Lic>, f64)> = vec![
+        ("paused only", vec![Lic { paused: true, ..OK }], -1.0),
+        (
+            "unknown level only",
+            vec![Lic {
+                level: "Bogus",
+                ..OK
+            }],
+            -1.0,
+        ),
+        ("not yet active", vec![Lic { activates: 5, ..OK }], -1.0),
+        (
+            "Total ends in 40 days, a 360 in 5: the nearest end, 5 (unchanged)",
+            vec![
+                Lic { end: 40, ..OK },
+                Lic {
+                    level: "360",
+                    end: 5,
+                    ..OK
+                },
+            ],
+            5.0,
+        ),
+        (
+            "a paused Total ends in 3 days, a 360 in 12: 12",
+            vec![
+                Lic {
+                    paused: true,
+                    end: 3,
+                    ..OK
+                },
+                Lic {
+                    level: "360",
+                    end: 12,
+                    ..OK
+                },
+            ],
+            12.0,
+        ),
+        (
+            "an unknown level ends in 2 days beside a Level720 ending in 9: 9",
+            vec![
+                Lic {
+                    level: "Bogus",
+                    end: 2,
+                    ..OK
+                },
+                Lic {
+                    level: "Level720",
+                    end: 9,
+                    ..OK
+                },
+            ],
+            9.0,
+        ),
+        ("no assignment", vec![], -1.0),
+    ];
+    for (label, lics, expected) in cases {
+        give_licences(&world, "s_nolic", &lics).await;
+        assert_eq!(
+            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            expected,
+            "{label}"
+        );
+    }
+}

@@ -22,8 +22,8 @@ licence 720
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-licence level the ingress does not know (`Bogus`)
-  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+licence level the ingress does not know (`Bogus`: licenses nothing, no expiry)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
@@ -64,8 +64,8 @@ licence soft-deleted (deleted_at)
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-licence PAUSED by an admin (paused_at set, is_active still true)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+licence PAUSED by an admin (paused_at set, is_active still true: does not licence)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
@@ -76,14 +76,14 @@ assignment deactivated yesterday
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-assignment that activates in 5 days (activates_at is not compared)
-  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+assignment that activates in 5 days (not yet active: does not licence)
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
 
-two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the NEWEST assignment wins)
-  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+two licences: Total assigned 100 days ago, 360 assigned 10 days ago (the HIGHEST level wins, not the newest)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
       config: topn=50 process_limit=200 collectors=[]
       hub: registered
   db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
