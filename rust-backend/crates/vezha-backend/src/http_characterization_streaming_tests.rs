@@ -202,8 +202,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW. The `processGroups` and `processEntries` keys are present in every telemetry event, whatever `includeProcesses` says (the flag only registers the viewer so the collector is switched on, `build_telemetry_dto` copies the sample's process entries whatever the flag says, with the command line redacted below Admin since VEZHA-215; the fake agent's sample carries three processes, so the snapshots show the entries); the services and containers sections obey their flags. Proof: snapshots (VEZHA-152, VEZHA-215)",
     ),
     (
-        "historical_stream_first_sample_mid_minute_loses_that_minutes_bucket / historical_stream_server_with_one_sample_has_one_empty_chunk",
-        "SEVERITY LOW-MEDIUM. The chunk grid starts at the first raw sample's exact time but the chunk query keeps buckets with `bucket >= chunk_start`, and a 1-minute bucket starts at the minute: the bucket that CONTAINS a first sample taken 30 s into a minute is left out (the snapshot shows 9.0 at :05 and no 7.0 at :00). A server with a single sample streams one chunk whose range is empty (`bucket >= t AND bucket < t`) and so can never show that sample. Proof: snapshots (VEZHA-154)",
+        "historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket / historical_stream_server_with_one_sample_streams_that_one_point",
+        "SEVERITY NONE now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-154). The chunk grid started at the first raw sample's exact time and ended at the newest one's, but the chunk query keeps buckets with `bucket >= chunk_start AND bucket < chunk_end` and a 1-minute bucket is stamped with its START: the bucket that CONTAINS a first sample taken 30 s into a minute was left out (the old snapshot showed 9.0 at :05 and no 7.0 at :00), a server with a single sample streamed one chunk whose range was empty (`bucket >= t AND bucket < t`) and so could never show that sample, and a bucket stamped exactly at the newest sample was left out. The grid now starts at the coarse bucket (the chunk query's own expression, so the first sample's bucket for any `intervalMinutes`) of the oldest sample and ends at the end of the minute of the newest one: a single sample is one chunk with its one point, no coarse bucket is split between two chunks, no bucket is sent twice or left out. A gap of an hour or more inside a sparse history still streams empty chunks (they count the hours). Proof: snapshots and tests, DB tier (VEZHA-154)",
     ),
     (
         "sse_web_stats_flags_register_no_viewer_and_push_no_collector_config / live_telemetry_with_the_other_optional_sections_asked_for",
@@ -385,6 +385,19 @@ fn seed_metrics<'a>(db: &'a TestDb, fixture: &'a Fixture) -> LocalBoxFuture<'a, 
             ))
             .await
             .expect("seed server-late");
+        // db-01 has exactly ONE raw sample (the fixture's, at the seed's NOW()): its 1-minute
+        // bucket is derived from that sample, wherever the seed's clock stood, so the single
+        // point of a one-sample history is there for the stream to send (VEZHA-154).
+        let db_server = fixture.id("db_server_id");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                     SELECT date_trunc('minute', recorded_at), server_id, metric_key,
+                            metric_value, metric_value, metric_value, 1
+                     FROM metric_samples WHERE server_id = '{db_server}';"
+            ))
+            .await
+            .expect("seed the one point of db-01");
     })
 }
 
@@ -624,12 +637,12 @@ fn history_cases() -> Vec<Case> {
             .env(Env::Metrics)
             .shared_db()
             .sse(10),
-        case("historical_stream_first_sample_mid_minute_loses_that_minutes_bucket", "GET", "/api/clusters/{cluster_id}/servers/{late_server_id}/historical-metrics-stream")
+        case("historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket", "GET", "/api/clusters/{cluster_id}/servers/{late_server_id}/historical-metrics-stream")
             .bearer_of(Who::Owner)
             .env(Env::Metrics)
             .shared_db()
             .sse(10),
-        case("historical_stream_server_with_one_sample_has_one_empty_chunk", "GET","/api/clusters/{cluster_id}/servers/{db_server_id}/historical-metrics-stream")
+        case("historical_stream_server_with_one_sample_streams_that_one_point", "GET","/api/clusters/{cluster_id}/servers/{db_server_id}/historical-metrics-stream")
             .bearer_of(Who::Owner)
             .env(Env::Metrics)
             .shared_db()
@@ -4670,6 +4683,287 @@ async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is
     assert_eq!(
         events.iter().filter(|e| e[0].starts_with("data: ")).count(),
         5,
+        "{events:?}"
+    );
+}
+
+// ---- the historical stream's chunk range (VEZHA-154) ---------------------------
+//
+// The chunks read `bucket >= chunk_start AND bucket < chunk_end` from the 1-minute aggregate, and
+// a bucket is stamped with its START, so the grid of chunks has to be laid out on the scale of
+// the buckets. Before VEZHA-154 it started at the exact time of the oldest raw sample (the bucket
+// that holds a first sample taken 30 s into a minute was left out) and ended at the exact time of
+// the newest one (a server with one sample got one chunk whose range was empty; a bucket stamped
+// exactly at the newest sample was left out). The seed of every suite is hour-aligned, which is
+// why this never showed. Each test here gives server-b (no samples in the fixture; a platform
+// admin streams it) its own raw samples at fixed, NON-aligned instants in the past and the
+// 1-minute buckets the aggregate would hold for them, and reads the whole stream back.
+
+const HISTORY_OF_B01: &str =
+    "/api/clusters/{cluster_id}/servers/{other_server_id}/historical-metrics-stream";
+
+/// Seeds server-b with the raw `samples` (timestamp literal, value) and their 1-minute buckets
+/// (what the continuous aggregate computes: one row per minute with the average, minimum,
+/// maximum and count of that minute's samples), streams its history with `interval` minutes and
+/// returns every data event, the `done` event last.
+async fn history_of_b01(samples: &[(&str, f64)], interval: i32) -> Vec<serde_json::Value> {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let values = samples
+        .iter()
+        .map(|(at, value)| format!("('{server}', 'cpu.total', {value}, '{at}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES {values};
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT date_trunc('minute', recorded_at), server_id, metric_key,
+                        avg(metric_value), min(metric_value), max(metric_value), count(*)
+                 FROM metric_samples WHERE server_id = '{server}'
+                 GROUP BY date_trunc('minute', recorded_at), server_id, metric_key;"
+        ))
+        .await
+        .expect("seed the history of server-b");
+    let template = format!("{HISTORY_OF_B01}?intervalMinutes={interval}");
+    let mut stream = open_sse(&built, Who::Admin, &template).await;
+    let events = data_events(&stream.read_to_end(STEP, 50).await);
+    assert!(stream.ended());
+    let last = events.last().expect("at least the done event");
+    assert_eq!(last["done"], true, "{events:?}");
+    assert_eq!(last["metrics"], serde_json::json!([]), "{events:?}");
+    // the chunks are numbered from 0 and `done` is the one past the last of them
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["chunk"], index, "{events:?}");
+        assert_eq!(event["totalChunks"], events.len() - 1, "{events:?}");
+    }
+    events
+}
+
+/// One bucket of a chunk as the API sends it.
+fn bucket_at(at: &str, avg: f64, min: f64, max: f64) -> serde_json::Value {
+    serde_json::json!({
+        "bucket": at,
+        "metricKey": "cpu.total",
+        "avg": avg,
+        "min": min,
+        "max": max,
+    })
+}
+
+/// The planner alone (no database): hourly chunks, each starting where the one before ended, the
+/// last one ending at the end of the range, and a range of one minute (the range of a single
+/// sample) is one chunk, never none and never an empty one.
+#[test]
+fn the_history_chunks_are_contiguous_hourly_and_cover_the_range_exactly() {
+    let at = |minutes: i64| super::datetime::from_unix(1_773_000_000 + minutes * 60, 0).unwrap();
+    for (length, expected) in [
+        (1, vec![1]),
+        (59, vec![59]),
+        (60, vec![60]),
+        (61, vec![60, 1]),
+        (180, vec![60, 60, 60]),
+        (181, vec![60, 60, 60, 1]),
+    ] {
+        let chunks = super::plan_history_chunks(at(0), at(length));
+        let lengths: Vec<i64> = chunks
+            .iter()
+            .map(|(from, to)| super::datetime::seconds_between(*to, *from) / 60)
+            .collect();
+        assert_eq!(lengths, expected, "a range of {length} minutes");
+        assert_eq!(chunks.first().unwrap().0, at(0));
+        assert_eq!(chunks.last().unwrap().1, at(length));
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "a gap or an overlap: {chunks:?}");
+        }
+    }
+    // an empty or inverted range plans nothing
+    assert!(super::plan_history_chunks(at(5), at(5)).is_empty());
+    assert!(super::plan_history_chunks(at(5), at(4)).is_empty());
+}
+
+/// A first sample 30 s into a minute: its own minute is in the history (acceptance 1).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_includes_the_minute_of_a_first_sample_taken_mid_minute() {
+    let events = history_of_b01(
+        &[
+            ("2026-03-10 10:07:30+00", 10.0),
+            ("2026-03-10 10:09:10+00", 20.0),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(events.len(), 2, "one chunk and done: {events:?}");
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:07:00+00:00", 10.0, 10.0, 10.0),
+            bucket_at("2026-03-10T10:09:00+00:00", 20.0, 20.0, 20.0),
+        ]),
+        "{events:?}"
+    );
+}
+
+/// A server with exactly one sample streams that one point, in one chunk, and no empty chunk
+/// (acceptance 2).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_server_with_one_sample_streams_that_point_and_no_empty_chunk() {
+    let events = history_of_b01(&[("2026-03-10 10:07:30+00", 7.0)], 1).await;
+    assert_eq!(events.len(), 2, "one chunk and done: {events:?}");
+    assert_eq!(events[0]["totalChunks"], 1);
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T10:07:00+00:00", 7.0, 7.0, 7.0)]),
+        "{events:?}"
+    );
+}
+
+/// One sample at the very start of a minute is a one-point history too (the range of a single
+/// sample is its whole minute, not the empty interval from the sample to itself).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_one_sample_on_a_minute_boundary_streams_that_point() {
+    let events = history_of_b01(&[("2026-03-10 10:07:00+00", 7.0)], 1).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T10:07:00+00:00", 7.0, 7.0, 7.0)]),
+        "{events:?}"
+    );
+}
+
+/// Two samples inside one minute are one bucket (both of them in it), not an empty range
+/// between them.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_two_samples_in_one_minute_is_one_bucket_of_both() {
+    let events = history_of_b01(
+        &[
+            ("2026-03-10 10:07:10+00", 10.0),
+            ("2026-03-10 10:07:50+00", 30.0),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T10:07:00+00:00", 20.0, 10.0, 30.0)]),
+        "{events:?}"
+    );
+}
+
+/// The last bucket of the history is in the stream whether the newest sample is part way into its
+/// minute (the last PARTIAL bucket) or exactly on the minute (the bucket is stamped at the sample
+/// itself, so a range that ended AT the sample left it out).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_includes_the_last_bucket_partial_or_on_the_minute() {
+    let partial = history_of_b01(
+        &[
+            ("2026-03-10 10:00:00+00", 1.0),
+            ("2026-03-10 10:20:40+00", 2.0),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(partial.len(), 2, "{partial:?}");
+    assert_eq!(
+        partial[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:00:00+00:00", 1.0, 1.0, 1.0),
+            bucket_at("2026-03-10T10:20:00+00:00", 2.0, 2.0, 2.0),
+        ]),
+        "{partial:?}"
+    );
+    let on_the_minute = history_of_b01(
+        &[
+            ("2026-03-10 10:00:00+00", 1.0),
+            ("2026-03-10 10:20:00+00", 2.0),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(on_the_minute.len(), 2, "{on_the_minute:?}");
+    assert_eq!(
+        on_the_minute[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:00:00+00:00", 1.0, 1.0, 1.0),
+            bucket_at("2026-03-10T10:20:00+00:00", 2.0, 2.0, 2.0),
+        ]),
+        "{on_the_minute:?}"
+    );
+}
+
+/// A history that crosses an hour boundary of the chunk grid: the grid starts at the minute of
+/// the first sample (10:30), so the boundary is 11:30, and the buckets either side of it (11:29,
+/// 11:30) land in different chunks, each exactly once; the last one, stamped exactly at the
+/// newest sample (12:00:00), is there too. Contiguous, no duplicate and no missing bucket.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_chunks_are_contiguous_across_a_chunk_boundary() {
+    let events = history_of_b01(
+        &[
+            ("2026-03-10 10:30:30+00", 1.0),
+            ("2026-03-10 11:29:45+00", 2.0),
+            ("2026-03-10 11:30:15+00", 3.0),
+            ("2026-03-10 12:00:00+00", 4.0),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(events.len(), 3, "two chunks and done: {events:?}");
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:30:00+00:00", 1.0, 1.0, 1.0),
+            bucket_at("2026-03-10T11:29:00+00:00", 2.0, 2.0, 2.0),
+        ]),
+        "{events:?}"
+    );
+    assert_eq!(
+        events[1]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T11:30:00+00:00", 3.0, 3.0, 3.0),
+            bucket_at("2026-03-10T12:00:00+00:00", 4.0, 4.0, 4.0),
+        ]),
+        "{events:?}"
+    );
+}
+
+/// With `intervalMinutes` above 1 the same boundary must not split a COARSE bucket: the grid
+/// starts on the coarse bucket of the first sample (10:30 for a sample at 10:32:20 and 5
+/// minutes), so the boundary at 11:30 is a coarse bucket start and the coarse bucket 11:30
+/// (holding the 1-minute buckets 11:31 and 11:33) is sent once, whole, in the second chunk. Under
+/// the grid of exact sample times it was sent twice, in halves, one per chunk.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_never_splits_a_coarse_bucket_across_chunks() {
+    let events = history_of_b01(
+        &[
+            ("2026-03-10 10:32:20+00", 1.0),
+            ("2026-03-10 11:31:00+00", 2.0),
+            ("2026-03-10 11:33:10+00", 3.0),
+        ],
+        5,
+    )
+    .await;
+    assert_eq!(events.len(), 3, "two chunks and done: {events:?}");
+    assert_eq!(
+        events[0]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T10:30:00+00:00", 1.0, 1.0, 1.0)]),
+        "{events:?}"
+    );
+    assert_eq!(
+        events[1]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T11:30:00+00:00", 2.5, 2.0, 3.0)]),
         "{events:?}"
     );
 }

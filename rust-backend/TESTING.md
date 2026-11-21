@@ -750,6 +750,23 @@ an agent that is really connected to the hub.
   the NATS relay of the service / container / logs / prune commands and of the
   terminal's typed-line audit, and a server whose first metric sample is 30 s into a
   minute (`server-late`, the one server the suite adds to the fixture).
+- **Historical stream chunk range (VEZHA-154).** The chunks read `bucket >= chunk_start AND
+  bucket < chunk_end` from the 1-minute aggregate, whose buckets are stamped with their START, so the
+  grid is laid out on the scale of the buckets: it starts at the coarse bucket (the chunk query's
+  `intervalMinutes` expression) of the oldest sample and ends at the end of the minute of the newest
+  one. Before, it started and ended at the exact sample times: the bucket of a first sample taken
+  mid-minute was dropped, a one-sample server got one empty-ranged chunk, a bucket stamped exactly
+  at the newest sample was dropped, and with `intervalMinutes` above 1 a coarse bucket could be cut
+  in two and sent twice. The seed is hour-aligned, which hid all of it, so each DB test
+  (`sse_historical_stream_includes_the_minute_of_a_first_sample_taken_mid_minute`,
+  `..._of_a_server_with_one_sample_streams_that_point_and_no_empty_chunk`, `..._of_one_sample_on_a_minute_boundary_...`,
+  `..._of_two_samples_in_one_minute_is_one_bucket_of_both`, `..._includes_the_last_bucket_partial_or_on_the_minute`,
+  `..._chunks_are_contiguous_across_a_chunk_boundary`, `..._never_splits_a_coarse_bucket_across_chunks`) gives
+  server-b its own raw samples at fixed non-aligned instants and the buckets the aggregate would hold
+  for them; `the_history_chunks_are_contiguous_hourly_and_cover_the_range_exactly` is the planner
+  alone. Snapshots re-recorded (one line each): `historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket`
+  (the 7.0 bucket at :00 is now there) and `historical_stream_server_with_one_sample_streams_that_one_point`
+  (db-01 now has its one 1-minute bucket in the stand-in and the single chunk carries it).
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control
