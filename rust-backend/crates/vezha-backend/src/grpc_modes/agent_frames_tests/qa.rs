@@ -85,7 +85,12 @@ fn a_connection_failure_is_told_apart_from_an_unreadable_message() {
         Status::internal("Unexpected EOF decoding stream."),
         Status::internal("protocol error: received message with invalid compression flag: 7"),
     ];
+    // what tonic makes of an h2 reset with INTERNAL_ERROR (or a protocol error): the code
+    // Internal, the same as the decoder's, and the transport's error as the source
+    let mut internal_with_a_source = Status::internal("h2 protocol error: stream error");
+    internal_with_a_source.set_source(Arc::new(std::io::Error::other("stream error")));
     let connection = [
+        internal_with_a_source,
         Status::from_error(Box::new(std::io::Error::new(
             std::io::ErrorKind::ConnectionReset,
             "connection reset by peer",
