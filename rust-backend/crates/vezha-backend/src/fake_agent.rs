@@ -124,6 +124,8 @@ pub(crate) struct Ingress {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    /// The runtime the server runs on: what a test reads of it (the hello nonce memory).
+    runtime: Arc<crate::grpc_modes::GrpcRuntimeState>,
 }
 
 /// What the ingress under test is wired to beyond the hub and the database
@@ -215,11 +217,17 @@ impl Ingress {
             addr,
             shutdown: Some(tx),
             task,
+            runtime,
         }
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The replay memory of the hello of this server (VEZHA-159).
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        self.runtime.hello_replay()
     }
 
     /// A connected h2c channel to the ingress server.

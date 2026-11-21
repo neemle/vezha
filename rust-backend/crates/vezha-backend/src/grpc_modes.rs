@@ -2641,6 +2641,9 @@ pub struct GrpcRuntimeState {
     /// The lock-out protection of the enrolment codes (VEZHA-230): the cooldown of a locked
     /// code and the per-peer failure limit. The defaults until `with_enrolment_guard`.
     enrolment_guard: Arc<EnrolmentGuard>,
+    /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
+    /// hub; one hello is admitted once per window.
+    hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
 }
 
 #[derive(Clone)]
@@ -2657,6 +2660,7 @@ impl GrpcRuntimeState {
         redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
             bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -2666,7 +2670,14 @@ impl GrpcRuntimeState {
             nats_client,
             ca: Arc::new(tokio::sync::OnceCell::new()),
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
+            hello_replay,
         }
+    }
+
+    /// The memory of the hello nonces (VEZHA-159).
+    #[cfg(test)]
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        &self.hello_replay
     }
 
     /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
@@ -3074,6 +3085,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 peer_ip,
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
+                &self.state.hello_replay,
             )
             .await?
         };
@@ -3227,6 +3239,7 @@ async fn resolve_admission(
     peer_ip: Option<IpAddr>,
     forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
@@ -3241,8 +3254,25 @@ async fn resolve_admission(
     // mandatory. Otherwise (legacy agent, no secret stored yet),
     // we accept the Hello unverified for backward compat — the
     // agent will get a secret on its next cert renewal.
-    if !verify_hello_identity(db, server_id, hello).await? {
+    let identity = verify_hello_identity(db, server_id, hello).await?;
+    if matches!(identity, HelloIdentity::Refused) {
         warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
+        return Ok((None, rejected_welcome("Identity proof required")));
+    }
+    // VEZHA-159: a proof is good ONCE. The nonce of a proof that verified is remembered, and a
+    // second hello with the same (server, nonce) is refused with the answer of a wrong proof
+    // (it must not be told apart). A legacy hello proved nothing and remembers nothing.
+    if matches!(identity, HelloIdentity::Proven)
+        && replay
+            .admit(
+                server_id,
+                &hello.identity_nonce_hex,
+                hello.identity_timestamp,
+            )
+            .await
+            .is_err()
+    {
+        warn!(%server_id, "rejecting Hello: its identity nonce was already used (replay)");
         return Ok((None, rejected_welcome("Identity proof required")));
     }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
@@ -4463,19 +4493,21 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 /// TASK-039-A residual — verify the Hello's HMAC against the
 /// server's stored identity secret.
 ///
-/// Returns `Ok(true)` to accept the Hello, `Ok(false)` to reject:
-///   * No secret stored yet → legacy agent, accept (transitional).
+/// Returns [`HelloIdentity::Proven`] / [`HelloIdentity::Legacy`] to accept the Hello and
+/// [`HelloIdentity::Refused`] to reject it:
+///   * No secret stored yet → legacy agent, accept (transitional), nothing was proven.
 ///   * Secret stored, no HMAC fields on the Hello → reject.
 ///   * Secret stored, HMAC mismatches → reject.
 ///   * Secret stored, timestamp outside ±120 s of now → reject.
-///   * All present and matching → accept.
+///   * All present and matching → accept (`Proven`: the one case whose nonce is remembered,
+///     VEZHA-159).
 ///
 /// Bubbles `Err(Status)` only on DB-access failures.
 async fn verify_hello_identity(
     db: &Client,
     server_id: Uuid,
     hello: &grpc::Hello,
-) -> Result<bool, Status> {
+) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
             "SELECT identity_secret FROM servers WHERE id = $1",
@@ -4488,14 +4520,14 @@ async fn verify_hello_identity(
         // Legacy path — no secret yet; accept until the agent mints
         // its next cert. Phase 2 will flip this to "reject if older
         // than the rollout grace window".
-        return Ok(true);
+        return Ok(HelloIdentity::Legacy);
     };
 
     if hello.identity_hmac_hex.is_empty()
         || hello.identity_nonce_hex.is_empty()
         || hello.identity_timestamp == 0
     {
-        return Ok(false);
+        return Ok(HelloIdentity::Refused);
     }
 
     // Replay window: ±120 s. Agent and backend should be NTP-synced;
@@ -4503,7 +4535,7 @@ async fn verify_hello_identity(
     // a useful window for capture-and-replay.
     let now_unix = datetime::unix_now();
     if (now_unix - hello.identity_timestamp).abs() > 120 {
-        return Ok(false);
+        return Ok(HelloIdentity::Refused);
     }
 
     let payload = format!(
@@ -4514,14 +4546,29 @@ async fn verify_hello_identity(
     use hmac::{Hmac, Mac};
     let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
         Ok(m) => m,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(HelloIdentity::Refused),
     };
     mac.update(payload.as_bytes());
 
     let Ok(provided) = hex::decode(&hello.identity_hmac_hex) else {
-        return Ok(false);
+        return Ok(HelloIdentity::Refused);
     };
-    Ok(mac.verify_slice(&provided).is_ok())
+    Ok(if mac.verify_slice(&provided).is_ok() {
+        HelloIdentity::Proven
+    } else {
+        HelloIdentity::Refused
+    })
+}
+
+/// What the identity check of a hello came to (the names are VEZHA-176's, which adds a cause to
+/// `Refused`).
+enum HelloIdentity {
+    /// The server has a secret and the hello proved it.
+    Proven,
+    /// The server has no secret (a legacy agent): admitted without a proof.
+    Legacy,
+    /// Not proven.
+    Refused,
 }
 
 fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
