@@ -129,6 +129,8 @@ mod telegram_stub;
 #[cfg(test)]
 mod telemetry_redaction_tests;
 #[cfg(test)]
+mod terminal_audit_tests;
+#[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
@@ -17014,7 +17016,7 @@ async fn ws_terminal(
             } else {
                 user_id.to_string()
             };
-            let audit_ctx = TerminalAuditCtx {
+            let mut audit_ctx = TerminalAuditCtx {
                 pool: biz_pool.clone(),
                 cluster_id: cluster_uuid,
                 user_id,
@@ -17023,6 +17025,7 @@ async fn ws_terminal(
                 user_email: user_email.clone(),
                 cmd_buf: String::new(),
                 in_escape: false,
+                writer: None,
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
@@ -17042,9 +17045,13 @@ async fn ws_terminal(
                 watchdog_state,
                 user_id,
                 recheck,
-                run_terminal_session_with_audit(hub, nats, server_id, socket, audit_ctx),
+                run_terminal_session_with_audit(hub, nats, server_id, socket, &mut audit_ctx),
             )
             .await;
+            // Every queued command row is written before the TerminalClose row, also when the
+            // watchdog ended the session (the cancelled relay never reaches a tail of its own,
+            // so the drain is here, with the close row, and the context is only borrowed)
+            audit_ctx.finish().await;
             let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
                 write_audit_log_on_pool(
@@ -17222,53 +17229,150 @@ struct TerminalAuditCtx {
     user_email: String,
     cmd_buf: String,
     in_escape: bool,
+    /// The one writer task of this session (VEZHA-156 QA), started with the first audited line.
+    writer: Option<TerminalAuditWriter>,
+}
+
+/// Hard cap of ONE audited line and of the pending `cmd_buf` (VEZHA-156 QA): memory safety only,
+/// not a secrets policy. A line longer than this is not truncated: it is CUT here, the part so
+/// far is audited with `TERMINAL_AUDIT_CUT_MARKER` appended and the rest goes on in the next
+/// row, so everything typed stays on the record (a destructive command behind a long benign
+/// prefix is still audited) while the buffer, and each row, stay bounded. A line of exactly the
+/// cap is not cut. The parser only keeps printable ASCII, so the cap is in bytes and in chars.
+const TERMINAL_AUDIT_LINE_CAP: usize = 8 * 1024;
+const TERMINAL_AUDIT_CUT_MARKER: &str = " [cut: line over 8192 bytes, continues in the next row]";
+
+/// How long the end of a session waits for its queued command rows (`TerminalAuditCtx::finish`).
+const TERMINAL_AUDIT_DRAIN_LIMIT: StdDuration = StdDuration::from_secs(30);
+
+/// The queue and the task that write the audit rows of one terminal session. ONE task per
+/// session, fed in order, so the rows of a session are written in typing order across frames
+/// (a task per frame raced: two quick frames could write their rows in either order).
+struct TerminalAuditWriter {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+    done: tokio::task::JoinHandle<()>,
 }
 
 impl TerminalAuditCtx {
-    /// Flush the buffered command to audit log in a background task (non-blocking).
-    fn flush_command(&mut self) {
+    /// Take the buffered line: trimmed, `None` when it is empty (an empty line stores no row).
+    fn take_line(&mut self) -> Option<String> {
         let cmd = self.cmd_buf.trim().to_string();
         self.cmd_buf.clear();
-        if cmd.is_empty() {
+        if cmd.is_empty() { None } else { Some(cmd) }
+    }
+
+    /// The buffer reached the cap and more printable input follows: the part so far is audited
+    /// with the cut marker and the line goes on in an empty buffer (`TERMINAL_AUDIT_LINE_CAP`).
+    fn cut_line(&mut self) -> Option<String> {
+        self.take_line().map(|mut cmd| {
+            cmd.push_str(TERMINAL_AUDIT_CUT_MARKER);
+            cmd
+        })
+    }
+
+    /// One frame of typed or pasted input: feed it to the line parser and queue one audit row per
+    /// completed line, in order, for the ONE writer task of the session (non-blocking; one task
+    /// so that the rows of a pasted block, and of successive frames, keep their order).
+    fn feed(&mut self, data: &[u8]) {
+        let lines = self.ingest(data);
+        self.audit_lines(lines);
+    }
+
+    /// Queue the audit rows of completed lines for the session's writer task (non-blocking).
+    fn audit_lines(&mut self, cmds: Vec<String>) {
+        if cmds.is_empty() {
             return;
         }
         let Some(ref pool) = self.pool else { return };
+        if self.writer.is_none() {
+            let pool = pool.clone();
+            let cluster_id = self.cluster_id;
+            let user_id = self.user_id;
+            let server_id = self.server_id;
+            let ip = self.ip.clone();
+            let email = self.user_email.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+            // Fire-and-forget for the relay loop. The task writes what is queued and ends when
+            // the sender is dropped (the session is over)
+            let done = tokio::spawn(async move {
+                while let Some(cmds) = rx.recv().await {
+                    for cmd in cmds {
+                        let metadata = serde_json::json!({
+                            "command": cmd,
+                            "user_email": email,
+                        })
+                        .to_string();
 
-        let pool = pool.clone();
-        let cluster_id = self.cluster_id;
-        let user_id = self.user_id;
-        let server_id = self.server_id;
-        let ip = self.ip.clone();
-        let email = self.user_email.clone();
-
-        // Fire-and-forget — don't block the relay loop
-        tokio::spawn(async move {
-            let metadata = serde_json::json!({
-                "command": cmd,
-                "user_email": email,
-            })
-            .to_string();
-
-            write_audit_log_on_pool(
-                &pool,
-                cluster_id,
-                user_id,
-                "TerminalCommand",
-                "Server",
-                Some(server_id),
-                Some(&metadata),
-                ip.as_deref(),
-            )
-            .await;
-        });
+                        // Row by row through the counting helper (VEZHA-214): a pool that
+                        // cannot connect, or a failed insert, is counted and logged for
+                        // every row, never a silent skip of the whole batch
+                        write_audit_log_on_pool(
+                            &pool,
+                            cluster_id,
+                            user_id,
+                            "TerminalCommand",
+                            "Server",
+                            Some(server_id),
+                            Some(&metadata),
+                            ip.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            });
+            self.writer = Some(TerminalAuditWriter { tx, done });
+        }
+        if let Some(ref writer) = self.writer {
+            let _ = writer.tx.send(cmds);
+        }
     }
 
-    fn ingest(&mut self, data: &[u8]) {
+    /// The session is over: wait until every queued row is written, so that the `TerminalClose`
+    /// row that follows is the last row of the session. A tail typed without Enter is not
+    /// audited: the shell never ran it.
+    async fn finish(&mut self) {
+        self.finish_within(TERMINAL_AUDIT_DRAIN_LIMIT).await;
+    }
+
+    /// `finish` with its own bound. A writer that does not finish in time (a database that takes
+    /// the statement and never answers it; a healthy one drains a queue in milliseconds) is
+    /// stopped: the session's handler must not hang behind it, the `TerminalClose` row must
+    /// still be written, and the queue must not outlive the session. The rows still queued are
+    /// lost, COUNTED and logged like every other audit row that is not written (VEZHA-214).
+    async fn finish_within(&mut self, limit: StdDuration) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        drop(writer.tx);
+        let mut done = writer.done;
+        if tokio::time::timeout(limit, &mut done).await.is_err() {
+            done.abort();
+            record_audit_write_failure(
+                "TerminalCommand",
+                "the queued rows were not written in time, the rest of the queue is dropped",
+            );
+        }
+    }
+
+    /// The line parser. Returns the lines COMPLETED by this chunk, in order: CR, LF and CRLF each
+    /// end a line (a CRLF, or a CR and an LF in two chunks, gives an empty line, which stores
+    /// nothing), the unterminated tail stays in `cmd_buf` for the next chunk, and the edit rules
+    /// (backspace, Ctrl+C, escape sequences) apply inside every line.
+    fn ingest(&mut self, data: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
         for &b in data {
             // Skip ESC sequences: ESC [ ... letter, ESC O letter, CSI mouse etc.
             if b == 0x1b {
                 self.in_escape = true;
                 continue;
+            }
+            if self.in_escape && b < 0x20 {
+                // A C0 control (CR, LF, Ctrl+C, BS, Tab...) is no part of an escape sequence: a
+                // bare ESC followed by Enter (Alt+Enter), or an unfinished `ESC [ 1 ;` cut by a
+                // newline, ends the sequence and the byte counts as typed, so the Enter still
+                // ends the line (it was swallowed as the sequence's final byte before, and the
+                // line it ended merged into the next one: the hole of the paste again)
+                self.in_escape = false;
             }
             if self.in_escape {
                 // ESC O <letter> — arrow keys etc
@@ -17290,7 +17394,8 @@ impl TerminalAuditCtx {
                 continue; // discard the final byte too
             }
             if b == b'\r' || b == b'\n' {
-                // Enter — will flush
+                // Enter: the line so far is complete
+                lines.extend(self.take_line());
             } else if b == 0x7f || b == 0x08 {
                 self.cmd_buf.pop();
             } else if b == 0x03 {
@@ -17299,14 +17404,14 @@ impl TerminalAuditCtx {
             } else if b == 0x09 {
                 // Tab — ignore (completion)
             } else if b >= 0x20 && b < 0x7f {
+                if self.cmd_buf.len() >= TERMINAL_AUDIT_LINE_CAP {
+                    lines.extend(self.cut_line());
+                }
                 self.cmd_buf.push(b as char);
             }
             // else ignore control chars
         }
-    }
-
-    fn has_enter(data: &[u8]) -> bool {
-        data.contains(&b'\r') || data.contains(&b'\n')
+        lines
     }
 }
 
@@ -17376,7 +17481,7 @@ async fn run_terminal_session_with_audit(
     nats: Option<async_nats::Client>,
     server_id: Uuid,
     mut socket: WebSocket,
-    mut audit: TerminalAuditCtx,
+    audit: &mut TerminalAuditCtx,
 ) {
     let online = hub.is_online(server_id).await;
     let nats_available = nats.is_some();
@@ -17385,9 +17490,9 @@ async fn run_terminal_session_with_audit(
         "ws_terminal: dispatching session",
     );
     if online {
-        run_terminal_local_with_audit(&hub, server_id, &mut socket, &mut audit).await;
+        run_terminal_local_with_audit(&hub, server_id, &mut socket, audit).await;
     } else if let Some(nats) = nats {
-        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, &mut audit).await;
+        run_terminal_nats_with_audit(&hub, &nats, server_id, &mut socket, audit).await;
     } else {
         // No live agent and no NATS fallback. The FE will see this as a
         // very-fast WS close. Log so we can correlate user reports of
@@ -17399,6 +17504,8 @@ async fn run_terminal_session_with_audit(
         );
         let _ = socket.close().await;
     }
+    // the queued command rows are drained by the caller (`ws_terminal`, `finish`), after the
+    // watchdog: this future is dropped when the watchdog ends the session
 }
 
 async fn run_terminal_local_with_audit(
@@ -17501,10 +17608,7 @@ async fn run_terminal_local_with_audit(
                                     server_id, &session_id, data.to_vec(), 2,
                                 ).await;
                             } else {
-                                audit.ingest(&data);
-                                if TerminalAuditCtx::has_enter(&data) {
-                                    audit.flush_command();
-                                }
+                                audit.feed(&data);
                                 if let Err(e) = hub.send_terminal_data(
                                     server_id, &session_id, data.to_vec(), 1,
                                 ).await {
@@ -17677,10 +17781,7 @@ async fn run_terminal_nats_with_audit(
                         let suffix = if is_resize_json(&data) {
                             "terminal-resize"
                         } else {
-                            audit.ingest(&data);
-                            if TerminalAuditCtx::has_enter(&data) {
-                                audit.flush_command();
-                            }
+                            audit.feed(&data);
                             "terminal-data"
                         };
                         let subj = format!(
