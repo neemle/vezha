@@ -3378,3 +3378,5 @@ mod qa110_real_run;
 mod tl110;
 // VEZHA-112: the worst breach of a rule's label sets decides the incident
 mod worst112;
+// VEZHA-112 QA: edges of the fold, several evaluations, group and auto-resolve
+mod qa112;

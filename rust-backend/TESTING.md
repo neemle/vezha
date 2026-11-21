@@ -2626,7 +2626,49 @@ sets, severity before distance, `Below`, the exact tie, the single breach, the f
 database tier: the same through `evaluate` with the incident row, metadata, event and NATS
 message checked, and a group). The VEZHA-47 pin
 `a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last` was re-recorded
-from Warning at 85 to Critical at 99 (the only value that pinned last-wins).
+from Warning at 85 to Critical at 99 (the only value that pinned last-wins). Its entry in
+`PINNED_QUESTIONABLE` of `http_characterization_alerts_tests.rs` was rewritten to say FIXED (QA).
+
+QA of VEZHA-112 (`src/alert_eval/tests/qa112.rs`), what the fold does at its edges and over
+several evaluations:
+
+- `Severity` has two levels (`Warn`, `Crit`); there is no info or unknown level to rank.
+- The breach distance is only ever compared at equal severity, and `triggers` holds the breaches
+  of ONE rule, so both distances are past the same threshold of the same metric: percent and
+  bytes never meet. Thresholds are `i32` and exact in `f64`; negative thresholds and values order
+  the same way (`Above` and `Below` alike).
+- A NaN average is no breach (`evaluate_threshold` answers `None`), so NaN never reaches the
+  fold; an infinite average is a breach of infinite distance (it wins, two of them tie on the
+  hash). The order uses `f64::total_cmp`, so it is total and antisymmetric even for a NaN
+  distance that could only come from a future caller. Telemetry ingest already drops a metric
+  whose value is not finite (`filter_metrics` in `telemetry_ingest`), so an
+  infinite average can only come from a window sum that overflows `f64`.
+- Two label sets that tie on severity, distance and dimension hash (the same label set twice in
+  a message, or a `compute_dim_hash` collision, VEZHA-115) are one to the fold: the first one
+  held stays.
+- OWNER NOTE, behaviour consequences of the worst-wins rule, not defects and not redesigned here:
+  1. The cooldown is per rule and label set (VEZHA-110) and the reported label set is the worst
+     one, so when the worst label set ALTERNATES between evaluations each of them opens its own
+     incident (the first is still open) and then stays silent for its own cooldown: the incidents
+     are bounded by the number of label sets per cooldown, not one per evaluation, so the
+     alternation does not flap. A later different worst label set does open a new incident.
+  2. One incident per rule and message means a breaching label set that is never the worst gets
+     no incident while a worse one keeps being the worst, even after the worse one's incident is
+     inside its cooldown: a warning next to a critical label set is not reported until the
+     critical one stops breaching (before VEZHA-112 the LATER label set was reported and the
+     critical one was the hidden one). Reporting every breaching label set, or the next worst
+     one while the worst is in its cooldown, would be a change to how `evaluate` fires incidents
+     (one per label set) and is a product decision.
+  3. A group incident carries no value and no dimension: it takes the worst severity of its
+     rules' worst breaches, so a group whose rule has a critical and a later warning label set
+     is now Critical (was Warning). Its metadata is only the group id, it publishes no
+     `vezha.incident.started`, and its notification names the severity.
+  4. Auto-resolve (VEZHA-113) only asks whether the rule has ANY breach in the message, so it is
+     unchanged: with the worst label set quiet and another still breaching, the incident of the
+     first stays open.
+- Single-label-set evaluations were compared between the tip and this branch with the same
+  inputs (incident rows, events, NATS messages, snapshots, the resolve path, a group): identical
+  (a temporary differential test, not kept).
 
 ## 3. Writing a test that needs a database
 
