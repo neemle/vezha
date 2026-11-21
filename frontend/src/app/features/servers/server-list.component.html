@@ -1,10 +1,12 @@
 <div class="page-container">
   <div class="page-header">
     <h1>{{ 'servers.title' | translate }}</h1>
-    <button nz-button nzType="primary" (click)="generateJoinOtp()">
-      <span nz-icon nzType="plus"></span>
-      {{ 'servers.generateOtp' | translate }}
-    </button>
+    @if (canMintOtp()) {
+      <button nz-button nzType="primary" (click)="generateJoinOtp()">
+        <span nz-icon nzType="plus"></span>
+        {{ 'servers.generateOtp' | translate }}
+      </button>
+    }
   </div>
 
   @if (otpResult()) {
@@ -148,11 +150,15 @@
                       {{ 'servers.upgradeAgent' | translate }}
                     </li>
                   }
-                  <li nz-menu-item (click)="generateReconnectOtp(server.id)">
-                    <span nz-icon nzType="sync"></span>
-                    {{ 'servers.reconnectOtp' | translate }}
-                  </li>
-                  <li nz-menu-divider></li>
+                  @if (canMintOtp()) {
+                    <li nz-menu-item (click)="generateReconnectOtp(server.id)">
+                      <span nz-icon nzType="sync"></span>
+                      {{ 'servers.reconnectOtp' | translate }}
+                    </li>
+                  }
+                  @if (canMintOtp() || isAgentOutdated(server)) {
+                    <li nz-menu-divider></li>
+                  }
                   <li nz-menu-item nzDanger (click)="confirmDelete(server)">
                     <span nz-icon nzType="delete"></span>
                     {{ 'servers.delete' | translate }}

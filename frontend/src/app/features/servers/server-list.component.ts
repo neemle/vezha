@@ -1,4 +1,4 @@
-import { Component, inject, signal, OnInit, input } from '@angular/core';
+import { Component, computed, inject, signal, OnInit, input } from '@angular/core';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -17,8 +17,14 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+
+/** Cluster roles that may mint a join / reconnect OTP: Admin and above on the ladder
+ *  Owner > Admin > Manager > Viewer. Mirrors `OTP_MINT_MIN_ROLE = "Admin"` (VEZHA-197); a
+ *  product decision to let Managers mint is a change of that constant AND this list. */
+const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
 
 @Component({
   selector: 'app-server-list',
@@ -44,6 +50,7 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
 })
 export class ServerListComponent implements OnInit {
   private readonly serverService = inject(ServerService);
+  private readonly clusterService = inject(ClusterService);
   private readonly router = inject(Router);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
@@ -54,6 +61,24 @@ export class ServerListComponent implements OnInit {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
+
+  /** True once the caller's role in this cluster is known to let them mint a join or reconnect
+   *  OTP (VEZHA-227). Mirrors the backend gate of VEZHA-197, `OTP_MINT_MIN_ROLE` in
+   *  rust-backend main.rs: Admin or higher, platform admins always pass. Starts false, so
+   *  the controls are hidden (fail closed) while the role loads and when it cannot be read.
+   *  The backend stays the authority; this only keeps a Viewer or Manager from clicking
+   *  into a 403. */
+  private readonly roleMayMint = signal(false);
+  /** `my-role` answered 403: not owner, not member, not platform admin. The only caller who
+   *  still reaches this page is a legacy access-grant holder, whom the backend ranks as Owner
+   *  (`get_caller_cluster_role_db`, TASK-039-J), so it lets them mint. */
+  private readonly myRoleForbidden = signal(false);
+  /** The server list of this cluster loaded: the caller has access to the cluster. */
+  private readonly accessConfirmed = signal(false);
+
+  readonly canMintOtp = computed(
+    () => this.roleMayMint() || (this.myRoleForbidden() && this.accessConfirmed()),
+  );
 
   /** Pre-computed CLI command the operator runs on the server being
    *  enrolled. Shape differs between first-join and reconnect because
@@ -87,6 +112,7 @@ export class ServerListComponent implements OnInit {
   readonly sortByCreatedAt = (a: Server, b: Server): number => a.createdAt.localeCompare(b.createdAt);
 
   ngOnInit(): void {
+    this.loadMyRole();
     this.loadServers();
   }
 
@@ -227,12 +253,29 @@ export class ServerListComponent implements OnInit {
     });
   }
 
+  private loadMyRole(): void {
+    this.clusterService.getMyRole(this.id()).subscribe({
+      next: (result) => {
+        this.myRoleForbidden.set(false);
+        this.roleMayMint.set(
+          result.isPlatformAdmin
+            || (result.role !== null && OTP_MINT_ROLES.includes(result.role)),
+        );
+      },
+      error: (err: unknown) => {
+        this.roleMayMint.set(false);
+        this.myRoleForbidden.set(err instanceof HttpErrorResponse && err.status === 403);
+      },
+    });
+  }
+
   private loadServers(): void {
     this.loading.set(true);
     this.errorMessage.set('');
 
     this.serverService.getByCluster(this.id(), this.searchTerm || undefined).subscribe({
       next: (servers) => {
+        this.accessConfirmed.set(true);
         this.servers.set(servers);
         this.loading.set(false);
       },
