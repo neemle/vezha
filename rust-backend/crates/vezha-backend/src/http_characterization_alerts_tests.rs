@@ -2353,6 +2353,23 @@ fn write_matrices() -> Vec<Matrix> {
                 "SELECT count(*) FROM alert_rules WHERE warn_threshold = 65",
             )],
         ),
+        // VEZHA-109 QA: the filter check comes after the token and before every lookup, so a
+        // caller without a token, a blocked or a deleted user is refused as before, and everyone
+        // else (an outsider of the cluster included) is told only that the filter is malformed
+        write_matrix(
+            "post_alert_rule_with_a_malformed_filter",
+            "POST",
+            RULES,
+            Some(MALFORMED_FILTER_RULE_BODY),
+            &[P_RULES, P_MALFORMED_FILTER_RULES],
+        ),
+        write_matrix(
+            "put_alert_rule_with_a_malformed_filter",
+            "PUT",
+            RULE,
+            Some(MALFORMED_FILTER_UPDATE_BODY),
+            &[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES],
+        ),
         write_matrix("delete_alert_rule", "DELETE", RULE, None, &[P_RULES]),
         write_matrix(
             "post_alert_rule_group",
