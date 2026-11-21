@@ -4062,7 +4062,7 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
 }
 
 fn db_status(err: tokio_postgres::Error) -> Status {
-    error!(?err, "grpc database operation failed");
+    error!(error = %crate::error_chain(&err), "grpc database operation failed");
     let mut status = Status::internal("[0x000C000D] database operation failed");
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
     // is one fixed text for every database failure (VEZHA-182) and says nothing about the class;

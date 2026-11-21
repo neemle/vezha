@@ -1503,3 +1503,47 @@ async fn db_a_burst_of_requests_during_an_outage_never_writes_the_flag() {
     );
     assert!(stored_admin_flag(&app, admin.id).await);
 }
+
+/// VEZHA-239 (QA): the 5-minute Keycloak reconciliation warns about a Vezha user the identity
+/// provider no longer knows. The line names the account by id and by the DOMAIN of its address
+/// (the tenant), never by the address: before, `%email` wrote every such user's mailbox into the
+/// log. The identity provider is the stub answering 404 for every user.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_keycloak_sync_warning_names_the_id_and_the_domain_never_the_address() {
+    let logs = capture_warnings();
+    let (app, fx) = seeded_app().await;
+    app.stub.set_admin_mode(AdminMode::UsersStatus(404));
+    sync_keycloak_users_once(&app.state)
+        .await
+        .expect("the sync runs");
+    let text = logs.text();
+    for user in [
+        &fx.platform_admin,
+        &fx.owner,
+        &fx.viewer,
+        &fx.outsider,
+        &fx.blocked,
+    ] {
+        let id = user.id.to_string();
+        let ours: Vec<&str> = text.lines().filter(|line| line.contains(&id)).collect();
+        assert_eq!(ours.len(), 1, "one warning for {}: {ours:?}", user.email);
+        let line = ours[0];
+        assert!(line.contains("WARN"), "{line}");
+        assert!(
+            line.contains("not in Keycloak"),
+            "the message is kept: {line}"
+        );
+        assert!(
+            line.contains("email_domain=vezha.test"),
+            "the domain is kept: {line}"
+        );
+        let local = user.email.split('@').next().unwrap();
+        assert!(
+            !line.contains(&user.email) && !line.contains(&format!("{local}@")),
+            "the address reached the log: {line}"
+        );
+    }
+    // the soft-deleted user is not checked at all
+    assert!(!text.contains(&fx.deleted.id.to_string()), "{text}");
+}

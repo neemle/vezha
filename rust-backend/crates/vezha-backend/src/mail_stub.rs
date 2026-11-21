@@ -45,6 +45,10 @@ pub(crate) enum MailMode {
     Accept,
     /// Answers `550` to `RCPT TO` (an unknown mailbox).
     RefuseRecipient,
+    /// Answers `550` to `RCPT TO` in the way a real relay does (VEZHA-239): three lines that
+    /// QUOTE the address (as sent, in capitals, and without its `+tag` under another domain),
+    /// the last one with an escape sequence, a bell and a bidirectional override in it.
+    RefuseRecipientQuoting,
     /// Answers `554` after `DATA` (a transaction failure).
     RefuseMessage,
     /// Answers `535` to `AUTH`.
@@ -232,6 +236,19 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
             "RCPT" => {
                 if mode == MailMode::RefuseRecipient {
                     "550 5.1.1 no such mailbox\r\n".to_string()
+                } else if mode == MailMode::RefuseRecipientQuoting {
+                    let sent = command
+                        .split_once(':')
+                        .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                        .unwrap_or_default();
+                    let local = sent.split('@').next().unwrap_or("");
+                    let untagged = local.split('+').next().unwrap_or("");
+                    format!(
+                        "550-5.1.1 <{sent}>: Recipient address rejected: User unknown\r\n\
+                         550-5.1.1 retry {} or {sent}.\r\n\
+                         550 5.1.1 alias {untagged}@alias.example \u{1b}[31mred\u{7}\u{202e}end\r\n",
+                        sent.to_uppercase()
+                    )
                 } else {
                     rcpt_to.push(
                         command
