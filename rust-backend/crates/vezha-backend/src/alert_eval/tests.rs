@@ -408,50 +408,32 @@ fn a_filter_that_does_not_parse_matches_no_label_set() {
     }
 }
 
-/// Collects what is logged at warn level or above on THIS thread (the tests that use it run
-/// on a current-thread runtime or none, so the whole call is on it).
-#[derive(Clone, Default)]
-struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+/// The warnings of the whole test process, read through the PROCESS-WIDE capture of
+/// `enrolment_otp_tests` (installed once). A capture scoped to the thread
+/// (`tracing::subscriber::set_default`) loses events when another test, on another thread, reaches
+/// the same `warn!` call site at the same time (VEZHA-165 found that flake; the first version of
+/// the tests here failed 5 runs in 12 of the plain tier for it). A test reads only the lines that
+/// name ITS rule id, a UUID no other test uses.
+struct Log;
 
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+fn capture_warnings() -> Log {
+    crate::enrolment_otp_tests::capture_warnings();
+    Log
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-    type Writer = LogBuffer;
-    fn make_writer(&'a self) -> LogBuffer {
-        self.clone()
-    }
-}
-
-impl LogBuffer {
+impl Log {
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        crate::enrolment_otp_tests::capture_warnings().text()
     }
-    /// Lines about a malformed dimension filter.
-    fn malformed_filter_lines(&self) -> Vec<String> {
+    /// The warning lines that name `rule_id`.
+    fn lines_about(&self, rule_id: Uuid) -> Vec<String> {
+        let id = rule_id.to_string();
         self.text()
             .lines()
-            .filter(|line| line.contains("malformed dimension filter"))
+            .filter(|line| line.contains(&id))
             .map(str::to_string)
             .collect()
     }
-}
-
-fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buffer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    (buffer, tracing::subscriber::set_default(subscriber))
 }
 
 /// VEZHA-109: a rule whose filter does not parse is logged ONCE per rule id however many
@@ -459,7 +441,7 @@ fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
 /// text, a label value) is in the line.
 #[test]
 fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
-    let (log, _guard) = capture_warnings();
+    let log = capture_warnings();
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
     let secret_labels = labels(&[("mount", "label-value-secret")]);
@@ -470,8 +452,9 @@ fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
             &secret_labels
         ));
     }
-    assert_eq!(log.malformed_filter_lines().len(), 1, "{}", log.text());
-    assert!(log.text().contains(&first.to_string()));
+    assert_eq!(log.lines_about(first).len(), 1, "{}", log.text());
+    assert!(log.lines_about(first)[0].contains("malformed dimension filter"));
+    assert_eq!(log.lines_about(second).len(), 0);
 
     assert!(!matches_dimension_filter(
         second,
@@ -483,10 +466,12 @@ fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
         Some("[]"),
         &secret_labels
     ));
-    assert_eq!(log.malformed_filter_lines().len(), 2, "{}", log.text());
-    assert!(log.text().contains(&second.to_string()));
+    assert_eq!(log.lines_about(second).len(), 1, "{}", log.text());
+    assert_eq!(log.lines_about(first).len(), 1);
 
-    let text = log.text();
+    let text = [log.lines_about(first), log.lines_about(second)]
+        .concat()
+        .join("\n");
     assert!(!text.contains("label-value-secret"), "{text}");
     assert!(!text.contains("filter-text-secret"), "{text}");
 }
@@ -494,7 +479,7 @@ fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
 /// A valid filter, a missing one and the empty object never log.
 #[test]
 fn valid_filters_are_never_logged() {
-    let (log, _guard) = capture_warnings();
+    let log = capture_warnings();
     let id = Uuid::new_v4();
     for filter in [
         None,
@@ -504,7 +489,7 @@ fn valid_filters_are_never_logged() {
     ] {
         matches_dimension_filter(id, filter, &labels(&[("mount", "/")]));
     }
-    assert_eq!(log.text(), "");
+    assert_eq!(log.lines_about(id), Vec::<String>::new());
 }
 
 /// The once-per-rule memory is bounded: past the cap a new rule id is not remembered, one
@@ -1714,7 +1699,7 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_none() {
-    let (log, _guard) = capture_warnings();
+    let log = capture_warnings();
     let w = world().await;
     let mut filtered = w
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
@@ -1745,7 +1730,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         "`/` is not `/data`"
     );
 
-    assert_eq!(log.malformed_filter_lines().len(), 0);
+    assert_eq!(log.lines_about(filtered.id).len(), 0);
 
     // the same data against a STORED filter that does not parse (VEZHA-109: fail closed): no
     // label set fires, and the rule is reported once however many samples it sees
@@ -1775,7 +1760,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         0,
         "a malformed filter matches no label set"
     );
-    let lines = log.malformed_filter_lines();
+    let lines = log.lines_about(filtered.id);
     assert_eq!(
         lines.len(),
         1,
@@ -1806,7 +1791,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         .unwrap();
     }
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
-    assert_eq!(log.malformed_filter_lines().len(), 1);
+    assert_eq!(log.lines_about(filtered.id).len(), 1);
 }
 
 #[tokio::test]
@@ -2476,4 +2461,455 @@ async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_afte
         "closed on the first message of the new session"
     );
     assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-109 QA: validator against evaluator, what the alert-rule form can send,
+// a rule that is fixed after it was logged, group and SSL rules
+// ---------------------------------------------------------------------------
+
+/// A deterministic xorshift generator, so the corpus below is the same on every run.
+struct Corpus(u64);
+
+impl Corpus {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a>(&mut self, pool: &'a [String]) -> &'a str {
+        &pool[self.below(pool.len())]
+    }
+}
+
+/// A generated filter text: mostly objects built from awkward keys and values (so that many are
+/// valid, many are rejected by one rule of the validator but still parse in the evaluator, and
+/// many do not parse at all), the rest random token soup.
+fn generated_filter(rng: &mut Corpus) -> String {
+    let keys: Vec<String> = [
+        "a",
+        "b",
+        "mount",
+        "iface",
+        "",
+        " ",
+        " a",
+        "a ",
+        "\\t",
+        "\\u0000",
+        "\\u007f",
+        "\\u0085",
+        "a\\u0000b",
+        "é",
+        "x y",
+        "\\ud800",
+        "a",
+        "a",
+    ]
+    .iter()
+    .map(|k| format!("\"{k}\""))
+    .chain([
+        format!("\"{}\"", "k".repeat(129)),
+        format!("\"{}\"", "k".repeat(128)),
+    ])
+    .collect();
+    let values: Vec<String> = [
+        "\"1\"",
+        "\"/data\"",
+        "\"\"",
+        "\"  \"",
+        "\" p \"",
+        "\"\\n\"",
+        "\"\\u001b[0m\"",
+        "\"é\"",
+        "\"x y\"",
+        "\"\\ud800\"",
+        "1",
+        "null",
+        "true",
+        "[\"a\"]",
+        "{}",
+        "\"1\"",
+        "\"2\"",
+    ]
+    .iter()
+    .map(|v| (*v).to_string())
+    .chain([
+        format!("\"{}\"", "v".repeat(1025)),
+        format!("\"{}\"", "v".repeat(1024)),
+    ])
+    .collect();
+    let spaces = ["", " ", "\n", "\t", "  "];
+    if rng.below(5) == 0 {
+        let tokens = [
+            "{", "}", "[", "]", ",", ":", "\"", "a", "1", " ", "\\", "null", "\"a\"", "mount=/",
+            "\u{0}", "'",
+        ];
+        return (0..rng.below(12))
+            .map(|_| tokens[rng.below(tokens.len())])
+            .collect();
+    }
+    let pairs = rng.below(19);
+    let mut text = String::new();
+    if rng.below(12) == 0 {
+        text.push_str(["x", " ", "\n", "[", "\u{feff}"][rng.below(5)]);
+    }
+    text.push_str(spaces[rng.below(spaces.len())]);
+    text.push('{');
+    for i in 0..pairs {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push_str(rng.pick(&keys));
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push(':');
+        text.push_str(spaces[rng.below(spaces.len())]);
+        text.push_str(rng.pick(&values));
+    }
+    if rng.below(15) == 0 {
+        text.push(',');
+    }
+    if rng.below(40) != 0 {
+        text.push('}');
+    }
+    text.push_str(spaces[rng.below(spaces.len())]);
+    if rng.below(30) == 0 {
+        text.push_str(" trailing");
+    }
+    text
+}
+
+/// The validator and the evaluator never disagree about what a filter means:
+///
+/// * accepted: the evaluator parses it to the same pairs, and selects exactly the label sets that
+///   hold every pair;
+/// * rejected and not parsable: the evaluator selects nothing;
+/// * rejected but parsable (a repeated key, an empty value, a size limit): the evaluator keeps
+///   treating it as it always did, so such a filter that is already stored does not go quiet.
+#[test]
+fn the_validator_and_the_evaluator_agree_on_a_generated_corpus() {
+    let id = Uuid::new_v4(); // one id: a corpus of broken filters must not fill the log memory
+    let mut rng = Corpus(0x9E37_79B9_7F4A_7C15);
+    let (mut accepted, mut rejected_parsable, mut unparsable) = (0, 0, 0);
+    let mut reasons = std::collections::BTreeSet::new();
+    for _ in 0..40_000 {
+        let text = generated_filter(&mut rng);
+        let verdict = validate_dimension_filter(&text);
+        let evaluator = serde_json::from_str::<HashMap<String, String>>(&text).ok();
+        if let Err(reason) = &verdict {
+            reasons.insert(*reason);
+        }
+        match (&verdict, &evaluator) {
+            (Ok(()), Some(map)) => {
+                accepted += 1;
+                let FilterPairs(pairs) =
+                    serde_json::from_str(&text).expect("an accepted filter parses");
+                assert_eq!(
+                    pairs.len(),
+                    map.len(),
+                    "accepted with a repeated key: {text:?}"
+                );
+                assert!(matches_dimension_filter(id, Some(&text), map), "{text:?}");
+                let mut extra = map.clone();
+                extra.insert("zz-other".to_string(), "x".to_string());
+                assert!(
+                    matches_dimension_filter(id, Some(&text), &extra),
+                    "{text:?}"
+                );
+                if !map.is_empty() {
+                    assert!(
+                        !matches_dimension_filter(id, Some(&text), &HashMap::new()),
+                        "{text:?}"
+                    );
+                    for key in map.keys() {
+                        let mut changed = map.clone();
+                        changed.insert(key.clone(), format!("{}!", map[key]));
+                        assert!(
+                            !matches_dimension_filter(id, Some(&text), &changed),
+                            "{text:?}"
+                        );
+                        let mut missing = map.clone();
+                        missing.remove(key);
+                        assert!(
+                            !matches_dimension_filter(id, Some(&text), &missing),
+                            "{text:?}"
+                        );
+                    }
+                }
+            }
+            (Ok(()), None) => {
+                panic!("accepted by the routes, not parsed by the evaluator: {text:?}")
+            }
+            (Err(_), None) => {
+                unparsable += 1;
+                for set in [
+                    HashMap::new(),
+                    labels(&[("a", "1")]),
+                    labels(&[("mount", "/data"), ("iface", "eth0")]),
+                ] {
+                    assert!(!matches_dimension_filter(id, Some(&text), &set), "{text:?}");
+                }
+            }
+            (Err(_), Some(map)) => {
+                rejected_parsable += 1;
+                assert!(!map.is_empty(), "`{{}}` is valid: {text:?}");
+                assert!(matches_dimension_filter(id, Some(&text), map), "{text:?}");
+                assert!(
+                    !matches_dimension_filter(id, Some(&text), &HashMap::new()),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+    // the corpus is not vacuous: every branch and every reason of the validator was reached
+    assert!(accepted > 500, "accepted {accepted}");
+    assert!(
+        rejected_parsable > 2_000,
+        "rejected but parsable {rejected_parsable}"
+    );
+    assert!(unparsable > 2_000, "unparsable {unparsable}");
+    for reason in [
+        "is too long",
+        "must be a JSON object of string keys to string values",
+        "has too many keys",
+        "has an empty key",
+        "has a key with leading or trailing whitespace",
+        "has an empty value",
+        "has a control character in a key or value",
+        "has a key or value that is too long",
+        "repeats a key",
+    ] {
+        assert!(
+            reasons.contains(reason),
+            "never produced: {reason}; saw {reasons:?}"
+        );
+    }
+}
+
+/// Every filter the alert-rule form (frontend alert-rule-list.component.ts) can put in
+/// `dimensionFilterJson`: the text typed into the process-metric field as it is, the
+/// `JSON.stringify({ cmdline })` of a `proc.x::pattern` key, the `JSON.stringify({ subject })` of
+/// an SSL rule, and nothing at all for an empty field (the form sends `undefined`, never `""`).
+#[test]
+fn every_filter_the_alert_rule_form_can_send_is_judged_as_documented() {
+    let id = Uuid::new_v4();
+    // the placeholders of the field, typed as is
+    for (typed, pairs) in [
+        (r#"{"mount":"/"}"#, ("mount", "/")),
+        (r#"{"iface":"eth0"}"#, ("iface", "eth0")),
+        (r#"{"device":"sda"}"#, ("device", "sda")),
+        (r#"{"core":"0"}"#, ("core", "0")),
+        (r#"{"vhost":"example.com"}"#, ("vhost", "example.com")),
+        (r#"{"exe":"/usr/sbin/mysqld"}"#, ("exe", "/usr/sbin/mysqld")),
+        (
+            r#"{"cmdline":"/usr/sbin/mysqld"}"#,
+            ("cmdline", "/usr/sbin/mysqld"),
+        ),
+        // a value typed with blanks around it is a value with blanks: it is accepted and the
+        // evaluator compares it as typed (so it selects only a label that has the same blanks)
+        (
+            r#"{"exe":" /usr/sbin/mysqld "}"#,
+            ("exe", " /usr/sbin/mysqld "),
+        ),
+    ] {
+        assert_eq!(validate_dimension_filter(typed), Ok(()), "{typed}");
+        assert!(
+            matches_dimension_filter(id, Some(typed), &labels(&[pairs])),
+            "{typed}"
+        );
+    }
+    assert!(!matches_dimension_filter(
+        id,
+        Some(r#"{"exe":" /usr/sbin/mysqld "}"#),
+        &labels(&[("exe", "/usr/sbin/mysqld")])
+    ));
+    // a pattern after `::` and an SSL subject are wrapped by JSON.stringify, so they are always
+    // well-formed JSON; what remains is the value rules
+    let long_ok = "x".repeat(MAX_FILTER_VALUE_BYTES);
+    let long_bad = "x".repeat(MAX_FILTER_VALUE_BYTES + 1);
+    for field in ["cmdline", "subject"] {
+        for ok in [
+            "/usr/sbin/mysqld",
+            "nginx: master process /usr/sbin/nginx",
+            "C:\\Program Files\\app.exe",
+            "a \"quoted\" arg",
+            "/дані/ünï",
+            "日本語 😀",
+            "*.example.com",
+            " leading",
+            "trailing ",
+            "a  b",
+            long_ok.as_str(),
+        ] {
+            let text = serde_json::json!({ field: ok }).to_string();
+            assert_eq!(validate_dimension_filter(&text), Ok(()), "{text}");
+            assert!(
+                matches_dimension_filter(id, Some(&text), &labels(&[(field, ok)])),
+                "{text}"
+            );
+        }
+        // rejected on purpose; the typed text of a user who pasted a tab or a line break
+        for bad in [
+            " ",
+            "   ",
+            "\t",
+            "a\tb",
+            "line one\nline two",
+            "\u{7f}",
+            "\u{85}",
+            long_bad.as_str(),
+        ] {
+            let text = serde_json::json!({ field: bad }).to_string();
+            assert!(validate_dimension_filter(&text).is_err(), "{text}");
+        }
+    }
+    // JSON.stringify writes a lone surrogate as an escape that does not parse: the evaluator could
+    // not read it (it used to select everything), the route now says so
+    let lone = r#"{"cmdline":"\ud800"}"#;
+    assert!(validate_dimension_filter(lone).is_err());
+    assert!(!matches_dimension_filter(
+        id,
+        Some(lone),
+        &labels(&[("cmdline", "x")])
+    ));
+    // free text typed into the process field that is not JSON
+    for typed in [
+        "exe=nginx",
+        "/usr/sbin/mysqld",
+        "nginx",
+        "{'exe':'x'}",
+        r#"{"exe":}"#,
+        "{exe:nginx}",
+    ] {
+        assert!(validate_dimension_filter(typed).is_err(), "{typed}");
+    }
+}
+
+/// PINNED (decided acceptable in QA): the once-per-rule memory never forgets a rule id, so a rule
+/// that is fixed and then broken AGAIN under the same id is silent the second time. That needs a
+/// write to the database that bypasses the routes (they reject a malformed filter), and a restart
+/// of the evaluator logs it again.
+#[test]
+fn a_rule_fixed_after_it_was_logged_selects_again_and_a_later_break_is_not_logged_twice() {
+    let log = capture_warnings();
+    let id = Uuid::new_v4();
+    let set = labels(&[("mount", "/data")]);
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert_eq!(log.lines_about(id).len(), 1);
+    assert!(matches_dimension_filter(
+        id,
+        Some(r#"{"mount":"/data"}"#),
+        &set
+    ));
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert!(!matches_dimension_filter(id, Some("mount=/data"), &set));
+    assert_eq!(log.lines_about(id).len(), 1, "{}", log.text());
+}
+
+/// Group and SSL rules go through the same filter: a group never fires while one of its rules has a
+/// malformed filter, an SSL rule with one selects no certificate, both are named once in the log
+/// (rule id only, no filter text, no subject) and both fire as soon as the filter is valid.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until_fixed() {
+    let log = capture_warnings();
+    let w = world().await;
+    let group = Uuid::new_v4();
+    w.biz
+        .execute(
+            "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+             VALUES ($1, $2, $3, 'cpu and disk', 300)",
+            &[&group, &w.id("owner_user_id"), &w.id("cluster_id")],
+        )
+        .await
+        .unwrap();
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(group))
+        .await;
+    let mut disk = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, Some(group))
+        .await;
+    disk.dimension_filter_json = Some("mount=/data".to_string());
+    let mut ssl = w
+        .rule("ssl.days_left", "Below", Some(30), None, 300, None)
+        .await;
+    ssl.dimension_filter_json = Some("subject:secret.example.com".to_string());
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    fn run(w: &World, seq: u64) -> TelemetryAccepted {
+        w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("cpu.total", &[], 99.0),
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+                ("disk.used_pct", &[("mount", "/var")], 99.0),
+                ("ssl.days_left", &[("subject", "secret.example.com")], 5.0),
+                ("ssl.days_left", &[("subject", "other.example.com")], 5.0),
+            ],
+        )
+    }
+
+    // the group has a rule that selects nothing, the SSL rule too: no incident however long
+    let rules = [cpu.clone(), disk.clone(), ssl.clone()];
+    for seq in 1..=6u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
+    let lines = [log.lines_about(disk.id), log.lines_about(ssl.id)];
+    assert_eq!((lines[0].len(), lines[1].len()), (1, 1), "{lines:?}");
+    let text = lines.concat().join("\n");
+    assert!(
+        !text.contains("secret.example.com") && !text.contains("/data"),
+        "{text}"
+    );
+
+    // the group's rule is fixed: the group fires (its other rule was breaching all along)
+    disk.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
+    let rules = [cpu.clone(), disk.clone(), ssl.clone()];
+    for seq in 7..=9u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE title LIKE 'Alert group%'")
+            .await,
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        1,
+        "the SSL rule is still broken"
+    );
+
+    // the SSL rule is fixed (the group incident is moved out of the cooldown): it fires
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '1 day'",
+            &[],
+        )
+        .await
+        .unwrap();
+    ssl.dimension_filter_json = Some(r#"{"subject":"secret.example.com"}"#.to_string());
+    let rules = [ssl.clone()];
+    for seq in 10..=12u64 {
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &run(&w, seq), &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(
+        log.lines_about(disk.id).len() + log.lines_about(ssl.id).len(),
+        2,
+        "no new line once fixed"
+    );
 }
