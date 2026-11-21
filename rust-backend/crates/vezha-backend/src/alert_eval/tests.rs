@@ -2451,3 +2451,7 @@ async fn a_still_breaching_incident_is_closed_when_the_window_is_warming_up_afte
     );
     assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
 }
+
+// VEZHA-110 independent QA
+mod qa110;
+mod qa110_real_run;
