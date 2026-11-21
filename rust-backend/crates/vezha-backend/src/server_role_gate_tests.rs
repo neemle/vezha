@@ -81,6 +81,29 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
                     forbidden(0x00030022),
                 ),
             };
+        // VEZHA-215: the live-telemetry stream asks the same ladder as the container-logs
+        // gate whether the caller reads full process command lines, and answers a caller
+        // below it with `false` (redacted) where the gate refuses; an outsider is refused
+        // with the membership answer in both
+        let command_lines = caller_sees_full_command_lines(state, server, &case.auth)
+            .await
+            .map_err(|e| (e.status, e.code));
+        let want_command_lines = match case.expect {
+            Expect::Both => Ok(true),
+            Expect::ManagerOnly | Expect::Neither => Ok(false),
+            Expect::Outsider => Err((StatusCode::FORBIDDEN, 0x00030022)),
+        };
+        assert_eq!(
+            command_lines, want_command_lines,
+            "full command lines for {}",
+            case.label
+        );
+        assert_eq!(
+            command_lines == Ok(true),
+            logs.is_ok(),
+            "command lines and container logs must share one level for {}",
+            case.label
+        );
         assert_eq!(admin, want_admin, "admin gate for {}", case.label);
         assert_eq!(logs, want_logs, "container logs gate for {}", case.label);
         assert_eq!(manager, want_manager, "manager gate for {}", case.label);
@@ -109,6 +132,15 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
         assert_eq!(admin, manager, "unknown server, {}", case.label);
         assert_eq!(admin, forensics, "unknown server, {}", case.label);
         assert_eq!(admin, forensics_read, "unknown server, {}", case.label);
+        let command_lines = caller_sees_full_command_lines(state, unknown, &case.auth)
+            .await
+            .map_err(|e| (e.status, e.code));
+        assert_eq!(
+            command_lines.map(|_| Uuid::nil()),
+            admin,
+            "unknown server, command lines, {}",
+            case.label
+        );
         assert_eq!(
             admin.unwrap_err().0,
             StatusCode::NOT_FOUND,
