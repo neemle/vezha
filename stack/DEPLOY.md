@@ -158,6 +158,30 @@ address. The audit log always stores the full address.
 The agents' gRPC services (`enrollment`, `ingress`) are not covered by this setting; they read
 the forwarded header on their own (geo-blocking of agents).
 
+### Tunnel ownership over NATS: `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` (optional, after a rolling upgrade)
+
+A terminal / VNC / docker-exec session whose browser socket is on another node than the agent's
+stream travels over NATS. Since VEZHA-174 the ingress node publishes agent output only for a
+session a browser node opened for **that** agent, on
+`vezha.tunnel-out.<session>.<kind>.<server id>`, and the browser node relays only messages that
+name the agent it opened the session for. No proto, HTTP or subscription change.
+
+| Variable | Default | Description |
+|---|---|---|
+| `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` | off | Read once at start by the node that holds the browser socket (`business-api`). `1` or `true` (any case): refuse `vezha.tunnel-out.<session>.<kind>` messages that name no owner. Anything else (including `yes`, `on`) leaves it off. |
+
+Why it is off by default: during a rolling upgrade an ingress node of the previous version still
+publishes the owner-less form, and a refusing browser node would blank the terminals fed by it.
+Owner-less messages are relayed and counted while the switch is off. Procedure: upgrade every
+node, then uncomment the variable in `stack.env` **and** the matching line of `business-api` in
+`stack.yml` (both are commented out in this repository; nothing changes until you decide), and
+redeploy `business-api`.
+
+Not covered: NATS itself has no authentication (VEZHA-210). Anything that can publish on NATS can
+still forge the owner token, start a session for any agent, or use the owner-less form while the
+switch is off; the checks stop an authenticated **agent** feeding another agent's session, not a
+hostile NATS client. Refusals are logged without payload, at most one line per second per kind.
+
 ### Defaults (usually fine as-is)
 
 | Variable | Default | Description |

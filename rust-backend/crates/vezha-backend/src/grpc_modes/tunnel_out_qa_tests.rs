@@ -485,16 +485,25 @@ async fn a_flood_of_refused_frames_publishes_nothing_counts_each_and_leaves_the_
 }
 
 #[tokio::test]
-async fn the_sessions_a_node_never_stops_are_held_until_the_stream_ends() {
+async fn the_sessions_a_node_never_stops_are_held_up_to_the_cap_and_until_the_stream_ends() {
     // a browser node that crashes sends no stop: its sessions stay recorded for the agent's
-    // stream (no cap, no age limit) and go with the stream: this pins that bound
-    const STARTS: usize = 5_000;
-    let rig = rig().await;
-    for _ in 0..STARTS {
+    // stream, up to NATS_SESSIONS_PER_SERVER_MAX per server (VEZHA-174 TL), and go with the stream
+    let starts = NATS_SESSIONS_PER_SERVER_MAX + 100;
+    let mut rig = rig().await;
+    for _ in 0..starts {
         rig.ask(&rig.b, &session(), "start-terminal", b"").await;
     }
     rig.ask(&rig.a, &session(), "start-terminal", b"").await;
-    assert_eq!(rig.hub.nats_session_count().await, STARTS + 1);
+    assert_eq!(
+        rig.hub.nats_session_count().await,
+        NATS_SESSIONS_PER_SERVER_MAX + 1,
+        "B is held at the cap, A has its own"
+    );
+    // the refused starts were not forwarded to the agent
+    let sent_to_b = rig.b.commands_received();
+    assert_eq!(sent_to_b.len(), NATS_SESSIONS_PER_SERVER_MAX, "{sent_to_b:?}");
+    let stats = rig.hub.tunnel_relay_stats();
+    assert_eq!(stats.start_refused, 100);
     assert!(
         rig.hub
             .deregister_if_current(rig.b.id, rig.b.generation)
@@ -504,6 +513,42 @@ async fn the_sessions_a_node_never_stops_are_held_until_the_stream_ends() {
         rig.hub.nats_session_count().await,
         1,
         "only A's session is left"
+    );
+}
+
+#[tokio::test]
+async fn at_the_cap_a_stop_frees_a_slot_and_a_repeated_start_of_a_recorded_session_is_kept() {
+    let mut rig = rig().await;
+    let mut sessions = Vec::new();
+    for _ in 0..NATS_SESSIONS_PER_SERVER_MAX {
+        let s = session();
+        rig.ask(&rig.b, &s, "start-terminal", b"").await;
+        sessions.push(s);
+    }
+    rig.b.commands_received();
+    // a new session is refused, nothing is sent to the agent, and its frames are not published
+    let refused = session();
+    rig.ask(&rig.b, &refused, "start-vnc", b"").await;
+    assert!(rig.b.commands_received().is_empty());
+    rig.frame(&rig.b, &refused, b"never").await;
+    assert!(rig.tunnel_out().await.is_empty());
+    // the same pair again is not a new session: still accepted and forwarded
+    rig.ask(&rig.b, &sessions[0], "start-terminal", b"").await;
+    assert_eq!(rig.b.commands_received().len(), 1);
+    assert_eq!(
+        rig.hub.nats_session_count().await,
+        NATS_SESSIONS_PER_SERVER_MAX
+    );
+    // a stop frees one slot, which the next start takes
+    rig.ask(&rig.b, &sessions[1], "stop-terminal", b"").await;
+    rig.ask(&rig.b, &refused, "start-vnc", b"").await;
+    rig.frame(&rig.b, &refused, b"now").await;
+    let out = rig.tunnel_out().await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].payload, b"now");
+    assert_eq!(
+        rig.hub.nats_session_count().await,
+        NATS_SESSIONS_PER_SERVER_MAX
     );
 }
 

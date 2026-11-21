@@ -1188,6 +1188,16 @@ contains a certificate, a key, the test identity secret or a port.
     it: a session is swept with the stream generation it was started on, but a frame carries no generation. The
     counters are in-process (the running total is in every refusal's log line); they are not exported on `/metrics`
     (the ingress mode serves none).
+  - **Bounds** (QA and TL of VEZHA-174; `tunnel_out_qa_tests.rs`): a refusal logs at most one warn line per second
+    per kind (`RefusalLogGate`; the line says how many it held back, the counters count every refusal), so a
+    hostile agent cannot write a line per frame. The record is capped at 512 sessions per server
+    (`NATS_SESSIONS_PER_SERVER_MAX`): a browser node that crashes without a stop, or a start flood, can hold at most
+    that many entries per agent until a stop or the stream's end; a start beyond the cap is refused (counted, logged,
+    not forwarded to the agent), a repeated start of a recorded pair and the sessions of other agents are not
+    affected, a stop frees a slot. `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` accepts only `1` and `true`. The switch is
+    documented for operators in `stack/DEPLOY.md` ("Tunnel ownership over NATS"; commented lines in `stack.env` /
+    `stack.yml`, production unchanged). A real multi-node run with a real NATS server was not made: the QA run used
+    an in-process NATS stub with the real client.
 - **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
   silent for an hour stays registered; behind a TCP forwarder that swallows every
   byte (`Blackhole`) the server drops the agent only after the h2 keep-alive

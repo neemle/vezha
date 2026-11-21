@@ -152,6 +152,10 @@ pub(crate) enum NatsSessionRecord {
     /// The session id is not a token a subject can carry (empty, long, or other characters than
     /// `[A-Za-z0-9_-]`): the browser side uses UUIDs.
     Invalid,
+    /// The server already has [`NATS_SESSIONS_PER_SERVER_MAX`] sessions recorded (stale ones of a
+    /// browser node that crashed without a stop, or a start flood): no further one is recorded
+    /// until one is stopped or the stream ends.
+    LimitReached,
 }
 
 /// What the agent-to-NATS direction does with one tunnel frame an agent sent
@@ -169,6 +173,13 @@ pub(crate) enum TunnelFrameRoute {
 
 /// The longest session id a NATS tunnel start is recorded for (a UUID is 36).
 const NATS_SESSION_ID_MAX: usize = 128;
+
+/// The most NATS tunnel sessions recorded for one server at a time (VEZHA-174 TL). The record
+/// lives until the session's stop or the stream's end, so a browser node that crashes without a
+/// stop (or a hostile NATS publisher, VEZHA-210) would otherwise grow it for as long as the
+/// agent's stream lives. A person opens a handful of terminals / VNC / exec sessions per server;
+/// this is far above that, and small enough that a flood holds some tens of KiB per agent.
+const NATS_SESSIONS_PER_SERVER_MAX: usize = 512;
 
 /// The least time between two warn lines of one kind of refusal (VEZHA-174 QA).
 const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
@@ -243,7 +254,8 @@ pub(crate) struct TunnelRelayStats {
     /// Frames dropped before NATS: no node session and no hub tunnel of that id (a session that
     /// never existed, one that was just stopped, or an id that is no session id at all).
     pub refused_unknown: u64,
-    /// Start messages not acted on: the session id belongs to another server, or is no valid id.
+    /// Start messages not acted on: the session id belongs to another server, is no valid id, or
+    /// the server is at its cap of recorded sessions.
     pub start_refused: u64,
     /// Messages the consumer dropped: they name an owner other than the session's server.
     pub out_wrong_owner: u64,
@@ -1543,11 +1555,23 @@ impl AgentHub {
             return NatsSessionRecord::Invalid;
         }
         let mut sessions = self.nats_sessions.write().await;
-        if sessions
-            .get(session_id)
-            .is_some_and(|session| session.server_id != server_id)
-        {
-            return NatsSessionRecord::Conflict;
+        match sessions.get(session_id) {
+            Some(session) if session.server_id != server_id => {
+                return NatsSessionRecord::Conflict;
+            }
+            // a repeated start of a recorded pair is never refused by the cap (it is not a new
+            // session); anything else is counted per server. A start is rare (a person opened a
+            // session), so the scan under the lock costs nothing on the frame path.
+            Some(_) => {}
+            None => {
+                let open = sessions
+                    .values()
+                    .filter(|session| session.server_id == server_id)
+                    .count();
+                if open >= NATS_SESSIONS_PER_SERVER_MAX {
+                    return NatsSessionRecord::LimitReached;
+                }
+            }
         }
         let generation = self
             .connections
