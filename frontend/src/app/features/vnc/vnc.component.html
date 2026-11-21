@@ -17,6 +17,10 @@
       </div>
     }
 
+    @if (restartBanner.visible()) {
+      <div class="restart-banner" role="status">{{ 'sessionRestart.banner' | translate }}</div>
+    }
+
     @if (isWindows() && rdpState() === 'connected') {
       <div class="rdp-toolbar">
         <button nz-button nzSize="small" type="button" (click)="sendCtrlAltDel()">

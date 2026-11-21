@@ -21,6 +21,7 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
+import { RestartBanner } from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
 /**
@@ -111,6 +112,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly micWanted = signal(false);
   readonly micError = signal('');
 
+  /** VEZHA-242: "agent restarted: new session" notice (role=status). */
+  readonly restartBanner = new RestartBanner();
+
   private wsConn: ReconnectingConnection | null = null;
   private canvasWidth = 0;
   private canvasHeight = 0;
@@ -142,6 +146,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.stopMic();
+    this.restartBanner.hide();
     this.resizeObserver?.disconnect();
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.lastLogin = null;
@@ -279,8 +284,17 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         // a 403/404 means access was revoked and the socket stops retrying.
         accessProbeUrl: serverAccessProbeUrl(this.clusterId(), this.serverId()),
         onRevoked: () => {
+          this.restartBanner.hide();
           this.connected.set(false);
           this.revoked.set(true);
+        },
+        // VEZHA-242: the agent opened a NEW VNC/RDP session. The canvas
+        // cannot keep a session, so say so for a few seconds. Never for the
+        // first connect (the service does not call this) or after a
+        // revocation.
+        onReconnected: () => {
+          if (this.revoked()) return;
+          this.restartBanner.show();
         },
         // VNC frames arrive ~10 fps, so anything past 10 s of silence
         // is almost certainly a stall. Be more aggressive than the

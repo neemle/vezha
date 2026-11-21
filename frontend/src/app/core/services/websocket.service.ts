@@ -50,6 +50,16 @@ export interface ReconnectingOptions {
   maxBackoffMs?: number;
   /** Called every time the socket opens (including reconnects). */
   onOpen?: (ctx: { reconnect: boolean; attempt: number }) => void;
+  /**
+   * VEZHA-242: called once per successful RE-open, right after `onOpen`: the
+   * socket that just opened replaced one that ended, so the agent side is a
+   * NEW session (a new shell / a fresh VNC session). Never called for the
+   * first open, and never after `close()` or a revocation stop (those detach
+   * the socket handlers first). Views use it to show "agent restarted: new
+   * session" instead of keeping their own first-connect state. `attempt` is
+   * the number of retries that preceded this open.
+   */
+  onReconnected?: (ctx: { attempt: number }) => void;
   /** Called for every inbound message. */
   onMessage?: (ev: MessageEvent) => void;
   /** Called when a reconnect is scheduled (after close or stale). */
@@ -422,6 +432,8 @@ export class WebSocketService {
         const reconnect = hadFirstOpen;
         hadFirstOpen = true;
         opts.onOpen?.({ reconnect, attempt });
+        // VEZHA-242: a re-open is a new agent-side session.
+        if (reconnect) opts.onReconnected?.({ attempt });
         // A successful connection resets the back-off ladder.
         attempt = 0;
         armWatchdog();
