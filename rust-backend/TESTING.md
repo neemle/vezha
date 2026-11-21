@@ -1723,6 +1723,59 @@ a piece of the string (`invalid connection string segment: <segment>`); it is de
 can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
 name the position of the segment, not its text).
 
+### Agent text is stored bounded and clean (VEZHA-169)
+
+The text an agent sends about itself is client-supplied. What is stored: the join request's
+`hostname` (the server's `name` and `hostname`) and `os`, the hello's `agent_version` and `arch`
+(`hostname`, `os_version`, `proxy_type`, `local_ips` of the hello are not stored). One sanitiser,
+`hello_text::sanitize_hello_text`, runs where the text becomes stored values: in `JoinWithOtp` once
+the code is accepted, and in `resolve_admission` once the identity HMAC is verified (the HMAC covers
+the raw `session_id`, nonce and timestamp, so nothing is sanitised before it). Limits in bytes:
+hostname 253, agent_version 64, os and arch 128. Dropped: control characters (NUL, tab, newlines,
+DEL, C1), the bidi controls (U+061C, U+200E/F, U+202A..E, U+2066..9), U+2028/9 and U+FEFF; the
+value is trimmed and cut at a character boundary; markup is kept as inert text (the UI escapes it).
+The hello and the join are never refused for their text; a hostname with nothing left is `unknown`,
+a version with nothing left is NULL, an arch with nothing left keeps its old value. Existing rows
+are not rewritten. Tests: `hello_text_tests` (unit), `grpc_ingress_tests::hello_text_db_tests`
+(database tier, the limits written as literal numbers), and the two snapshot rows that pinned the
+unbounded behaviour in `grpc/enrollment_join_matrix` and `grpc/handshake_matrix`. Frontend: an
+nz-modal string `nzContent` is rendered as HTML, so `server-list` escapes the name, hostname and
+agent version it puts there (spec `modals that name a server escape what the agent sent`).
+
+QA additions: (1) a string `nzContent` of `modal.confirm` (and a string `nzTitle` of a modal, and the
+string of a `message`) is rendered with `[innerHTML]` by ng-zorro 21, so every server-, cluster-,
+user- or agent-supplied value put into one goes through the ONE helper
+`frontend/src/app/core/utils/escape-html.ts` (spec `escape-html.spec.ts`; the five private copies are
+gone): `cluster-list`, `cluster-detail`, `admin-customers` (e-mail, also as the `{{email}}` parameter of
+the translated confirmations), `channel-list` (channel type) and the agent-reported error of the
+container and service actions now escape, each with a spec. Angular's own sanitiser still strips
+scripts and event handlers from `[innerHTML]`, so the leak was markup injection, not script
+execution; the escape makes the text show as typed. (2) The `PUT .../servers/{id}` rename is bounded
+by the same sanitiser (name and alias, 253 bytes, cut never refused; snapshot cases
+`update_server_oversized_name_and_alias_are_cut_to_253_bytes` and
+`update_server_name_and_alias_lose_control_and_bidi_characters`). (3) Test
+`the_text_an_agent_sends_is_never_written_to_the_log` captures the process-wide warning log
+(`enrolment_otp_tests::capture_warnings`) over a join and a hello that carry a distinctive dirty text
+on the accepted and the refused paths and asserts no line holds it (the refused hello is the positive
+control: its line is there). Not covered: a value echoed at info or debug level (the capture is
+warn and up).
+
+TL additions: (1) `PUT .../servers/{id}` with `"alias":""` (or an alias that is empty once cleaned)
+now clears the alias: the `alias = NULL` statement has three placeholders and the call bound four
+parameters, so it answered 500 (VEZHA-66, pinned until now); the snapshot
+`update_server_empty_alias_clears_it` flipped to 200 with `"alias": null`, the pin is gone from
+`PINNED_QUESTIONABLE`, and the test
+`an_empty_alias_clears_the_alias_and_the_other_fields_of_the_same_call_still_apply` reads the row back.
+(2) The sanitiser also drops the invisible format characters that make one name read as another:
+U+00AD, U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180E, U+200B..U+200D, U+2060..U+206F, U+3164,
+U+FFA0 and the tag characters U+E0000..U+E007F; every one has a test. The variation selectors
+U+FE00..U+FE0F (emoji presentation) are kept. A zero width joiner is dropped from the agent's text
+(a hostname is an ASCII DNS name) and kept in the admin's name and alias only between two emoji
+(`sanitize_label_text`), so family and profession emoji survive a rename. Known cost: a zero width
+non-joiner in a Persian or Indic name is dropped too, and a subdivision flag shows as the plain
+black flag. Not covered: other blank-looking code points (U+2800 braille blank, the spaces of
+U+2000..U+200A inside a name are kept), and confusable letters of other scripts.
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed

@@ -19,6 +19,7 @@ use base64::Engine;
 use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
+use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,9 @@ mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
+mod hello_text;
+#[cfg(test)]
+mod hello_text_tests;
 #[cfg(test)]
 mod http_characterization_admin_tests;
 #[cfg(test)]
@@ -11727,10 +11731,18 @@ async fn update_server(
         }
     }
 
-    // Normalize empty alias to None
-    let alias_value: Option<Option<String>> = payload
-        .alias
-        .map(|a| if a.is_empty() { None } else { Some(a) });
+    // VEZHA-169: a name or alias an admin types is bounded and cleaned like the text an agent
+    // sends (control and bidi characters dropped, cut at 253 bytes on a character boundary): it
+    // is never rejected, so a client that sent a plain name sees no change.
+    let mut payload = payload;
+    payload.name = payload
+        .name
+        .map(|n| sanitize_label_text(&n, SERVER_LABEL_MAX_BYTES));
+    // Normalize empty alias (also one that is empty once cleaned) to None
+    let alias_value: Option<Option<String>> = payload.alias.take().map(|a| {
+        let clean = sanitize_label_text(&a, SERVER_LABEL_MAX_BYTES);
+        if clean.is_empty() { None } else { Some(clean) }
+    });
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -11765,18 +11777,27 @@ async fn update_server(
                        agent_version, arch"
         };
 
-        let updated = client
-            .query_one(
-                sql,
-                &[
-                    &server_id,
-                    &payload.name,
-                    &payload.ingest_mode,
-                    &alias_param,
-                ],
-            )
-            .await
-            .map_err(|e| db_error("failed to update server", e))?;
+        // The set-null statement has three placeholders (id, name, ingest_mode): passing the
+        // alias as a fourth parameter made the driver refuse it and the call answered 500
+        // (VEZHA-169), so an empty alias never cleared.
+        let updated = if set_alias_null {
+            client
+                .query_one(sql, &[&server_id, &payload.name, &payload.ingest_mode])
+                .await
+        } else {
+            client
+                .query_one(
+                    sql,
+                    &[
+                        &server_id,
+                        &payload.name,
+                        &payload.ingest_mode,
+                        &alias_param,
+                    ],
+                )
+                .await
+        }
+        .map_err(|e| db_error("failed to update server", e))?;
         let server = server_from_row(&updated);
         let mut store = state.store.write().await;
         store.servers.insert(server.id, server.clone());

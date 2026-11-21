@@ -27,6 +27,7 @@ import { ServerService } from '../../core/api/server.service';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
 import { ServiceInfo } from '../../core/models/service.model';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-service-list',
@@ -117,7 +118,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
     if (svc.isAgent) return;
     this.modal.confirm({
       nzTitle: 'Stop Service',
-      nzContent: `Are you sure you want to stop <b>${this.escapeHtml(svc.displayName || svc.name)}</b>?`,
+      nzContent: `Are you sure you want to stop <b>${escapeHtml(svc.displayName || svc.name)}</b>?`,
       nzOkText: 'Stop',
       nzOkDanger: true,
       nzOnOk: () => this.executeAction(svc, 'stop'),
@@ -127,7 +128,7 @@ export class ServiceListComponent implements OnInit, OnDestroy {
   onRestart(svc: ServiceInfo): void {
     this.modal.confirm({
       nzTitle: 'Restart Service',
-      nzContent: `Are you sure you want to restart <b>${this.escapeHtml(svc.displayName || svc.name)}</b>?`,
+      nzContent: `Are you sure you want to restart <b>${escapeHtml(svc.displayName || svc.name)}</b>?`,
       nzOkText: 'Restart',
       nzOnOk: () => this.executeAction(svc, 'restart'),
     });
@@ -153,28 +154,20 @@ export class ServiceListComponent implements OnInit, OnDestroy {
           if (result.success) {
             this.message.success(`Service ${action} successful`);
           } else {
-            this.message.error(result.error || `Service ${action} failed`);
+            // the text the agent reported is shown as text: a message renders a string as HTML
+            this.message.error(escapeHtml(result.error || `Service ${action} failed`));
           }
         },
         error: (err: unknown) => {
           this.actionLoading.set(null);
           if (err instanceof HttpErrorResponse) {
             const body = err.error as { error?: string } | null;
-            this.message.error(body?.error || `Service ${action} failed`);
+            this.message.error(escapeHtml(body?.error || `Service ${action} failed`));
           } else {
             this.message.error(`Service ${action} failed`);
           }
         },
       });
-  }
-
-  private escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   private loadServer(): void {

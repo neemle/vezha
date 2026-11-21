@@ -36,6 +36,7 @@ import {
 import { Cluster, ClusterMember } from '../../core/models/cluster.model';
 import { NotificationChannel } from '../../core/models/notification.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 interface MetricOption {
   key: string;
@@ -415,7 +416,7 @@ export class AlertRuleListComponent implements OnInit {
   onDeleteGroup(group: AlertRuleGroup): void {
     this.modal.confirm({
       nzTitle: 'Delete Alert Group',
-      nzContent: `Delete group "${this.escapeHtml(group.name)}"? Rules in this group will become standalone.`,
+      nzContent: `Delete group "${escapeHtml(group.name)}"? Rules in this group will become standalone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
@@ -622,7 +623,7 @@ export class AlertRuleListComponent implements OnInit {
   onDelete(rule: AlertRule): void {
     this.modal.confirm({
       nzTitle: 'Delete Alert Rule',
-      nzContent: `Are you sure you want to delete the alert rule for "${this.escapeHtml(rule.metricKey)}"?`,
+      nzContent: `Are you sure you want to delete the alert rule for "${escapeHtml(rule.metricKey)}"?`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
@@ -764,15 +765,6 @@ export class AlertRuleListComponent implements OnInit {
         next: (channels) => this.channels.set(channels),
         error: () => { /* non-critical */ },
       });
-  }
-
-  private escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   private getEmptyForm(): RuleFormState {

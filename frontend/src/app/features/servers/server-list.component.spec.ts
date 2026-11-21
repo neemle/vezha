@@ -794,4 +794,45 @@ describe('ServerListComponent', () => {
       }
     });
   });
+
+  // VEZHA-169: nz-modal renders a string `nzContent` as HTML; the server name, the hostname and the
+  // agent version are text the agent sent, so a modal that names the server must escape them.
+  describe('modals that name a server escape what the agent sent', () => {
+    const hostile: Server = {
+      ...mockServers[0],
+      name: '<img src=x onerror=alert(1)>"&',
+      hostname: '<script>alert(2)</script>',
+      agentVersion: '<b onmouseover=alert(3)>1.0</b>',
+      latestAgentVersion: '<i>2.0</i>',
+    };
+
+    function contentOf(call: () => void): string {
+      call();
+      const options = modalSpy.confirm.mock.calls[0][0];
+      return options.nzContent as string;
+    }
+
+    it('the upgrade confirmation shows the name and both versions as text', () => {
+      const html = contentOf(() => component.upgradeAgent(hostile));
+      expect(html).not.toMatch(/<(img|script|b|i)\b/i);
+      expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&amp;');
+      expect(html).toContain('&lt;b onmouseover=alert(3)&gt;1.0&lt;/b&gt;');
+      expect(html).toContain('&lt;i&gt;2.0&lt;/i&gt;');
+    });
+
+    it('the delete confirmation shows the name as text, and the hostname when there is no name', () => {
+      const html = contentOf(() => component.confirmDelete(hostile));
+      expect(html).not.toMatch(/<(img|script)\b/i);
+      expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&amp;');
+      modalSpy.confirm.mockClear();
+      const byHostname = contentOf(() => component.confirmDelete({ ...hostile, name: '' }));
+      expect(byHostname).not.toMatch(/<script\b/i);
+      expect(byHostname).toContain('&lt;script&gt;alert(2)&lt;/script&gt;');
+    });
+
+    it('an ordinary name and version are shown unchanged', () => {
+      const html = contentOf(() => component.upgradeAgent(mockServers[0]));
+      expect(html).toContain('"web-01" from 0.2.0 to 0.2.0?');
+    });
+  });
 });

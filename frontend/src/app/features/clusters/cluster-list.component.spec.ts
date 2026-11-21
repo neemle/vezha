@@ -131,4 +131,23 @@ describe('ClusterListComponent', () => {
     component.showCreateForm.set(true);
     expect(component.showCreateForm()).toBe(true);
   });
+
+  // VEZHA-169: a string `nzContent` is rendered as HTML, and a cluster name is text a user typed
+  describe('the delete confirmation shows the cluster name as text', () => {
+    it('escapes markup in the name', () => {
+      component.confirmDelete({ ...mockClusters[0], name: '<img src=x onerror=alert(1)>"&\'' });
+
+      const html = modalSpy.confirm.mock.calls[0][0].nzContent as string;
+      expect(html).not.toMatch(/<img/i);
+      expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&quot;&amp;&#39;');
+    });
+
+    it('shows an ordinary name unchanged', () => {
+      component.confirmDelete(mockClusters[0]);
+
+      expect(modalSpy.confirm.mock.calls[0][0].nzContent).toBe(
+        'Are you sure you want to delete "Production"? This cannot be undone.',
+      );
+    });
+  });
 });

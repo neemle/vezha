@@ -193,10 +193,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
     ),
     (
-        "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY LOW. Agent-supplied text is stored verbatim with no length or character limit: a 100 000-byte hostname becomes the server's name and hostname, a hostname with a newline and markup is stored as is, a 100 000-byte agent_version is written to `servers.agent_version` (up to the 4 MiB message limit per hello, per server). Proof: snapshot rows (VEZHA-169)",
-    ),
-    (
         "connections_that_never_authenticate_are_never_timed_out_and_not_limited",
         "SEVERITY MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
     ),
@@ -1500,7 +1496,7 @@ async fn enrollment_join_matrix() {
     add(join_row(
         &world,
         &client,
-        "valid OTP, hostname 100000 bytes (no length limit)",
+        "valid OTP, hostname 100000 bytes (cut to 253, VEZHA-169)",
         "c_main",
         Some(("222222", FUTURE)),
         {
@@ -1513,7 +1509,7 @@ async fn enrollment_join_matrix() {
     add(join_row(
         &world,
         &client,
-        "valid OTP, hostname with a newline and markup",
+        "valid OTP, hostname with a newline and markup (the newline is dropped, the markup kept as text)",
         "c_main",
         Some(("222222", FUTURE)),
         {
@@ -4002,7 +3998,7 @@ async fn handshake_matrix() {
             hello_row(
                 w,
                 &ingress,
-                "agent_version of 100000 bytes (stored as sent)",
+                "agent_version of 100000 bytes (cut to 64, VEZHA-169)",
                 "s_total",
                 hello,
                 &[],
@@ -10178,3 +10174,6 @@ fn the_geoip_builder_produces_a_database_the_reader_accepts() {
     assert_eq!(lookup("100.65.9.9").as_deref(), Some("KP"));
     assert_eq!(lookup("8.8.8.8"), None, "an address with no record");
 }
+
+#[cfg(test)]
+mod hello_text_db_tests;

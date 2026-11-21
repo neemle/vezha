@@ -27,6 +27,7 @@ import {
 } from '../../core/models/cluster.model';
 import { CHART_GROUPS, DEFAULT_CHART_IDS } from '../../core/models/chart-groups';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-cluster-detail',
@@ -225,7 +226,7 @@ export class ClusterDetailComponent implements OnInit {
 
     this.modal.confirm({
       nzTitle: 'Delete Cluster',
-      nzContent: `Are you sure you want to delete "${c.name}"? This action cannot be undone.`,
+      nzContent: `Are you sure you want to delete "${escapeHtml(c.name)}"? This action cannot be undone.`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {
