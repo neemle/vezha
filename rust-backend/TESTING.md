@@ -184,7 +184,7 @@ userinfo failure never reaches the verifier: the request is refused with 401 fir
 
 `connect_postgres` gives up after 10 s (`POSTGRES_CONNECT_TIMEOUT`: the TCP connect, the
 handshake and the authentication together), so a database that drops packets or accepts
-and never answers fails the pool's reconnect with 500 `0x00090001` instead of holding the
+and never answers fails the pool's reconnect with 503 `0x00090001` (VEZHA-214; it was a 500) instead of holding the
 request for the operating system's connect timeout. Two plain tests in `db_fault_harness.rs`
 pin it (a silent listener fails within a short bound; a refused connection still fails at
 once).
@@ -366,7 +366,7 @@ Decisions of the TL review of VEZHA-218 (what the design does NOT do, on purpose
 
 - A connection a tick gave up on is condemned even if it is still open, and when the replacement
   cannot be made (the database refuses, or does not answer) every caller gets the pool's error
-  (`0x00090001`, an HTTP 500 "database temporarily unavailable") instead of the old connection. A condemned connection is suspect by
+  (`0x00090001`, an HTTP 503 "database temporarily unavailable" with `Retry-After`; a 500 before VEZHA-214) instead of the old connection. A condemned connection is suspect by
   definition: a statement on it may never be answered (the very case that condemns), and a caller
   answered with that error at once is better served than one that hangs on a dead socket for as long as
   the operating system takes. Callers that queue on a reconnect that FAILS share its failure

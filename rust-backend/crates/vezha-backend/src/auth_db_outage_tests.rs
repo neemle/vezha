@@ -41,6 +41,8 @@ const ERR_MISSING_TOKEN: &str = "0x00010023";
 const ERR_METRICS_MISSING_TOKEN: &str = "0x000A0001";
 /// `PgPool::get` could not reconnect (answered by the FIRST lookup).
 const ERR_POOL_UNAVAILABLE: &str = "0x00090001";
+/// The `Retry-After` of every 503 an `ApiError` answers (VEZHA-214).
+const RETRY_AFTER: &str = "5";
 /// A statement of the FIRST lookup failed.
 const ERR_FIRST_LOOKUP_FAILED: &str = "0x00FF0002";
 
@@ -193,6 +195,51 @@ async fn a_failing_query_refuses_the_account() {
         log.contains("fault-endpoint-secret"),
         "the cause is in the log: {log}"
     );
+}
+
+/// VEZHA-214: the pool that cannot hand out a connection answers the same kind of 503 as the
+/// status lookup, with the pool's own code kept and a `Retry-After`; it used to be a 500.
+#[tokio::test]
+async fn a_pool_that_cannot_connect_answers_503_with_retry_after() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "outage-test").await.unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    let err = pool
+        .get()
+        .await
+        .err()
+        .expect("the pool cannot get a client");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, 0x0009_0001);
+    assert_eq!(err.message, "database temporarily unavailable");
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get("retry-after").map(|v| v.as_bytes()),
+        Some(RETRY_AFTER.as_bytes())
+    );
+}
+
+/// `Retry-After` belongs to the 503 only: no other `ApiError` carries it.
+#[test]
+fn only_a_503_carries_retry_after() {
+    for (error, expected) in [
+        (ApiError::service_unavailable(1, "x"), true),
+        (ApiError::pool_unavailable(), true),
+        (account_status_unavailable(), true),
+        (ApiError::internal(1, "x"), false),
+        (ApiError::forbidden(1, "x"), false),
+        (ApiError::too_many_requests(1, "x"), false),
+    ] {
+        let status = error.status;
+        let response = error.into_response();
+        assert_eq!(
+            response.headers().get("retry-after").is_some(),
+            expected,
+            "{status}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +442,7 @@ fn assert_refused_as_unavailable(response: &HttpResponse, what: &str) {
         body["error"], "account status temporarily unavailable",
         "{what}"
     );
+    assert_eq!(response.header("retry-after"), Some(RETRY_AFTER), "{what}");
     let text = response.text().to_lowercase();
     for marker in LEAK_MARKERS {
         assert!(!text.contains(marker), "{what}: {marker:?} in {text}");
@@ -500,13 +548,15 @@ async fn db_an_outage_before_the_request_is_already_refused_by_the_first_lookup(
     for (email, token) in &tokens {
         for route in [ME_ROUTE, USER_ROUTE, ADMIN_ROUTE, METRICS_ROUTE] {
             let response = world.get(route, token).await;
+            // VEZHA-214: a 503 with Retry-After (it was a 500), the pool's own code kept
             assert_eq!(
                 response.status,
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "{email} {route}: {}",
                 response.text()
             );
             assert_eq!(response.json()["code"], ERR_POOL_UNAVAILABLE);
+            assert_eq!(response.header("retry-after"), Some(RETRY_AFTER));
             bodies.insert(response.text());
         }
     }
@@ -550,6 +600,38 @@ async fn db_an_outage_before_the_request_is_already_refused_by_the_first_lookup(
                 assert_eq!(response.json()["code"], code);
             }
         }
+    }
+}
+
+/// VEZHA-214: one outage, one kind of answer. The database that is gone BEFORE the request (the
+/// first lookup meets it: the pool's `0x00090001`) and the one that goes BETWEEN the lookups (the
+/// status lookup meets it: `0x00010028`) both answer 503 with the same `Retry-After`; the first
+/// used to be a 500.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_one_outage_answers_503_with_retry_after_whichever_lookup_meets_it() {
+    let world = World::new().await;
+    let token = world.token(&world.fx.outsider);
+    let between = world
+        .get_during(Fault::ConnectionLost, ME_ROUTE, &token)
+        .await;
+    assert!(between.fired, "the fault must have happened");
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    let before = world.get(ME_ROUTE, &token).await;
+    world.endpoint.restore();
+    for (what, response, code) in [
+        ("between the lookups", &between.response, "0x00010028"),
+        ("before the request", &before, ERR_POOL_UNAVAILABLE),
+    ] {
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["code"], code, "{what}");
+        assert_eq!(response.header("retry-after"), Some(RETRY_AFTER), "{what}");
     }
 }
 

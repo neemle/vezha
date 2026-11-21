@@ -213,7 +213,7 @@ async fn the_failure_is_logged_on_the_server() {
     // string, a host) can be added to it unnoticed (QA of VEZHA-182)
     assert!(
         line.ends_with(
-            "grpc: business database unavailable err=ApiError { status: 500, code: 589825, \
+            "grpc: business database unavailable err=ApiError { status: 503, code: 589825, \
              message: \"database temporarily unavailable\" }"
         ),
         "the error itself (the pool's, which logs its own cause as well), and nothing else: {line}"

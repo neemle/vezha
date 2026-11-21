@@ -341,10 +341,7 @@ impl PgPool {
         {
             // the reconnect this caller waited for failed: that is its answer too (see
             // `PoolHealth::connect_failures`); the next caller after it tries again
-            return Err(ApiError::internal(
-                0x00090001,
-                "database temporarily unavailable",
-            ));
+            return Err(ApiError::pool_unavailable());
         }
         info!("reconnecting to database");
         match connect_postgres(&self.conn_str, "reconnect").await {
@@ -361,10 +358,7 @@ impl PgPool {
                 self.health
                     .connect_failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(ApiError::internal(
-                    0x00090001,
-                    "database temporarily unavailable",
-                ));
+                return Err(ApiError::pool_unavailable());
             }
         }
         let current = self.client.read().await;
@@ -18552,7 +18546,26 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    /// The one answer of a database that cannot be reached (VEZHA-214): `PgPool::get` could not
+    /// hand out a connection (the reconnect failed or is being held off). A 503 like the status
+    /// check's `0x00010028`, so the same outage reads the same in whichever lookup meets it
+    /// first; the code stays the pool's own (`0x00090001`), which is in no snapshot and in the
+    /// logs and the alerts that already name it.
+    fn pool_unavailable() -> Self {
+        Self::service_unavailable(ERR_POOL_UNAVAILABLE, "database temporarily unavailable")
+    }
 }
+
+/// Code of the 503 `PgPool::get` answers when it cannot hand out a connection.
+const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;
+
+/// The `Retry-After` of every 503 an [`ApiError`] answers (VEZHA-214), in seconds. Short on
+/// purpose: the outages these answers describe are a restarting database or a dropped
+/// connection, and a client that backs off by this long (the frontend's refresh policy reads
+/// the header) neither hammers a recovering database nor waits long after it is back. A hint,
+/// not a promise. The owner may change the number here (one place).
+const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -18560,7 +18573,14 @@ impl IntoResponse for ApiError {
             "error": self.message,
             "code": format!("0x{:08X}", self.code),
         });
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS),
+            );
+        }
+        response
     }
 }
 
