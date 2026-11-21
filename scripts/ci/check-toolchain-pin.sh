@@ -21,7 +21,11 @@
 #      names the toolchain, a second source of the version);
 #   3. no tracked `*.sh` is CRLF in the index (`git ls-files --eol`; a working-tree scan outside a
 #      git checkout): .gitattributes converts on `git add`, this catches a script that arrives
-#      by another route (a rule change, a file added with the attribute bypassed).
+#      by another route (a rule change, a file added with the attribute bypassed);
+#   4. no Dockerfile is CRLF (the same two modes) and, in a git checkout, .gitattributes gives
+#      every tracked Dockerfile `text` and `eol=lf` (VEZHA-246): without it a Windows checkout with
+#      core.autocrlf=true could restage one as CRLF. The version literals of 1. are read with
+#      `grep -o` and are the same in CRLF and LF files, so this is what notices a CRLF Dockerfile.
 #
 # Fails closed: no file to scan, or no version literal found at all, is an error. Exit 0 and a
 # summary line otherwise. Needs bash, grep and awk only (the Linux runner, a Linux container).
@@ -147,8 +151,45 @@ if [ -n "$crlf" ]; then
   done <<<"$crlf"
 fi
 
+# 4. Dockerfiles are LF, and .gitattributes keeps them LF (VEZHA-246). Dockerfile.services, Dockerfile.tests
+# and docker/Dockerfile.agent-{macos,windows} were committed with CRLF; with core.autocrlf=true a Windows
+# `git add --renormalize` would restage any of them as CRLF unless an `eol=lf` attribute wins. The version
+# literals above are read with `grep -o` and tolerate CRLF, so this is the only thing that notices a CRLF
+# Dockerfile. In a git checkout: no tracked Dockerfile is crlf/mixed in the index, and `git check-attr`
+# gives every one of them `text: set` and `eol: lf` (a later `-text` or `eol=crlf` rule is caught as well);
+# outside git (an archive): no Dockerfile contains a CR.
+dockerfiles=()
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  while IFS= read -r f; do
+    if [ -n "$f" ]; then dockerfiles+=("$f"); fi
+  done < <(git ls-files | awk -F/ '$NF == "Dockerfile" || $NF ~ /^Dockerfile\./ || $NF ~ /\.Dockerfile$/')
+  if [ "${#dockerfiles[@]}" -gt 0 ]; then
+    while IFS= read -r f; do
+      if [ -n "$f" ]; then
+        report "$f: a Dockerfile with CRLF line endings in the index (convert it to LF; .gitattributes keeps it LF)"
+      fi
+    done < <(git ls-files --eol -- "${dockerfiles[@]}" | { grep -E '^i/(crlf|mixed) ' || true; } | cut -f2)
+    for f in "${dockerfiles[@]}"; do
+      t=$(git check-attr text -- "$f" | sed 's/^.*: //')
+      e=$(git check-attr eol -- "$f" | sed 's/^.*: //')
+      if [ "$t" != "set" ] || [ "$e" != "lf" ]; then
+        report "$f: .gitattributes gives text=$t eol=$e, expected 'text eol=lf' (a Windows checkout with core.autocrlf=true could restage it as CRLF; see the Dockerfile rules in .gitattributes)"
+      fi
+    done
+  fi
+else
+  cr=$(printf '\r')
+  while IFS= read -r f; do
+    dockerfiles+=("$f")
+    if grep -q "$cr" "$f"; then
+      report "${f#./}: a Dockerfile with CRLF line endings (convert it to LF)"
+    fi
+  done < <(find . \( -name .git -o -name node_modules -o -name target -o -name dist \) -prune -o \
+    -type f \( -name Dockerfile -o -name 'Dockerfile.*' -o -name '*.Dockerfile' \) -print | LC_ALL=C sort)
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-toolchain-pin: FAILED (ci/RUST_VERSION is $full)" >&2
   exit 1
 fi
-echo "check-toolchain-pin: OK: $checked version literals in ${#files[@]} files agree with ci/RUST_VERSION ($full); $steps dtolnay/rust-toolchain steps read it; no CRLF shell script"
+echo "check-toolchain-pin: OK: $checked version literals in ${#files[@]} files agree with ci/RUST_VERSION ($full); $steps dtolnay/rust-toolchain steps read it; no CRLF shell script; ${#dockerfiles[@]} Dockerfiles are LF"

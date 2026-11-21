@@ -1,18 +1,21 @@
 # clippy configuration of the host agent (VEZHA-246; the backend counterpart is rust-backend/clippy.toml, VEZHA-190).
 #
-# `tonic::Status` is 176 bytes and is the error type of the gRPC client; clippy 1.100 flags a function
-# that returns `Result<_, Status>` with clippy::result_large_err (default threshold 128). The agent used
-# to carry `#[allow(clippy::result_large_err)]` on the generated `proto` module in src/grpc/mod.rs; that
-# allow hid every FUTURE large error type of the module and, at the time of VEZHA-246, silenced nothing
-# (the generated client methods are `async fn` under `#[allow(clippy::all)]` and the agent has no
-# synchronous function of its own that returns a Status). This threshold tolerates exactly a Status-sized
-# error and still flags anything larger, in every module of the agent.
+# The agent used to carry `#[allow(clippy::result_large_err)]` on the generated `proto` module in
+# src/grpc/mod.rs. That allow hid every FUTURE large error type of the module and silenced nothing: the
+# generated client methods are `async fn` under `#[allow(clippy::all)]`, the agent has no function of its own
+# that returns a `tonic::Status`, and the agent's tonic (0.14) boxes the status (`Status(Box<StatusInner>)`,
+# 8 bytes; measured in QA of VEZHA-246). The backend is held on tonic 0.12, where a Status is 176 bytes and
+# the default threshold (128) fires on every synchronous `Result<_, Status>`: that is where 177 comes from.
 #
-# clippy flags an Err variant of `size >= large-error-threshold` bytes, so 177 = Status (176) + 1.
-# If tonic's Status grows, result_large_err appears at any synchronous `Result<_, Status>` function of
-# the agent: raise this value (and say why here) or box the error. If it shrinks, nothing changes.
-# 64-bit targets (the size is pointer-width dependent; the agent is built for x86_64 and aarch64).
-# Keep the value equal to rust-backend/clippy.toml.
+# The value is kept equal to rust-backend/clippy.toml (the acceptance of VEZHA-246): one threshold for both
+# crates. It is LOOSER than the clippy default of 128 for the agent: an error type of 128..176 bytes is
+# tolerated here. The agent has none today (its error types are String, &'static str, BoxError and
+# windows_service::Error, all small). If the backend's tonic is bumped to 0.14 (Status 8 bytes) both
+# clippy.toml files can go, with both canaries and the checks that pin them, back to the default.
+#
+# clippy flags an Err variant of `size >= large-error-threshold` bytes, so 177 flags exactly the errors of
+# 177 bytes or more. 64-bit targets (the size is pointer-width dependent; the agent is built for x86_64
+# and aarch64).
 #
 # tests/clippy_threshold_canary.rs pins the value: it returns a 177-byte error under
 # `#[expect(clippy::result_large_err)]`, so raising the threshold above 177 turns the expectation into a

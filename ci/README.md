@@ -53,6 +53,10 @@ step (the literal forms it reads: `rust:1.x`, `RUST_VERSION=1.x` / `: 1.x`, `RUS
 (a README sentence or a Dockerfile comment is not a pin and does not block an unrelated documentation edit),
 or `docker-compose.yml` / `stack/stack.yml` images). The same script also fails when a tracked `*.sh` is
 CRLF in the index (`.gitattributes` converts on `git add`; the check catches what arrives by another route),
+or when a Dockerfile is CRLF (in a git checkout: in the index, and `git check-attr` must give every tracked
+Dockerfile `text` and `eol=lf`, so a later `-text` / `eol=crlf` rule is caught too; outside git: a CR in the
+file; VEZHA-246: `Dockerfile.services`, `Dockerfile.tests` and `docker/Dockerfile.agent-{macos,windows}` were
+CRLF, and a Windows `git add --renormalize` with `core.autocrlf=true` would have restaged them),
 and `scripts/ci/test-toolchain-pin.sh` (the next step of `lint-rust`) plants a dozen mismatches in a copy of the
 tree and checks that the guard fails on each (and stays green on the innocuous ones). The action revision
 is `master` of 2026-11-15 (merge of PR #190); re-verify with `gh api repos/dtolnay/rust-toolchain/commits/<sha>`. The
@@ -235,8 +239,12 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   is flagged everywhere in the backend, `mock-agent` included. The agent has the same setup since VEZHA-246:
   `agent/clippy.toml` (threshold 177) and `agent/tests/clippy_threshold_canary.rs`; its allow on the generated
   client module (`agent/src/grpc/mod.rs`) is gone (it silenced nothing: the generated client methods are
-  `async fn` under `#[allow(clippy::all)]`). The agent canary is not covered by a meta-check of the CI guards
-  (no such script on this branch; if VEZHA-243's `check-ci-guards.sh` lands, add it there). The former allows in
+  `async fn` under `#[allow(clippy::all)]`, and the agent's tonic 0.14 boxes `Status` to 8 bytes, so no
+  agent function trips the lint even at the default 128; the 177 is the backend's value, kept for one
+  threshold in both crates, and is looser than the default for the agent). The agent canary and
+  `agent/clippy.toml` are covered by the meta-check `scripts/ci/check-ci-guards.sh` of VEZHA-243 once that is
+  merged (there is no such script on a tree without it; set its `require_agent_canary=1` when both are in).
+  The former allows in
   `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
   gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
   file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
