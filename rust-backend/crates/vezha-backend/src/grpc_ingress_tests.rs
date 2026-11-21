@@ -3562,9 +3562,9 @@ async fn a_lost_race_counts_against_its_peer_like_a_used_code() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_code_replaced_or_expired_between_the_check_and_the_redeem_is_not_redeemed() {
-    // the check compared the code and the redeem spends it some statements later (the cluster
-    // lookup is between them): what if the stored code changed in between? The join is held at
-    // that lookup by a lock on `clusters`, the stored row is changed, the join is released.
+    // the check compared the code and the redeem spends it some statements later: what if the
+    // stored code changed in between? The redeem is held at its claim by a lock on the stored
+    // code's row, the stored row is changed, the join is released.
     // A re-minted code is not the one the join compared (the redeem matches the code itself),
     // an expired one is not valid any more (it matches the expiry the check used): both are
     // refused like a used code, nothing is created, and the stored row is left as it is.
@@ -3586,33 +3586,32 @@ async fn a_code_replaced_or_expired_between_the_check_and_the_redeem_is_not_rede
     ] {
         world.seed_join_otp("c_main", "222222", FUTURE).await;
         let before = probe(&world, main, owner).await;
-        let locker = connect_postgres(&url, "table-locker")
+        // Hold the redeem at its claim: a KEY SHARE lock on the stored code's row lets the
+        // check's UPDATE (attempts) through but makes the redeem's DELETE wait. Independent of
+        // the order of the statements before it (the owner gate of VEZHA-163 reads `clusters`
+        // before the check, so a lock on `clusters` would hold the join BEFORE the check there
+        // and prove nothing about the redeem). The stored row is changed inside the lock
+        // holder's own transaction.
+        let locker = connect_postgres(&url, "code-row-locker")
             .await
             .expect("a lock connection");
         locker
-            .batch_execute("BEGIN; LOCK TABLE clusters IN ACCESS EXCLUSIVE MODE;")
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM cluster_join_otps WHERE cluster_id = '{main}' FOR KEY SHARE;"
+            ))
             .await
-            .expect("take the table lock");
+            .expect("lock the code's row");
         let join = {
             let client = client.clone();
             tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
         };
-        within("the join to wait at the cluster lookup", STEP, async {
-            loop {
-                let waiting = world
-                    .count(
-                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                         AND wait_event_type = 'Lock' AND query LIKE 'SELECT name, owner_id FROM clusters%'",
-                    )
-                    .await;
-                if waiting == 1 {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        world.exec(change).await;
+        wait_for_the_redeem_to_wait(&world).await;
+        assert_eq!(
+            world.join_attempts("c_main").await,
+            1,
+            "{change}: the check ran and compared the code before the change"
+        );
+        locker.batch_execute(change).await.expect("change the code");
         locker.batch_execute("COMMIT").await.expect("release");
         let refused = within("the held join", STEP, join)
             .await
