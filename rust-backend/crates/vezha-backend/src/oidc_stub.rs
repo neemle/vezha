@@ -37,19 +37,22 @@
 //!    decisions (`NotAdmin` covers a verified token without the role AND every
 //!    failed authentication: bad signature, expired, wrong issuer, no `kid`, a
 //!    `kid` the fetched JWKS does not publish); `Unknown` means the JWKS could not
-//!    be fetched or parsed, so the token was never checked. (reads: claims only;
+//!    be fetched or parsed, so the token was never checked; `NoClaim` (VEZHA-219)
+//!    means a valid token with no `realm_access.roles` at all: not elevated and
+//!    not a decision, nothing is written. (reads: claims only;
 //!    the JWKS is the only other input)
 //! 5. The result is written back: `app_users.is_admin` is overwritten with
 //!    the claim result when it differs (DB) and the verdict is a decision - the
-//!    token claim, not the stored flag, is authoritative; on `Unknown` nothing is
+//!    token claim, not the stored flag, is authoritative; on `Unknown` and `NoClaim` nothing is
 //!    written and the request is merely not elevated. Exception (read from the code, not
 //!    reachable by these tests): a user found only in the legacy `users`
 //!    table is returned by `ensure_oidc_user_db` with the legacy
 //!    `is_platform_admin` flag before any claim sync, so on that first
 //!    request the claim has not taken over yet. (writes DB)
-//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at FROM
+//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at, is_admin FROM
 //!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
-//!    **403 0x00010017**. (reads: DB only; NO claim is involved. With no
+//!    **403 0x00010017**. (reads: DB only; NO claim is involved; the stored `is_admin`
+//!    it also returns is only used by the session watchdog, VEZHA-219. With no
 //!    business DB - the in-memory mode - nothing is checked and it passes.
 //!    When the pool cannot get a connection or the query fails the request is
 //!    REFUSED: **503 0x00010028**, for every user (VEZHA-96; it used to pass,

@@ -121,7 +121,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "the watchdog of the dashboard WebSocket",
-        "`stream_admin_dashboard` wraps its socket in the same `run_ws_with_session_watchdog` as the tunnels, with `SessionRecheck::Account` (the account status only: its gate is the platform-admin claim of the token, which is not in our database); the blocked-user drop is proved for the terminal (`tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick`) and not repeated per route, and `ws_session_recheck_tests` pins that `Account` asks for nothing more",
+        "`stream_admin_dashboard` wraps its socket in the same `run_ws_with_session_watchdog` as the tunnels, with `SessionRecheck::PlatformAdmin` (the account status and the STORED platform-admin flag, VEZHA-219: it ends at the next tick once the flag is not true, whether the demotion route or a verified request of that user wrote it); the blocked-user drop is proved for the terminal (`tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick`) and not repeated per route, and `ws_session_recheck_tests` pins that `PlatformAdmin` asks for nothing more",
     ),
 ];
 
@@ -151,7 +151,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watchdog_tick / tunnel_watchdog_ends_all_three_tunnels_* / tunnel_watchdog_never_closes_a_session_that_is_still_authorised / sse_live_telemetry_ends_at_the_next_tick_* / sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_is_blocked / sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted",
-        "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s plus the tick's queries, between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage keeps a revoked user's session for its whole length plus up to a minute, with no bound (VEZHA-96 decision, the bound is VEZHA-214); (3) the platform-admin claim lives in the identity provider and is read at the upgrade only, so a platform admin whose claim is withdrawn keeps tunnels and the dashboard socket until they end; (4) the dashboard socket is re-checked for the account status only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
+        "SEVERITY LOW now (the defect, SEVERITY HIGH, is FIXED by VEZHA-139: a removed or demoted Admin kept a root shell in a terminal / VNC / docker exec for the rest of the session, and a blocked, removed or deleted user's live-telemetry SSE stream never ended). A session is authorised at its upgrade and re-checked every 60 s (`run_ws_with_session_watchdog`, `session_watchdog`): the account status first, then the gate of the upgrade (the Admin gate for the three tunnels, membership for the SSE stream); a 403 or 404 ends the session (WebSocket: dropped with no close frame and no reason, so the browser cannot tell a revocation from a network error; SSE: the body simply ends, no final event), a tick that gets no answer keeps it. What stays open and is NOT fixed here: (1) the window, up to 60 s plus the tick's queries, between a revocation and the end of the session (nothing is checked per frame or per event); (2) a database outage keeps a revoked user's session for its whole length plus up to a minute, with no bound (VEZHA-96 decision, the bound is VEZHA-214); (3) the platform-admin claim lives in the identity provider and is read at the upgrade; since VEZHA-219 the tick reads the STORED flag, so a platform admin demoted through the route, or whose next request carries a verified token without the role, loses the dashboard socket and the tunnels and streams that only the flag gave them (a cluster Owner or member keeps what the cluster gives) at the next tick, but one whose role is withdrawn only at the identity provider and who makes no further request keeps them until the flag is written (the bound), and the route has no lasting effect while the user's token still carries the role (see the pinned `PUT users/{id}/role` entry); (4) the dashboard socket is re-checked for the account status and that stored flag only; (5) was the historical-metrics SSE stream, authorised once and not re-checked: FIXED by VEZHA-220, it is cut by the same watchdog with the Admin gate it is let in by (`sse_historical_stream_ends_at_the_next_tick_when_*`). Proof: tests (the 60 s tick by the paused clock) (VEZHA-139)",
     ),
     (
         "the_token_query_parameter_is_ignored_by_the_streams_and_tunnels_but_not_by_the_dashboard",
@@ -2264,6 +2264,496 @@ async fn sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted() {
             assert_eq!(data_json(&event)["seq"], 7, "{name}");
         }
     }
+}
+
+// ---- session watchdog: the platform-admin flag (VEZHA-219) --------------------------
+//
+// A session whose authority is the platform-admin claim of the token (the dashboard socket;
+// a tunnel or the live-telemetry stream of a server of a cluster the user is not in) used to
+// outlive the claim: the tick asked the account status and the gate with the `AuthContext`
+// captured at the upgrade, so a platform admin demoted but not blocked kept the dashboard and
+// every root tunnel until they closed it. The tick now reads the STORED flag with the account
+// status; a captured platform admin whose flag is gone is asked again as a non-admin.
+
+/// `Authorization: Bearer <token>` plus a fresh client IP, for a token that is not of the
+/// standard cast's `Who`.
+fn bearer(token: &str) -> Vec<(String, String)> {
+    vec![
+        ("authorization".to_string(), format!("Bearer {token}")),
+        ("x-forwarded-for".to_string(), next_client_ip()),
+    ]
+}
+
+/// A second platform admin (a stored row and a token carrying the role): the one who demotes.
+async fn seed_platform_admin(built: &Built, email: &str) -> (Uuid, String) {
+    let client = connect_postgres(
+        built.app.db.as_ref().unwrap().url(),
+        "second-platform-admin",
+    )
+    .await
+    .expect("connect");
+    let user = super::oidc_stub::SeedUser::new(email).platform_admin();
+    user.insert(&client).await;
+    let token = built.app.stub.mint(&user.token_spec().admin());
+    (user.id, token)
+}
+
+/// The dashboard socket of the holder of `token`, past its first snapshot.
+async fn open_dashboard(built: &Built, token: &str) -> WsClient {
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(mut ws, _) = ws_connect(addr, DASHBOARD, &bearer(token)).await else {
+        panic!("the dashboard refused a platform admin");
+    };
+    ws.expect_data("the first snapshot", STEP).await;
+    *ws
+}
+
+/// A terminal of the holder of `token` on web-01, with the session id the agent was given.
+async fn open_terminal_with(built: &Built, token: &str) -> (WsClient, String) {
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    let WsOutcome::Open(ws, _) =
+        ws_connect(addr, &resolve(built, TERMINAL_PATH), &bearer(token)).await
+    else {
+        panic!("the terminal handshake was refused");
+    };
+    let session = agent.session_of(8, mark).await;
+    (*ws, session)
+}
+
+/// `PUT /api/platform-admin/users/{user}/role` with `isPlatformAdmin: false`, by the platform
+/// admin holding `by_token`: the demotion route.
+async fn demote_through_the_route(built: &Built, by_token: &str, user: Uuid) {
+    let addr = built.socket().await.addr();
+    let mut headers = bearer(by_token);
+    headers.push(("content-type".to_string(), "application/json".to_string()));
+    let response = http_request(
+        addr,
+        "PUT",
+        &format!("/api/platform-admin/users/{user}/role"),
+        &headers,
+        br#"{"isPlatformAdmin":false}"#,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "the demotion route: {:?}",
+        response.body
+    );
+}
+
+/// The stored platform-admin flag of `user` (`app_users.is_admin`), as text.
+async fn stored_platform_flag(built: &Built, user: Uuid) -> String {
+    scalar(
+        built,
+        &format!("SELECT is_admin::text FROM app_users WHERE id = '{user}'"),
+    )
+    .await
+}
+
+/// A platform admin who is not a member of the cluster of web-01 has the dashboard socket and
+/// the three tunnels of web-01 (authority: the platform-admin flag); another platform admin
+/// demotes them through the route. At the next tick all four end. A platform admin who is NOT
+/// demoted keeps a dashboard socket and a terminal through the same tick.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_demoted_through_the_route_loses_the_dashboard_and_the_tunnels_of_a_foreign_cluster_at_the_next_tick()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let (_second, second_token) = seed_platform_admin(&built, "root-two@vezha.test").await;
+    let mut victim_tunnels = open_all_tunnels(&built, Who::Admin).await;
+    let mut victim_dashboard = open_dashboard(&built, &victim_token).await;
+    let mut bystander_dashboard = open_dashboard(&built, &second_token).await;
+    let mut bystander_tunnels = vec![(
+        "terminal",
+        open_terminal_with(&built, &second_token).await.0,
+    )];
+    tick_and_settle().await;
+    assert_all_open(
+        &mut victim_tunnels,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+    assert_all_open(
+        &mut bystander_tunnels,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+    // (a dashboard socket pushes a snapshot every few seconds: the barrier skips them)
+    ping_barrier(&mut victim_dashboard).await;
+    ping_barrier(&mut bystander_dashboard).await;
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+
+    demote_through_the_route(&built, &second_token, victim).await;
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut victim_tunnels, "the platform admin was demoted").await;
+    let end = victim_dashboard
+        .expect_end("the dashboard of the demoted platform admin to end", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    tick_and_settle().await;
+    assert_all_open(
+        &mut bystander_tunnels,
+        "of a platform admin nobody demoted was closed",
+    )
+    .await;
+    ping_barrier(&mut bystander_dashboard).await;
+}
+
+/// The other writer of the stored flag: a platform admin whose identity provider no longer
+/// gives them the role makes their next request, with a token that is verified and does not
+/// carry the role (VEZHA-213: the stored flag follows a verified `NotAdmin`). The sockets they
+/// opened before end at the next tick. The bound: only a request of THAT user (or the demotion
+/// route) writes the flag.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_whose_next_request_carries_no_admin_role_loses_the_dashboard_and_the_tunnels_at_the_next_tick()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let withdrawn_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec());
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+    ping_barrier(&mut dashboard).await;
+
+    // no request of that user yet: the flag is as it was, and the sockets live through ticks
+    tick_and_settle().await;
+    assert_all_open(&mut sockets, "was closed before the flag changed").await;
+    ping_barrier(&mut dashboard).await;
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+
+    let addr = built.socket().await.addr();
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let_the_watchdog_run().await;
+    assert_all_ended(
+        &mut sockets,
+        "the verified token no longer carries the role",
+    )
+    .await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+/// A cluster Owner who is also a platform admin: the terminal on their own cluster is held by
+/// the cluster (an Owner passes the Admin gate on the cluster's own rows), the dashboard socket
+/// by the platform flag. The demotion ends the dashboard and only the dashboard: the terminal
+/// is asked again as the Owner they still are, goes on across further ticks and still relays.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_owner_who_is_also_a_platform_admin_keeps_the_terminal_when_demoted_and_loses_the_dashboard()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let owner = fixture.id("owner_user_id");
+    let owner_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.owner.token_spec().admin());
+    let (_second, second_token) = seed_platform_admin(&built, "root-three@vezha.test").await;
+    let mut dashboard = open_dashboard(&built, &owner_token).await;
+    let (mut terminal, session) = open_terminal_with(&built, &owner_token).await;
+    // the request that opened the sockets made the stored flag what the token says
+    assert_eq!(stored_platform_flag(&built, owner).await, "true");
+    tick_and_settle().await;
+    assert!(ping_barrier(&mut terminal).await.is_empty());
+
+    demote_through_the_route(&built, &second_token, owner).await;
+    assert_eq!(stored_platform_flag(&built, owner).await, "false");
+    let_the_watchdog_run().await;
+    let end = dashboard
+        .expect_end("the dashboard of the demoted platform admin to end", STEP)
+        .await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    for tick in 1..=3 {
+        tick_and_settle().await;
+        assert!(
+            ping_barrier(&mut terminal).await.is_empty(),
+            "the Owner's terminal ended at tick {tick} after the platform flag went"
+        );
+    }
+    terminal.send_binary(b"still the owner").await;
+    agent_got(
+        &built,
+        "bytes of the Owner after the platform flag went",
+        0,
+        terminal_data(&session, b"still the owner".to_vec(), 1),
+    )
+    .await;
+}
+
+/// The live-telemetry stream is held by the same flag when the user is not a member: a
+/// demoted platform admin's stream ends at the next tick, the one of a platform admin nobody
+/// demoted goes on.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_live_telemetry_of_a_demoted_platform_admin_ends_at_the_next_tick() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let (_second, second_token) = seed_platform_admin(&built, "root-four@vezha.test").await;
+    let addr = built.socket().await.addr();
+    let path = resolve(&built, LIVE);
+    let mut demoted = sse_open(addr, &path, &bearer(&victim_token)).await;
+    let mut bystander = sse_open(addr, &path, &bearer(&second_token)).await;
+    for stream in [&mut demoted, &mut bystander] {
+        assert_eq!(stream.head.status, StatusCode::OK);
+        stream.expect_event("the first event", STEP).await;
+    }
+    tick_and_settle().await;
+    assert!(sse_is_still_open(&mut demoted).await);
+
+    demote_through_the_route(&built, &second_token, victim).await;
+    let_the_watchdog_run().await;
+    demoted.read_to_end(STEP, 6).await;
+    assert!(
+        demoted.ended(),
+        "the demoted platform admin's stream must end"
+    );
+    tick_and_settle().await;
+    assert!(
+        sse_is_still_open(&mut bystander).await,
+        "the stream of a platform admin nobody demoted ended"
+    );
+}
+
+/// A request whose token CANNOT be verified (VEZHA-213: the key set is unreachable, the verdict
+/// is `Unknown`) writes nothing: an identity-provider hiccup demotes nobody, and the sockets of a
+/// platform admin go on through further ticks. The request itself is not elevated.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_platform_admin_whose_token_cannot_be_verified_keeps_the_dashboard_and_the_tunnels() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+
+    // the key set cannot be fetched: the same user's next request is verified as `Unknown`
+    built
+        .app
+        .stub
+        .set_jwks_mode(super::oidc_stub::JwksMode::Status(500));
+    built.app.state.oidc.jwks_cache.write().await.fetched_at = None;
+    let addr = built.socket().await.addr();
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&victim_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&me.body).contains("\"isPlatformAdmin\":false"),
+        "the unverified request is not elevated: {:?}",
+        me.body
+    );
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+}
+
+/// TL (VEZHA-219): a token of the same user with NO `realm_access.roles` claim (a narrower-scope
+/// client: a CLI or service client of the realm) is silent: it demotes nobody, so the dashboard
+/// and the tunnels of the platform admin go on through further ticks, and the request itself is
+/// not elevated. Only a token that carries a role list without the role ends them, at the next tick.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_without_the_realm_role_claim_does_not_end_the_sockets_of_a_platform_admin() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let silent_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec().no_realm_access());
+    let withdrawn_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec());
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+
+    let addr = built.socket().await.addr();
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&silent_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&me.body).contains("\"isPlatformAdmin\":false"),
+        "the silent request is not elevated: {:?}",
+        me.body
+    );
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+
+    // a token that carries a role list without the role is a decision: it ends them
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "a verified role list without the role").await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+/// QA (VEZHA-219): the stored flag is written by the request of THAT user (VEZHA-213) and by
+/// the demotion route; when the write FAILS the request fails (`ensure_oidc_user_db` returns
+/// the error: a 5xx), nothing is elevated and nothing is demoted. The sessions already open go
+/// on (the stored flag did not change, so the tick has nothing to act on), a user whose
+/// promotion could not be written gets no dashboard, and once the database takes the write the
+/// same request demotes and the sockets end at the next tick.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failed_write_of_the_stored_flag_ends_nothing_and_elevates_nobody() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let withdrawn_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec());
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    let late = super::oidc_stub::SeedUser::new("late-admin@vezha.test");
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "failed-flag-write")
+        .await
+        .expect("connect");
+    late.insert(&client).await;
+    let late_token = built.app.stub.mint(&late.token_spec().admin());
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse_flag_write() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'the write of the flag is refused'; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER refuse_flag_write BEFORE UPDATE OF is_admin ON app_users \
+             FOR EACH ROW EXECUTE FUNCTION refuse_flag_write()",
+        )
+        .await
+        .expect("a trigger that refuses every write of the flag");
+    let addr = built.socket().await.addr();
+
+    // a demotion that cannot be written: the request fails, the flag stays, the sessions stay
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert!(
+        me.status.is_server_error(),
+        "the request whose flag write failed must fail: {} {:?}",
+        me.status,
+        me.body
+    );
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+
+    // a promotion that cannot be written: the request fails and no dashboard opens
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&late_token), &[]).await;
+    assert!(me.status.is_server_error(), "{} {:?}", me.status, me.body);
+    assert_eq!(stored_platform_flag(&built, late.id).await, "false");
+    match ws_connect(addr, DASHBOARD, &bearer(&late_token)).await {
+        WsOutcome::Refused(response) => assert!(
+            !response.status.is_success(),
+            "refused with {}",
+            response.status
+        ),
+        WsOutcome::Open(..) => {
+            panic!("a user whose promotion could not be written got the dashboard")
+        }
+    }
+
+    // the database takes the write again: the same request demotes and the sockets end
+    client
+        .batch_execute("DROP TRIGGER refuse_flag_write ON app_users")
+        .await
+        .expect("drop the trigger");
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "the flag was written at last").await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+/// QA (VEZHA-219): the route has no lasting effect while the user's token still carries the
+/// role (pinned in `http_characterization_admin_tests`): the demoted platform admin's next
+/// request, with the token that still says admin, writes the flag back. A demotion undone
+/// before the tick ends nothing (the tick reads the flag, not the history); one that stays
+/// ends everything at the first tick after it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_demotion_undone_by_the_next_request_of_the_admin_before_the_tick_ends_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let (_second, second_token) = seed_platform_admin(&built, "root-five@vezha.test").await;
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+
+    demote_through_the_route(&built, &second_token, victim).await;
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let addr = built.socket().await.addr();
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&victim_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(
+        stored_platform_flag(&built, victim).await,
+        "true",
+        "the token still carries the role: the request promotes the user again"
+    );
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+
+    // and a demotion nobody undoes ends them at the first tick after it
+    demote_through_the_route(&built, &second_token, victim).await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "the demotion stayed").await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
 }
 
 #[tokio::test]

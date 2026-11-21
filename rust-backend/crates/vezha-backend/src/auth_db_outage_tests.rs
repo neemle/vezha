@@ -673,11 +673,13 @@ async fn db_a_missing_row_passes_and_the_seeded_rows_get_their_own_codes() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_the_ws_watchdog_survives_an_outage_and_still_drops_a_blocked_user() {
     let world = World::new().await;
-    let user = world.fx.outsider.id;
+    // a platform admin (the dashboard socket's session): the stored flag is true, so only the
+    // block ends it (VEZHA-219: an outsider's dashboard socket would end for its flag)
+    let user = world.fx.platform_admin.id;
     let task = tokio::spawn(run_ws_with_session_watchdog(
         world.app.state.clone(),
         user,
-        SessionRecheck::Account,
+        SessionRecheck::PlatformAdmin,
         std::future::pending::<()>(),
     ));
     // let the watchdog create its interval before the clock moves
