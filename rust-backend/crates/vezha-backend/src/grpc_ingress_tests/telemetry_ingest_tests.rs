@@ -471,3 +471,295 @@ async fn the_body_supplied_server_id_stays_ignored_next_to_the_new_checks() {
     );
     let _keep = (&agent, &t.metrics);
 }
+
+// ---------------------------------------------------------------------------------------------
+// the QA follow-up: caps, malformed text, the lists of a sample, the duplicated licence row
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_metric_key_with_a_nul_is_dropped_and_does_not_take_the_valid_metrics_with_it() {
+    // A NUL in a key makes the single INSERT of a sample fail in Postgres (text cannot hold it):
+    // every valid metric of that sample was lost with it before the ingress looked at keys.
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.metrics = vec![
+        metric("ok.first", 1.0),
+        metric("bad\0key", 2.0),
+        metric("ok.last", 3.0),
+    ];
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 1).await;
+    assert_eq!(keys_of(&held), ["ok.first", "ok.last"]);
+    t.wait_accepted(1).await;
+    assert_eq!(
+        published_keys(&t.accepted()[0].json()),
+        ["ok.first", "ok.last"]
+    );
+    // ok.first, ok.last and the evaluator's licence metric: the INSERT of the sample went through
+    let rows = rows_with(&t, server, 3).await;
+    assert!(rows.contains(&("ok.first".to_string(), 1.0)), "{rows:?}");
+    assert!(rows.contains(&("ok.last".to_string(), 3.0)), "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(hub.telemetry_ingest_stats().malformed, 1);
+    assert!(hub.is_online(server).await);
+    let _keep = (&agent, &t.metrics);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_sample_over_the_metric_cap_is_cut_the_stream_stays_open_and_the_next_sample_flows() {
+    use crate::telemetry_ingest::MAX_METRICS_PER_SAMPLE;
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.metrics = (0..MAX_METRICS_PER_SAMPLE + 50)
+        .map(|i| metric(&format!("f{i:05}"), i as f64))
+        .collect();
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 1).await;
+    assert_eq!(held.metrics.len(), MAX_METRICS_PER_SAMPLE);
+    assert_eq!(held.metrics[0].metric_key, "f00000", "the first are kept");
+    t.wait_accepted(1).await;
+    assert_eq!(
+        t.accepted()[0].json()["metrics"].as_array().unwrap().len(),
+        MAX_METRICS_PER_SAMPLE
+    );
+    assert_eq!(hub.telemetry_ingest_stats().over_limit, 50);
+    // the cut sample is stored (MAX rows + the evaluator's licence row)
+    let rows = rows_with(&t, server, MAX_METRICS_PER_SAMPLE + 1).await;
+    assert_eq!(rows.len(), MAX_METRICS_PER_SAMPLE + 1);
+
+    assert!(hub.is_online(server).await, "the stream stays open");
+    let mut next = sample_telemetry(server);
+    next.seq = 2;
+    next.metrics = vec![metric("after", 1.0)];
+    agent.send_telemetry(next).await;
+    wait_sample(&hub, server, 2).await;
+    let _keep = (&agent, &t.metrics);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_lists_of_a_sample_are_validated_non_finite_entries_and_bad_groups_are_dropped() {
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.metrics = vec![metric("cpu.total", 1.0)];
+    sample.process_entries = vec![
+        grpc::ProcessEntry {
+            pid: 1,
+            name: "init".into(),
+            ..Default::default()
+        },
+        grpc::ProcessEntry {
+            pid: 2,
+            cpu_pct: f64::NAN,
+            ..Default::default()
+        },
+    ];
+    sample.process_groups = vec![
+        grpc::ProcessGroupSample {
+            group_id: "unit:a".into(),
+            metrics: vec![metric("proc.cpu", 3.0), metric("proc.nan", f64::NAN)],
+            ..Default::default()
+        },
+        grpc::ProcessGroupSample {
+            group_id: "g".repeat(5000),
+            ..Default::default()
+        },
+    ];
+    sample.containers.push(grpc::ContainerInfo {
+        name: "inf".into(),
+        cpu_pct: f64::INFINITY,
+        ..Default::default()
+    });
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 1).await;
+    assert_eq!(
+        held.process_entries
+            .iter()
+            .map(|p| p.pid)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(held.process_groups.len(), 1);
+    assert_eq!(held.process_groups[0].group_id, "unit:a");
+    assert_eq!(
+        keys_of_points(&held.process_groups[0].metrics),
+        ["proc.cpu"]
+    );
+    assert_eq!(
+        held.containers.len(),
+        1,
+        "the fake agent's own container stays, the infinite one is gone"
+    );
+    assert_eq!(held.containers[0].name, "web");
+    assert_eq!(held.services.len(), 2, "services are kept");
+    let stats = hub.telemetry_ingest_stats();
+    assert_eq!(stats.non_finite, 1 + 1 + 1);
+    assert_eq!(stats.malformed, 1);
+    t.wait_accepted(1).await;
+    assert!(hub.is_online(server).await);
+    let _keep = (&agent, &t.metrics);
+}
+
+fn keys_of_points(points: &[grpc::MetricPoint]) -> Vec<String> {
+    points.iter().map(|m| m.metric_key.clone()).collect()
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_stored_sample_has_one_licence_row_and_a_forged_one_on_the_nats_subject_is_not_stored()
+{
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+
+    // the hub has the cached licence days (what its policy loop sets): its message to NATS
+    // carries them, and the evaluator computes its own from the database
+    hub.set_license_days(server, 17.0).await;
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.metrics = vec![metric("cpu.total", 1.0)];
+    agent.send_telemetry(sample).await;
+    t.wait_accepted(1).await;
+    assert!(
+        t.accepted()[0].text().contains("license.days_until_expiry"),
+        "the hub's message carries its licence metric (what the live view needs)"
+    );
+    let rows = rows_with(&t, server, 2).await;
+    // give the evaluator time to write a (wrong) third row, if it were going to
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows_after = t.rows_of(server).await;
+    assert_eq!(rows_after, rows);
+    assert_eq!(
+        rows,
+        [
+            ("cpu.total".to_string(), 1.0),
+            ("license.days_until_expiry".to_string(), 30.0)
+        ],
+        "one licence row, the evaluator's (database) value, not the hub's cached 17"
+    );
+
+    // a publisher of the unauthenticated subject (VEZHA-210) cannot leave a licence state
+    let forged = serde_json::json!({
+        "server_id": server,
+        "session_id": "rogue",
+        "seq": 1,
+        "metrics": [
+            {"metric_key": "license.days_until_expiry", "labels": {}, "value": 9999.0},
+            {"metric_key": "LICENCE.days", "labels": {}, "value": 9998.0},
+            {"metric_key": "rogue.ok", "labels": {}, "value": 2.0},
+        ],
+    });
+    t.pipeline
+        .nats
+        .inject("vezha.telemetry.accepted", forged.to_string().as_bytes());
+    let rows = rows_with(&t, server, 4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = {
+        let later = t.rows_of(server).await;
+        assert_eq!(later, rows, "settled");
+        later
+    };
+    assert!(
+        rows.iter().all(|(_, v)| *v < 9000.0),
+        "no forged licence value: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(k, _)| k == "license.days_until_expiry")
+            .count(),
+        2,
+        "one per stored message: {rows:?}"
+    );
+    assert!(rows.contains(&("rogue.ok".to_string(), 2.0)));
+    let _keep = (&agent, &t.metrics);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_sample_too_big_for_one_nats_message_is_cut_to_fit_not_lost_whole() {
+    // 300 metrics with a 4 000 byte label are about 1.2 MB as JSON: over the 1 MiB `max_payload`
+    // of a NATS server (the stub says 1 MiB like the default), the client refuses the publish and
+    // the whole sample used to vanish between the ingress and the evaluator without a trace.
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+
+    let label = "p".repeat(4_000);
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.metrics = (0..300)
+        .map(|i| grpc::MetricPoint {
+            metric_key: format!("big.{i}"),
+            labels: [("path".to_string(), label.clone())].into(),
+            value: i as f64,
+        })
+        .collect();
+    agent.send_telemetry(sample).await;
+    let held = wait_sample(&hub, server, 1).await;
+    let kept = held.metrics.len();
+    assert!((150..300).contains(&kept), "{kept}");
+    t.wait_accepted(1).await;
+    let message = t.accepted()[0].json();
+    assert_eq!(message["metrics"].as_array().unwrap().len(), kept);
+    assert!(t.accepted()[0].text().len() < 1_048_576);
+    assert_eq!(hub.telemetry_ingest_stats().over_limit, 300 - kept as u64);
+    // the evaluator stored what was published (+ its licence row)
+    let rows = rows_with(&t, server, kept + 1).await;
+    assert_eq!(rows.len(), kept + 1);
+    // a following sample is not affected
+    let mut next = sample_telemetry(server);
+    next.seq = 2;
+    next.metrics = vec![metric("after", 1.0)];
+    agent.send_telemetry(next).await;
+    wait_sample(&hub, server, 2).await;
+    assert!(hub.is_online(server).await);
+    let _keep = (&agent, &t.metrics);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_session_id_over_the_limit_drops_the_frame_and_the_stream_stays_open() {
+    let t = telemetry_world().await;
+    let hub = t.world.app.state.agent_hub.clone();
+    let server = t.world.id("s_total");
+    let agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let mut sample = sample_telemetry(server);
+    sample.seq = 1;
+    sample.session_id = "s".repeat(10_000);
+    agent.send_telemetry(sample).await;
+    let mut next = sample_telemetry(server);
+    next.seq = 1;
+    agent.send_telemetry(next).await;
+    wait_sample(&hub, server, 1).await;
+    t.wait_accepted(1).await;
+    assert_eq!(t.accepted()[0].json()["session_id"], "fake-agent-session");
+    let stats = hub.telemetry_ingest_stats();
+    assert_eq!((stats.malformed, stats.accepted), (1, 1));
+    assert!(hub.is_online(server).await);
+    let _keep = (&agent, &t.metrics);
+}

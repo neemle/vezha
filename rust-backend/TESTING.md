@@ -1432,9 +1432,18 @@ contains a certificate, a key, the test identity secret or a port.
   A frame that fails is dropped whole and the stream is never closed. Counts are in `TelemetryIngestCounters`
   (process-lifetime, per hub; tests read them with `AgentHub::telemetry_ingest_stats`), the log line is counts
   only (no metric name, no value), one per 10 s per stream. The body-supplied server id of a sample stays ignored
-  (`the_body_supplied_server_id_stays_ignored_next_to_the_new_checks`). Left open: the size of one sample, the
-  other payload fields (process groups, services, ...), and the unauthenticated NATS subject (the last
-  `PINNED_QUESTIONABLE` entry of VEZHA-172).
+  (`the_body_supplied_server_id_stays_ignored_next_to_the_new_checks`).
+  - **Shape and size** (QA follow-up of VEZHA-172): the metrics of a sample are cut to `MAX_METRICS_PER_SAMPLE`
+    (20 000, first kept), a metric key is at most `MAX_METRIC_KEY_BYTES` and has no control character (a NUL makes
+    the single `INSERT` of the sample fail in Postgres), a label set has at most `MAX_LABELS` labels within
+    `MAX_LABEL_KEY_BYTES` / `MAX_LABEL_VALUE_BYTES`; `filter_lists` cuts every other list (process groups, process
+    entries, services, containers, web statistics, stream web) to `MAX_LIST_ENTRIES`, drops an entry that has a
+    non-finite number (a NaN would be `null` in the live JSON), drops a process group with a bad id or labels and
+    filters the metrics of a group. The constants say what a real agent sends and are generous (a 1 000-core host
+    with 2 000 virtual hosts is not touched: `the_largest_realistic_host_is_not_touched`).
+  - **One licence row**: the evaluator removes any `license.*` metric of a NATS message before it adds its own, so
+    one stored sample has one `license.days_until_expiry` row (the hub's cached copy used to make a second).
+  What is left open is the last `PINNED_QUESTIONABLE` entry of VEZHA-172 (the unauthenticated NATS subject, VEZHA-210).
 - **Commands, tunnels, relay** (`command_round_trip`, `tunnel_data`, `nats_relay`):
   success, an agent error, 104 params, odd command types, 20 at once, the 30 s
   timeout on the paused clock, a late result, a result from another agent

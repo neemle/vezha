@@ -36,7 +36,7 @@ a valid telemetry sample followed by an UNKNOWN protobuf field (tag 99)
   -> read as telemetry: the hub holds it (2 metrics); stream open and agent registered: true
 
 a 1.5 MB telemetry sample with 50 000 metrics (under the 4 MiB limit)
-  -> read as telemetry: the hub holds it (50000 metrics); stream open and agent registered: true
+  -> read as telemetry: the hub holds it (10000 metrics); stream open and agent registered: true
 
 bytes that are not protobuf in the middle of a stream
   -> the server ends the stream normally; the agent is deregistered from the hub; no status tells it why

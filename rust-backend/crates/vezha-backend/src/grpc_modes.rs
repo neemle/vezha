@@ -3216,6 +3216,8 @@ fn screen_telemetry(
             replayed_seq = dropped.replayed,
             non_finite_values = dropped.non_finite,
             reserved_license_metrics = dropped.reserved,
+            malformed_entries = dropped.malformed,
+            over_limit_entries = dropped.over_limit,
             "agent telemetry dropped at ingress since the last line of this stream (counts only)"
         );
     }
