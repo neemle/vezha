@@ -396,7 +396,7 @@ How the runner behaves (details in the `characterization.rs` header):
   the new stream started its shell, or a shell started twice, now fails the round), the 300 rate rows of
   `telemetry_acceptance` (bounded by progress: 20 s without a new row, 180 s in all), the cadence of the
   dashboard (arrival to arrival over three intervals; a snapshot that cannot have been built before the new user
-  was inserted must show the user), the evaluator's rows in the incident test, the 59.5 s and 299 s inside
+  was inserted must show the user, the bound being taken from before the handshake so that the reading of a snapshot does not enter it), the evaluator's rows in the incident test, the 59.5 s and 299 s inside
   edges of the cooldown tests in `alert_eval/tests.rs` (`World::inside_the_edge` repeats a check that took
   longer than its margin and found the incident outside), and the connect bound of `connect_postgres`, which
   is 10 s in the binary and 300 s in a test process (`cfg(test)`, pinned by the source in
