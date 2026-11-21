@@ -118,7 +118,11 @@ fn recheck<W: World>(world: &W, who: Person, kind: Kind, captured_admin: bool) -
     match kind {
         Kind::Dashboard => SessionRecheck::PlatformAdmin,
         Kind::Tunnel => SessionRecheck::RemoteControl { server_id, auth },
-        Kind::Stream => SessionRecheck::ServerAccess { server_id, auth },
+        Kind::Stream => SessionRecheck::ServerAccess {
+            server_id,
+            auth,
+            full_command_lines: None,
+        },
     }
 }
 
@@ -485,6 +489,7 @@ async fn a_tick_that_gets_no_answer_keeps_the_sessions_of_a_platform_admin() {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth,
+            full_command_lines: None,
         },
     ] {
         let verdict = tokio::time::timeout(

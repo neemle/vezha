@@ -5489,6 +5489,91 @@ async fn a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not() {
     );
 }
 
+/// VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used to
+/// save `cmdline || exe || name`); the list is read by every member. Owner, Admin and platform
+/// admin see the pattern as stored, a Manager and a Viewer its executable only; plain names,
+/// titles without arguments, the ids and the other fields are untouched for everyone.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_its_executable_to_the_rest()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(
+        &built,
+        "INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name, created_at) VALUES
+           ('00000000-0000-0000-0000-0000000f0001', '{owner_user_id}', '{cluster_id}',
+            '/usr/local/bin/backup --password=S3CR3T-FAVOURITE', 'backup', NOW()),
+           ('00000000-0000-0000-0000-0000000f0002', '{owner_user_id}', '{cluster_id}',
+            'mysql -u root -pS3CR3T-FAVOURITE', 'mysql', NOW()),
+           ('00000000-0000-0000-0000-0000000f0003', '{owner_user_id}', '{cluster_id}',
+            'java -jar app.jar', 'java', NOW());",
+    )
+    .await;
+    let patterns = |body: &serde_json::Value| -> Vec<(String, String)> {
+        body.as_array()
+            .expect("an array")
+            .iter()
+            .map(|f| {
+                (
+                    f["id"].as_str().unwrap().to_string(),
+                    f["cmdlinePattern"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    for (who, full) in [
+        (Who::Viewer, false),
+        (Who::Manager, false),
+        (Who::ClusterAdmin, true),
+        (Who::Owner, true),
+        (Who::Admin, true),
+    ] {
+        let response = call(&built, Some(who), "GET", FAVORITES, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        let body = response.json();
+        let listed = patterns(&body);
+        assert_eq!(listed.len(), 5, "{who:?}: no entry is dropped: {listed:?}");
+        let pattern_of = |suffix: &str| {
+            listed
+                .iter()
+                .find(|(id, _)| id.ends_with(suffix))
+                .unwrap_or_else(|| panic!("{who:?}: no favourite {suffix}: {listed:?}"))
+                .1
+                .as_str()
+        };
+        let (backup, mysql, java) = if full {
+            (
+                "/usr/local/bin/backup --password=S3CR3T-FAVOURITE",
+                "mysql -u root -pS3CR3T-FAVOURITE",
+                "java -jar app.jar",
+            )
+        } else {
+            ("/usr/local/bin/backup", "mysql", "java")
+        };
+        assert_eq!(pattern_of("0f0001"), backup, "{who:?}");
+        assert_eq!(pattern_of("0f0002"), mysql, "{who:?}");
+        assert_eq!(pattern_of("0f0003"), java, "{who:?}");
+        assert_eq!(
+            response.text().contains("S3CR3T-FAVOURITE"),
+            full,
+            "{who:?}: {}",
+            response.text()
+        );
+        // what is not a command line with arguments is shown as stored, to everyone
+        let names: Vec<&str> = listed.iter().map(|(_, p)| p.as_str()).collect();
+        assert!(
+            names.contains(&"nginx: master") && names.contains(&"postgres"),
+            "{who:?}: {names:?}"
+        );
+        for favorite in body.as_array().unwrap() {
+            for key in ["id", "userId", "clusterId", "displayName", "createdAt"] {
+                assert!(favorite[key].is_string(), "{who:?}: {key} in {favorite}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_page_number_near_the_i64_limit_overflows_the_offset() {
