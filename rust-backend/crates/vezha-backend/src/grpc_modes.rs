@@ -270,6 +270,10 @@ struct TunnelRelayCounters {
     closed_batches_in_flight: Arc<AtomicU64>,
     /// `closed` messages the consumer dropped for naming no owner.
     out_closed_unattributed_ignored: AtomicU64,
+    /// Tunnels the hub closed because their consumer stopped reading for the whole bound of
+    /// [`TUNNEL_SEND_TIMEOUT`] (VEZHA-241, counted by VEZHA-171). One per tunnel actually
+    /// removed: a late timeout that finds its entry gone or replaced counts nothing.
+    stalled_closed: AtomicU64,
 }
 
 /// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
@@ -299,6 +303,9 @@ pub(crate) struct TunnelRelayStats {
     pub closed_published: u64,
     /// `closed` messages the consumer ignored: they named no owner (VEZHA-240).
     pub out_closed_unattributed_ignored: u64,
+    /// Tunnels closed because their consumer stopped reading for the whole send bound
+    /// (VEZHA-171).
+    pub stalled_closed: u64,
 }
 
 /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
@@ -2027,6 +2034,7 @@ impl AgentHub {
             out_closed_unattributed_ignored: c
                 .out_closed_unattributed_ignored
                 .load(Ordering::Relaxed),
+            stalled_closed: c.stalled_closed.load(Ordering::Relaxed),
         }
     }
 
@@ -2257,8 +2265,15 @@ impl AgentHub {
             stalled.stall.signal();
             tunnels.remove(&stalled.session_id);
         }
+        // counted once per tunnel actually removed (VEZHA-171); the running total is in the line
+        let total = self
+            .tunnel_relay
+            .stalled_closed
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         warn!(
             %server_id, session_id = %stalled.session_id, generation = stalled.generation,
+            total,
             timeout_ms = self.tunnel_send_timeout_ms.load(Ordering::Relaxed),
             "tunnel closed: its consumer did not read for the whole bound while its channel was full",
         );

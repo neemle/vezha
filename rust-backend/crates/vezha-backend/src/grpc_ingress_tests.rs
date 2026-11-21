@@ -202,7 +202,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "a_stalled_tunnel_consumer_freezes_only_its_own_agent",
-        "SEVERITY LOW-MEDIUM (one agent, severity depends on the 2048-frame channel filling). A tunnel consumer that stops reading stops its OWN agent's whole inbound loop (telemetry and command results queue behind the tunnel frame that waits for room). `deliver_tunnel_data` used to wait for room while holding the read lock of the tunnel registry, so a waiting writer (a new tunnel registration, and since VEZHA-199 the sweep at the end of ANY agent's stream) froze every other agent's tunnel data and the registration of any tunnel; it now clones the sender and releases the lock first (VEZHA-199 QA), so only the stalled consumer's own agent waits. Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
+        "SEVERITY LOW (was LOW-MEDIUM: bounded by VEZHA-241, what is left is listed here). A tunnel consumer that stops reading holds its OWN agent's whole inbound loop (telemetry and command results queue behind the tunnel frame that waits for room) for as long as the wait lasts: at most `TUNNEL_SEND_TIMEOUT` (5 s) once its channel is full, then THAT tunnel is closed and the agent goes on (`a_tunnel_consumer_stalled_past_the_bound_is_closed_and_its_agent_carries_on`); a consumer that is slow but reading keeps its tunnel however long a flood lasts. The registry-wide part of the finding (`deliver_tunnel_data` waited for room holding the read lock of the tunnel registry, so a waiting writer froze every other agent's tunnel data and every registration) was fixed by VEZHA-199 QA: the sender is cloned and the lock released first. This test pins the stall SHORTER than the bound (the bound is raised to an hour for it): the agent is held, nothing else is, nothing is cut off. Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
     ),
     (
         "telemetry_acceptance",
@@ -6683,6 +6683,7 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
     assert!(answer.success);
     // (the stall above is far shorter than the bound of VEZHA-241, 5 s: nothing was cut off)
     assert_eq!(hub.tunnel_count().await, 2);
+    assert_eq!(hub.tunnel_relay_stats().stalled_closed, 0);
 }
 
 /// What `FakeAgent` of this server was sent as the stop of `session` (a command of `stop_cmd`).
@@ -6798,6 +6799,8 @@ async fn a_tunnel_consumer_stalled_past_the_bound_is_closed_and_its_agent_carrie
         .count();
     assert_eq!(stops, 1, "the stop was sent more than once");
     assert!(hub.is_online(a).await);
+    // counted once (VEZHA-171): the one tunnel that was closed, not the one that reads
+    assert_eq!(hub.tunnel_relay_stats().stalled_closed, 1);
 }
 
 #[tokio::test]

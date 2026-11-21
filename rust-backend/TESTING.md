@@ -1882,9 +1882,12 @@ accident). Now:
   closed: its output was not being read") for one second and drops it. A browser that really stopped reading
   has a full socket and sees the end of the connection when it reads again; one that was cut off while still
   reading gets the frame.
-  *D5, a metric.* Not added: `/metrics` is four gauges pinned by four snapshots and read by scrapers; a counter
-  of stalled closes belongs to a decision about that surface. The `warn` ("tunnel closed: its consumer did not
-  read for the whole bound while its channel was full", one per tunnel) is the record.
+  *D5, a metric.* Not added to `/metrics`: it is four gauges pinned by four snapshots and read by scrapers; a
+  counter there belongs to a decision about that surface. The record is the `warn` ("tunnel closed: its consumer
+  did not read for the whole bound while its channel was full", one per tunnel, the session id and the server id,
+  never a byte of the payload) and, since VEZHA-171, a process counter of the hub (`stalled_closed` among the
+  `TunnelRelayCounters`, one per tunnel actually removed; the running total is the `total` field of that line,
+  the same convention as the refusals of VEZHA-174; `tunnel_relay_stats()` reads it in tests).
   `a_stalled_tunnel_consumer_freezes_only_its_own_agent` stays as the proof that a stall SHORTER than the bound
   still holds its agent (telemetry and a command result), and now also that nothing is cut off before it. The
   real-socket tests of the policy are `tunnel_relay_tests.rs` (the real relay behind the real listener over
