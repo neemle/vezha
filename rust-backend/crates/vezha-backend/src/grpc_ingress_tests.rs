@@ -4848,6 +4848,189 @@ async fn a_redis_that_fails_or_hangs_does_not_stop_a_hello() {
     assert_eq!(replica.hello_replay().redis_counters(), (0, 2));
 }
 
+/// VEZHA-159 QA: the memory is keyed on the NONCE of the parsed server, not on any spelling of
+/// the hello. Every spelling an attacker can change without the secret (the case of the HMAC hex,
+/// the server id as upper-case, simple, braced or URN text) still verifies, so each must be
+/// refused as the replay it is; and the proof cannot be given to another nonce.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replay_in_another_spelling_of_the_same_hello_is_still_refused() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+    let server = world.id("s_secret");
+
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    // each spelling alone is ADMITTED by an ingress that has not seen the nonce: take the
+    // variants against a second world-state first (a nonce of their own), proving they verify
+    let mut spellings: Vec<(&str, grpc::Hello)> = Vec::new();
+    let mut upper_hmac = captured.clone();
+    upper_hmac.identity_hmac_hex = upper_hmac.identity_hmac_hex.to_uppercase();
+    spellings.push(("upper-case HMAC", upper_hmac));
+    let mut upper_id = captured.clone();
+    upper_id.server_id = server.to_string().to_uppercase();
+    spellings.push(("upper-case server id", upper_id));
+    let mut simple_id = captured.clone();
+    simple_id.server_id = server.simple().to_string();
+    spellings.push(("simple server id", simple_id));
+    let mut braced_id = captured.clone();
+    braced_id.server_id = server.braced().to_string();
+    spellings.push(("braced server id", braced_id));
+    let mut urn_id = captured.clone();
+    urn_id.server_id = server.urn().to_string();
+    spellings.push(("URN server id", urn_id));
+
+    // control: the same edits on a hello with a nonce nobody used are admitted (so they verify:
+    // the refusals below are the memory's doing, not a broken proof)
+    for (n, (label, variant)) in spellings.iter().enumerate() {
+        let mut fresh = variant.clone();
+        let proof = signed_hello(
+            &world,
+            "s_secret",
+            SECRET_HEX,
+            &nonce_of(100 + n as u32),
+            now,
+        );
+        fresh.identity_nonce_hex = proof.identity_nonce_hex.clone();
+        fresh.identity_hmac_hex = if *label == "upper-case HMAC" {
+            proof.identity_hmac_hex.to_uppercase()
+        } else {
+            proof.identity_hmac_hex.clone()
+        };
+        assert_eq!(
+            answer_to(&ingress, fresh).await.0,
+            ADMITTED,
+            "control: {label} verifies"
+        );
+    }
+
+    assert_eq!(answer_to(&ingress, captured).await.0, ADMITTED);
+    for (label, variant) in spellings {
+        assert_eq!(
+            answer_to(&ingress, variant).await,
+            wrong,
+            "{label} is a replay of the captured hello"
+        );
+    }
+    // nothing but the spent nonces is remembered: 1 captured + 5 controls
+    assert_eq!(ingress.hello_replay().local().len(), 6);
+}
+
+/// VEZHA-159 QA: four copies of one hello in flight at the same moment, a hundred rounds, each
+/// round with its own nonce: exactly one is admitted every time (the dev's test is 2 x 20).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn of_four_identical_hellos_in_flight_exactly_one_is_admitted_in_a_hundred_rounds() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let wrong = answer_to(
+        &ingress,
+        wrong_proof_of(&world, &nonce_of(900), datetime::unix_now()),
+    )
+    .await;
+    for round in 0..100u32 {
+        let hello = signed_hello(
+            &world,
+            "s_secret",
+            SECRET_HEX,
+            &nonce_of(1_000 + round),
+            datetime::unix_now(),
+        );
+        let (a, b, c, d) = tokio::join!(
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello.clone()),
+            answer_to(&ingress, hello)
+        );
+        let answers = [a, b, c, d];
+        let admitted = answers.iter().filter(|r| r.0 == ADMITTED).count();
+        assert_eq!(admitted, 1, "round {round}: {answers:?}");
+        for refused in answers.iter().filter(|r| r.0 != ADMITTED) {
+            assert_eq!(refused, &wrong, "round {round}");
+        }
+    }
+    assert_eq!(
+        ingress.hello_replay().local().counters().replays_refused,
+        300
+    );
+}
+
+/// VEZHA-159 QA: restart semantics. The memory of the local cache is per process: after a restart
+/// it is empty and a capture inside the window is admitted once more (the documented limit, pinned
+/// here so that a change is noticed). With the Redis layer the pair survives the restart.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn after_a_restart_only_the_redis_layer_still_refuses_the_capture() {
+    let world = World::create().await;
+    let now = datetime::unix_now();
+    let wrong_hello = wrong_proof_of(&world, &nonce_of(900), now);
+
+    // without Redis: the second process has an empty memory
+    let before_restart = Ingress::start(&world.app.state).await;
+    let wrong = answer_to(&before_restart, wrong_hello.clone()).await;
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(1), now);
+    assert_eq!(
+        answer_to(&before_restart, captured.clone()).await.0,
+        ADMITTED
+    );
+    assert_eq!(answer_to(&before_restart, captured.clone()).await, wrong);
+    drop(before_restart);
+    let after_restart = Ingress::start(&world.app.state).await;
+    assert_eq!(
+        answer_to(&after_restart, captured.clone()).await.0,
+        ADMITTED,
+        "KNOWN LIMIT: a restart forgets the nonces; the capture is admitted once more"
+    );
+    assert_eq!(answer_to(&after_restart, captured).await, wrong);
+
+    // with Redis: the pair is in Redis, the restarted process refuses it
+    let stub = crate::redis_stub::RedisStub::start().await;
+    let before_restart = replica_on(&world, &stub).await;
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(2), now);
+    assert_eq!(
+        answer_to(&before_restart, captured.clone()).await.0,
+        ADMITTED
+    );
+    drop(before_restart);
+    let after_restart = replica_on(&world, &stub).await;
+    assert_eq!(after_restart.hello_replay().local().len(), 0);
+    assert_eq!(answer_to(&after_restart, captured).await, wrong);
+    let fresh = signed_hello(&world, "s_secret", SECRET_HEX, &nonce_of(3), now);
+    assert_eq!(answer_to(&after_restart, fresh).await.0, ADMITTED);
+}
+
+/// VEZHA-159 QA: a nonce of a megabyte (a holder of the secret may send one; the gRPC limit is
+/// 4 MiB) is remembered once, and an UNSIGNED nonce of 3 MiB is refused and leaves no trace in
+/// the memory: only a verified proof reaches it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_huge_nonce_is_remembered_once_and_an_unsigned_one_leaves_no_trace() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let wrong = answer_to(&ingress, wrong_proof_of(&world, &nonce_of(900), now)).await;
+
+    let big = "ab".repeat(512 * 1024);
+    let captured = signed_hello(&world, "s_secret", SECRET_HEX, &big, now);
+    assert_eq!(answer_to(&ingress, captured.clone()).await.0, ADMITTED);
+    assert_eq!(answer_to(&ingress, captured).await, wrong);
+    assert_eq!(ingress.hello_replay().local().len(), 1);
+
+    let huge = "cd".repeat(3 * 512 * 1024);
+    let mut unsigned = hello_for(&world, "s_secret");
+    unsigned.identity_nonce_hex = huge;
+    unsigned.identity_hmac_hex = "00".repeat(32);
+    unsigned.identity_timestamp = now;
+    let started = std::time::Instant::now();
+    assert_eq!(answer_to(&ingress, unsigned).await, wrong);
+    eprintln!(
+        "MEASURED: a refused hello with a 3 MiB nonce took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(ingress.hello_replay().local().len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn handshake_first_message_matrix() {

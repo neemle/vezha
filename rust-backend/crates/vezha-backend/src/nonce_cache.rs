@@ -24,7 +24,17 @@
 //!   A server's own agent can only evict its own older nonces (the cap is per server), and an
 //!   agent reconnecting every 5 s holds about 30 entries, far below the cap.
 //! * Memory at the global cap: an entry is a 16 byte digest of the nonce, a server id, an expiry
-//!   and a sequence number in two indexes, about 130 bytes, so [`MAX_ENTRIES`] is about 26 MB.
+//!   and a sequence number in two indexes. MEASURED (counting allocator, `nonce_cache_tests`):
+//!   136 bytes per entry with the entries spread over 1 000 servers, so [`MAX_ENTRIES`] is about
+//!   27 MB; the worst shape the global cap allows, one nonce for each of 200 000 servers (every
+//!   server pays for a map of its own), is 326 bytes per entry, about 65 MB. Whatever the nonce
+//!   was (the text may be megabytes), only the 16 byte digest is stored.
+//! * Cost: the entries are also ordered by expiry, so a purge removes exactly the expired
+//!   entries (amortised O(1) per insert) and a full cache evicts the first to expire in
+//!   O(log n); only a server at its own cap scans its own (at most [`MAX_PER_SERVER`]) entries.
+//! * The clock is the wall clock (`datetime::unix_now`), the same one the proof's window uses: an
+//!   entry is kept until an ABSOLUTE second, so a clock that steps back neither frees an entry
+//!   early nor makes it immortal (it lives until the clock reaches that second again).
 //! * The clock is injected (`with_clock`), so the window edges are tested without sleeping.
 //!
 //! The limit of the cache alone: it is per process. [`ReplayGuard`] adds, when the ingress has a
