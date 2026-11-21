@@ -661,3 +661,62 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         "a second publisher on vezha.cmd.*"
     );
 }
+
+/// VEZHA-217: the swagger documents the container, terminal and VNC routes at the path the router
+/// serves (`/api/clusters/{cluster_id}/servers/{server_id}/...`, not the old `/api/servers/...`)
+/// and the 403 each gate answers: its code AND its text, both checked against this source, so a
+/// code or a text that changes in only one place fails here (the digest snapshot of the spec only
+/// says "changed").
+#[test]
+fn swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes() {
+    let source = include_str!("main.rs");
+    let spec: serde_json::Value = serde_json::from_str(SWAGGER_SPEC_JSON).expect("swagger JSON");
+    let base = "/api/clusters/{cluster_id}/servers/{server_id}";
+    let admin = (
+        "0x000B0009",
+        "Admin or Owner role required for remote-control sessions",
+    );
+    let logs = (
+        "0x000B000C",
+        "Admin or Owner role required to read container logs on a server",
+    );
+    let manager = (
+        "0x000B000A",
+        "Manager, Admin or Owner role required to control services and docker on a server",
+    );
+    let routes = [
+        ("docker/containers/{container_id}/{action}", "post", manager),
+        ("docker/containers/{container_id}/logs", "get", logs),
+        ("docker/containers/{container_id}/exec", "get", admin),
+        ("docker/images/prune", "post", manager),
+        ("terminal", "get", admin),
+        ("vnc", "get", admin),
+    ];
+    for (tail, method, (code, text)) in routes {
+        let path = format!("{base}/{tail}");
+        assert!(
+            source.contains(&format!("\"{path}\"")),
+            "{path} is not a route of this backend"
+        );
+        let denial = &spec["paths"][path.as_str()][method]["responses"]["403"]["description"];
+        let denial = denial.as_str().unwrap_or_else(|| panic!("{path}: no 403"));
+        assert!(denial.contains(code), "{path}: {denial}");
+        assert!(denial.contains(text), "{path}: {denial}");
+        // the code and the text are the ones a gate of this backend really answers
+        assert!(source.contains(code), "{code} is not used by this backend");
+        assert!(
+            source.contains(&format!("\"{text}\"")),
+            "{text} is not a gate text"
+        );
+    }
+    // the container list has no gate of its own: only its path was wrong
+    assert!(spec["paths"][format!("{base}/docker/containers").as_str()]["get"].is_object());
+    for stale in [
+        "/api/servers/{server_id}/docker/containers",
+        "/api/servers/{server_id}/docker/containers/{container_id}/logs",
+        "/api/servers/{server_id}/terminal",
+        "/api/servers/{server_id}/vnc",
+    ] {
+        assert!(spec["paths"].get(stale).is_none(), "{stale} is back");
+    }
+}

@@ -1357,97 +1357,111 @@
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers": {
       "get": {
         "summary": "List Docker/Podman containers on a server",
         "description": "Returns the latest container list from the agent's telemetry. Requires Total license.",
         "tags": ["Containers"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
           "200": {"description": "Array of ContainerInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ContainerInfoDto"}}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/{action}": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/{action}": {
       "post": {
         "summary": "Control a container (start/stop/restart)",
+        "description": "Needs the Owner, Admin or Manager role of the server's cluster (a platform admin passes). An allowed call that the agent reports as done writes one metadata-only audit row (ContainerStart, ContainerStop or ContainerRestart with the container id); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "action", "in": "path", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
         ],
         "responses": {
           "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "502": {"description": "Agent not connected"},
           "504": {"description": "Command timed out"}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/logs": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/logs": {
       "get": {
         "summary": "Get container logs",
+        "description": "Needs the Owner or Admin role of the server's cluster (a platform admin passes). An allowed read that the agent answered writes one metadata-only audit row (ContainerLogsRead with the container id and the tail, never the log content); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "tail", "in": "query", "schema": {"type": "string", "default": "1000"}, "description": "Number of log lines to return"}
         ],
         "responses": {
-          "200": {"description": "Command result with logs in output field", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+          "200": {"description": "Command result with logs in output field", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000C: Admin or Owner role required to read container logs on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/exec": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/exec": {
       "get": {
         "summary": "Docker exec terminal session (WebSocket)",
-        "description": "WebSocket endpoint for interactive docker exec. Authenticate via ?token= query parameter.",
+        "description": "WebSocket endpoint for interactive docker exec. Authenticate via ?token= query parameter. Needs the Owner or Admin role of the server's cluster (a platform admin passes). A session that starts writes an open and a close audit row (DockerExecOpen, DockerExecClose with the container id, never what is typed).",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/images/prune": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune": {
       "post": {
         "summary": "Prune unused Docker images",
+        "description": "Needs the Owner, Admin or Manager role of the server's cluster (a platform admin passes). An allowed call that the agent reports as done writes one audit row (DockerImagesPrune, no parameters); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
-          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/terminal": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/terminal": {
       "get": {
         "summary": "Remote terminal session (WebSocket)",
-        "description": "WebSocket endpoint for interactive terminal. Authenticate via ?token= query parameter. Sends binary terminal data; accepts binary input and JSON resize commands.",
+        "description": "WebSocket endpoint for interactive terminal. Authenticate via ?token= query parameter. Sends binary terminal data; accepts binary input and JSON resize commands. Needs the Owner or Admin role of the server's cluster (a platform admin passes).",
         "tags": ["Terminal"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/vnc": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/vnc": {
       "get": {
         "summary": "Remote VNC session (WebSocket)",
-        "description": "WebSocket endpoint for VNC remote desktop. Authenticate via ?token= query parameter. Receives binary JPEG frames; sends JSON mouse/keyboard events.",
+        "description": "WebSocket endpoint for VNC remote desktop. Authenticate via ?token= query parameter. Receives binary JPEG frames; sends JSON mouse/keyboard events. Needs the Owner or Admin role of the server's cluster (a platform admin passes). A session that starts writes an open and a close audit row (VncOpen, VncClose, no metadata).",
         "tags": ["VNC"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional VNC data"}
+          "101": {"description": "WebSocket upgrade for bidirectional VNC data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     }
