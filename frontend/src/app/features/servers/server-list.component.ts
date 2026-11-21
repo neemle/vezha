@@ -1,4 +1,7 @@
-import { Component, computed, inject, signal, OnInit, input } from '@angular/core';
+import {
+  Component, computed, inject, signal, OnInit, OnChanges, OnDestroy, SimpleChanges, input,
+} from '@angular/core';
+import { Subscription } from 'rxjs';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -26,6 +29,19 @@ import { getApiErrorMessage } from '../../core/utils/type-guards';
  *  product decision to let Managers mint is a change of that constant AND this list. */
 const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
 
+/** Cluster roles that may pause / resume a server, start an agent upgrade or delete a server
+ *  (VEZHA-227). Mirrors `require_server_cluster_admin_db` (and its in-memory twin) behind
+ *  `pause_server`, `upgrade_agent` and `delete_server` in rust-backend main.rs: rank
+ *  `<= cluster_role_rank("Admin")`, i.e. Owner or Admin, platform admins always pass. A separate
+ *  list from `OTP_MINT_ROLES` on purpose: the backend has two gates (a hard-coded Admin there,
+ *  `OTP_MINT_MIN_ROLE` for the OTP routes) that can move independently. */
+const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
+
+interface MyRole {
+  role: string | null;
+  isPlatformAdmin: boolean;
+}
+
 @Component({
   selector: 'app-server-list',
   standalone: true,
@@ -48,7 +64,7 @@ const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
   templateUrl: './server-list.component.html',
   styleUrl: './server-list.component.scss',
 })
-export class ServerListComponent implements OnInit {
+export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
   private readonly router = inject(Router);
@@ -62,13 +78,11 @@ export class ServerListComponent implements OnInit {
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
 
-  /** True once the caller's role in this cluster is known to let them mint a join or reconnect
-   *  OTP (VEZHA-227). Mirrors the backend gate of VEZHA-197, `OTP_MINT_MIN_ROLE` in
-   *  rust-backend main.rs: Admin or higher, platform admins always pass. Starts false, so
-   *  the controls are hidden (fail closed) while the role loads and when it cannot be read.
-   *  The backend stays the authority; this only keeps a Viewer or Manager from clicking
-   *  into a 403. */
-  private readonly roleMayMint = signal(false);
+  /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
+   *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-227).
+   *  The backend stays the authority; the gates below only keep a Viewer or Manager from
+   *  clicking into a 403. */
+  private readonly myRole = signal<MyRole | null>(null);
   /** `my-role` answered 403: not owner, not member, not platform admin. The only caller who
    *  still reaches this page is a legacy access-grant holder, whom the backend ranks as Owner
    *  (`get_caller_cluster_role_db`, TASK-039-J), so it lets them mint. */
@@ -76,9 +90,21 @@ export class ServerListComponent implements OnInit {
   /** The server list of this cluster loaded: the caller has access to the cluster. */
   private readonly accessConfirmed = signal(false);
 
-  readonly canMintOtp = computed(
-    () => this.roleMayMint() || (this.myRoleForbidden() && this.accessConfirmed()),
-  );
+  private roleAllows(roles: readonly string[]): boolean {
+    const mine = this.myRole();
+    if (mine !== null && (mine.isPlatformAdmin || (mine.role !== null && roles.includes(mine.role)))) {
+      return true;
+    }
+    return this.myRoleForbidden() && this.accessConfirmed();
+  }
+
+  /** Join OTP button and reconnect OTP menu item. */
+  readonly canMintOtp = computed(() => this.roleAllows(OTP_MINT_ROLES));
+  /** Pause / resume, agent upgrade (menu item and the tag of the version column) and delete. */
+  readonly canAdminServers = computed(() => this.roleAllows(SERVER_ADMIN_ROLES));
+
+  private roleSub: Subscription | null = null;
+  private serversSub: Subscription | null = null;
 
   /** Pre-computed CLI command the operator runs on the server being
    *  enrolled. Shape differs between first-join and reconnect because
@@ -114,6 +140,29 @@ export class ServerListComponent implements OnInit {
   ngOnInit(): void {
     this.loadMyRole();
     this.loadServers();
+  }
+
+  /** The route `clusters/:id/servers` reuses this instance when only `:id` changes: drop what
+   *  belonged to the previous cluster (its role, its servers, its OTP) and load the new one's. */
+  ngOnChanges(changes: SimpleChanges): void {
+    const idChange = changes['id'];
+    if (idChange && !idChange.firstChange) {
+      this.myRole.set(null);
+      this.myRoleForbidden.set(false);
+      this.accessConfirmed.set(false);
+      this.servers.set([]);
+      this.otpResult.set(null);
+      this.loadMyRole();
+      this.loadServers();
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.roleSub?.unsubscribe();
+    this.serversSub?.unsubscribe();
+    if (this.searchTimeout) {
+      clearTimeout(this.searchTimeout);
+    }
   }
 
   navigateToDetail(serverId: string): void {
@@ -254,16 +303,14 @@ export class ServerListComponent implements OnInit {
   }
 
   private loadMyRole(): void {
-    this.clusterService.getMyRole(this.id()).subscribe({
+    this.roleSub?.unsubscribe();
+    this.roleSub = this.clusterService.getMyRole(this.id()).subscribe({
       next: (result) => {
         this.myRoleForbidden.set(false);
-        this.roleMayMint.set(
-          result.isPlatformAdmin
-            || (result.role !== null && OTP_MINT_ROLES.includes(result.role)),
-        );
+        this.myRole.set(result);
       },
       error: (err: unknown) => {
-        this.roleMayMint.set(false);
+        this.myRole.set(null);
         this.myRoleForbidden.set(err instanceof HttpErrorResponse && err.status === 403);
       },
     });
@@ -273,7 +320,9 @@ export class ServerListComponent implements OnInit {
     this.loading.set(true);
     this.errorMessage.set('');
 
-    this.serverService.getByCluster(this.id(), this.searchTerm || undefined).subscribe({
+    // an answer of a previous load (another cluster, an older search) must not land after this one
+    this.serversSub?.unsubscribe();
+    this.serversSub = this.serverService.getByCluster(this.id(), this.searchTerm || undefined).subscribe({
       next: (servers) => {
         this.accessConfirmed.set(true);
         this.servers.set(servers);
