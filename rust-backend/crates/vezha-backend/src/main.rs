@@ -692,6 +692,25 @@ impl PgPool {
         Ok(Self::handed_out(&current, self.generation()))
     }
 
+    /// Is the pool in its hold-off after a failed reconnect (VEZHA-214)? A caller that does not
+    /// need an answer (the `last_seen_at` refresh of an agent stream, VEZHA-173) asks this first
+    /// and does not touch the pool while it is true.
+    fn cooling_down(&self) -> bool {
+        self.health.backoff.holding_off()
+    }
+
+    /// The connection the pool holds, only if it is usable now; `None` otherwise. Unlike
+    /// [`PgPool::get`] it NEVER reconnects: for the callers that must not make an attempt of
+    /// their own (a best-effort statement of an agent stream, VEZHA-173), so that they can never
+    /// queue on the reconnect lock or add attempts against a database that is down.
+    async fn usable_connection(&self) -> Option<PgConn> {
+        let current = self.client.read().await;
+        if self.is_unusable(&current) {
+            return None;
+        }
+        Some(Self::handed_out(&current, self.generation()))
+    }
+
     /// Get raw client reference (for code that holds its own lock).
     #[allow(dead_code)]
     fn raw(&self) -> &Arc<tokio::sync::RwLock<Arc<tokio_postgres::Client>>> {
@@ -15936,7 +15955,7 @@ fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryRespon
         name: server.name.clone(),
         hostname: server.hostname.clone(),
         os: server.os.clone(),
-        last_seen_at: None,
+        last_seen_at: server.last_seen_at.map(to_rfc3339),
         active_license_level: None,
         active_license_id: None,
     }
