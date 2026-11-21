@@ -29,6 +29,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
+mod agent_download_tests;
+#[cfg(test)]
 mod agent_hub_tests;
 mod alert_eval;
 #[cfg(test)]
@@ -399,6 +401,14 @@ struct AppState {
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     agent_binary_checksums: HashMap<String, (String, u64)>,
+    /// The public base URL (`PUBLIC_BASE_URL`, scheme and authority, no path) the agents download
+    /// their upgrade from. The download URL of an upgrade command is built from this and from
+    /// nothing a request carries (VEZHA-225). `None`: upgrades are refused.
+    public_base_url: Option<String>,
+    /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`: with no `public_base_url`, build the URL from the
+    /// request's `X-Forwarded-Host` / `Host` as before. Development only; never set under
+    /// `PRODUCTION` (the configuration drops it there).
+    dev_upgrade_url_from_headers: bool,
 }
 
 #[derive(Clone)]
@@ -3418,10 +3428,84 @@ struct AppConfig {
     smtp: Option<SmtpConfig>,
     geoip_path: Option<String>,
     agent_binary_dir: PathBuf,
+    /// `PUBLIC_BASE_URL`, validated and normalised (see [`parse_public_base_url`]); `None` when
+    /// unset or blank.
+    public_base_url: Option<String>,
+    /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`, already false under `PRODUCTION`.
+    dev_upgrade_url_from_headers: bool,
+    /// Any spelling of `PRODUCTION` says so (see [`PRODUCTION_KEYS`]).
+    production: bool,
+}
+
+/// What the start-up says about where the agents download their upgrade from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeBaseNotice {
+    /// `PUBLIC_BASE_URL` is set (info).
+    Configured,
+    /// `PUBLIC_BASE_URL` is set, but it is a plain `http` URL in a production deployment (warn):
+    /// the binary stays pinned by its SHA-256, but the network in between can read it and cut
+    /// the download.
+    PlainHttpInProduction,
+    /// No base, the development flag is on (warn).
+    DevHeaders,
+    /// No base: upgrades are refused (warn).
+    Unset,
+}
+
+fn upgrade_base_notice(
+    base: Option<&str>,
+    dev_upgrade_url_from_headers: bool,
+    production: bool,
+) -> UpgradeBaseNotice {
+    match base {
+        Some(base) if production && base.starts_with("http://") => {
+            UpgradeBaseNotice::PlainHttpInProduction
+        }
+        Some(_) => UpgradeBaseNotice::Configured,
+        None if dev_upgrade_url_from_headers => UpgradeBaseNotice::DevHeaders,
+        None => UpgradeBaseNotice::Unset,
+    }
 }
 
 /// Directory the agent binaries are served from (fixed in the image).
 const AGENT_BINARY_DIR: &str = "/app/downloads";
+
+/// The keys that mean "this is a production deployment" (the spellings `should_expose_swagger`
+/// reads; the stack sets `PRODUCTION`).
+const PRODUCTION_KEYS: &[&str] = &["produnction", "production", "PRODUNCTION", "PRODUCTION"];
+
+/// `PUBLIC_BASE_URL` as the agents will use it: `http(s)://host[:port]`, no user info, no path
+/// (the download route is `/api/downloads/...` at the root of the host), no query, no fragment,
+/// no trailing slash. Anything else is an error that names the rule, so a typo stops the
+/// start-up with a clear line instead of handing every agent a URL that cannot work (VEZHA-225).
+fn parse_public_base_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("it must not contain whitespace or control characters".into());
+    }
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| format!("it is not a URL ({e}); expected e.g. https://app.example.com"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "the scheme must be http or https, not {:?}",
+            url.scheme()
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("it has no host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("it must not carry user info".into());
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "it must be the scheme and host only (no path, query or fragment); \
+             the agent binaries are served from /api/downloads at the root of the host"
+                .into(),
+        );
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
 
 impl AppConfig {
     /// OIDC is read first so that a missing OIDC variable still fails
@@ -3441,6 +3525,23 @@ impl AppConfig {
             }),
             _ => None,
         };
+        let public_base_url = match first_present(lookup, &["PUBLIC_BASE_URL"]) {
+            Some(raw) => Some(
+                parse_public_base_url(&raw)
+                    .map_err(|why| anyhow!("invalid PUBLIC_BASE_URL {raw:?}: {why}"))?,
+            ),
+            None => None,
+        };
+        // Production if ANY spelling says so: `first_present` would let a blank-looking or false
+        // `production=0` next to `PRODUCTION=true` shadow the true one, and the dev flag would
+        // then survive in a production deployment.
+        let production = PRODUCTION_KEYS
+            .iter()
+            .any(|key| lookup(key).as_deref().is_some_and(is_truthy_env_flag));
+        let dev_upgrade_url_from_headers = !production
+            && first_present(lookup, &["INSECURE_DEV_UPGRADE_URL_FROM_HEADERS"])
+                .as_deref()
+                .is_some_and(is_truthy_env_flag);
         Ok(Self {
             oidc,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
@@ -3450,6 +3551,9 @@ impl AppConfig {
             smtp,
             geoip_path: lookup("GEOIP_DB_PATH"),
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
+            public_base_url,
+            dev_upgrade_url_from_headers,
+            production,
         })
     }
 }
@@ -3475,6 +3579,9 @@ async fn build_app_state_from(
         smtp,
         geoip_path,
         agent_binary_dir,
+        public_base_url,
+        dev_upgrade_url_from_headers,
+        production,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3545,6 +3652,30 @@ async fn build_app_state_from(
         info!(%name, %sha, %size, "agent binary checksum computed");
     }
 
+    match upgrade_base_notice(
+        public_base_url.as_deref(),
+        dev_upgrade_url_from_headers,
+        production,
+    ) {
+        UpgradeBaseNotice::Configured => {
+            info!(base = ?public_base_url, "agent upgrades download from PUBLIC_BASE_URL")
+        }
+        UpgradeBaseNotice::PlainHttpInProduction => warn!(
+            base = ?public_base_url,
+            "PUBLIC_BASE_URL is a plain http URL in a production deployment: the agent binary is \
+             still pinned by its SHA-256, but the network between the agent and the backend can read \
+             it and cut the download; use https"
+        ),
+        UpgradeBaseNotice::DevHeaders => warn!(
+            "PUBLIC_BASE_URL is not set and INSECURE_DEV_UPGRADE_URL_FROM_HEADERS is on: the agent \
+             download URL follows the request's X-Forwarded-Host / Host header (development only)"
+        ),
+        UpgradeBaseNotice::Unset => warn!(
+            "PUBLIC_BASE_URL is not set: agent upgrades are refused until it is (the download URL \
+             is never taken from a request header)"
+        ),
+    }
+
     Ok(Arc::new(AppState {
         web_root,
         oidc,
@@ -3558,6 +3689,8 @@ async fn build_app_state_from(
         metrics: vezha_metrics,
         smtp_config,
         agent_binary_checksums,
+        public_base_url,
+        dev_upgrade_url_from_headers,
     }))
 }
 
@@ -3565,18 +3698,12 @@ async fn build_app_state_from(
 /// startup; the result is cached in AppState so the upgrade endpoint can
 /// hand the digest to the agent without re-hashing the file each request.
 fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, (String, u64)> {
-    use sha2::Digest;
-
     let mut out: HashMap<String, (String, u64)> = HashMap::new();
     for name in AGENT_BINARY_FILENAMES {
         let path = base.join(name);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let size = bytes.len() as u64;
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                let digest = format!("{:x}", hasher.finalize());
-                out.insert((*name).to_string(), (digest, size));
+        match sha256_and_size_of_file(&path) {
+            Ok(found) => {
+                out.insert((*name).to_string(), found);
             }
             Err(e) => {
                 warn!(%name, error = %e, "agent binary not found; upgrade unavailable for that target");
@@ -3584,6 +3711,28 @@ fn compute_agent_binary_checksums_in(base: &std::path::Path) -> HashMap<String, 
         }
     }
     out
+}
+
+/// SHA-256 (lowercase hex) and size of a file, read a chunk at a time: the binaries are about
+/// 190 MB each and are hashed at every start-up, which must not cost their size in memory
+/// (VEZHA-225 TL review: the whole-file read peaked at the size of the largest binary).
+fn sha256_and_size_of_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; AGENT_DOWNLOAD_CHUNK_BYTES];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 async fn sync_legacy_users_into_app_users(client: &mut tokio_postgres::Client) -> Result<()> {
@@ -3972,25 +4121,58 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str
 async fn serve_agent_download(
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
+    agent_download_response(Path::new(AGENT_BINARY_DIR), &filename).await
+}
+
+/// The size of one read of an agent binary being served.
+const AGENT_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A regular file opened for serving, with its size; a missing file, a directory or anything
+/// else that is not a file is `None`.
+async fn open_regular_file(path: &Path) -> Option<(tokio::fs::File, u64)> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then_some((file, meta.len()))
+}
+
+/// The unauthenticated download of an agent binary (VEZHA-225): the file is STREAMED, a chunk
+/// at a time, with its `Content-Length`; it is never read into memory as a whole (the binary is
+/// about 190 MB, and reading it per request let a few parallel requests cost the backend
+/// gigabytes).
+async fn agent_download_response(base: &Path, filename: &str) -> Response {
     // Validate filename: only allow known agent binary names
-    if !AGENT_BINARY_FILENAMES.contains(&filename.as_str()) {
+    if !AGENT_BINARY_FILENAMES.contains(&filename) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let base = PathBuf::from("/app/downloads");
-
     // Serve .sfx (self-extracting) if available, otherwise raw binary
     let sfx_path = base.join(format!("{filename}.sfx"));
-    let (bytes, serve_name) = if let Ok(b) = tokio::fs::read(&sfx_path).await {
-        (b, format!("{filename}.sh"))
-    } else if let Ok(b) = tokio::fs::read(base.join(&filename)).await {
-        (b, filename.clone())
+    let ((file, len), serve_name) = if let Some(opened) = open_regular_file(&sfx_path).await {
+        (opened, format!("{filename}.sh"))
+    } else if let Some(opened) = open_regular_file(&base.join(filename)).await {
+        (opened, filename.to_string())
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let mut response = bytes.into_response();
+    // One chunk in memory at a time; a read error ends the body (the client sees a short body).
+    let chunks = stream::unfold(Some(file), |state| async move {
+        use tokio::io::AsyncReadExt;
+        let mut file = state?;
+        let mut buf = vec![0u8; AGENT_DOWNLOAD_CHUNK_BYTES];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(bytes::Bytes::from(buf)), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+
+    let mut response = Response::new(axum::body::Body::from_stream(chunks));
     let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
@@ -15487,13 +15669,16 @@ async fn upgrade_agent(
             )
         })?;
 
-    // Build external download URL from request headers (behind Traefik).
-    let base = external_base_url_from_headers(&headers);
+    // The download URL comes from the server's own configuration, never from a request header
+    // (VEZHA-225): the agent GETs whatever URL it is handed.
+    let base = upgrade_download_base(&state, &headers)?;
     let download_url = format!("{base}/api/downloads/{filename}");
 
     let mut params: HashMap<String, String> = HashMap::new();
     params.insert("download_url".to_string(), download_url.clone());
     params.insert("expected_sha256".to_string(), sha.clone());
+    // The size the agent bounds its download with (an older agent ignores the parameter).
+    params.insert("expected_size".to_string(), size.to_string());
     params.insert(
         "target_version".to_string(),
         LATEST_AGENT_VERSION.to_string(),
@@ -15575,10 +15760,31 @@ fn agent_binary_filename_for(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-/// Derive the public base URL (e.g. `https://app.vezha.io`) from the
-/// incoming request headers so the agent can download from the same place
-/// the UI is hosted. Honors X-Forwarded-Host/Proto when behind a reverse
-/// proxy; falls back to Host and http.
+/// The code of the refusal when no public base URL is configured.
+const ERR_UPGRADE_BASE_URL_UNSET: u64 = 0x000D0016;
+
+/// The base URL (`https://app.vezha.io`) of the download an upgrade command hands the agent:
+/// `PUBLIC_BASE_URL`. Without it the upgrade is refused with a 503 that names the setting; only
+/// with `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS` (development, dropped under `PRODUCTION`) does
+/// the old behaviour stay, the URL built from the request's headers.
+fn upgrade_download_base(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+    if let Some(base) = &state.public_base_url {
+        return Ok(base.clone());
+    }
+    if state.dev_upgrade_url_from_headers {
+        return Ok(external_base_url_from_headers(headers));
+    }
+    Err(ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: ERR_UPGRADE_BASE_URL_UNSET,
+        message: "agent upgrade is not available: the server has no PUBLIC_BASE_URL configured"
+            .into(),
+    })
+}
+
+/// Derive the base URL from the incoming request headers (X-Forwarded-Host/Proto, then Host).
+/// CLIENT INPUT: only [`upgrade_download_base`] may call it, and only behind the development
+/// flag (VEZHA-225).
 fn external_base_url_from_headers(headers: &HeaderMap) -> String {
     let proto = headers
         .get("x-forwarded-proto")

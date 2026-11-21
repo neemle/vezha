@@ -211,6 +211,43 @@ The general flow is:
    sudo vezha-agent run
    ```
 
+### Agent upgrades (`PUBLIC_BASE_URL`)
+
+The "upgrade agent" action of a server sends the agent a download URL. That URL is built from
+the **server's own configuration**, never from the request that asked for the upgrade (a forged
+`Host` / `X-Forwarded-Host` header must not choose where the agent downloads from):
+
+| Variable (stack.env) | Service variable | Description |
+|---|---|---|
+| `VEZHA_PUBLIC_BASE_URL` | `PUBLIC_BASE_URL` | Public scheme + host (+ port) of the web app, e.g. `https://app.vezha.io`. No path, query or user info, or the backend refuses to start. The agent fetches `<base>/api/downloads/<file>` |
+
+- **Unset (the default): the upgrade action is refused** with `503` / code `0x000D0016` and a
+  message naming the setting; no command is sent to the agent. To enable agent upgrades, set
+  `VEZHA_PUBLIC_BASE_URL` in `stack.env` and add `PUBLIC_BASE_URL: ${VEZHA_PUBLIC_BASE_URL}` to the
+  `business-api` environment in `stack.yml` (both lines are present, commented out).
+- Development only: `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS=1` (with `PUBLIC_BASE_URL` unset)
+  restores the old behaviour, the URL built from `X-Forwarded-Proto` / `X-Forwarded-Host` / `Host`.
+  It is ignored when `PRODUCTION` is set (as in `stack.yml`) and must not be used in a deployment.
+- The agent bounds the download: the body may not be longer than the size the backend sends
+  (the installed binary's size; at most 256 MiB, which is also the limit when an older backend
+  sends none), the whole download must finish within 10 minutes, a redirect is followed only to
+  the same host and port (never to another host or another port of it, never from https to
+  http, at most 3 of them; the one exception is a proxy's plain `http` -> `https` hop between
+  the default ports), and the body is streamed to disk and hashed as it arrives. A
+  `Content-Encoding` is not undone (the limit counts the bytes on the wire). Only one upgrade
+  runs at a time on an agent; a second command while one downloads is refused. The SHA-256 of
+  the binary is still checked, as before.
+- `PUBLIC_BASE_URL` may use `http`: the binary is pinned by the SHA-256 the backend sends over
+  the agent's own channel, so a changed download is refused, but a plain-`http` base lets the
+  network between the agent and the backend read the binary and cut the download. Use `https`
+  in production: with `PRODUCTION` set and a plain-`http` base the backend logs a warning once at
+  start-up (it does not refuse to start).
+- The backend serves the binary by streaming it from disk (a chunk at a time, with its
+  `Content-Length`), never reading the whole file into memory per request (nor at start-up, where
+  the checksums of the binaries are computed chunk by chunk). The agent removes the
+  `<install>.new` file an interrupted upgrade (a crash or a kill during the download) left next to
+  its binary when it starts.
+
 ---
 
 ## Architecture Overview

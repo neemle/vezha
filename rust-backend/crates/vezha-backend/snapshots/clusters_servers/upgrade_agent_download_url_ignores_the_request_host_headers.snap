@@ -1,0 +1,18 @@
+POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
+> auth: bearer token of a cluster owner
+> header: host: attacker.example
+> header: x-forwarded-host: attacker.example:8443
+> header: x-forwarded-proto: http
+> agent: a Linux agent binary is installed and the agent of server web-01 is connected
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01)
+
+202 Accepted
+content-type: application/json
+
+{
+  "accepted": true,
+  "downloadUrl": "https://public.vezha.test/api/downloads/vezha-agent-linux-musl-x86_64",
+  "expectedSha256": "<token>",
+  "fileSize": 41,
+  "targetVersion": "<latest-agent-version>"
+}

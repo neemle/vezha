@@ -181,6 +181,8 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
     tracing::info!("Starting agent for server_id={}", cfg.server_id);
     #[cfg(windows)]
     upgrade::cleanup_old_binary();
+    // A half-downloaded `<install>.new` of an interrupted upgrade (VEZHA-225).
+    upgrade::cleanup_stale_download();
     // Windows: hold ES_SYSTEM_REQUIRED for the agent's lifetime so idle
     // sleep does not drop the monitoring stream (no-op elsewhere).
     wake_lock::set_baseline(cfg.prevent_sleep);
