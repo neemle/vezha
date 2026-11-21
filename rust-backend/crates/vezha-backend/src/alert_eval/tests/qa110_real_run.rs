@@ -13,12 +13,15 @@ use crate::pg_test_harness::TestDb;
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a_repeat_opens_none() {
+async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a_repeat_opens_none()
+{
     let db = TestDb::create().await.expect("business database");
     let fixture = cluster_fixture::seed(&db).await;
     let metrics = TestDb::create_empty().await.expect("metrics database");
     create_metric_tables(&metrics).await;
-    let biz = connect_postgres(db.url(), "qa110-real-business").await.unwrap();
+    let biz = connect_postgres(db.url(), "qa110-real-business")
+        .await
+        .unwrap();
     biz.batch_execute(
         "DELETE FROM incident_metric_snapshots; DELETE FROM incident_events;
          DELETE FROM incidents; DELETE FROM alert_rules;",
@@ -28,7 +31,11 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
     let web = fixture.id("server_id");
     let cluster = fixture.id("cluster_id");
     let owner = fixture.id("owner_user_id");
-    for (key, cooldown) in [("cpu.total", 300), ("disk.used_pct", 300), ("mem.used_pct", 300)] {
+    for (key, cooldown) in [
+        ("cpu.total", 300),
+        ("disk.used_pct", 300),
+        ("mem.used_pct", 300),
+    ] {
         biz.execute(
             "INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, comparator, warn_enabled,
                  warn_threshold, crit_enabled, crit_threshold, cooldown_seconds)
@@ -40,10 +47,13 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
     }
     let pipeline = Pipeline::start(db.url(), metrics.url()).await;
     let count = || async {
-        biz.query_one("SELECT count(*) FROM incidents WHERE server_id = $1", &[&web])
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
+        biz.query_one(
+            "SELECT count(*) FROM incidents WHERE server_id = $1",
+            &[&web],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
     };
     let play = |from: u64, to: u64| {
         for seq in from..=to {
@@ -80,7 +90,10 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let first = count().await;
     for row in biz
-        .query("SELECT title, metadata_json FROM incidents ORDER BY title", &[])
+        .query(
+            "SELECT title, metadata_json FROM incidents ORDER BY title",
+            &[],
+        )
         .await
         .unwrap()
     {
@@ -91,7 +104,10 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
         );
     }
     eprintln!("QA110 REAL: incidents after the first breach = {first}");
-    assert_eq!(first, 2, "cpu and disk both breach: one incident each (the memory rule does not breach)");
+    assert_eq!(
+        first, 2,
+        "cpu and disk both breach: one incident each (the memory rule does not breach)"
+    );
 
     // the breach goes on inside the cooldown: nothing new
     play(9, 14);
@@ -99,7 +115,13 @@ async fn qa110_a_server_breaching_cpu_and_disk_opens_one_incident_per_rule_and_a
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let repeated = count().await;
     eprintln!("QA110 REAL: incidents after the repeated breach = {repeated}");
-    assert_eq!(repeated, 2, "a repeated breach inside the cooldown opens nothing");
+    assert_eq!(
+        repeated, 2,
+        "a repeated breach inside the cooldown opens nothing"
+    );
     // one started message per incident reached NATS
-    assert_eq!(pipeline.nats.published_on("vezha.incident.started").len(), 2);
+    assert_eq!(
+        pipeline.nats.published_on("vezha.incident.started").len(),
+        2
+    );
 }

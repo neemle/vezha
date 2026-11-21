@@ -76,8 +76,18 @@ fn a_dimension_that_is_not_text_is_a_missing_one_and_the_rule_id_matches_exactly
         ("null", with(r#","dim_hash":null"#), "d1", true),
         ("array", with(r#","dim_hash":["d1"]"#), "d2", true),
         ("empty text, same", with(r#","dim_hash":"""#), "", true),
-        ("empty text, default", with(r#","dim_hash":"""#), "default", false),
-        ("default, empty", with(r#","dim_hash":"default""#), "", false),
+        (
+            "empty text, default",
+            with(r#","dim_hash":"""#),
+            "default",
+            false,
+        ),
+        (
+            "default, empty",
+            with(r#","dim_hash":"default""#),
+            "",
+            false,
+        ),
         ("case differs", with(r#","dim_hash":"D1""#), "d1", false),
     ] {
         assert_eq!(
@@ -131,7 +141,11 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    assert!(files.len() > 5, "the source scan found {} files", files.len());
+    assert!(
+        files.len() > 5,
+        "the source scan found {} files",
+        files.len()
+    );
     let mut inserting: Vec<(String, usize)> = files
         .iter()
         .map(|(name, text)| (name.clone(), text.matches("INTO incidents").count()))
@@ -155,7 +169,10 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
         let body = &rest[..end];
         let guard = body.find("in_cooldown(").expect(function);
         let insert = body.find("INTO incidents").expect(function);
-        assert!(guard < insert, "{function} inserts before it asks the cooldown");
+        assert!(
+            guard < insert,
+            "{function} inserts before it asks the cooldown"
+        );
     }
 }
 
@@ -200,7 +217,8 @@ async fn fire_on(w: &World, db: &tokio_postgres::Client, rule: &AlertRule, dim: 
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_not_hide_a_holder() {
+async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_not_hide_a_holder()
+{
     let w = world().await;
     let web = w.id("server_id");
     let rule = w
@@ -238,7 +256,15 @@ async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_
     // a holder among damaged rows (before and after it) is still found
     w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
     stored(&w, 10, Some("garbage")).await;
-    stored(&w, 10, Some(&format!(r#"{{"rule_id":"{}","dim_hash":"default"}}"#, rule.id))).await;
+    stored(
+        &w,
+        10,
+        Some(&format!(
+            r#"{{"rule_id":"{}","dim_hash":"default"}}"#,
+            rule.id
+        )),
+    )
+    .await;
     stored(&w, 10, None).await;
     fire(&w, &rule, web, "default").await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
@@ -265,7 +291,10 @@ async fn pinned_one_incident_with_unreadable_metadata_stops_the_auto_resolve_of_
     stored(
         &w,
         3600,
-        Some(&format!(r#"{{"rule_id":"{}","dim_hash":"default"}}"#, rule.id)),
+        Some(&format!(
+            r#"{{"rule_id":"{}","dim_hash":"default"}}"#,
+            rule.id
+        )),
     )
     .await;
     stored(&w, 3600, Some("not json")).await;
@@ -296,10 +325,7 @@ async fn the_window_query_scales_with_many_incidents_and_still_finds_a_holder_in
     let bulk = |sql: &'static str| {
         let w = &w;
         async move {
-            w.biz
-                .execute(sql, &[&cluster, &web])
-                .await
-                .unwrap();
+            w.biz.execute(sql, &[&cluster, &web]).await.unwrap();
         }
     };
     bulk(
@@ -344,10 +370,13 @@ async fn the_window_query_scales_with_many_incidents_and_still_finds_a_holder_in
     fire(&w, &free, web, "default").await;
     let free_in = started.elapsed();
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, total + 1);
-    eprintln!("QA110 timing: held {held_in:?}, free {free_in:?} (250 000 incidents, 50 001 in window)");
+    eprintln!(
+        "QA110 timing: held {held_in:?}, free {free_in:?} (250 000 incidents, 50 001 in window)"
+    );
     // generous: a pass takes well under a second on a quiet host; this only bounds a pathology
     assert!(
-        held_in < std::time::Duration::from_secs(20) && free_in < std::time::Duration::from_secs(20),
+        held_in < std::time::Duration::from_secs(20)
+            && free_in < std::time::Duration::from_secs(20),
         "held {held_in:?}, free {free_in:?}"
     );
 
@@ -424,12 +453,17 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
             fire_on(&w, &second, &cpu, "default"),
         );
         let n = w.count("SELECT count(*) FROM incidents").await;
-        assert!((1..=2).contains(&n), "round {round}: same rule fired {n} incidents");
+        assert!(
+            (1..=2).contains(&n),
+            "round {round}: same rule fired {n} incidents"
+        );
         if n == 2 {
             duplicated_same_rule += 1;
         }
     }
-    eprintln!("QA110 race: the same rule and dimension fired twice in {duplicated_same_rule} of 30 rounds");
+    eprintln!(
+        "QA110 race: the same rule and dimension fired twice in {duplicated_same_rule} of 30 rounds"
+    );
 }
 
 #[tokio::test]
@@ -470,11 +504,19 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     // the legacy group incident holds no rule and no group; the legacy rule incident holds only
     // its own rule, whatever the dimension
     fire(&w, &other, web, "default").await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3, "other rule fires");
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        3,
+        "other rule fires"
+    );
     for dim in ["default", "a", "b"] {
         fire(&w, &alone, web, dim).await;
     }
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3, "legacy rule holds all its dims");
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        3,
+        "legacy rule holds all its dims"
+    );
     let mut triggers = HashMap::new();
     triggers.insert(member.id, trigger(&member, Severity::Warn, 90.0));
     let all = [member.clone(), alone.clone(), other.clone()];
@@ -486,5 +528,9 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
         "the legacy group incident (no group id) does not hold the group: one extra, by design"
     );
     evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 4, "and the new one does");
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        4,
+        "and the new one does"
+    );
 }
