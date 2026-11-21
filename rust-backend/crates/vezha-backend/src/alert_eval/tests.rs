@@ -1611,10 +1611,11 @@ async fn two_dimensions_of_one_rule_each_have_their_own_cooldown() {
 async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has_its_own_cooldown()
 {
     // PINNED (unchanged by VEZHA-110): `triggers` is keyed by rule id, so of the label sets of a
-    // rule that breach in ONE message only the last one fires (see the "last breaching one"
-    // test). Over several messages each label set is its own key: `/data` fires from the first
-    // messages, `/` the first time it is the only breaching one, and neither repeats inside the
-    // cooldown.
+    // rule that breach in ONE message only the worst one fires (VEZHA-112; it was the last one
+    // before, see the "worst breaching one" test). Here both are critical at 99, an exact tie, so
+    // the smaller dimension hash fires. Over several messages each label set is its own key: that
+    // one fires from the first messages, the other the first time it is the only breaching one,
+    // and neither repeats inside the cooldown.
     let w = world().await;
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
@@ -1634,23 +1635,29 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
     }
     let root = compute_dim_hash(&labels(&[("mount", "/")]));
     let data = compute_dim_hash(&labels(&[("mount", "/data")]));
+    // the tie goes to the smaller hash; `rest` is the index in `both` of the other label set
+    let (rest, first_hash, rest_hash) = if root < data {
+        (1, &root, &data)
+    } else {
+        (0, &data, &root)
+    };
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
     assert_eq!(
-        incidents_of(&w, &rule, &data).await,
+        incidents_of(&w, &rule, first_hash).await,
         1,
-        "the last label set"
+        "the smaller hash of the tie"
     );
 
-    // `/` alone: its own key, so it fires; and then it is silent
+    // the other label set alone: its own key, so it fires; and then it is silent
     for seq in 4..=6u64 {
-        let telemetry = w.telemetry("server_id", seq, &both[..1]);
+        let telemetry = w.telemetry("server_id", seq, &both[rest..=rest]);
         evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
             .await
             .unwrap();
     }
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
-    assert_eq!(incidents_of(&w, &rule, &root).await, 1);
-    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+    assert_eq!(incidents_of(&w, &rule, rest_hash).await, 1);
+    assert_eq!(incidents_of(&w, &rule, first_hash).await, 1);
 }
 
 #[tokio::test]
@@ -2094,10 +2101,10 @@ async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst() {
-    // PINNED: `triggers` is keyed by rule id and each breaching metric point
-    // overwrites the previous one, so with `/` at 99 (critical) and `/data` at
-    // 85 (warning) the incident is a WARNING at 85.
+async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last() {
+    // VEZHA-112 (was PINNED as last-wins by VEZHA-47): `triggers` is keyed by rule id and the
+    // worst breach is kept whatever the order, so with `/` at 99 (critical) and `/data` at
+    // 85 (warning) the incident is a CRITICAL at 99.
     let w = world().await;
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
@@ -2129,10 +2136,10 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
         .query_one("SELECT severity, metadata_json FROM incidents", &[])
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>("severity"), "Warning");
+    assert_eq!(row.get::<_, String>("severity"), "Critical");
     let metadata: serde_json::Value =
         serde_json::from_str(&row.get::<_, String>("metadata_json")).unwrap();
-    assert_eq!(metadata["avg_value"], 85.0);
+    assert_eq!(metadata["avg_value"], 99.0);
     // each label set has its own window in Redis
     assert_eq!(
         stub.hash_keys().len(),
@@ -3369,3 +3376,7 @@ mod qa110;
 mod qa110_real_run;
 // VEZHA-110 tech lead review
 mod tl110;
+// VEZHA-112: the worst breach of a rule's label sets decides the incident
+mod worst112;
+// VEZHA-112 QA: edges of the fold, several evaluations, group and auto-resolve
+mod qa112;
