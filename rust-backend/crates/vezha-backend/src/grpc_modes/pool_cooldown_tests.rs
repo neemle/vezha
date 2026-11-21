@@ -912,19 +912,28 @@ async fn a_caller_dropped_during_its_attempt_leaves_the_pool_usable() {
     hung(&fake, &pool).await;
     let attempts = fake.accepted();
 
-    let dropped = tokio::time::timeout(
-        StdDuration::from_millis(100),
-        pool.get_as(crate::CallerClass::Unauthenticated),
-    )
-    .await;
-    assert!(
-        dropped.is_err(),
-        "premise: the caller was dropped inside its attempt"
-    );
+    // dropped as soon as its attempt has reached the endpoint (a fixed delay made the premise
+    // flaky on a loaded host: the attempt had not started yet when the caller was dropped)
+    // (boxed, not `tokio::pin!`: dropping a stack-pinned reference would not drop the future)
+    let mut call = Box::pin(pool.get_as(crate::CallerClass::Unauthenticated));
+    let reached = async {
+        for _ in 0..300 {
+            if fake.accepted() > attempts {
+                return true;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+        false
+    };
+    tokio::select! {
+        _ = &mut call => panic!("premise: the caller ended before its attempt reached the endpoint"),
+        reached = reached => assert!(reached, "premise: the attempt started"),
+    }
+    drop(call);
     assert_eq!(
         fake.accepted(),
         attempts + 1,
-        "premise: the attempt had started"
+        "premise: the attempt had started, once"
     );
     fake.restore();
 
