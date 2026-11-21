@@ -14,11 +14,11 @@ use std::sync::atomic::Ordering::Relaxed;
 // Pure logic
 // ---------------------------------------------------------------------------
 
-fn ids(n: usize) -> Vec<Uuid> {
+pub(super) fn ids(n: usize) -> Vec<Uuid> {
     (0..n).map(|_| Uuid::new_v4()).collect()
 }
 
-fn json_of(ids: &[Uuid]) -> String {
+pub(super) fn json_of(ids: &[Uuid]) -> String {
     serde_json::to_string(&ids.iter().map(Uuid::to_string).collect::<Vec<_>>()).unwrap()
 }
 
@@ -111,7 +111,7 @@ fn a_hostile_list_is_cut_at_the_cap() {
     }
 }
 
-fn row(owner: Uuid, verified: bool, kind: &str, address: &str) -> ChannelRow {
+pub(super) fn row(owner: Uuid, verified: bool, kind: &str, address: &str) -> ChannelRow {
     ChannelRow {
         id: Uuid::new_v4(),
         owner,
@@ -121,7 +121,7 @@ fn row(owner: Uuid, verified: bool, kind: &str, address: &str) -> ChannelRow {
     }
 }
 
-fn used(rows: &[&ChannelRow]) -> Vec<Uuid> {
+pub(super) fn used(rows: &[&ChannelRow]) -> Vec<Uuid> {
     rows.iter().map(|row| row.id).collect()
 }
 
@@ -143,7 +143,7 @@ fn the_recipient_is_the_target_when_there_is_one_else_the_creator() {
         channels_json: None,
     };
     assert_eq!(
-        NotifyTo::group(&group).recipient(),
+        NotifyTo::group(&group, Uuid::new_v4()).recipient(),
         creator,
         "a group has no target"
     );
@@ -209,7 +209,8 @@ fn the_resolver_uses_a_channel_only_when_the_recipient_owns_it_and_it_is_verifie
             foreign: 1,
             unverified: 1,
             invalid_entries: 3,
-            invalid_selection: false
+            invalid_selection: false,
+            non_member: false
         }
     );
 
@@ -260,7 +261,13 @@ fn a_channel_of_another_user_is_never_used_whatever_the_selection() {
 // ---------------------------------------------------------------------------
 
 /// A channel of `owner` with a distinctive address, so that a leak is found by text.
-async fn channel(w: &World, owner: Uuid, kind: &str, config: &str, verified: bool) -> Uuid {
+pub(super) async fn channel(
+    w: &World,
+    owner: Uuid,
+    kind: &str,
+    config: &str,
+    verified: bool,
+) -> Uuid {
     let id = Uuid::new_v4();
     w.biz
         .execute(
@@ -274,7 +281,7 @@ async fn channel(w: &World, owner: Uuid, kind: &str, config: &str, verified: boo
 }
 
 /// A stored rule of the owner with a channel selection and a target.
-async fn rule_for(
+pub(super) async fn rule_for(
     w: &World,
     metric: &str,
     channels_json: Option<&str>,
@@ -294,7 +301,7 @@ async fn rule_for(
 }
 
 /// What went out on `vezha.notification.request`: (recipient, type, config), sorted.
-async fn sent(w: &World) -> Vec<(Uuid, String, String)> {
+pub(super) async fn sent(w: &World) -> Vec<(Uuid, String, String)> {
     let mut out: Vec<(Uuid, String, String)> = w
         .published("vezha.notification.request")
         .await
@@ -313,23 +320,23 @@ async fn sent(w: &World) -> Vec<(Uuid, String, String)> {
 }
 
 /// An expectation in the order `sent` returns.
-fn sorted(mut expected: Vec<(Uuid, String, String)>) -> Vec<(Uuid, String, String)> {
+pub(super) fn sorted(mut expected: Vec<(Uuid, String, String)>) -> Vec<(Uuid, String, String)> {
     expected.sort();
     expected
 }
 
 /// `world()` with the warning capture installed first, so that no line is missed.
-async fn world132() -> World {
+pub(super) async fn world132() -> World {
     capture_warnings();
     world().await
 }
 
-async fn fire_rule(w: &World, rule: &AlertRule) {
+pub(super) async fn fire_rule(w: &World, rule: &AlertRule) {
     fire(w, rule, w.id("server_id"), "default").await;
 }
 
 /// The one warning line about `source`, which must exist.
-fn warning_of(source: Uuid) -> String {
+pub(super) fn warning_of(source: Uuid) -> String {
     let lines = capture_warnings().lines_about(source);
     assert_eq!(
         lines.len(),
@@ -339,12 +346,12 @@ fn warning_of(source: Uuid) -> String {
     lines[0].clone()
 }
 
-fn no_warning_about(source: Uuid) {
+pub(super) fn no_warning_about(source: Uuid) {
     let lines = capture_warnings().lines_about(source);
     assert!(lines.is_empty(), "{lines:?}");
 }
 
-fn email(address: &str) -> String {
+pub(super) fn email(address: &str) -> String {
     format!(r#"{{"email":"{address}"}}"#)
 }
 
@@ -814,7 +821,7 @@ async fn an_unusable_channels_json_falls_back_to_the_recipients_channels_and_is_
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_incident_with_no_usable_channel_is_counted_and_logged_not_an_error() {
     let w = world132().await;
-    let outsider = w.id("outsider_user_id"); // no channels at all
+    let outsider = w.id("user_id"); // a member (the viewer) with no channels at all
     // the owner has channels, but the rule is for the outsider
     w.channels().await;
     let unverified = channel(

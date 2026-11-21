@@ -2992,6 +2992,39 @@ and ignored both fields: the evaluator did not even load `target_user_id`. Now:
 7. A request published to `vezha.notification.request` carries `user_id` = the recipient (it was
    the creator).
 
+QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa132.rs`):
+
+8. An EXPLICIT target must still be of the cluster (its owner, a `cluster_members` row, a holder of
+   a `cluster_access_grants` row (that table is optional, an absent table is no grant) or a platform
+   admin: the people `has_cluster_access_db` lets in). The routes do not check this at creation
+   (VEZHA-108) and a member can be removed afterwards; a removed member's channels would otherwise
+   keep receiving the cluster's incidents. A target outside the cluster gets NOTHING: no channel is
+   read, nobody else is notified in its place (not the creator), the incident is still raised, and
+   the dispatch is counted (`DISPATCH_SKIPS.non_member`) and logged (`the rule's target is not a
+   member of the cluster`, rule id, recipient id and cluster id only). A failed membership query
+   sends nothing (a warning). A rule WITHOUT a target is unchanged: the creator is notified even if
+   the creator has since left the cluster (not changed here; the owner decides whether that is a
+   leak too).
+9. A `channels_json` longer than 64 KiB (after trimming) is not parsed: it is an unusable value.
+   The routes store the text unchecked, and parsing builds the whole tree first. A list of the 256
+   ids that are looked up is about 10 KB, so no real selection is near the cap. One incident makes
+   at most 256 requests when a list is given (and, as before, one per verified channel when none
+   is).
+10. What the frontend writes today: `JSON.stringify(channelIds)`, ids picked from the caller's own
+    channels, omitted when none is picked; it never writes `["email"]`. Such type names exist only
+    in old fixtures and API clients: they are unusable values and fall back to the recipient's own
+    verified channels (item 2). That reaches only the recipient, never a stranger, but it is wider
+    than a rule that meant "email only". The owner may prefer skipping; the test of the fallback
+    pins the current choice.
+11. A group has no target in the routes (the request has no such field) and notifies its creator
+    through the group's own `channels_json`; the `target_user_id` of the rules that belong to a
+    group is not used by the group incident (the group incident is one notice for the group, not
+    one per rule).
+12. The Resolved notice reads the rule WHEN IT RESOLVES: the incident does not keep a copy of the
+    recipient or the selection, so a `channelsJson` edited between the alert and the resolution
+    sends the Resolved notice to the edited selection (`targetUserId` cannot be edited). A rule
+    deleted before the resolution sends no Resolved notice.
+
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
 

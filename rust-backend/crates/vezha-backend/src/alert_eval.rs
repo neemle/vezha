@@ -1147,7 +1147,7 @@ async fn fire_group_incident(
     send_notification_requests(
         db,
         nats,
-        &NotifyTo::group(group),
+        &NotifyTo::group(group, cluster_id),
         &format!("Alert Group: {}", group.name),
         &format!(
             "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
@@ -1292,6 +1292,7 @@ async fn resolve_stale_incidents(
                     nats,
                     &NotifyTo {
                         source: rule_id,
+                        cluster: cluster_id,
                         what: "rule",
                         creator: user_id,
                         target: target_user_id,
@@ -1313,6 +1314,8 @@ async fn resolve_stale_incidents(
 /// targets and the channel selection, with the id of the rule or group for the log lines.
 struct NotifyTo<'a> {
     source: Uuid,
+    /// The cluster of the incident: an explicit target must still belong to it.
+    cluster: Uuid,
     /// "rule" or "group", for the log lines.
     what: &'static str,
     creator: Uuid,
@@ -1324,6 +1327,7 @@ impl<'a> NotifyTo<'a> {
     fn rule(rule: &'a AlertRule) -> Self {
         NotifyTo {
             source: rule.id,
+            cluster: rule.cluster_id,
             what: "rule",
             creator: rule.user_id,
             target: rule.target_user_id,
@@ -1332,9 +1336,10 @@ impl<'a> NotifyTo<'a> {
     }
 
     /// A group has no target: it notifies its creator, through its own selection.
-    fn group(group: &'a AlertRuleGroup) -> Self {
+    fn group(group: &'a AlertRuleGroup, cluster: Uuid) -> Self {
         NotifyTo {
             source: group.id,
+            cluster,
             what: "group",
             creator: group.user_id,
             target: None,
@@ -1369,10 +1374,18 @@ enum ChannelSelection {
 /// A user holds a handful of channels, so this is a cap on a hostile value, not a policy.
 const MAX_LISTED_CHANNELS: usize = 256;
 
+/// The longest `channels_json` text that is parsed at all (bytes). 256 quoted uuids with
+/// separators are about 10 KB; the routes store the text unchecked, so a longer value is not
+/// parsed (it would be built into a tree first) and is [`ChannelSelection::Unusable`].
+const MAX_SELECTION_BYTES: usize = 64 * 1024;
+
 fn parse_channel_selection(raw: Option<&str>) -> ChannelSelection {
     let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
         return ChannelSelection::All;
     };
+    if raw.len() > MAX_SELECTION_BYTES {
+        return ChannelSelection::Unusable;
+    }
     let list = match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Null) => return ChannelSelection::All,
         Ok(serde_json::Value::Array(list)) => list,
@@ -1431,6 +1444,8 @@ struct DispatchSkips {
     invalid_entries: usize,
     /// The whole value could not be a list of channel ids.
     invalid_selection: bool,
+    /// The rule's target is no longer a member of the cluster: nothing is read or sent.
+    non_member: bool,
 }
 
 /// Process-wide totals of what the dispatcher skipped, for the log line and the tests.
@@ -1440,6 +1455,8 @@ pub(crate) struct DispatchCounters {
     pub(crate) unverified: std::sync::atomic::AtomicU64,
     pub(crate) invalid_entries: std::sync::atomic::AtomicU64,
     pub(crate) invalid_selection: std::sync::atomic::AtomicU64,
+    /// Dispatches refused because the rule's target is not a member of the cluster any more.
+    pub(crate) non_member: std::sync::atomic::AtomicU64,
     /// Dispatches that ended with no channel to use.
     pub(crate) no_channel: std::sync::atomic::AtomicU64,
 }
@@ -1450,6 +1467,7 @@ pub(crate) static DISPATCH_SKIPS: DispatchCounters = DispatchCounters {
     unverified: std::sync::atomic::AtomicU64::new(0),
     invalid_entries: std::sync::atomic::AtomicU64::new(0),
     invalid_selection: std::sync::atomic::AtomicU64::new(0),
+    non_member: std::sync::atomic::AtomicU64::new(0),
     no_channel: std::sync::atomic::AtomicU64::new(0),
 };
 
@@ -1463,6 +1481,8 @@ impl DispatchCounters {
             .fetch_add(skips.invalid_entries as u64, Relaxed);
         self.invalid_selection
             .fetch_add(u64::from(skips.invalid_selection), Relaxed);
+        self.non_member
+            .fetch_add(u64::from(skips.non_member), Relaxed);
         self.no_channel.fetch_add(u64::from(no_channel), Relaxed);
     }
 
@@ -1473,6 +1493,7 @@ impl DispatchCounters {
             + self.unverified.load(Relaxed)
             + self.invalid_entries.load(Relaxed)
             + self.invalid_selection.load(Relaxed)
+            + self.non_member.load(Relaxed)
             + self.no_channel.load(Relaxed)
     }
 }
@@ -1517,6 +1538,45 @@ fn resolve_recipient_channels<'a>(
     (used, skips)
 }
 
+/// The channels of the recipient (`$1`) and the rows of the listed ids (`$2`). `config_json`, the
+/// address, is returned for the recipient's own rows only, so a stranger's configuration never
+/// leaves the database (pinned by a test that runs this very text).
+const RECIPIENT_CHANNELS_SQL: &str = "SELECT id, user_id, type, verified, \
+            CASE WHEN user_id = $1 THEN config_json END AS config_json \
+     FROM notification_channels WHERE user_id = $1 OR id = ANY($2)";
+
+/// Whether `user` still belongs to `cluster`: its owner, a member, a holder of an access grant
+/// (that table is optional in the schema) or a platform admin; the people `has_cluster_access_db`
+/// lets in.
+async fn target_may_be_notified(
+    db: &PgClient,
+    cluster: Uuid,
+    user: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = db
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2) \
+                 OR EXISTS (SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2) \
+                 OR EXISTS (SELECT 1 FROM app_users WHERE id = $2 AND is_admin) AS allowed",
+            &[&cluster, &user],
+        )
+        .await?;
+    if row.get::<_, bool>("allowed") {
+        return Ok(true);
+    }
+    match db
+        .query_opt(
+            "SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2",
+            &[&cluster, &user],
+        )
+        .await
+    {
+        Ok(grant) => Ok(grant.is_some()),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn send_notification_requests(
     db: &PgClient,
     nats: &async_nats::Client,
@@ -1525,6 +1585,30 @@ async fn send_notification_requests(
     body: &str,
 ) {
     let recipient = to.recipient();
+    // An explicit target must still be of the cluster (VEZHA-108: the routes do not check it):
+    // a removed member's channels get nothing, and the creator's do not get it instead.
+    if let Some(target) = to.target {
+        let allowed = match target_may_be_notified(db, to.cluster, target).await {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                warn!(%e, source = %to.source, "failed to check the target's cluster membership");
+                return;
+            }
+        };
+        if !allowed {
+            let skips = DispatchSkips {
+                non_member: true,
+                ..DispatchSkips::default()
+            };
+            DISPATCH_SKIPS.add(&skips, false);
+            warn!(
+                source = %to.source, kind = to.what, recipient = %recipient, cluster = %to.cluster,
+                skipped_total = DISPATCH_SKIPS.total(),
+                "the rule's target is not a member of the cluster, nothing was sent"
+            );
+            return;
+        }
+    }
     let selection = parse_channel_selection(to.channels_json);
     let listed: Vec<Uuid> = match &selection {
         ChannelSelection::Listed { ids, .. } => ids.clone(),
@@ -1533,12 +1617,7 @@ async fn send_notification_requests(
     // The recipient's channels and the rows of the listed ids; the address is read for the
     // recipient's own rows only, so a stranger's configuration never leaves the database.
     let rows = db
-        .query(
-            "SELECT id, user_id, type, verified, \
-                    CASE WHEN user_id = $1 THEN config_json END AS config_json \
-             FROM notification_channels WHERE user_id = $1 OR id = ANY($2)",
-            &[&recipient, &listed],
-        )
+        .query(RECIPIENT_CHANNELS_SQL, &[&recipient, &listed])
         .await;
 
     let rows = match rows {
