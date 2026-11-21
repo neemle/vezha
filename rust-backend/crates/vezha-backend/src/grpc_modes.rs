@@ -2622,8 +2622,8 @@ impl EnrollmentGrpcService {
         // The code check is the ONLY step that is run again after a closed connection (VEZHA-231):
         // it is one statement that takes the attempt, so a statement that never ran took none.
         // Nothing after it is retried, whatever the error was: the attempt is counted once the
-        // right code is compared, and `create_server_record` has no undo (a retry that came after
-        // it validated the same code again and made a SECOND server).
+        // right code is compared, and the redeem below spends the code (a retry that came after
+        // a first redeem validated the same code again and made a SECOND server, VEZHA-231).
         let this = self;
         let otp = payload.otp.as_str();
         let cooldown = guard.limits().lock_cooldown_seconds;
@@ -2642,11 +2642,27 @@ impl EnrollmentGrpcService {
         let (cluster_name, owner_id) = fetch_cluster_info(&db, cluster_id).await?;
         let hostname = non_empty_or(payload.hostname.clone(), "unknown");
         let server_id = Uuid::new_v4();
-        create_server_record(&db, server_id, cluster_id, &hostname, payload.os.as_str()).await?;
-        consume_join_otp(&db, cluster_id).await?;
-
-        if let Err(err) = issue_trial_license(&db, server_id, owner_id).await {
-            warn!(%server_id, ?err, "failed to issue trial license");
+        // VEZHA-166: the code is spent, the server created and its trial licence issued by ONE
+        // statement, so exactly one of any number of joins with one code wins, and a join that
+        // fails anywhere leaves no server, no licence and the code unspent. The code check above
+        // only compared; a join that lost the race to spend the code is answered, and counted
+        // against the peer, exactly like a used code.
+        let redeemed = redeem_join_otp(
+            &db,
+            JoinRedeem {
+                cluster_id,
+                otp,
+                now,
+                server_id,
+                owner_id,
+                hostname: &hostname,
+                os: payload.os.as_str(),
+            },
+        )
+        .await?;
+        if !redeemed {
+            guard.record_peer_failure(peer, now_instant);
+            return Err(Status::not_found("[0x000C0002] Invalid or expired OTP"));
         }
 
         drop(db);
@@ -4108,91 +4124,130 @@ async fn fetch_cluster_info(client: &Client, cluster_id: Uuid) -> Result<(String
     Ok((record.get("name"), record.get("owner_id")))
 }
 
-pub(crate) async fn issue_trial_license(
-    client: &Client,
+/// What `redeem_join_otp` needs to spend a join code and create the server it enrols.
+struct JoinRedeem<'a> {
+    cluster_id: Uuid,
+    /// The code the caller sent (already compared with the stored one by the code check).
+    otp: &'a str,
+    /// The application's clock of the request, the one the code check expired the code with.
+    now: Timestamp,
     server_id: Uuid,
+    /// The cluster owner, customer and creator of the trial licence.
     owner_id: Uuid,
-) -> Result<(), Status> {
-    let license_id = Uuid::new_v4();
-    let assignment_id = Uuid::new_v4();
-
-    // ONE statement, and the dates come from the database (VEZHA-180): every licence check
-    // (`resolve_license`, `compute_license_days`, the alert evaluator, the web API) compares
-    // with the database's `CURRENT_DATE`, so a trial that starts and ends on the application's
-    // UTC date is "not yet started" (the agent is told to ignore) or one day off whenever the
-    // database's time zone is not UTC. `CURRENT_DATE` is fixed for a statement, so the licence
-    // and its assignment get the same day (two statements could straddle midnight), and the
-    // pair is written or not written together.
-    client
-        .execute(
-            "WITH new_license AS ( \
-               INSERT INTO licenses \
-                 (id, customer_id, level, start_date, duration_months, \
-                  end_date, created_by_user_id) \
-               VALUES ($1, $2, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $2) \
-               RETURNING id \
-             ) \
-             INSERT INTO server_license_assignments \
-               (id, server_id, license_id, activates_at) \
-             SELECT $3, $4, id, CURRENT_DATE FROM new_license",
-            &[&license_id, &owner_id, &assignment_id, &server_id],
-        )
-        .await
-        .map_err(db_status)?;
-
-    info!(%server_id, %license_id, "issued 30-day trial license");
-    Ok(())
+    hostname: &'a str,
+    os: &'a str,
 }
 
-async fn create_server_record(
-    client: &Client,
-    server_id: Uuid,
-    cluster_id: Uuid,
-    hostname: &str,
-    os: &str,
-) -> Result<(), Status> {
-    let full_insert = client
-        .execute(
-            "INSERT INTO servers \
-             (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())",
+/// The statement of `redeem_join_otp`. Parameters: `$1` cluster, `$2` the code, `$3` now, `$4`
+/// server id, `$5` hostname, `$6` owner, `$7` licence id, `$8` assignment id, and, for the full
+/// column list only, `$9` os.
+///
+/// ONE statement, so the whole join is one atomic unit without a transaction (the pool's single
+/// connection is shared by every task, a `BEGIN` on it would capture their statements, VEZHA-166):
+///
+/// * `claimed` is `DELETE ... RETURNING` of the stored code, matched on the code itself and on
+///   its expiry. Concurrent redeems of one code queue on the row lock; the ones that come second
+///   re-read the row after the first committed, find it gone and claim nothing, through any
+///   number of connections or replicas. A code that was replaced by a new mint in the meantime
+///   does not match the old text and is not claimed.
+/// * every later step reads FROM the one before it, so with nothing claimed nothing is inserted,
+///   and an error in any step (the server row, the licence, its assignment) undoes the claim
+///   with it: the code stays usable and no half-created server is left.
+///
+/// The one row returned (the assignment's id) exists if and only if the code was claimed.
+fn redeem_join_otp_sql(full_columns: bool) -> String {
+    // The trial's dates come from the database, never from the application's clock (VEZHA-180:
+    // every licence check compares with the database's `CURRENT_DATE`, so a trial dated by the
+    // application is "not yet started" or a day off whenever the database's zone is not UTC).
+    // `CURRENT_DATE` is fixed for a statement: the licence and its assignment get the same day.
+    let server_insert = if full_columns {
+        "INSERT INTO servers \
+           (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode, created_at) \
+         SELECT $4::uuid, cluster_id, $5::text, $5::text, $9::text, '', FALSE, 'Active', NOW() \
+         FROM claimed"
+    } else {
+        // a database from before those columns (see `is_undefined_column`)
+        "INSERT INTO servers (id, cluster_id, name, created_at) \
+         SELECT $4::uuid, cluster_id, $5::text, NOW() FROM claimed"
+    };
+    format!(
+        "WITH claimed AS ( \
+           DELETE FROM cluster_join_otps \
+           WHERE cluster_id = $1 AND otp = $2 AND expires_at > $3 \
+           RETURNING cluster_id \
+         ), new_server AS ( \
+           {server_insert} \
+           RETURNING id \
+         ), new_license AS ( \
+           INSERT INTO licenses \
+             (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id) \
+           SELECT $7::uuid, $6::uuid, 'Total', CURRENT_DATE, 1, CURRENT_DATE + 30, $6::uuid \
+           FROM new_server \
+           RETURNING id \
+         ), new_assignment AS ( \
+           INSERT INTO server_license_assignments \
+             (id, server_id, license_id, activates_at) \
+           SELECT $8::uuid, new_server.id, new_license.id, CURRENT_DATE \
+           FROM new_server, new_license \
+           RETURNING id \
+         ) \
+         SELECT id FROM new_assignment"
+    )
+}
+
+/// Spends the stored join code of the cluster and creates the server, its trial licence and the
+/// licence's assignment, all or nothing (VEZHA-166). `Ok(true)`: this call spent the code and
+/// the three rows exist. `Ok(false)`: this call did not (the code was spent by a join that was
+/// faster, replaced by a new one, or expired since the check): nothing was written. `Err`: a
+/// statement error; nothing was written and the code is as it was, so a later join with it works.
+///
+/// An error whose cause is a lost connection leaves it unknown whether the statement ran (the
+/// server may have committed it before the answer was lost): like every step after the code
+/// check it is NOT run again (VEZHA-231), the caller gets the failure and the agent's own retry
+/// finds either the server's code spent or still stored.
+async fn redeem_join_otp(client: &Client, join: JoinRedeem<'_>) -> Result<bool, Status> {
+    let license_id = Uuid::new_v4();
+    let assignment_id = Uuid::new_v4();
+    let full = client
+        .query_opt(
+            redeem_join_otp_sql(true).as_str(),
             &[
-                &server_id,
-                &cluster_id,
-                &hostname,
-                &hostname,
-                &os,
-                &"",
-                &false,
-                &"Active",
+                &join.cluster_id,
+                &join.otp,
+                &join.now,
+                &join.server_id,
+                &join.hostname,
+                &join.owner_id,
+                &license_id,
+                &assignment_id,
+                &join.os,
             ],
         )
         .await;
-    match full_insert {
-        Ok(_) => Ok(()),
-        Err(err) if is_undefined_column(&err) => {
-            client
-                .execute(
-                    "INSERT INTO servers (id, cluster_id, name, created_at) VALUES ($1, $2, $3, NOW())",
-                    &[&server_id, &cluster_id, &hostname],
-                )
-                .await
-                .map_err(db_status)?;
-            Ok(())
-        }
-        Err(err) => Err(db_status(err)),
+    let row = match full {
+        Ok(row) => row,
+        Err(err) if is_undefined_column(&err) => client
+            .query_opt(
+                redeem_join_otp_sql(false).as_str(),
+                &[
+                    &join.cluster_id,
+                    &join.otp,
+                    &join.now,
+                    &join.server_id,
+                    &join.hostname,
+                    &join.owner_id,
+                    &license_id,
+                    &assignment_id,
+                ],
+            )
+            .await
+            .map_err(db_status)?,
+        Err(err) => return Err(db_status(err)),
+    };
+    if row.is_some() {
+        info!(server_id = %join.server_id, %license_id, "issued 30-day trial license");
     }
-}
-
-async fn consume_join_otp(client: &Client, cluster_id: Uuid) -> Result<(), Status> {
-    client
-        .execute(
-            "DELETE FROM cluster_join_otps WHERE cluster_id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(db_status)?;
-    Ok(())
+    Ok(row.is_some())
 }
 
 async fn consume_reconnect_otp(client: &Client, server_id: Uuid) -> Result<(), Status> {

@@ -181,10 +181,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM (was HIGH: VEZHA-165 limits the guesses per code and compares in constant time; what is left is listed here). A join OTP (and a reconnect OTP) is 6 digits (900 000 values, 10 minutes) and the only other input is the cluster id (a UUID that every cluster member sees in URLs) or the server id. Each stored code now takes FIVE guesses (`ENROLMENT_OTP_MAX_ATTEMPTS`, the number of the channel code of VEZHA-102; the number awaits the owner), then it is locked, the right code included, until a new code is minted; the lock is answered like any wrong code. Left open: (a) the lock is per CODE, not per caller: anyone who knows a cluster or server id can lock the outstanding code with five wrong guesses (a denial of enrolment, no takeover); since VEZHA-230 the lock expires after `ENROLMENT_LOCK_COOLDOWN_SECONDS` (60 s) and one peer is limited to 20 failures per 10 minutes WITHOUT touching the code (`enrolment_lockout_tests`), but an attacker with several addresses can still keep a code locked, and while `TRUSTED_PROXY_COUNT` is unset behind Traefik the peers cannot be told apart and the per-peer limit is skipped; (b) every mint gives a guesser five chances in 900 000 per cooldown, about 50 over its ten minutes with the 60 s cooldown of VEZHA-230 (arithmetic in TESTING.md); (c) the codes are still 6 digits; (d) a legitimate agent that retries after a network error spends attempts; (e) the legitimate user is not told why the right code fails (a distinct answer is an owner decision, it would be an oracle); (f) the lock is only as strong as the share of enrollment replicas on the new build: an old-build replica takes uncounted guesses and accepts the right code on a locked row (`stack/DEPLOY.md`, \"Updating\"). Proof: tests (600 + 300 guesses, 24 in parallel, the mint resets the count) (VEZHA-165)",
     ),
     (
-        "two_joins_with_one_otp_can_both_win_when_their_checks_interleave / concurrent_joins_on_one_connection_keep_the_database_consistent",
-        "SEVERITY MEDIUM. JoinWithOtp reads the OTP, inserts the server, THEN deletes the OTP, in separate statements with no transaction and no `DELETE ... RETURNING`: two joins whose reads both happen before the delete both succeed (two servers, two trial licences from one code). Forced deterministically with two replicas held at their first write by a table lock. Proof: test (VEZHA-166)",
-    ),
-    (
         "enrollment_persisted_rows",
         "SEVERITY LOW. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
     ),
@@ -3255,27 +3251,50 @@ async fn every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_th
     );
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn two_joins_with_one_otp_can_both_win_when_their_checks_interleave() {
-    // JoinWithOtp reads the OTP row, creates the server, THEN deletes the row,
-    // with no transaction: two requests that both read before either deletes both
-    // succeed. Forced deterministically: two Enrollment servers (two replicas, each
-    // with its own database connection) are held at their first write by a table lock
-    // on `servers`, which both reach only after their read of the still-valid OTP;
-    // then the lock is released.
-    let world = World::create().await;
-    let url = world.app.db.as_ref().unwrap().url().to_string();
-    let replica_a = Enrollment::start(&world.app.state).await;
-    let pool_b = crate::PgPool::new(&url, "second-replica")
-        .await
-        .expect("a second pool");
-    let replica_b = Enrollment::start_with_pool(&world.app.state, pool_b).await;
-    let (client_a, client_b) = (replica_a.client().await, replica_b.client().await);
-    let main = world.id("c_main");
-    world.seed_join_otp("c_main", "222222", FUTURE).await;
-    let before = probe(&world, main, world.id("owner")).await;
+// ---------------------------------------------------------------------------
+// VEZHA-166: one join code, one server
+//
+// The redeem of a join code (spend the code, create the server, issue its trial licence) is ONE
+// statement (`grpc_modes::redeem_join_otp`), so exactly one of any number of joins with one code
+// wins, through any number of connections and replicas. These tests were the pins of the defect
+// (two servers from one code, forced by a table lock; VEZHA-49) and now assert the fix.
+// ---------------------------------------------------------------------------
 
+/// One replica of the Enrollment service on a connection of its own (`name` only labels it in
+/// `pg_stat_activity`), with the lock-out protection of the caller's when given.
+async fn replica_on_own_pool(
+    world: &World,
+    name: &str,
+    guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
+) -> Enrollment {
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let pool = crate::PgPool::new(&url, name)
+        .await
+        .expect("a pool of its own");
+    match guard {
+        Some(guard) => {
+            Enrollment::start_with_pool_and_guard(&world.app.state, pool, Some(guard)).await
+        }
+        None => Enrollment::start_with_pool(&world.app.state, pool).await,
+    }
+}
+
+type JoinResult = Result<grpc::JoinWithOtpResponse, tonic::Status>;
+
+/// Runs one join per `(client, forwarded peer)` at the same moment for `code` of `c_main`, holding
+/// every one of them at its first WRITE: a table lock on `servers` is taken first, and the joins
+/// are let go only when every one of them is waiting on a lock. In the old code each waited at its
+/// own `INSERT INTO servers`, all of them after reading the still-valid code; in the one-statement
+/// redeem the first holds the claimed code and waits at the `servers` insert while the others
+/// wait for the code's row. Either way every join has passed the code check (and taken its
+/// attempt) before the lock is released: the race is forced, not hoped for.
+async fn joins_held_at_the_write(
+    world: &World,
+    joins: Vec<(EnrollmentClient, Option<&'static str>)>,
+    cluster: Uuid,
+    code: &'static str,
+) -> Vec<JoinResult> {
+    let url = world.app.db.as_ref().unwrap().url().to_string();
     let locker = connect_postgres(&url, "table-locker")
         .await
         .expect("a lock connection");
@@ -3283,91 +3302,382 @@ async fn two_joins_with_one_otp_can_both_win_when_their_checks_interleave() {
         .batch_execute("BEGIN; LOCK TABLE servers IN ACCESS EXCLUSIVE MODE;")
         .await
         .expect("take the table lock");
-    let spawn_join = |client: EnrollmentClient| {
-        tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
-    };
-    let (a, b) = (spawn_join(client_a), spawn_join(client_b));
-    within(
-        "both joins to wait at the INSERT into servers",
-        STEP,
-        async {
-            loop {
-                let waiting = world
-                    .count(
-                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                     AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO servers%'",
-                    )
-                    .await;
-                if waiting == 2 {
-                    return;
+    let total = joins.len() as i64;
+    let tasks: Vec<_> = joins
+        .into_iter()
+        .map(|(client, peer)| {
+            tokio::spawn(async move {
+                match peer {
+                    Some(peer) => {
+                        client
+                            .join_with_otp_via(join_request(cluster, code), peer)
+                            .await
+                    }
+                    None => client.join_with_otp(join_request(cluster, code)).await,
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            })
+        })
+        .collect();
+    within("every join to wait on a lock", STEP, async {
+        loop {
+            let waiting = world
+                .count(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock' \
+                     AND (query LIKE 'INSERT INTO servers%' OR query LIKE 'WITH claimed AS%')",
+                )
+                .await;
+            if waiting == total {
+                return;
             }
-        },
-    )
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await;
     locker
         .batch_execute("COMMIT")
         .await
         .expect("release the lock");
-    let results = [
-        within("join A", STEP, a).await.expect("task A"),
-        within("join B", STEP, b).await.expect("task B"),
-    ];
-    let wins = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(wins, 2, "BOTH joins succeed with ONE otp: {results:?}");
-    let ids: Vec<String> = results
-        .iter()
-        .map(|r| r.as_ref().unwrap().server_id.clone())
-        .collect();
-    assert_ne!(ids[0], ids[1], "two different servers");
-    let after = probe(&world, main, world.id("owner")).await;
-    assert_eq!(after.servers - before.servers, 2);
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(
+            within("a held join", STEP, task)
+                .await
+                .expect("a join task"),
+        );
+    }
+    results
+}
+
+/// What exactly one winner and `n - 1` refusals of a used code look like, and what is left.
+async fn assert_one_winner(world: &World, results: &[JoinResult], before: Probe, cluster: Uuid) {
+    let wins: Vec<&grpc::JoinWithOtpResponse> =
+        results.iter().filter_map(|r| r.as_ref().ok()).collect();
     assert_eq!(
-        after.licences - before.licences,
-        2,
-        "and two trial licences"
+        wins.len(),
+        1,
+        "exactly ONE join wins with one code: {results:?}"
     );
-    assert_eq!(after.join_otps, 0);
+    for lost in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert_eq!(
+            status_text(lost),
+            JOIN_REFUSAL,
+            "a lost race is answered like a used code"
+        );
+    }
+    let after = probe(world, cluster, world.id("owner")).await;
+    assert_eq!(after.servers - before.servers, 1, "one server");
+    assert_eq!(after.licences - before.licences, 1, "one trial licence");
+    assert_eq!(after.assignments - before.assignments, 1, "one assignment");
+    assert_eq!(after.join_otps, 0, "the code is spent");
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM servers WHERE id = '{}'",
+                wins[0].server_id
+            ))
+            .await,
+        1,
+        "the winner's server is the one that exists"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn concurrent_joins_on_one_connection_keep_the_database_consistent() {
-    // the unforced form, one Enrollment process (one database connection): the
-    // outcome of the race itself is not asserted (it depends on scheduling), only
-    // what must hold either way: at least one join wins, every win is a server and a
-    // licence, and the OTP is gone
+async fn two_joins_with_one_otp_one_wins_when_their_checks_interleave() {
+    // VEZHA-49 forced this race and found TWO servers from one code; VEZHA-166 fixed it. Two
+    // replicas (two connections) are held at their first write, after both read the still-valid
+    // code, then released together: ONE wins, the other gets the answer of a used code, and the
+    // answer is the same, byte for byte, as the one a join gets later with the spent code.
     let world = World::create().await;
-    let enrollment = Enrollment::start(&world.app.state).await;
+    let a = replica_on_own_pool(&world, "replica-a", None).await;
+    let b = replica_on_own_pool(&world, "replica-b", None).await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+
+    let results = joins_held_at_the_write(
+        &world,
+        vec![(a.client().await, None), (b.client().await, None)],
+        main,
+        "222222",
+    )
+    .await;
+    assert_one_winner(&world, &results, before, main).await;
+
+    let lost = results
+        .iter()
+        .find_map(|r| r.as_ref().err())
+        .expect("the loser");
+    let used = a
+        .client()
+        .await
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect_err("the code is spent");
+    assert_eq!(
+        (
+            lost.code(),
+            lost.message().to_string(),
+            metadata_without_date(lost),
+            lost.details().to_vec()
+        ),
+        (
+            used.code(),
+            used.message().to_string(),
+            metadata_without_date(&used),
+            used.details().to_vec()
+        ),
+        "a lost race and a used code are the same answer on the wire"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_attempt_a_code_gives_can_race_and_one_wins() {
+    // five replicas: as many joins as a stored code takes attempts
+    // (`ENROLMENT_OTP_MAX_ATTEMPTS`), so ALL of them pass the code check before the first
+    // write. One wins.
+    let world = World::create().await;
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+    let mut replicas = Vec::new();
+    let mut joins = Vec::new();
+    for n in 0..crate::grpc_modes::ENROLMENT_OTP_MAX_ATTEMPTS {
+        let replica = replica_on_own_pool(&world, &format!("replica-{n}"), None).await;
+        joins.push((replica.client().await, None));
+        replicas.push(replica);
+    }
+    let results = joins_held_at_the_write(&world, joins, main, "222222").await;
+    assert_eq!(results.len(), 5);
+    assert_one_winner(&world, &results, before, main).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn eight_concurrent_joins_with_one_otp_create_one_server() {
+    // the unforced form, N = 8: on one connection (one Enrollment process) and over four
+    // replicas of two joins each; the scheduling decides who wins, never how many do. (A stored
+    // code takes five attempts, so three of the eight are refused by the lock whatever
+    // happens; the other five race.)
+    let world = World::create().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    let single = Enrollment::start(&world.app.state).await;
+    let single_client = single.client().await;
+    let mut replicas = Vec::new();
+    for n in 0..4 {
+        replicas.push(replica_on_own_pool(&world, &format!("replica-{n}"), None).await);
+    }
+    for round in 0..3 {
+        for shape in ["one connection", "four replicas"] {
+            world.seed_join_otp("c_main", "222222", FUTURE).await;
+            let before = probe(&world, main, owner).await;
+            let mut clients = Vec::new();
+            for n in 0..8 {
+                clients.push(if shape == "one connection" {
+                    single_client.clone()
+                } else {
+                    replicas[n % 4].client().await
+                });
+            }
+            let racers: Vec<_> = clients
+                .into_iter()
+                .map(|client| {
+                    tokio::spawn(
+                        async move { client.join_with_otp(join_request(main, "222222")).await },
+                    )
+                })
+                .collect();
+            let mut results = Vec::new();
+            for racer in racers {
+                results.push(within("a join racer", STEP, racer).await.expect("joined"));
+            }
+            assert_eq!(results.len(), 8, "{shape}, round {round}");
+            assert_one_winner(&world, &results, before, main).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_lost_race_counts_against_its_peer_like_a_used_code() {
+    // VEZHA-165/230: a refused code counts as a failure of its peer. The join that loses the
+    // race for the code is refused like a used code, so it counts too: with a limit of ONE
+    // failure per peer the loser's peer is stopped (before any code is touched), the winner's
+    // is not.
+    let world = World::create().await;
+    let guard = Arc::new(crate::grpc_modes::EnrolmentGuard::new(
+        crate::grpc_modes::EnrolmentLimits {
+            lock_cooldown_seconds: 60,
+            peer_failure_limit: 1,
+            peer_window_seconds: 600,
+        },
+        1,
+    ));
+    let a = replica_on_own_pool(&world, "replica-a", Some(guard.clone())).await;
+    let b = replica_on_own_pool(&world, "replica-b", Some(guard.clone())).await;
+    let main = world.id("c_main");
+    const PEER_A: &str = "198.51.100.1";
+    const PEER_B: &str = "198.51.100.2";
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    let before = probe(&world, main, world.id("owner")).await;
+
+    let results = joins_held_at_the_write(
+        &world,
+        vec![
+            (a.client().await, Some(PEER_A)),
+            (b.client().await, Some(PEER_B)),
+        ],
+        main,
+        "222222",
+    )
+    .await;
+    assert_one_winner(&world, &results, before, main).await;
+    let (winner, loser) = if results[0].is_ok() {
+        (PEER_A, PEER_B)
+    } else {
+        (PEER_B, PEER_A)
+    };
+
+    world.seed_join_otp("c_main", "333333", FUTURE).await;
+    let client = a.client().await;
+    let refused = client
+        .join_with_otp_via(join_request(main, "333333"), loser)
+        .await
+        .expect_err("the peer that lost the race is stopped");
+    assert_eq!(status_text(&refused), JOIN_REFUSAL);
+    assert_eq!(
+        world.join_attempts("c_main").await,
+        0,
+        "refused before the code was touched: the peer's failure was counted"
+    );
+    client
+        .join_with_otp_via(join_request(main, "333333"), winner)
+        .await
+        .expect("the peer that won is not stopped");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_code_replaced_or_expired_between_the_check_and_the_redeem_is_not_redeemed() {
+    // the check compared the code and the redeem spends it some statements later (the cluster
+    // lookup is between them): what if the stored code changed in between? The join is held at
+    // that lookup by a lock on `clusters`, the stored row is changed, the join is released.
+    // A re-minted code is not the one the join compared (the redeem matches the code itself),
+    // an expired one is not valid any more (it matches the expiry the check used): both are
+    // refused like a used code, nothing is created, and the stored row is left as it is.
+    let world = World::create().await;
+    let url = world.app.db.as_ref().unwrap().url().to_string();
+    let enrollment = replica_on_own_pool(&world, "replica-a", None).await;
     let client = enrollment.client().await;
     let main = world.id("c_main");
-    for _round in 0..3 {
+    let owner = world.id("owner");
+    for (change, still_stored) in [
+        (
+            "UPDATE cluster_join_otps SET otp = '333333', attempts = 0",
+            "SELECT count(*) FROM cluster_join_otps WHERE otp = '333333'",
+        ),
+        (
+            "UPDATE cluster_join_otps SET expires_at = NOW() - interval '1 minute'",
+            "SELECT count(*) FROM cluster_join_otps WHERE expires_at < NOW()",
+        ),
+    ] {
         world.seed_join_otp("c_main", "222222", FUTURE).await;
-        let before = probe(&world, main, world.id("owner")).await;
-        let racers: Vec<_> = (0..6)
-            .map(|_| {
-                let client = client.clone();
-                tokio::spawn(
-                    async move { client.join_with_otp(join_request(main, "222222")).await },
-                )
-            })
-            .collect();
-        let mut wins = 0;
-        for racer in racers {
-            if within("a join racer", STEP, racer)
-                .await
-                .expect("joined")
-                .is_ok()
-            {
-                wins += 1;
+        let before = probe(&world, main, owner).await;
+        let locker = connect_postgres(&url, "table-locker")
+            .await
+            .expect("a lock connection");
+        locker
+            .batch_execute("BEGIN; LOCK TABLE clusters IN ACCESS EXCLUSIVE MODE;")
+            .await
+            .expect("take the table lock");
+        let join = {
+            let client = client.clone();
+            tokio::spawn(async move { client.join_with_otp(join_request(main, "222222")).await })
+        };
+        within("the join to wait at the cluster lookup", STEP, async {
+            loop {
+                let waiting = world
+                    .count(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                         AND wait_event_type = 'Lock' AND query LIKE 'SELECT name, owner_id FROM clusters%'",
+                    )
+                    .await;
+                if waiting == 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }
-        let after = probe(&world, main, world.id("owner")).await;
-        assert!(wins >= 1, "at least one join wins");
-        assert_eq!(after.servers - before.servers, wins);
-        assert_eq!(after.licences - before.licences, wins);
-        assert_eq!(after.join_otps, 0);
+        })
+        .await;
+        world.exec(change).await;
+        locker.batch_execute("COMMIT").await.expect("release");
+        let refused = within("the held join", STEP, join)
+            .await
+            .expect("task")
+            .expect_err("the stored code is not the one that was compared");
+        assert_eq!(status_text(&refused), JOIN_REFUSAL, "{change}");
+        let after = probe(&world, main, owner).await;
+        assert_eq!(after.servers, before.servers, "{change}: no server");
+        assert_eq!(after.licences, before.licences, "{change}: no licence");
+        assert_eq!(world.count(still_stored).await, 1, "{change}: row kept");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failure_after_the_code_is_claimed_leaves_no_server_and_the_code_unspent() {
+    // every step of the redeem after the claim of the code fails in turn (a trigger that raises
+    // an error): the server row, the licence, the assignment. The claim is undone with the step
+    // (they are one statement): no row of the join remains, the code is still stored and
+    // usable, and once the fault is gone the same code joins, once.
+    let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    for table in ["servers", "licenses", "server_license_assignments"] {
+        world.seed_join_otp("c_main", "222222", FUTURE).await;
+        let before = probe(&world, main, owner).await;
+        plant_fault(&world, table, "INSERT", STATEMENT_ERROR).await;
+
+        let status = client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .expect_err("a step of the redeem fails");
+        assert_eq!(status_text(&status), DB_FAILURE, "{table}");
+        let after = probe(&world, main, owner).await;
+        assert_eq!(after.servers, before.servers, "{table}: no server");
+        assert_eq!(after.licences, before.licences, "{table}: no licence");
+        assert_eq!(
+            after.assignments, before.assignments,
+            "{table}: no assignment"
+        );
+        assert_eq!(after.join_otps, 1, "{table}: the code is still stored");
+        assert_eq!(
+            world.join_attempts("c_main").await,
+            1,
+            "{table}: the one comparison of the right code was counted"
+        );
+
+        remove_fault(&world, table).await;
+        client
+            .join_with_otp(join_request(main, "222222"))
+            .await
+            .unwrap_or_else(|e| panic!("{table}: the unspent code joins: {e:?}"));
+        let last = probe(&world, main, owner).await;
+        assert_eq!(
+            (
+                last.servers - before.servers,
+                last.licences - before.licences
+            ),
+            (1, 1),
+            "{table}: one server and one licence"
+        );
+        assert_eq!(last.join_otps, 0, "{table}: spent now");
+        world.exec("DROP SEQUENCE IF EXISTS fault_fired").await;
     }
 }
 
@@ -8263,10 +8573,10 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
     }
     let grpc = include_str!("grpc_modes.rs");
     let trial = grpc
-        .split("async fn issue_trial_license(")
+        .split("fn redeem_join_otp_sql(")
         .nth(1)
-        .and_then(|rest| rest.split("async fn create_server_record(").next())
-        .expect("issue_trial_license");
+        .and_then(|rest| rest.split("async fn redeem_join_otp(").next())
+        .expect("redeem_join_otp_sql");
     let in_code: String = trial
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -8282,47 +8592,56 @@ fn the_licence_paths_take_their_dates_from_the_database_not_from_the_application
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_trial_licence_and_its_assignment_are_written_together_or_not_at_all() {
-    // VEZHA-180 (QA): `issue_trial_license` is ONE statement (a data-modifying CTE), so an
-    // assignment that cannot be written takes the licence with it; the two statements it
-    // replaced left an orphan 30-day licence of the owner when the second one failed (a server
-    // that does not exist breaks the assignment's foreign key after the licence was inserted).
+    // VEZHA-180 (QA), kept through VEZHA-166: the join's licence and its assignment are two
+    // inserts of ONE statement (the statement that also spends the code and creates the
+    // server), so an assignment that cannot be written takes the licence, the server and the
+    // spending of the code with it. The two statements of the first version left an orphan
+    // 30-day licence of the owner when the second one failed.
     let world = World::create().await;
+    let enrollment = enrollment_on_its_own_pool(&world).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
     let owner = world.id("owner");
-    let count = |table: &'static str| {
-        let db = &world.db;
-        async move {
-            let sql = match table {
-                "licenses" => "SELECT count(*) FROM licenses WHERE customer_id = $1",
-                _ => {
-                    "SELECT count(*) FROM server_license_assignments sla JOIN licenses l ON l.id = sla.license_id WHERE l.customer_id = $1"
-                }
-            };
-            db.query_one(sql, &[&owner]).await.unwrap().get::<_, i64>(0)
-        }
-    };
-    let (licences, assignments) = (count("licenses").await, count("assignments").await);
+    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    plant_fault(
+        &world,
+        "server_license_assignments",
+        "INSERT",
+        STATEMENT_ERROR,
+    )
+    .await;
+    let before = probe(&world, main, owner).await;
 
-    let missing_server = Uuid::new_v4();
-    let refused = crate::grpc_modes::issue_trial_license(&world.db, missing_server, owner).await;
-    assert!(
-        refused.is_err(),
-        "a server that does not exist cannot get a licence"
-    );
-    assert_eq!(
-        (count("licenses").await, count("assignments").await),
-        (licences, assignments),
-        "a refused assignment leaves no orphan licence behind"
-    );
-
-    let server = world.id("s_total");
-    crate::grpc_modes::issue_trial_license(&world.db, server, owner)
+    let status = client
+        .join_with_otp(join_request(main, "222222"))
         .await
-        .expect("the trial of an existing server");
+        .expect_err("the assignment cannot be written");
+    assert_eq!(status_text(&status), DB_FAILURE);
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.licences, before.licences, "no orphan licence");
+    assert_eq!(after.assignments, before.assignments);
     assert_eq!(
-        (count("licenses").await, count("assignments").await),
-        (licences + 1, assignments + 1),
-        "a licence and its assignment, together"
+        after.servers, before.servers,
+        "no server without its licence"
     );
+    assert_eq!(after.join_otps, 1, "the code is not spent");
+
+    remove_fault(&world, "server_license_assignments").await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the same code joins once the fault is gone");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(
+        (
+            last.servers - before.servers,
+            last.licences - before.licences,
+            last.assignments - before.assignments
+        ),
+        (1, 1, 1),
+        "a server, a licence and its assignment, together"
+    );
+    assert_eq!(last.join_otps, 0);
 }
 
 #[tokio::test]
@@ -8688,10 +9007,12 @@ const KILL_THE_CONNECTION: &str =
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_statement_error_after_the_server_record_is_one_error_and_one_server() {
-    // the redeem is `create_server_record`, then the DELETE of the code; the DELETE fails with a
-    // statement error: the join must answer ONE error and leave ONE server (VEZHA-231: it used to
-    // validate the same code again and create a second server)
+async fn a_statement_error_in_the_redeem_is_one_error_and_no_server() {
+    // the redeem is ONE statement (VEZHA-166: it spends the code, creates the server and issues
+    // its licence); its DELETE of the code fails with a statement error: the join must answer
+    // ONE error, run the statement once (VEZHA-231: a retry used to validate the same code
+    // again and create a second server) and, since VEZHA-166, leave NO server and the code
+    // unspent (it used to leave the server behind and keep the code)
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -8707,7 +9028,7 @@ async fn a_statement_error_after_the_server_record_is_one_error_and_one_server()
         .expect_err("the redeem fails");
     assert_eq!(status_text(&status), DB_FAILURE);
     let after = probe(&world, main, owner).await;
-    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(after.servers, before.servers, "NO server, not one or two");
     assert_eq!(
         fault_firings(&world).await,
         1,
@@ -8720,6 +9041,17 @@ async fn a_statement_error_after_the_server_record_is_one_error_and_one_server()
     );
     assert_eq!(after.join_otps, 1, "the code is still stored");
     assert_eq!(after.licences, before.licences, "no trial was issued");
+    assert_eq!(after.assignments, before.assignments);
+
+    // the code is in the defined state: unspent and usable once the fault is gone
+    remove_fault(&world, "cluster_join_otps").await;
+    client
+        .join_with_otp(join_request(main, "222222"))
+        .await
+        .expect("the unspent code joins");
+    let last = probe(&world, main, owner).await;
+    assert_eq!(last.servers - before.servers, 1);
+    assert_eq!(last.join_otps, 0, "and is spent now");
 }
 
 #[tokio::test]
@@ -8759,17 +9091,19 @@ async fn a_constraint_error_on_the_redeem_is_not_retried_either() {
         .expect_err("the redeem fails");
     assert_eq!(status_text(&status), DB_FAILURE);
     let after = probe(&world, main, owner).await;
-    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(after.licences, before.licences, "no licence");
     assert_eq!(world.join_attempts("c_main").await, 1);
     assert_eq!(after.join_otps, 1, "the code is still stored");
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers() {
-    // even a genuinely lost connection is not retried once the server record exists: the first
-    // run may have created it, and creating it again is the defect. The pool still reconnects
-    // for the NEXT request.
+async fn a_connection_lost_in_the_redeem_is_not_retried_and_the_pool_recovers() {
+    // even a genuinely lost connection is not retried once the redeem has started: the first
+    // run may have committed it, and running it again is how VEZHA-231 got a second server. The
+    // statement died with its connection, so (VEZHA-166) nothing of the join is left and the
+    // code is unspent. The pool still reconnects for the NEXT request.
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -8785,7 +9119,8 @@ async fn a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_r
         .expect_err("the connection dies in the redeem");
     assert_eq!(status_text(&status), DB_FAILURE);
     let after = probe(&world, main, owner).await;
-    assert_eq!(after.servers - before.servers, 1, "ONE server, not two");
+    assert_eq!(after.servers, before.servers, "no server");
+    assert_eq!(after.join_otps, 1, "the code is unspent");
     assert_eq!(fault_firings(&world).await, 1, "the DELETE ran once");
 
     // the next request (the agent's own retry) gets a new connection and redeems the code
@@ -8797,8 +9132,8 @@ async fn a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_r
     let last = probe(&world, main, owner).await;
     assert_eq!(
         last.servers - before.servers,
-        2,
-        "the agent's retry is its own request"
+        1,
+        "the agent's retry is its own request, and the one server"
     );
     assert_eq!(last.join_otps, 0, "the code is consumed now");
 }
@@ -9078,11 +9413,12 @@ async fn a_server_insert_that_fails_is_one_error_no_server_and_is_never_run_agai
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_join_still_succeeds()
-{
-    // the trial is issued after the code is consumed and its failure is only logged: the join
-    // answers, the server exists once, and the licence write is not retried (statement error
-    // and lost connection alike)
+async fn a_trial_licence_that_fails_fails_the_join_with_nothing_left_and_is_not_run_again() {
+    // VEZHA-166 changed this (it was: the trial was issued after the code was consumed, its
+    // failure was only logged and the join still answered with a server that had no licence): the
+    // licence is part of the ONE statement of the redeem, so its failure fails the join, leaves
+    // no server and no code spent, and the statement is not run again (statement error and lost
+    // connection alike)
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -9095,30 +9431,30 @@ async fn a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_jo
     ] {
         world.seed_join_otp("c_main", "222222", FUTURE).await;
         plant_fault(&world, "licenses", "INSERT", action).await;
-        client
+        let status = client
             .join_with_otp(join_request(main, "222222"))
             .await
-            .unwrap_or_else(|status| panic!("{what}: the join still answers: {status:?}"));
+            .expect_err(what);
+        assert_eq!(status_text(&status), DB_FAILURE, "{what}");
         assert_eq!(
             fault_firings(&world).await,
             1,
             "{what}: the licence insert ran once"
         );
+        let after = probe(&world, main, owner).await;
+        assert_eq!(after.servers, before.servers, "{what}: no server");
+        assert_eq!(after.licences, before.licences, "{what}: no trial");
+        assert_eq!(after.join_otps, 1, "{what}: the code is not spent");
         clear_fault(&world, "licenses").await;
     }
-    let after = probe(&world, main, owner).await;
-    assert_eq!(after.servers - before.servers, 2, "one server per join");
-    assert_eq!(after.licences, before.licences, "no trial was issued");
-    assert_eq!(after.join_otps, 0, "the code is consumed");
 
-    // and the pool is fine afterwards: the next join gets its trial
-    world.seed_join_otp("c_main", "222222", FUTURE).await;
+    // and the pool is fine afterwards: the next join gets its server and its trial
     client
         .join_with_otp(join_request(main, "222222"))
         .await
         .expect("the pool recovered");
     let last = probe(&world, main, owner).await;
-    assert_eq!(last.servers - before.servers, 3);
+    assert_eq!(last.servers - before.servers, 1);
     assert_eq!(last.licences - before.licences, 1, "this one has its trial");
 }
 
@@ -9126,7 +9462,7 @@ async fn a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_jo
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_reconnect_whose_connection_dies_in_the_redeem_is_not_retried_and_the_pool_recovers() {
     // the lost connection after the counted right code, on the reconnect path (the join's
-    // twin is `a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers`)
+    // twin is `a_connection_lost_in_the_redeem_is_not_retried_and_the_pool_recovers`)
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -9170,9 +9506,10 @@ async fn a_reconnect_whose_connection_dies_in_the_redeem_is_not_retried_and_the_
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn parallel_redeems_of_one_code_with_a_failing_redeem_make_one_server_per_request() {
-    // four requests that all hold the right code and share one connection: each creates its
-    // server and fails at the DELETE; none of them is run again (the old retry made it eight)
+async fn parallel_redeems_of_one_code_with_a_failing_redeem_make_no_server() {
+    // four requests that all hold the right code and share one connection: each one's redeem
+    // fails at the DELETE; none of them is run again (the old retry made eight servers, and
+    // before VEZHA-166 each failed request still left its server)
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -9199,7 +9536,7 @@ async fn parallel_redeems_of_one_code_with_a_failing_redeem_make_one_server_per_
         assert_eq!(status_text(&status), DB_FAILURE);
     }
     let after = probe(&world, main, owner).await;
-    assert_eq!(after.servers - before.servers, 4, "one server per request");
+    assert_eq!(after.servers, before.servers, "no server");
     assert_eq!(duplicated_hosts(&world, main, "racer-").await, 0);
     assert_eq!(fault_firings(&world).await, 4, "each DELETE ran once");
     assert_eq!(
@@ -9215,7 +9552,7 @@ async fn parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_ser
 {
     // every redeem kills the one shared connection, which also fails the statements of the
     // requests that are in flight on it: some are run again (the code check), none of them
-    // may leave two servers behind
+    // may leave two servers behind (and since VEZHA-166 a killed redeem leaves none at all)
     let world = World::create().await;
     let enrollment = enrollment_on_its_own_pool(&world).await;
     let client = enrollment.client().await;
@@ -9239,9 +9576,9 @@ async fn parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_ser
         let _answer = within("a join racer", STEP, racer).await.expect("joined");
     }
     let after = probe(&world, main, owner).await;
-    assert!(
-        after.servers > before.servers,
-        "premise: a request got as far as its server record"
+    assert_eq!(
+        after.servers, before.servers,
+        "a redeem that dies with its connection leaves no server"
     );
     assert_eq!(
         duplicated_hosts(&world, main, "dying-").await,
@@ -9710,22 +10047,26 @@ const COVERED_METHODS: &[(&str, &str, &[&str])] = &[
             "the_locked_code_is_refused_exactly_like_a_wrong_an_expired_and_an_unknown_one",
             "one_codes_lock_does_not_touch_another_clusters_or_servers_code",
             "a_wrong_guess_whose_connection_dies_is_retried_and_counted_once",
-            "a_statement_error_after_the_server_record_is_one_error_and_one_server",
+            "a_statement_error_in_the_redeem_is_one_error_and_no_server",
             "a_constraint_error_on_the_redeem_is_not_retried_either",
-            "a_connection_lost_after_the_server_record_is_not_retried_and_the_pool_recovers",
+            "a_connection_lost_in_the_redeem_is_not_retried_and_the_pool_recovers",
             "a_statement_error_in_the_code_check_is_not_retried",
             "a_connection_that_dies_again_on_the_retry_is_not_retried_a_second_time",
             "a_right_code_whose_check_lost_its_connection_is_counted_once_for_a_join_and_a_reconnect",
             "a_server_insert_that_fails_is_one_error_no_server_and_is_never_run_again",
-            "a_trial_licence_that_fails_after_the_redeem_is_not_run_again_and_the_join_still_succeeds",
-            "parallel_redeems_of_one_code_with_a_failing_redeem_make_one_server_per_request",
+            "a_trial_licence_that_fails_fails_the_join_with_nothing_left_and_is_not_run_again",
+            "parallel_redeems_of_one_code_with_a_failing_redeem_make_no_server",
             "parallel_joins_on_a_connection_that_keeps_dying_never_make_a_second_server_for_a_request",
             "a_client_cannot_tell_a_lost_connection_from_a_failing_statement",
             "an_attempt_whose_answer_was_lost_after_it_was_applied_is_run_again_once_and_the_join_makes_one_server",
             "a_connection_lost_in_the_cluster_lookup_after_the_counted_code_is_one_error_and_no_retry",
             "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
-            "two_joins_with_one_otp_can_both_win_when_their_checks_interleave",
-            "concurrent_joins_on_one_connection_keep_the_database_consistent",
+            "two_joins_with_one_otp_one_wins_when_their_checks_interleave",
+            "every_attempt_a_code_gives_can_race_and_one_wins",
+            "eight_concurrent_joins_with_one_otp_create_one_server",
+            "a_lost_race_counts_against_its_peer_like_a_used_code",
+            "a_code_replaced_or_expired_between_the_check_and_the_redeem_is_not_redeemed",
+            "a_failure_after_the_code_is_claimed_leaves_no_server_and_the_code_unspent",
             "the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_are_persisted",
         ],
     ),

@@ -290,7 +290,9 @@ impl Enrollment {
         Self::start_with_pool_and_guard(state, pool, Some(guard)).await
     }
 
-    async fn start_with_pool_and_guard(
+    /// A replica on a pool of its own AND a lock-out protection of the caller's (several replicas
+    /// that share one guard, VEZHA-166).
+    pub(crate) async fn start_with_pool_and_guard(
         state: &AppState,
         pool: crate::PgPool,
         guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
