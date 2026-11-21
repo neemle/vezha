@@ -2053,6 +2053,36 @@ async fn db_a_platform_admin_who_lost_the_role_loses_the_command_lines_at_the_ne
     assert_eq!(lines_tick(&world, Who::Platform, &lines).await, (END, true));
 }
 
+/// A gate that cannot be ASKED does not lower the flag either: the status lookup passes and one
+/// table of the gate is unreadable (the failing statement in the middle of a tick), the stream
+/// keeps stream and lines for Admin, Owner and platform admin alike; with the table back the next
+/// tick decides from the rows (a demotion lowers the flag).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_gate_whose_lookup_fails_keeps_the_command_lines_and_the_next_tick_decides() {
+    let world = DatabaseWorld::new(false).await;
+    world.store_the_platform_admin_flag().await;
+    for table in ["cluster_members", "clusters", "servers"] {
+        world
+            .sql(&format!("ALTER TABLE {table} RENAME TO {table}_broken"))
+            .await;
+        for who in [Who::Admin, Who::Owner, Who::Platform] {
+            let flag = Arc::new(AtomicBool::new(true));
+            assert_eq!(
+                lines_tick(&world, who, &flag).await,
+                (KEEP, true),
+                "{table} unreadable, {who:?}"
+            );
+        }
+        world
+            .sql(&format!("ALTER TABLE {table}_broken RENAME TO {table}"))
+            .await;
+    }
+    world.apply(Change::SetRole(Who::Admin, "Viewer")).await;
+    let flag = Arc::new(AtomicBool::new(true));
+    assert_eq!(lines_tick(&world, Who::Admin, &flag).await, (KEEP, false));
+}
+
 /// The decision for a tick that cannot ask (the database is down): the stream keeps its lines as
 /// it was, like every other session keeps what it has (VEZHA-96, VEZHA-139). The tick that can
 /// ask again lowers the flag of the Admin who was demoted meanwhile, and the stream stays.
