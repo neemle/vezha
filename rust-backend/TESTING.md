@@ -673,6 +673,27 @@ How the runner behaves (details in the `characterization.rs` header):
   loopback socket. The suite's questionable behaviour (a licence duration that panics the
   handler, Keycloak calls after the database write, no audit rows, ...) is
   `PINNED_QUESTIONABLE`.
+- Cancelling a licence (VEZHA-98): `PUT licenses/{id}/cancel` is ONE conditional statement,
+  `UPDATE licenses SET cancelled_at = NOW(), ... WHERE id = $1 AND deleted_at IS NULL AND
+  cancelled_at IS NULL RETURNING ...`, with no read before it; only when it matches no row does
+  the handler look the id up, to tell the 404 (unknown or deleted) from the 409 (already
+  cancelled), and the licence's assignments are deactivated only by the cancel that won. A second
+  cancel, concurrent or not, therefore keeps the time, reason and comment of the first, and the
+  answers are those pinned before the ticket (200 with the licence, 409 `0x00080009`, 404
+  `0x00080008`; no audit row is written, first or repeated), so no VEZHA-46 snapshot changed (the
+  case `cancel_license_that_is_already_cancelled` already pinned the 409 and the kept reason: the
+  overwrite was reachable only by two cancels in flight together, which a request/response
+  snapshot cannot express). Database-tier tests at the end of
+  `http_characterization_admin_tests.rs` prove the rest: a repeated cancel keeps the first
+  reason and time and touches nothing again; four concurrent cancels with four reasons leave
+  exactly one 200 and the winner's reason; a cancel held at the row lock (waiting in
+  `pg_stat_activity`, as in VEZHA-89's block test) keeps the cancellation another session
+  committed while it waited, and deactivates no assignment (the race without luck: a cancel that
+  read first and wrote after, or wrote unconditionally, fails it); an unknown id, a deleted
+  licence and a never-cancelled licence answer as before; and the VEZHA-162 resolver still reads
+  a cancelled licence as not licensing the server (after one, a repeated and four concurrent
+  cancels). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a separate
+  ticket and is untouched.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only

@@ -85,7 +85,7 @@ use futures_util::future::LocalBoxFuture;
 use uuid::Uuid;
 
 use super::characterization::{
-    Actor, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
+    Actor, Built, Case, Db, Env, Fixture, Matrix, Suite, TestDirs, Tier, Who,
     assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
     assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_database_tier_denial,
     assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
@@ -112,7 +112,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
         "not a request/response route: the handler takes a WebSocketUpgrade extractor and then streams a snapshot every 3 s; since VEZHA-48 it is owned and recorded by the streaming suite (`snapshots/streaming/`: 401 / 403 over a real socket, the first snapshot, the `?token=` query parameter, the 3 s cadence)",
     ),
     (
-        "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97), concurrent licence cancel overwriting the reason (VEZHA-98)",
+        "tracked, not exercised: pool connection held across two Keycloak calls (VEZHA-97)",
         "found by reading the code; they need fault injection or concurrency, so no snapshot backs them (the fail-open blocked/deleted check on a DB error, VEZHA-96, is fixed and proved by `auth_db_outage_tests.rs`; the dashboard accepting the token as ?token=, VEZHA-99, is proved by a test of the streaming suite)",
     ),
     (
@@ -179,7 +179,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "delete_license_ok_leaves_its_server_assignment_active / pause_license_that_is_cancelled_is_accepted / cancel_license_ok / list_clusters_as_platform_admin",
-        "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active (VEZHA-86; a concurrent double cancel overwriting the reason is VEZHA-98, code reading only)",
+        "licence state is spread over columns that no route keeps consistent: delete only sets deleted_at (the server assignment stays active, is_active stays true), cancel also deactivates the assignments and sets is_active, pause touches neither and is accepted for a cancelled licence; GET clusters' activeLicenseCount counts the is_active column, so a paused licence still counts as active there while the licence list reports it as not active (VEZHA-86; a concurrent double cancel can no longer overwrite the reason, VEZHA-98: the cancel is one conditional UPDATE, proved by the dedicated tests at the end of this file)",
     ),
     // ---- data and history left behind ---------------------------------------
     (
@@ -2825,4 +2825,415 @@ async fn the_dashboard_websocket_needs_an_upgrade_before_it_looks_at_any_token()
             token.is_some()
         );
     }
+}
+
+// ---- VEZHA-98: cancelling a cancelled licence keeps the first cancellation ----
+
+const SPARE_LICENSE_CANCEL: &str = "/api/platform-admin/licenses/{spare_license_id}/cancel";
+const CANCELLED_LICENSE_CANCEL: &str = "/api/platform-admin/licenses/{cancelled_license_id}/cancel";
+const UNKNOWN_LICENSE_CANCEL: &str =
+    "/api/platform-admin/licenses/00000000-0000-4000-8000-00000000dead/cancel";
+const ALREADY_CANCELLED_BODY: &str = r#"{"code":"0x00080009","error":"license already cancelled"}"#;
+const NOT_FOUND_BODY: &str = r#"{"code":"0x00080008","error":"license not found"}"#;
+/// The time the lock-held test gives the "first" cancellation, as `cancellation_of` prints it:
+/// old and fixed, so that no clock has to be controlled and an overwrite with now() cannot be
+/// mistaken for it.
+const FIRST_CANCEL: &str = "2025-01-01 00:00:00.000000";
+
+fn cancel_body(reason: &str) -> String {
+    format!(r#"{{"reason":"{reason}","comment":"comment of {reason}"}}"#)
+}
+
+/// `cancelled_at | cancel_reason | cancel_comment | is_active` of one licence, as text (the time
+/// in UTC with its microseconds, so a rewrite by a later statement cannot hide).
+async fn cancellation_of(built: &Built, licence: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT coalesce(to_char(cancelled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '-') \
+             || ' | ' || coalesce(cancel_reason, '-') || ' | ' || coalesce(cancel_comment, '-') \
+             || ' | ' || is_active::text FROM licenses WHERE id = '{{{licence}}}'"
+        ),
+    )
+    .await
+}
+
+/// Assignments of one licence that are still active (`deactivated_at IS NULL`).
+async fn active_assignments_of(built: &Built, licence: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE license_id = '{{{licence}}}' AND deactivated_at IS NULL"
+        ),
+    )
+    .await
+}
+
+async fn audit_rows(built: &Built) -> String {
+    scalar(built, "SELECT count(*)::text FROM audit_log").await
+}
+
+/// A second cancel, and a third, answer the 409 of today and write nothing: the first reason,
+/// comment and time stay, no assignment is touched again, no audit row appears. The first cancel
+/// answers 200 with the licence as cancelled.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_repeated_cancel_keeps_the_first_reason_and_time_and_answers_409() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let audit_before = audit_rows(&built).await;
+    assert!(
+        cancellation_of(&built, "license_id")
+            .await
+            .starts_with("- | - | - | true"),
+        "the fixture licence was never cancelled"
+    );
+
+    let first = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(&cancel_body("first")),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let json = first.json();
+    assert_eq!(json["cancelReason"], "first");
+    assert_eq!(json["cancelComment"], "comment of first");
+    assert_eq!(json["isActive"], false);
+    assert!(json["cancelledAt"].is_string(), "{json}");
+    let kept = cancellation_of(&built, "license_id").await;
+    assert!(
+        kept.ends_with(" | first | comment of first | false"),
+        "{kept}"
+    );
+    assert_eq!(active_assignments_of(&built, "license_id").await, "0");
+
+    for round in 1..=3 {
+        let again = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            LICENSE_CANCEL,
+            Some(&cancel_body(&format!("later {round}"))),
+        )
+        .await;
+        assert_eq!(
+            again.status,
+            StatusCode::CONFLICT,
+            "round {round}: {}",
+            again.text()
+        );
+        assert_eq!(again.text(), ALREADY_CANCELLED_BODY, "round {round}");
+        assert_eq!(
+            cancellation_of(&built, "license_id").await,
+            kept,
+            "round {round}: time, reason and comment are the first ones"
+        );
+    }
+    // the assignment the first cancel deactivated keeps its date: nothing deactivates again
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM server_license_assignments \
+             WHERE license_id = '{license_id}' AND deactivated_at = CURRENT_DATE"
+        )
+        .await,
+        "1"
+    );
+    // today's code writes no audit row on a cancel, first or repeated
+    assert_eq!(audit_rows(&built).await, audit_before, "no audit row");
+}
+
+/// Four cancels of one licence at once, each with its own reason: exactly one of them is the
+/// cancel (200), the other three are the 409, and the stored reason, comment and the answer of the
+/// 200 are the winner's. Run on a licence with an active assignment and on one with a pending one.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn four_concurrent_cancels_leave_one_reason_the_winners() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    for (licence, path) in [
+        ("license_id", LICENSE_CANCEL),
+        ("spare_license_id", SPARE_LICENSE_CANCEL),
+    ] {
+        let bodies: Vec<String> = (0..4)
+            .map(|n| cancel_body(&format!("{licence}-{n}")))
+            .collect();
+        let answers = futures_util::future::join_all(
+            bodies
+                .iter()
+                .map(|body| call(&built, Some(Who::Admin), "PUT", path, Some(body))),
+        )
+        .await;
+        let winners: Vec<usize> = answers
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.status == StatusCode::OK)
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(winners.len(), 1, "{licence}: exactly one cancel wins");
+        for (n, answer) in answers.iter().enumerate() {
+            if n != winners[0] {
+                assert_eq!(answer.status, StatusCode::CONFLICT, "{licence} #{n}");
+                assert_eq!(answer.text(), ALREADY_CANCELLED_BODY, "{licence} #{n}");
+            }
+        }
+        let winner = format!("{licence}-{}", winners[0]);
+        assert_eq!(answers[winners[0]].json()["cancelReason"], winner.as_str());
+        let stored = cancellation_of(&built, licence).await;
+        assert!(
+            stored.ends_with(&format!(" | {winner} | comment of {winner} | false")),
+            "{licence}: the stored cancellation is the winner's: {stored}"
+        );
+        assert_eq!(
+            scalar(
+                &built,
+                &format!(
+                    "SELECT count(*)::text FROM licenses WHERE cancel_reason LIKE '{licence}-%'"
+                )
+            )
+            .await,
+            "1",
+            "{licence}: one reason only"
+        );
+        assert_eq!(active_assignments_of(&built, licence).await, "0");
+    }
+}
+
+/// The race itself, without luck: a cancel's UPDATE is held at the licence row's lock while
+/// another session writes a cancellation (the first one) and commits. The held statement must
+/// then match nothing, answer the 409 and leave the first time and reason alone, and, since it
+/// cancelled nothing, must not deactivate the assignments either. A cancel that read first and
+/// wrote after, or one that writes unconditionally, overwrites the rival's cancellation.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cancel_held_at_the_row_lock_keeps_the_cancellation_a_competing_cancel_committed_meanwhile()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let licence = built.fixture.as_ref().unwrap().id("license_id");
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-rival").await.unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher").await.unwrap();
+
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM licenses WHERE id = '{licence}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+
+    let latecomer = cancel_body("latecomer");
+    let cancel = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(&latecomer),
+    );
+    let rival_commits = async {
+        // wait (bounded) until the handler's UPDATE is queued behind the lock
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE licenses SET cancelled_at%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // always release the lock, so that a failed wait cannot hang the cancel
+        rival
+            .batch_execute(&format!(
+                "UPDATE licenses SET cancelled_at = TIMESTAMPTZ '{FIRST_CANCEL}+00', \
+                     cancel_reason = 'the rival', cancel_comment = 'comment of the rival', \
+                     is_active = false WHERE id = '{licence}'; COMMIT;"
+            ))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the cancel's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(cancel, rival_commits);
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text());
+    assert_eq!(answer.text(), ALREADY_CANCELLED_BODY);
+    assert_eq!(
+        cancellation_of(&built, "license_id").await,
+        format!("{FIRST_CANCEL} | the rival | comment of the rival | false"),
+        "the cancel that waited kept what the other cancel committed"
+    );
+    assert_eq!(
+        active_assignments_of(&built, "license_id").await,
+        "1",
+        "the cancel that lost deactivated nothing"
+    );
+}
+
+/// Unchanged by the guard: an unknown id and a deleted licence are the 404 and write nothing; a
+/// never-cancelled licence is cancelled as before (the reason defaults, the comment stays null,
+/// its assignment is deactivated today, other licences are untouched).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn cancel_of_an_unknown_id_and_of_a_never_cancelled_licence_answer_as_before() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let audit_before = audit_rows(&built).await;
+    let cancelled_count = "SELECT count(*)::text FROM licenses WHERE cancelled_at IS NOT NULL";
+    assert_eq!(
+        scalar(&built, cancelled_count).await,
+        "1",
+        "only the fixture's cancelled licence"
+    );
+
+    for (what, path) in [
+        ("unknown id", UNKNOWN_LICENSE_CANCEL),
+        (
+            "deleted licence",
+            "/api/platform-admin/licenses/{deleted_license_id}/cancel",
+        ),
+    ] {
+        let answer = call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            path,
+            Some(&cancel_body("nobody")),
+        )
+        .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::NOT_FOUND,
+            "{what}: {}",
+            answer.text()
+        );
+        assert_eq!(answer.text(), NOT_FOUND_BODY, "{what}");
+    }
+    assert_eq!(scalar(&built, cancelled_count).await, "1");
+    assert_eq!(
+        cancellation_of(&built, "deleted_license_id").await,
+        "- | - | - | true",
+        "a deleted licence is not cancelled by a 404"
+    );
+
+    let answer = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        SPARE_LICENSE_CANCEL,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    let json = answer.json();
+    assert_eq!(json["cancelReason"], "Cancelled by admin");
+    assert!(json["cancelComment"].is_null(), "{json}");
+    assert_eq!(json["isActive"], false);
+    assert!(json["cancelledAt"].is_string(), "{json}");
+    assert!(
+        cancellation_of(&built, "spare_license_id")
+            .await
+            .ends_with(" | Cancelled by admin | - | false"),
+        "stored with the default reason and no comment"
+    );
+    assert_eq!(active_assignments_of(&built, "spare_license_id").await, "0");
+    assert_eq!(
+        scalar(&built, cancelled_count).await,
+        "2",
+        "the fixture's cancelled licence and this one, no other"
+    );
+    assert_eq!(audit_rows(&built).await, audit_before, "no audit row");
+}
+
+/// VEZHA-162: the licence the resolver reads for a server. A cancelled licence does not
+/// license: web-01's Total licence stops licensing with the cancel and stays gone after a
+/// repeated and after four concurrent cancels; db-01 holds an assignment of the fixture's
+/// cancelled licence, which never licensed and still does not after a refused re-cancel.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_resolver_still_treats_a_cancelled_licence_as_not_licensing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let (web, db_server) = (fixture.id("server_id"), fixture.id("db_server_id"));
+    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "admin-suite-resolver")
+        .await
+        .unwrap();
+    let licence_of = |server: Uuid| {
+        let probe = &probe;
+        async move {
+            crate::grpc_modes::load_licence_of_server(probe, server)
+                .await
+                .expect("load the licence of the server")
+                .licence
+        }
+    };
+
+    let held = licence_of(web).await.expect("web-01 holds a Total licence");
+    assert_eq!(held.level, crate::licence_resolver::Level::Total);
+    assert!(
+        licence_of(db_server).await.is_none(),
+        "db-01: cancelled licence"
+    );
+
+    let first = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(CANCEL_BODY),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert!(
+        licence_of(web).await.is_none(),
+        "cancelled: web-01 is not licensed"
+    );
+
+    let again = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(CANCEL_BODY),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text());
+    let refused = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        CANCELLED_LICENSE_CANCEL,
+        Some(CANCEL_BODY),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+    let four = futures_util::future::join_all((0..4).map(|_| {
+        call(
+            &built,
+            Some(Who::Admin),
+            "PUT",
+            LICENSE_CANCEL,
+            Some(CANCEL_BODY),
+        )
+    }))
+    .await;
+    assert!(four.iter().all(|a| a.status == StatusCode::CONFLICT));
+    assert!(licence_of(web).await.is_none(), "still not licensed");
+    assert!(
+        licence_of(db_server).await.is_none(),
+        "db-01 still not licensed"
+    );
 }

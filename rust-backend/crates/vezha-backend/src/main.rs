@@ -10102,28 +10102,19 @@ async fn cancel_license(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let existing = client
-        .query_opt(
-            "SELECT cancelled_at FROM licenses WHERE id = $1 \
-             AND deleted_at IS NULL",
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to look up license", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
-
-    let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
-    if already.is_some() {
-        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
-    }
 
     let reason = payload
         .reason
         .unwrap_or_else(|| "Cancelled by admin".to_string());
     let comment = payload.comment;
 
-    let row = client
-        .query_one(
+    // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the
+    // UPDATE itself, so there is no gap between a read and the write in which a second cancel
+    // could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the
+    // WHERE against the row the first one committed, matches nothing and answers 409: the time
+    // and the reason of the FIRST cancellation are never overwritten.
+    let cancelled = client
+        .query_opt(
             concat!(
                 "UPDATE licenses \
                  SET cancelled_at = NOW(), \
@@ -10131,6 +10122,8 @@ async fn cancel_license(
                      cancel_comment = $3, \
                      is_active = false \
                  WHERE id = $1 \
+                   AND deleted_at IS NULL \
+                   AND cancelled_at IS NULL \
                  RETURNING *, ",
                 license_is_active_today!()
             ),
@@ -10138,6 +10131,20 @@ async fn cancel_license(
         )
         .await
         .map_err(|e| db_error("failed to cancel license", e))?;
+
+    let Some(row) = cancelled else {
+        // Nothing was written. Tell an unknown (or deleted) licence from one that is already
+        // cancelled; a licence is never un-cancelled, so a row that is still there was cancelled.
+        client
+            .query_opt(
+                "SELECT 1 FROM licenses WHERE id = $1 AND deleted_at IS NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?
+            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+    };
 
     client
         .execute(
