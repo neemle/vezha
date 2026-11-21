@@ -91,6 +91,9 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod ingress_guard;
+#[cfg(test)]
+mod ingress_guard_tests;
 mod license_duration;
 #[cfg(test)]
 mod license_duration_tests;
@@ -102,6 +105,9 @@ mod nats_stub;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
+#[cfg(test)]
+mod owner_gate_tests;
+mod owner_standing;
 mod pagination;
 #[cfg(test)]
 mod pagination_route_tests;
@@ -112,6 +118,8 @@ mod pg_test_harness;
 #[cfg(test)]
 mod pool_backoff_tests;
 mod proto;
+#[cfg(test)]
+mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
 #[cfg(test)]
@@ -608,7 +616,7 @@ struct WarnThrottle {
 }
 
 impl WarnThrottle {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             state: std::sync::Mutex::new((None, 0)),
         }
@@ -1765,7 +1773,7 @@ async fn run_enrollment_mode() -> Result<()> {
     // VEZHA-230: the lock-out protection of the enrolment codes, from the environment; a value
     // that is not a number in range stops the start, before the database is touched.
     let guard = enrolment_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
-    let state = build_grpc_runtime_state(Some(guard)).await?;
+    let state = build_grpc_runtime_state(Some(guard), None).await?;
     grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
 }
 
@@ -1801,12 +1809,47 @@ fn enrolment_guard_from_lookup(
 
 async fn run_ingress_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state(None).await?;
+    // VEZHA-170: the hello deadline and the per-peer stream limits; a value that is not a number
+    // in range stops the start, before the database is touched.
+    let guard = ingress_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let state = build_grpc_runtime_state(None, Some(guard)).await?;
     grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
+}
+
+/// The ingress protection (`INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER`,
+/// `INGRESS_MAX_STREAMS_PER_PEER`, and the `TRUSTED_PROXY_COUNT` that decides who a peer is) and
+/// what it says about it at start.
+fn ingress_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<grpc_modes::IngressGuard>, String> {
+    let limits = grpc_modes::IngressLimits::from_lookup(lookup)?;
+    let trusted_proxy_count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())?;
+    info!(
+        hello_timeout_seconds = limits.hello_timeout.as_secs(),
+        reject_linger_seconds = limits.reject_linger.as_secs(),
+        max_unauthenticated_streams_per_peer = limits.max_unauthenticated,
+        max_streams_per_peer = limits.max_streams,
+        trusted_proxy_count,
+        "agent ingress protection"
+    );
+    if trusted_proxy_count == 0 {
+        warn!(
+            "TRUSTED_PROXY_COUNT is 0 (unset) on the ingress service: behind a reverse proxy the \
+             callers cannot be told apart, so the per-peer stream limits are skipped for every \
+             call that carries X-Forwarded-For and only the hello deadline protects the ingress. \
+             Set TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)"
+        );
+    }
+    Ok(Arc::new(grpc_modes::IngressGuard::new(
+        limits,
+        trusted_proxy_count,
+    )))
 }
 
 async fn build_grpc_runtime_state(
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+    ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
 ) -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
     apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
@@ -1820,26 +1863,44 @@ async fn build_grpc_runtime_state(
     if let Some(guard) = enrolment_guard {
         state = state.with_enrolment_guard(guard);
     }
+    if let Some(guard) = ingress_guard {
+        state = state.with_ingress_guard(guard);
+    }
     Ok(Arc::new(state))
 }
 
-async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::AgentHub>) {
+async fn start_embedded_grpc(
+    state: &Arc<AppState>,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+) -> Result<()> {
     let Some(pool) = state.business_db.clone() else {
         warn!("no business DB; embedded gRPC ingress disabled");
-        return;
+        return Ok(());
     };
     let grpc_port: u16 = env::var("VEZHA_GRPC_PORT")
         .unwrap_or_else(|_| "5002".to_string())
         .parse()
         .unwrap_or(5002);
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], grpc_port));
-    let grpc_state = Arc::new(grpc_modes::GrpcRuntimeState::new(
-        pool,
-        agent_hub,
-        state.geoip_reader.clone(),
-        state.redis_conn.clone(),
-        state.nats_client.clone(),
+    // the embedded ingress reads the same INGRESS_MAX_* overrides as MODE=ingress (a value that is
+    // not a number in range stops the start) and decides who a peer is as the HTTP API of this
+    // process does (its TRUSTED_PROXY_COUNT)
+    let limits =
+        grpc_modes::IngressLimits::from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let ingress_guard = Arc::new(grpc_modes::IngressGuard::new(
+        limits,
+        state.client_ip.trusted_proxy_count(),
     ));
+    let grpc_state = Arc::new(
+        grpc_modes::GrpcRuntimeState::new(
+            pool,
+            agent_hub,
+            state.geoip_reader.clone(),
+            state.redis_conn.clone(),
+            state.nats_client.clone(),
+        )
+        .with_ingress_guard(ingress_guard),
+    );
     tokio::spawn(async move {
         if let Err(e) =
             grpc_modes::run_ingress_server(grpc_addr, grpc_state, shutdown_signal()).await
@@ -1848,6 +1909,7 @@ async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::A
         }
     });
     info!(%grpc_addr, "embedded gRPC ingress server started");
+    Ok(())
 }
 
 fn validate_migrate_args(args: &[String]) -> Result<()> {
@@ -3230,7 +3292,7 @@ async fn run_business_api() -> Result<()> {
     if let Some(ref nats) = state.nats_client {
         agent_hub.set_nats_for_config(nats.clone()).await;
     }
-    start_embedded_grpc(&state, agent_hub).await;
+    start_embedded_grpc(&state, agent_hub).await?;
     // Spawn a background task that reconciles app_users with Keycloak,
     // tombstoning rows whose Keycloak user has been deleted out-of-band.
     {
@@ -4884,11 +4946,10 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
         account_status_unavailable()
     })?;
     let client: &tokio_postgres::Client = &*guard;
-    let row = client
-        .query_opt(
-            "SELECT blocked_at, deleted_at, is_admin FROM app_users WHERE id = $1",
-            &[user_id],
-        )
+    // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
+    // the agent side asks the same question about the owner of a cluster. This side refuses
+    // deleted and blocked accounts; it has never refused a platform-paused one.
+    let standing = owner_standing::read_user(client, user_id)
         .await
         .map_err(|err| {
             warn!(
@@ -4898,20 +4959,20 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
             );
             account_status_unavailable()
         })?;
-    let Some(row) = row else {
-        return Ok(AccountRow::Missing);
-    };
-    let blocked: Option<Timestamp> = row.get("blocked_at");
-    let deleted: Option<Timestamp> = row.get("deleted_at");
-    if deleted.is_some() {
-        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
+    match standing.state {
+        owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
+        owner_standing::OwnerState::Deleted => {
+            Err(ApiError::forbidden(0x00010016, "account has been deleted"))
+        }
+        owner_standing::OwnerState::Blocked => {
+            Err(ApiError::forbidden(0x00010017, "account has been blocked"))
+        }
+        owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
+            Ok(AccountRow::Stored {
+                is_admin: standing.is_admin,
+            })
+        }
     }
-    if blocked.is_some() {
-        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-    }
-    Ok(AccountRow::Stored {
-        is_admin: row.get("is_admin"),
-    })
 }
 
 async fn exchange_oidc_token(

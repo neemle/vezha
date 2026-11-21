@@ -7,8 +7,8 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 
 | Job | What it does | Script |
 |-----|--------------|--------|
-| `test-backend` | pinned toolchain; **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
-| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`) and its self-test; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
+| `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8`, the `#[ignore]`d integration tests) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
+| `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines | `audit-gate.sh` |
 | `test-frontend`, `audit-node`, `build*`, `build-agent-*` | unchanged | |
@@ -53,6 +53,10 @@ step (the literal forms it reads: `rust:1.x`, `RUST_VERSION=1.x` / `: 1.x`, `RUS
 (a README sentence or a Dockerfile comment is not a pin and does not block an unrelated documentation edit),
 or `docker-compose.yml` / `stack/stack.yml` images). The same script also fails when a tracked `*.sh` is
 CRLF in the index (`.gitattributes` converts on `git add`; the check catches what arrives by another route),
+or when a Dockerfile is CRLF (in a git checkout: in the index, and `git check-attr` must give every tracked
+Dockerfile `text` and `eol=lf`, so a later `-text` / `eol=crlf` rule is caught too; outside git: a CR in the
+file; VEZHA-246: `Dockerfile.services`, `Dockerfile.tests` and `docker/Dockerfile.agent-{macos,windows}` were
+CRLF, and a Windows `git add --renormalize` with `core.autocrlf=true` would have restaged them),
 and `scripts/ci/test-toolchain-pin.sh` (the next step of `lint-rust`) plants a dozen mismatches in a copy of the
 tree and checks that the guard fails on each (and stays green on the innocuous ones). The action revision
 is `master` of 2026-11-15 (merge of PR #190); re-verify with `gh api repos/dtolnay/rust-toolchain/commits/<sha>`. The
@@ -60,6 +64,90 @@ Dockerfile ARGs are deliberately NOT fed from the file by the `docker/build-push
 the ARG is MAJOR.MINOR (the patch floats), the file is MAJOR.MINOR.PATCH, and the local builds
 (`docker compose`, `scripts/build-*.sh`) use the defaults anyway, so the guard is what keeps them
 in step. A bump is: edit `ci/RUST_VERSION`, then the guard lists every other file to change.
+
+**Guarding the guards (VEZHA-243).** A guard only protects while something runs it, and deleting
+the `check-toolchain-pin.sh` / `test-toolchain-pin.sh` steps from `lint-rust` was invisible to
+`actionlint` and to every other check (a drifted Dockerfile then passed CI). Two mechanisms, both
+in plain scripts so they can be run in a container:
+
+- `scripts/ci/setup-rust.sh` runs `check-toolchain-pin.sh` and `check-ci-guards.sh` before it
+  installs anything, and it is the first step of `test-backend`, `lint-rust`, `test-agent` and
+  `audit-rust`: a drifted pin fails every one of those jobs (the failing step is the toolchain
+  install, the job is red, nothing else of it runs on the wrong toolchain). The two macOS /
+  Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
+  pin guard of the other jobs covers them, they have none of their own.
+- `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
+  `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
+  `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no
+  `|| true`, trailing comment or continuation line). A guard step may carry only the keys `name`,
+  `id` and `timeout-minutes`: any other key (`if`, `continue-on-error`, `shell`, `working-directory`,
+  `env`, `with`, a second `run`, in any spelling or quoting) and any job-level `if`,
+  `continue-on-error`, `needs`, `strategy`, `container` or `defaults` (or top-level `defaults`)
+  counts as a deleted guard, so a deleted, commented-out, skipped, non-fatal or re-shelled guard
+  all fail. The same holds for the `run: bash scripts/ci/setup-rust.sh` step of each of
+  `test-backend`, `lint-rust`, `test-agent` and `audit-rust` (a Rust job that stops calling it no
+  longer runs the guards). The scan reads plain block-style YAML of any indentation width, LF or
+  CRLF; a flow-style step (`- {run: ...}`), an anchor/alias or a step that is not a one-line
+  `run: bash scripts/ci/<name>` is treated as missing (fails closed). It also fails when
+  `setup-rust.sh` does not START (after its bash check, `set -euo pipefail` and `root=...`, which
+  are the only lines allowed ahead) with the exact lines that run the two guards, one per line:
+  they cannot sit in an `if false`, a function or a heredoc, behind an `exit`, `set +e` or a
+  shadowing `bash()`; or when a clippy canary is gone: `rust-backend/clippy.toml` must have one
+  `large-error-threshold = N` line and
+  `crates/vezha-backend/tests/clippy_threshold_canary.rs` must keep `#[expect(clippy::result_large_err)]`
+  above `pub fn canary() -> Result<(), [u8; N]>` with the same `N`, with no `cfg` / `ignore`
+  attribute that compiles it out (the canary is the only thing that notices a raised threshold;
+  a deliberate change moves both files, and the check follows, it holds no copy of the number).
+  The host agent's `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` (VEZHA-246)
+  are checked the same way, and are required (`require_agent_canary=1` at the top of the script;
+  the switch is kept so the self-test can show both states: 0 would let a tree without both pass).
+  The two thresholds are each pinned to their own canary, not to each other.
+- `test-toolchain-pin.sh` covers both scripts: it plants each of those deletions and mismatches in
+  a copy of the tree, and it runs `setup-rust.sh` in the copy with a fake `rustup`/`rustc`/`cargo`
+  (no install, no network) to show that a bumped Dockerfile, a deleted `ci.yml` step or a deleted
+  canary stops the job before the toolchain install. It blanks `GITHUB_ENV` for those runs (on a
+  runner it names the real environment file, and the fake install would append
+  `RUSTUP_TOOLCHAIN=...` to it). It needs GNU `sed` (`\n` in a replacement): `ubuntu-latest` has
+  it, a macOS developer needs `gsed` first on the `PATH`. Neither guard script is run by the macOS
+  or Windows jobs.
+
+The self-test step is the one thing a `setup-rust.sh` run does not execute (it runs once per CI run,
+in `lint-rust`): `check-ci-guards.sh` is what makes its removal fail every Rust job. What
+this cannot stop: a change that removes a guard AND the meta-check's own checks in one commit; that
+is review (a CODEOWNERS rule on `scripts/ci/`, `ci/` and `.github/workflows/` would make it
+mandatory) and the required status checks, which are GitHub repository settings, not files here.
+Also outside its reach: a guard script whose content was emptied (the self-test then fails, unless
+it was emptied too), an `env: PATH` trick on a step other than the guard steps, and a `runs-on:`
+label that no runner serves (the job hangs, it does not pass).
+
+`if: always()` on the later `lint-rust` steps was considered and not adopted. After a failed guard,
+`always()` would RUN `rustfmt` and `clippy` on the runner's preinstalled Rust (the toolchain install
+did not happen), and their baseline diffs would bury the one real failure. The agent fmt and the
+clippy steps already used `!cancelled()` so that one gate's failure does not hide the next; they now
+read `!cancelled() && steps.setup-rust.outcome == 'success'`: still independent of each other, but
+skipped when the toolchain step (which runs the guards) failed or was skipped. The guard failure is
+then the only red step.
+
+**Owner decisions and actions left by VEZHA-243 / VEZHA-246** (nothing here is enforced by a file):
+
+- GitHub repository settings: make `lint-rust`, `test-backend`, `test-agent` and `audit-rust` required
+  status checks, and add a CODEOWNERS rule for `scripts/ci/`, `ci/` and `.github/workflows/`. Without
+  them one commit that removes a guard together with the meta-check's own checks is caught only by review.
+- Agent clippy threshold: keep `large-error-threshold = 177` in `agent/clippy.toml` (the backend's value,
+  one number in both crates; the agent's `Status` is 8 bytes, so 177 is looser than the default 128 for
+  the agent), or delete `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` and fall back to
+  the default 128 (then also set `require_agent_canary=0` in `check-ci-guards.sh`; the case count of the
+  self-test changes with it).
+- `rust-backend/crates/vezha-backend/src/swagger.json` is CRLF in git. Its pin does NOT need that: `snapshot.rs` hashes the
+  LF-normalised body, so an LF file gives the same digest. Left untouched; normalising it to LF (and
+  adding it to `.gitattributes`) would stop a Windows `git add --renormalize` from restaging about 3,400
+  lines. The other CRLF files in the index (`.gitignore`, `agent/Cargo.toml`, `agent/src/process/docker.rs`
+  and five frontend files) are not scripts and break no tooling.
+- The `ci/baselines/` floors are refreshed at the train gate, not by these tickets (the agent clippy
+  baseline 28/22 is stale against the real 27/21, and the agent test floor 116 is below the 119 tests of
+  the merged tree).
+- Optional: `.gitattributes` `eol` rules for `.github/**`, `*.toml` and `*.rs` (the meta-check tolerates
+  CRLF there, so it is hygiene only).
 
 ### The agent tests (VEZHA-223)
 
@@ -232,8 +320,18 @@ Refresh with the pinned toolchain (see "Running locally") so the result matches 
   threshold; the default is 128), and boxing it would change the signatures the generated gRPC service
   traits fix. That replaces the module-wide `#![allow(clippy::result_large_err)]` of `grpc_modes.rs` (23
   sites), which also hid every future large error type of that module; now anything larger than a Status
-  is flagged everywhere in the backend, `mock-agent` included. The agent (`agent/src/grpc/mod.rs`) still
-  carries its own allow on the generated client module (the agent has no clippy.toml). The former allows in
+  is flagged everywhere in the backend, `mock-agent` included. The agent has the same setup since VEZHA-246:
+  `agent/clippy.toml` (threshold 177) and `agent/tests/clippy_threshold_canary.rs`; its allow on the generated
+  client module (`agent/src/grpc/mod.rs`) is gone (it silenced nothing: the generated client methods are
+  `async fn` under `#[allow(clippy::all)]`, and the agent's tonic 0.14 boxes `Status` to 8 bytes, so no
+  agent function trips the lint even at the default 128; the 177 is the backend's value, kept for one
+  threshold in both crates, and is looser than the default for the agent). The agent canary and
+  `agent/clippy.toml` are covered by the meta-check `scripts/ci/check-ci-guards.sh` (VEZHA-243; see "Guarding
+  the guards" above): both files are required there (`require_agent_canary=1`), so deleting either fails every
+  Rust job. Owner decision: keep 177 for both crates, or delete `agent/clippy.toml` and the agent canary
+  (and set `require_agent_canary=0`, or drop the agent line of the meta-check) to fall back to the stricter
+  default 128, which needs no workaround for the agent.
+  The former allows in
   `fake_agent.rs` and in `mock-agent`'s generated `proto` module were redundant under the threshold and are
   gone (QA of VEZHA-190: clippy unchanged at 171 in 26). A per-site allow on the 23 sites was not chosen: it would touch the
   file in 23 places while VEZHA-33..39 (the file moves) are still pending. The baseline is unchanged
@@ -407,3 +505,15 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 - **Docker Hub**: anonymous pull of `neemle/pg.lite` (rate limits, availability) on the runner.
 - **`${{ !cancelled() }}` step conditions and `if: failure()` / `if: always()`** behave as intended
   (actionlint accepts them; their runtime effect is GitHub's).
+- **The guard wiring** (VEZHA-243): `check-ci-guards.sh`, its cases in `test-toolchain-pin.sh` and
+  `setup-rust.sh` were run in a container (`rust:1.100.0` image, fake toolchain for the cases that
+  run `setup-rust.sh`; `actionlint` and `shellcheck` were not available there, so neither was run on
+  these changes; no YAML parser was available offline either, a Perl `CPAN::Meta::YAML` read of
+  `ci.yml` was the only structural check, and `bash 3.2` / BSD `awk` were not run). Not shown
+  without GitHub: that the `steps.setup-rust.outcome == 'success'`
+  condition skips the later `lint-rust` gates after a failed guard, and that a required status check
+  is configured for the jobs (repository settings).
+- **The agent clippy.toml and the Dockerfile line endings** (VEZHA-246): no image was built (only
+  `docker build --check`, which pulls nothing); the Windows and macOS agent code (cfg-gated, `enigo`
+  feature) was not linted; a Windows checkout with `core.autocrlf=true` was simulated in a clone, not on
+  a real runner.

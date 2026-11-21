@@ -172,10 +172,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows (VEZHA-162)",
     ),
     (
-        "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows (VEZHA-163)",
-    ),
-    (
         "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
         "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
@@ -190,10 +186,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
         "SEVERITY MEDIUM. The bootstrap token lives in the memory of the Enrollment process that issued it: JoinWithOtp has already spent the OTP and created the server when the token is handed out, so a MintCert that reaches another replica, or a restart in between, is refused (Unauthenticated) and leaves an orphan server and a spent code. Proof: test (VEZHA-168)",
-    ),
-    (
-        "connections_that_never_authenticate_are_never_timed_out_and_not_limited",
-        "SEVERITY MEDIUM (DoS). The ingress has no handshake timeout, no limit on connections, streams or rejected streams per client, and keeps a stream open after rejecting its hello (a task and a 2048-slot channel each): 40 connections that never say hello and 40 rejected streams from one client are all still open after an hour of stream time. Only the h2 keep-alive (15 s ping, 20 s) removes a dead peer, and a live one is never removed. Proof: test (VEZHA-170)",
     ),
     (
         "a_stalled_tunnel_consumer_freezes_only_its_own_agent",
@@ -2114,17 +2106,31 @@ async fn enrollment_mint_matrix() {
         refused.join(" / ")
     ));
 
-    // owner blocked: nothing looks at the owner
+    // owner blocked AFTER the join: MintCert refuses it as it refuses any token that cannot be
+    // used (VEZHA-163 QA; JoinWithOtp refuses a blocked owner, so the token is issued while the
+    // owner is still in good standing and the owner is blocked before it is used)
     world.seed_join_otp("c_blocked", "565656", FUTURE).await;
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NULL WHERE id = '{}'",
+            world.id("owner_blocked")
+        ))
+        .await;
     let join4 = client
         .join_with_otp(join_request(world.id("c_blocked"), "565656"))
         .await
         .expect("join");
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = '{}'",
+            world.id("owner_blocked")
+        ))
+        .await;
     rows.push(
         mint_row(
             &world,
             &client,
-            "token of a server whose owner is BLOCKED",
+            "token of a server whose owner was BLOCKED after the join",
             Some(join4.server_id.parse().unwrap()),
             &join4.bootstrap_token,
         )
@@ -9018,12 +9024,14 @@ async fn a_healthy_idle_agent_stays_registered_and_a_silent_network_is_noticed_o
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn connections_that_never_authenticate_are_never_timed_out_and_not_limited() {
-    // no handshake timeout, no limit on connections, streams or rejected streams per
-    // client: 40 connections that never say hello, and 40 streams whose hello was
-    // REJECTED, are all still open after an hour of stream time
+async fn forty_silent_connections_and_forty_rejected_streams_are_all_closed_after_an_hour() {
+    // VEZHA-170: this was the proof of the bug (40 connections that never say hello, and 40
+    // streams whose hello was REJECTED, all still open after an hour of stream time). The
+    // hello deadline and the linger after a rejection close every one of them. The per-peer
+    // limits are switched off here (80 streams of one address would meet them): this is the
+    // proof of the deadline and the linger alone; the limits have their own tests below.
     let world = World::create().await;
-    let ingress = Ingress::start(&world.app.state).await;
+    let ingress = unlimited_ingress(&world).await;
     let mut pending: Vec<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenStream, tonic::Status>>>>,
     > = Vec::new();
@@ -9046,6 +9054,7 @@ async fn connections_that_never_authenticate_are_never_timed_out_and_not_limited
     for future in pending.iter_mut() {
         assert!(futures_util::poll!(future.as_mut()).is_pending());
     }
+    wait_streams(&ingress, 80).await; // 40 waiting for a hello, 40 lingering after a rejection
     jump_clock(Duration::from_secs(3600)).await;
     let mut still_pending = 0;
     for future in pending.iter_mut() {
@@ -9054,17 +9063,977 @@ async fn connections_that_never_authenticate_are_never_timed_out_and_not_limited
         }
     }
     assert_eq!(
-        still_pending, 40,
-        "a connection with no hello is waited for forever"
+        still_pending, 0,
+        "a connection with no hello is closed at the deadline, not waited for forever"
     );
     for stream in rejected.iter_mut() {
-        // frames after a rejection are read and ignored; the stream is not closed
-        stream.send(telemetry_frame(Uuid::new_v4(), 1)).await;
+        // the stream was told why (above) and is now closed, not held open
         assert!(
-            matches!(stream.poll_now().await, Inbound::Silent),
-            "a rejected stream stays open"
+            matches!(stream.poll_now().await, Inbound::Closed),
+            "a rejected stream is closed"
         );
     }
+    assert_eq!(world.app.state.agent_hub.connected_count().await, 0);
+    wait_streams(&ingress, 0).await;
+    let stats = ingress.guard().stats();
+    assert_eq!(stats.hello_timeouts, 40, "{stats:?}");
+    assert_eq!(stats.rejects_closed_by_linger, 40, "{stats:?}");
+}
+
+/// An ingress with the per-peer limits switched off (the deadline and the linger stay).
+async fn unlimited_ingress(world: &World) -> Ingress {
+    ingress_with(world, 0, 0, 0).await
+}
+
+/// An ingress with the given per-peer limits (0 = none) and `TRUSTED_PROXY_COUNT`.
+async fn ingress_with(
+    world: &World,
+    max_unauthenticated: usize,
+    max_streams: usize,
+    trusted_proxy_count: usize,
+) -> Ingress {
+    Ingress::start_guarded(
+        &world.app.state,
+        IngressOptions::default(),
+        super::grpc_modes::IngressLimits {
+            max_unauthenticated,
+            max_streams,
+            ..Default::default()
+        },
+        trusted_proxy_count,
+    )
+    .await
+}
+
+/// Waits (real time, bounded) until the ingress holds exactly `open` streams. Streams are held
+/// from the moment the call reaches the handler, so a test that moves the clock waits for this
+/// first (the hello clock of a stream starts when its handler does), and a test that ends a
+/// stream waits for this to see the slot come back.
+async fn wait_streams(ingress: &Ingress, open: u64) {
+    let guard = ingress.guard().clone();
+    within("the ingress to hold the expected streams", STEP, async {
+        while guard.stats().open_streams != open {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// A call to the ingress that has not been answered (yet).
+type Call = std::pin::Pin<Box<dyn std::future::Future<Output = Result<OpenStream, tonic::Status>>>>;
+
+/// A call that never says hello, with `metadata`, polled once so that it is sent.
+async fn silent_call(channel: tonic::transport::Channel, metadata: &[(&str, &str)]) -> Call {
+    let mut call: Call = Box::pin(OpenStream::start_raw(channel, None, metadata));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    call
+}
+
+/// What a call that has ended says (`None` while it is open).
+async fn ended(call: &mut Call) -> Option<tonic::Status> {
+    match futures_util::poll!(call.as_mut()) {
+        std::task::Poll::Pending => None,
+        std::task::Poll::Ready(Ok(_)) => panic!("a stream with no hello was answered"),
+        std::task::Poll::Ready(Err(status)) => Some(status),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_silent_connection_is_closed_with_a_status_at_the_hello_deadline() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let channel = ingress.channel().await;
+    let mut call = silent_call(channel, &[]).await;
+    wait_streams(&ingress, 1).await;
+    jump_clock(Duration::from_secs(9)).await;
+    assert!(
+        futures_util::poll!(call.as_mut()).is_pending(),
+        "9 s: the 10 s deadline has not passed"
+    );
+    jump_clock(Duration::from_secs(2)).await;
+    match futures_util::poll!(call.as_mut()) {
+        std::task::Poll::Ready(Err(status)) => {
+            assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+            assert!(
+                status.message().contains("no hello received in time"),
+                "{status:?}"
+            );
+        }
+        std::task::Poll::Ready(Ok(_)) => panic!("11 s: the stream is open, not closed"),
+        std::task::Poll::Pending => panic!("11 s: still waiting: the stream is not closed"),
+    }
+    wait_streams(&ingress, 0).await;
+    assert_eq!(ingress.guard().stats().hello_timeouts, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rejected_stream_gets_its_reason_and_is_then_closed_within_the_linger() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut hello = default_hello(Uuid::new_v4());
+    hello.agent_version = "probe".to_string();
+    let mut stream = ingress
+        .open_stream(Some(hello_message(hello)), &[])
+        .await
+        .expect("open");
+    // the reason is delivered ...
+    let welcome = stream.welcome().await;
+    assert_eq!(welcome.admission, grpc::AdmissionStatus::Rejected as i32);
+    assert_eq!(welcome.rejection_message, "Server not found");
+    // ... and the stream does not stay: 1 s in it is still within the linger, 4 s is not
+    jump_clock(Duration::from_secs(1)).await;
+    assert!(matches!(stream.poll_now().await, Inbound::Silent));
+    jump_clock(Duration::from_secs(3)).await;
+    assert!(
+        matches!(stream.poll_now().await, Inbound::Closed),
+        "closed after the linger"
+    );
+    assert_eq!(world.app.state.agent_hub.connected_count().await, 0);
+    wait_streams(&ingress, 0).await;
+    assert_eq!(ingress.guard().stats().rejects_closed_by_linger, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_rejected_stream_whose_client_hangs_up_gives_its_slot_back_at_once() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut hello = default_hello(Uuid::new_v4());
+    hello.agent_version = "probe".to_string();
+    let mut stream = ingress
+        .open_stream(Some(hello_message(hello)), &[])
+        .await
+        .expect("open");
+    assert_eq!(
+        stream.welcome().await.admission,
+        grpc::AdmissionStatus::Rejected as i32
+    );
+    wait_streams(&ingress, 1).await;
+    stream.close_send();
+    drop(stream);
+    wait_streams(&ingress, 0).await;
+    assert_eq!(
+        ingress.guard().stats().rejects_closed_by_linger,
+        0,
+        "closed by the client, not by the linger bound"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_peer_over_the_unauthenticated_limit_is_refused_at_once_and_has_its_slots_back_after_the_deadline()
+ {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 3, 0, 0).await;
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(silent_call(ingress.channel().await, &[]).await);
+    }
+    wait_streams(&ingress, 3).await;
+    // the 4th stream of the same peer is refused at once, with a clear status, and takes no slot
+    let refused = within(
+        "the refusal",
+        STEP,
+        OpenStream::start_raw(ingress.channel().await, None, &[]),
+    )
+    .await;
+    let status = refused.err().expect("refused");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(
+        status
+            .message()
+            .contains("too many unauthenticated streams"),
+        "{status:?}"
+    );
+    assert_eq!(ingress.guard().stats().refused_unauthenticated, 1);
+    assert_eq!(ingress.guard().stats().open_streams, 3);
+    // the three that wait are closed at the deadline ...
+    jump_clock(Duration::from_secs(11)).await;
+    for call in silent.iter_mut() {
+        let status = ended(call).await.expect("closed at the deadline");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    }
+    wait_streams(&ingress, 0).await;
+    // ... and the peer can connect again: the slots came back
+    let agent = FakeAgent::connect(&ingress, world.id("s_total"), AgentScript::Obliging).await;
+    assert!(!agent.stream_ended());
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn rejected_streams_count_against_the_unauthenticated_limit_while_they_linger() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 2, 0, 0).await;
+    let mut lingering = Vec::new();
+    for _ in 0..2 {
+        let mut hello = default_hello(Uuid::new_v4());
+        hello.agent_version = "probe".to_string();
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("open");
+        assert_eq!(
+            stream.welcome().await.admission,
+            grpc::AdmissionStatus::Rejected as i32
+        );
+        lingering.push(stream);
+    }
+    // a flood of bad hellos from one peer holds at most two streams, 3 s each
+    let refused = ingress
+        .open_stream(Some(hello_message(default_hello(Uuid::new_v4()))), &[])
+        .await;
+    assert_eq!(
+        refused.err().expect("refused").code(),
+        tonic::Code::ResourceExhausted
+    );
+    jump_clock(Duration::from_secs(4)).await;
+    for stream in lingering.iter_mut() {
+        assert!(matches!(stream.poll_now().await, Inbound::Closed));
+    }
+    wait_streams(&ingress, 0).await;
+    let mut again = ingress
+        .open_stream(Some(hello_message(default_hello(Uuid::new_v4()))), &[])
+        .await
+        .expect("the slots are back");
+    assert_eq!(
+        again.welcome().await.admission,
+        grpc::AdmissionStatus::Rejected as i32
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_limit_is_per_peer_and_the_peer_is_decided_by_the_trusted_proxy_rule() {
+    // one proxy in front: the peer is the entry the proxy appended (the last one)
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 2, 0, 1).await;
+    let mut held = Vec::new();
+    for forwarded in ["198.51.100.1", "7.7.7.7, 198.51.100.1"] {
+        held.push(silent_call(ingress.channel().await, &[("x-forwarded-for", forwarded)]).await);
+    }
+    wait_streams(&ingress, 2).await;
+    // the same peer again, even with another forged entry to the left: refused
+    for forwarded in ["198.51.100.1", "8.8.8.8, 198.51.100.1"] {
+        let refused = within(
+            "the refusal",
+            STEP,
+            OpenStream::start_raw(
+                ingress.channel().await,
+                None,
+                &[("x-forwarded-for", forwarded)],
+            ),
+        )
+        .await;
+        assert_eq!(
+            refused.err().expect("refused").code(),
+            tonic::Code::ResourceExhausted,
+            "{forwarded}"
+        );
+    }
+    // another peer does not share the limit
+    held.push(
+        silent_call(
+            ingress.channel().await,
+            &[("x-forwarded-for", "198.51.100.2")],
+        )
+        .await,
+    );
+    held.push(
+        silent_call(
+            ingress.channel().await,
+            &[("x-forwarded-for", "198.51.100.2")],
+        )
+        .await,
+    );
+    // and a call the proxy did not write an entry for cannot be told apart: no per-peer limit
+    for _ in 0..4 {
+        held.push(silent_call(ingress.channel().await, &[]).await);
+    }
+    wait_streams(&ingress, 8).await;
+    assert_eq!(ingress.guard().stats().refused_unauthenticated, 2);
+    jump_clock(Duration::from_secs(11)).await;
+    for call in held.iter_mut() {
+        assert!(
+            ended(call).await.is_some(),
+            "every silent call is closed at the deadline"
+        );
+    }
+    wait_streams(&ingress, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_a_trusted_proxy_the_tcp_peer_is_limited_and_a_forwarded_header_is_not_believed() {
+    // TRUSTED_PROXY_COUNT 0: the TCP peer (loopback here) is the peer; a call that carries
+    // X-Forwarded-For cannot be told apart (a proxy is in front and the setting is missing): it
+    // has no per-peer limit, exactly as the enrolment limit (VEZHA-230)
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 2, 0, 0).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(silent_call(ingress.channel().await, &[]).await);
+    }
+    wait_streams(&ingress, 2).await;
+    let refused = within(
+        "the refusal",
+        STEP,
+        OpenStream::start_raw(ingress.channel().await, None, &[]),
+    )
+    .await;
+    assert_eq!(
+        refused.err().expect("refused").code(),
+        tonic::Code::ResourceExhausted
+    );
+    // the forged header neither escapes the TCP peer's limit nor gets a bucket of its own
+    for forwarded in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+        held.push(silent_call(ingress.channel().await, &[("x-forwarded-for", forwarded)]).await);
+    }
+    wait_streams(&ingress, 5).await;
+    jump_clock(Duration::from_secs(11)).await;
+    for call in held.iter_mut() {
+        assert!(ended(call).await.is_some());
+    }
+    wait_streams(&ingress, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_peer_over_the_total_limit_is_refused_instead_of_admitted_and_slots_come_back() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 0, 2, 0).await;
+    let hub = world.app.state.agent_hub.clone();
+    let first = FakeAgent::connect(&ingress, world.id("s_total"), AgentScript::Obliging).await;
+    let second = FakeAgent::connect(&ingress, world.id("s_360"), AgentScript::Obliging).await;
+    wait_streams(&ingress, 2).await;
+    // a third server's agent from the same peer: refused (no Welcome, a status)
+    let third = ingress
+        .open_stream(Some(hello_message(default_hello(world.id("s_720")))), &[])
+        .await;
+    let status = third.err().expect("refused");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(status.message().contains("too many streams"), "{status:?}");
+    assert!(!hub.is_online(world.id("s_720")).await, "never registered");
+    assert_eq!(ingress.guard().stats().refused_streams, 1);
+    assert_eq!(
+        ingress.guard().stats().open_streams,
+        2,
+        "the refused stream took no slot"
+    );
+    // one agent goes away: its slot comes back and the third is admitted
+    drop(second);
+    wait_streams(&ingress, 1).await;
+    let third = FakeAgent::connect(&ingress, world.id("s_720"), AgentScript::Obliging).await;
+    wait_streams(&ingress, 2).await;
+    assert!(hub.is_online(world.id("s_720")).await);
+    assert!(!first.stream_ended());
+    drop((first, third));
+    wait_streams(&ingress, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_reconnecting_is_not_blocked_by_its_own_stale_stream_at_the_limit() {
+    // the peer is at its limit of ONE admitted stream: the agent of s_total reconnects while the
+    // server still holds its old stream (a drop the server has not noticed yet): the new
+    // stream replaces the old one (eviction, unchanged) and is let through; another server's
+    // agent from the same peer is still refused
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 0, 1, 0).await;
+    let hub = world.app.state.agent_hub.clone();
+    let sid = world.id("s_total");
+    let old = FakeAgent::connect(&ingress, sid, AgentScript::Obliging).await;
+    wait_streams(&ingress, 1).await;
+    let new = FakeAgent::connect(&ingress, sid, AgentScript::Obliging).await;
+    // the old stream is evicted and ends; its slot comes back; exactly the new stream remains
+    within("the old stream to end", STEP, async {
+        while !old.stream_ended() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    wait_streams(&ingress, 1).await;
+    assert!(hub.is_online(sid).await);
+    assert!(!new.stream_ended());
+    assert_eq!(ingress.guard().stats().refused_streams, 0);
+    let other = ingress
+        .open_stream(Some(hello_message(default_hello(world.id("s_360")))), &[])
+        .await;
+    assert_eq!(
+        other.err().expect("refused").code(),
+        tonic::Code::ResourceExhausted,
+        "the limit still holds for a different server"
+    );
+    // and the reconnected agent still works
+    let result = answer_hub_command(&hub, sid, 10, Default::default())
+        .await
+        .expect("a command reaches the new stream");
+    assert!(result.success);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_slot_of_a_stream_comes_back_on_every_way_out() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 4, 4, 0).await;
+    // hello accepted, then the agent goes away
+    let agent = FakeAgent::connect(&ingress, world.id("s_total"), AgentScript::Obliging).await;
+    wait_streams(&ingress, 1).await;
+    assert_eq!(
+        ingress.guard().stats().unauthenticated_streams,
+        0,
+        "admitted"
+    );
+    drop(agent);
+    wait_streams(&ingress, 0).await;
+    // a first message that is not a hello: the handler returns an error
+    let wrong = ingress
+        .open_stream(Some(telemetry_frame(Uuid::new_v4(), 1)), &[])
+        .await;
+    assert_eq!(
+        wrong.err().expect("refused").code(),
+        tonic::Code::InvalidArgument
+    );
+    wait_streams(&ingress, 0).await;
+    // a first message that cannot be decoded
+    let garbage =
+        OpenStream::start_raw(ingress.channel().await, Some(vec![0xff, 0xff, 0xff]), &[]).await;
+    assert!(garbage.is_err());
+    wait_streams(&ingress, 0).await;
+    // the client half-closes without a hello
+    let closed = OpenStream::start_closed(ingress.channel().await, None, &[]).await;
+    assert!(
+        closed.is_ok(),
+        "an empty stream is answered with an empty one"
+    );
+    wait_streams(&ingress, 0).await;
+    // the client resets the call before any hello (the handler is dropped by tonic)
+    let call = silent_call(ingress.channel().await, &[]).await;
+    wait_streams(&ingress, 1).await;
+    drop(call);
+    wait_streams(&ingress, 0).await;
+    // no hello in time
+    let mut silent = silent_call(ingress.channel().await, &[]).await;
+    wait_streams(&ingress, 1).await;
+    jump_clock(Duration::from_secs(11)).await;
+    assert!(ended(&mut silent).await.is_some());
+    wait_streams(&ingress, 0).await;
+    // three agents at once, all admitted and then gone (the refusal at the total limit, the
+    // other exit of the handler, is in the test of the total limit)
+    let held: Vec<_> = futures_util::future::join_all(
+        ["s_total", "s_360", "s_720"]
+            .map(|name| FakeAgent::connect(&ingress, world.id(name), AgentScript::Obliging)),
+    )
+    .await;
+    wait_streams(&ingress, 3).await;
+    drop(held);
+    wait_streams(&ingress, 0).await;
+    let stats = ingress.guard().stats();
+    assert_eq!(stats.unauthenticated_streams, 0, "{stats:?}");
+    assert_eq!(ingress.guard().tracked_peers(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-170 QA: the ingress protection against a client that writes the call by hand
+// (`raw_h2`): the hello deadline covers the WHOLE hello and the admission, the linger holds
+// against a client that does not read, the limits do not lock agents out behind a proxy.
+// ---------------------------------------------------------------------------------------------
+
+// QA170-BLACKBOX-BEGIN (these need nothing of the ingress guard: the same tests run on the base)
+
+/// A hello of about 480 bytes (a long agent version) as one gRPC message.
+fn padded_hello_bytes(server: Uuid) -> Vec<u8> {
+    let mut hello = default_hello(server);
+    hello.agent_version = "x".repeat(400);
+    super::raw_h2::grpc_message(&prost::Message::encode_to_vec(&hello_message(hello)))
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_hello_dribbled_one_byte_a_second_is_cut_at_the_deadline_not_reset_per_byte() {
+    // slowloris: a VALID hello, one byte per DATA frame, one frame per second, 480 s in all.
+    // The deadline covers the whole hello: the call is cut within about 10 s, long before the
+    // last byte (a deadline that restarted per byte or per frame would admit this agent)
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let sid = world.id("s_total");
+    let bytes = padded_hello_bytes(sid);
+    let raw = RawH2::connect(ingress.addr(), None).await;
+    raw.open_call(&[]).await;
+    let mut cut_after = None;
+    for (i, byte) in bytes.iter().enumerate() {
+        raw.send_data(&[*byte], false).await;
+        jump_clock(Duration::from_secs(1)).await;
+        RawH2::settle().await;
+        if raw.state().over() {
+            cut_after = Some(i + 1);
+            break;
+        }
+    }
+    let state = raw.state();
+    assert!(
+        cut_after.is_some_and(|seconds| (10..=13).contains(&seconds)),
+        "a hello dribbled for {} s was not cut at the 10 s deadline (cut after {cut_after:?} s; \
+         welcome {:?}, state {state:?})",
+        bytes.len(),
+        raw.welcome().map(|w| w.admission),
+    );
+    assert!(
+        raw.welcome().is_none(),
+        "no Welcome for a hello that was cut"
+    );
+    assert!(
+        !hub.is_online(sid).await,
+        "the dribbling client was never registered"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_half_a_hello_then_silence_is_cut_at_the_deadline() {
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let bytes = padded_hello_bytes(world.id("s_total"));
+    let raw = RawH2::connect(ingress.addr(), None).await;
+    raw.open_call(&[]).await;
+    raw.send_data(&bytes[..bytes.len() / 2], false).await;
+    RawH2::settle().await;
+    jump_clock(Duration::from_secs(9)).await;
+    RawH2::settle().await;
+    assert!(!raw.state().over(), "9 s: before the deadline");
+    jump_clock(Duration::from_secs(2)).await;
+    RawH2::settle().await;
+    assert!(
+        raw.state().over(),
+        "11 s: half a hello is still waited for: {:?}",
+        raw.state()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_valid_hello_then_no_traffic_stays_registered_past_the_deadline() {
+    // after the hello the stream is judged by the h2 keep-alive (15 s ping, 20 s timeout), not
+    // by the hello deadline: an admitted agent that answers pings but sends nothing stays
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let sid = world.id("s_total");
+    let raw = RawH2::connect(ingress.addr(), None).await;
+    raw.open_call(&[]).await;
+    raw.send_data(&padded_hello_bytes(sid), false).await;
+    within("the Welcome", STEP, async {
+        while raw.welcome().is_none() {
+            RawH2::settle().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        raw.welcome().expect("welcome").admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+    for _ in 0..8 {
+        jump_clock(Duration::from_secs(30)).await;
+        RawH2::settle().await;
+    }
+    let state = raw.state();
+    assert!(!state.over(), "240 s idle after the hello: {state:?}");
+    assert!(
+        state.pings >= 4,
+        "the keep-alive pings were answered: {state:?}"
+    );
+    assert!(hub.is_online(sid).await, "still registered");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_every_kind_of_rejected_hello_is_delivered_and_then_closed() {
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    for (label, server) in [
+        ("unknown server", Uuid::new_v4()),
+        ("identity proof missing", world.id("s_secret")),
+        ("bad HMAC", world.id("s_secret")),
+        ("not a uuid", Uuid::nil()),
+    ] {
+        let mut hello = default_hello(server);
+        if label == "not a uuid" {
+            hello.server_id = "not-a-uuid".to_string();
+        }
+        if label == "bad HMAC" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock")
+                .as_secs() as i64;
+            hello = sign_hello(
+                hello,
+                "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
+                "0123456789abcdef0123456789abcdef",
+                now,
+            );
+        }
+        let raw = RawH2::connect(ingress.addr(), None).await;
+        raw.open_call(&[]).await;
+        raw.send_data(
+            &super::raw_h2::grpc_message(&prost::Message::encode_to_vec(&hello_message(hello))),
+            false,
+        )
+        .await;
+        within("the rejected Welcome", STEP, async {
+            while raw.welcome().is_none() {
+                RawH2::settle().await;
+            }
+        })
+        .await;
+        let welcome = raw.welcome().expect("welcome");
+        assert_eq!(
+            welcome.admission,
+            grpc::AdmissionStatus::Rejected as i32,
+            "{label}: {welcome:?}"
+        );
+        assert!(!raw.state().over(), "{label}: open within the linger");
+        jump_clock(Duration::from_secs(4)).await;
+        RawH2::settle().await;
+        assert!(
+            raw.state().over(),
+            "{label}: a rejected stream stays open after the linger: {:?}",
+            raw.state()
+        );
+    }
+}
+
+// QA170-BLACKBOX-END
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_client_that_never_reads_the_welcome_gives_its_slot_back_after_the_linger() {
+    // flow-control stall: the client's INITIAL_WINDOW_SIZE is 0, so the rejected Welcome cannot
+    // be written to it. The handler's linger is bounded by the clock, not by the client's reads
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let raw = RawH2::connect(ingress.addr(), Some(0)).await;
+    raw.open_call(&[]).await;
+    let hello = default_hello(Uuid::new_v4());
+    raw.send_data(
+        &super::raw_h2::grpc_message(&prost::Message::encode_to_vec(&hello_message(hello))),
+        false,
+    )
+    .await;
+    wait_streams(&ingress, 1).await;
+    jump_clock(Duration::from_secs(4)).await;
+    wait_streams(&ingress, 0).await;
+    assert!(
+        raw.welcome().is_none(),
+        "nothing could be delivered: window 0"
+    );
+    let stats = ingress.guard().stats();
+    assert_eq!(
+        stats.rejects_closed_by_linger, 1,
+        "closed by the bound: {stats:?}"
+    );
+    assert_eq!(ingress.guard().tracked_peers(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_database_that_does_not_answer_ends_the_admission_at_the_hello_deadline() {
+    // the hello arrives at once, the admission asks the database, the database never answers:
+    // the stream is ended with the deadline status at 10 s and its slot comes back (before the
+    // fix the admission was outside the deadline: the slot was held for as long as the database
+    // took)
+    use super::raw_h2::RawH2;
+    let world = World::create().await;
+    let url = world
+        .app
+        .db
+        .as_ref()
+        .expect("the world has a database")
+        .url()
+        .to_string();
+    let endpoint = crate::db_fault_harness::FaultyPostgres::forwarding(&url).await;
+    let pool = crate::PgPool::new(endpoint.url(), "qa170-admission")
+        .await
+        .expect("a pool through the fault endpoint");
+    let ingress = Ingress::start_on_pool(
+        &world.app.state,
+        pool,
+        IngressOptions::default(),
+        Default::default(),
+        0,
+    )
+    .await;
+    endpoint.blackhole();
+    let raw = RawH2::connect(ingress.addr(), None).await;
+    raw.open_call(&[]).await;
+    raw.send_data(&padded_hello_bytes(world.id("s_total")), false)
+        .await;
+    wait_streams(&ingress, 1).await;
+    jump_clock(Duration::from_secs(9)).await;
+    RawH2::settle().await;
+    assert!(!raw.state().over(), "9 s: the admission is still waiting");
+    jump_clock(Duration::from_secs(2)).await;
+    RawH2::settle().await;
+    assert!(
+        raw.state().over(),
+        "11 s: the admission is held by a database that does not answer: {:?}",
+        raw.state()
+    );
+    wait_streams(&ingress, 0).await;
+    assert_eq!(ingress.guard().stats().hello_timeouts, 1);
+    assert!(
+        !world
+            .app
+            .state
+            .agent_hub
+            .is_online(world.id("s_total"))
+            .await
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_default_limits_without_a_proxy_count_do_not_let_one_attacker_lock_out_the_agents() {
+    // THE KEY RISK. Production today: Traefik in front (every call carries X-Forwarded-For) and
+    // TRUSTED_PROXY_COUNT unset. With the DEFAULT limits (32 / 512) an attacker that holds 40
+    // silent calls must not use up an allowance that every agent shares
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await; // defaults, count 0
+    let mut attacker = Vec::new();
+    for _ in 0..40 {
+        attacker.push(
+            silent_call(
+                ingress.channel().await,
+                &[("x-forwarded-for", "203.0.113.9")],
+            )
+            .await,
+        );
+    }
+    wait_streams(&ingress, 40).await;
+    assert_eq!(ingress.guard().stats().refused_unauthenticated, 0);
+    // an agent behind the same proxy connects and is admitted
+    let mut legit = ingress
+        .open_stream(
+            Some(hello_message(default_hello(world.id("s_total")))),
+            &[("x-forwarded-for", "198.51.100.7")],
+        )
+        .await
+        .expect("an agent behind the proxy is not refused");
+    assert_eq!(
+        legit.welcome().await.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+    // ... and the 40 silent calls are ended at the deadline
+    jump_clock(Duration::from_secs(11)).await;
+    for call in attacker.iter_mut() {
+        assert!(ended(call).await.is_some());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_with_the_proxy_count_set_the_attacker_is_limited_and_the_agents_are_not() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 32, 512, 1).await;
+    let mut attacker = Vec::new();
+    for _ in 0..40 {
+        attacker.push(
+            silent_call(
+                ingress.channel().await,
+                &[("x-forwarded-for", "203.0.113.9")],
+            )
+            .await,
+        );
+    }
+    // 32 are held, 8 refused at once (their call ended with RESOURCE_EXHAUSTED)
+    wait_streams(&ingress, 32).await;
+    let mut over = vec![false; attacker.len()];
+    within("the 8 refusals", STEP, async {
+        loop {
+            let mut refused = 0;
+            for (call, over) in attacker.iter_mut().zip(over.iter_mut()) {
+                // a call that has ended is not polled again
+                if !*over && let Some(status) = ended(call).await {
+                    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+                    *over = true;
+                }
+                refused += usize::from(*over);
+            }
+            if refused >= 8 {
+                assert_eq!(refused, 8);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // the agents behind the same proxy are admitted, an agent of the attacker's address is not
+    let mut legit = ingress
+        .open_stream(
+            Some(hello_message(default_hello(world.id("s_total")))),
+            &[("x-forwarded-for", "198.51.100.7")],
+        )
+        .await
+        .expect("another address is not limited");
+    assert_eq!(
+        legit.welcome().await.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+    let from_attacker = ingress
+        .open_stream(
+            Some(hello_message(default_hello(world.id("s_360")))),
+            &[("x-forwarded-for", "203.0.113.9")],
+        )
+        .await;
+    assert_eq!(
+        from_attacker.err().expect("limited").code(),
+        tonic::Code::ResourceExhausted
+    );
+    // and 10 s later the attacker's slots are back
+    jump_clock(Duration::from_secs(11)).await;
+    wait_streams(&ingress, 1).await; // only the legitimate agent's admitted stream
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_pinned_without_forwarded_header_and_count_0_all_callers_share_the_tcp_peer() {
+    // PINNED RESIDUAL RISK, not a wish: when TRUSTED_PROXY_COUNT is 0 and the calls carry NO
+    // X-Forwarded-For (a proxy that does not set one, an L4 balancer that rewrites the source
+    // address: Traefik's HTTP router always sets it) the peer is the TCP address, the same for
+    // every caller, and 32 silent calls lock the others out for the 10 s of the deadline
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut attacker = Vec::new();
+    for _ in 0..32 {
+        attacker.push(silent_call(ingress.channel().await, &[]).await);
+    }
+    wait_streams(&ingress, 32).await;
+    let legit = ingress
+        .open_stream(Some(hello_message(default_hello(world.id("s_total")))), &[])
+        .await;
+    assert_eq!(
+        legit.err().expect("locked out").code(),
+        tonic::Code::ResourceExhausted
+    );
+    jump_clock(Duration::from_secs(11)).await;
+    wait_streams(&ingress, 0).await;
+    let mut legit = ingress
+        .open_stream(Some(hello_message(default_hello(world.id("s_total")))), &[])
+        .await
+        .expect("after the deadline");
+    assert_eq!(
+        legit.welcome().await.admission,
+        grpc::AdmissionStatus::Admitted as i32
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_ipv6_clients_of_one_slash_64_share_a_limit_and_a_mapped_ipv4_is_the_ipv4() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 2, 0, 1).await;
+    let mut held = Vec::new();
+    // two addresses of one /64 and the IPv4-mapped form of an IPv4 address
+    for forwarded in [
+        "2001:db8:1:2::1",
+        "[2001:db8:1:2:ffff::7]:443",
+        "::ffff:192.0.2.1",
+    ] {
+        held.push(silent_call(ingress.channel().await, &[("x-forwarded-for", forwarded)]).await);
+    }
+    wait_streams(&ingress, 3).await;
+    // a third of the same /64 is refused; a different /64 is not; the IPv4 address in its plain
+    // form is the same peer as its mapped form (1 held: one more fits, a second does not)
+    for (forwarded, refused) in [
+        ("2001:db8:1:2:aaaa::1", true),
+        ("2001:db8:1:3::1", false),
+        ("192.0.2.1", false),
+        ("::ffff:192.0.2.1", true),
+    ] {
+        if refused {
+            let answer = within(
+                "the refusal",
+                STEP,
+                OpenStream::start_raw(
+                    ingress.channel().await,
+                    None,
+                    &[("x-forwarded-for", forwarded)],
+                ),
+            )
+            .await;
+            assert_eq!(
+                answer.err().expect("refused").code(),
+                tonic::Code::ResourceExhausted,
+                "{forwarded}"
+            );
+        } else {
+            held.push(
+                silent_call(ingress.channel().await, &[("x-forwarded-for", forwarded)]).await,
+            );
+        }
+    }
+    jump_clock(Duration::from_secs(11)).await;
+    wait_streams(&ingress, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_thousand_connections_of_every_kind_leave_no_counter_and_no_table_entry() {
+    let world = World::create().await;
+    let ingress = ingress_with(&world, 64, 64, 0).await;
+    let channel = ingress.channel().await;
+    let mut done = 0;
+    while done < 1000 {
+        // 50 at a time, each a different way to leave: client reset before the hello, a hello
+        // that is rejected and then dropped, a hello admitted and then dropped
+        let mut calls: Vec<Call> = Vec::new();
+        let mut rejected = Vec::new();
+        let mut agents = Vec::new();
+        for n in 0..50 {
+            match n % 5 {
+                0..=2 => calls.push(silent_call(channel.clone(), &[]).await),
+                3 => {
+                    let mut hello = default_hello(Uuid::new_v4());
+                    hello.agent_version = "probe".to_string();
+                    rejected.push(
+                        ingress
+                            .open_stream(Some(hello_message(hello)), &[])
+                            .await
+                            .expect("open"),
+                    );
+                }
+                _ => {
+                    // one admitted stream per server name, three at most at a time
+                    if agents.len() < 3 {
+                        let name = ["s_total", "s_360", "s_720"][agents.len()];
+                        agents.push(
+                            FakeAgent::connect(&ingress, world.id(name), AgentScript::Obliging)
+                                .await,
+                        );
+                    }
+                }
+            }
+            done += 1;
+        }
+        drop(calls);
+        drop(rejected);
+        drop(agents);
+        wait_streams(&ingress, 0).await;
+    }
+    let stats = ingress.guard().stats();
+    assert_eq!(stats.open_streams, 0, "{stats:?}");
+    assert_eq!(stats.unauthenticated_streams, 0, "{stats:?}");
+    assert_eq!(
+        ingress.guard().tracked_peers(),
+        0,
+        "the per-peer table is empty"
+    );
     assert_eq!(world.app.state.agent_hub.connected_count().await, 0);
 }
 

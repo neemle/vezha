@@ -21,7 +21,16 @@ type MyRole = { role: string | null; isPlatformAdmin: boolean };
 const MANAGER_TEXT =
   'Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server';
 
-describe('WebStatsComponent: the error report (VEZHA-211)', () => {
+// Every case mounts the whole page: ~0.1 s warm, but the FIRST mount in a worker pays the
+// lazy-load and JIT cost, 3-10x a warm one, and under CPU load (cargo beside containers, load
+// average 20+) that crossed the 5 s default. So (1) the first mount is done once in beforeAll,
+// outside the budget of any assertion, and (2) the cases get a ceiling that a loaded host cannot
+// reach. Neither changes what is asserted. A hung case still fails, at 20 s.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+const WAIT = { timeout: 15_000, interval: 10 };
+
+describe('WebStatsComponent: the error report (VEZHA-211)', { timeout: CASE_TIMEOUT_MS }, () => {
   let fixture: ComponentFixture<WebStatsComponent>;
   let serverService: Record<string, ReturnType<typeof vi.fn>>;
   let message: Record<string, ReturnType<typeof vi.fn>>;
@@ -58,7 +67,7 @@ describe('WebStatsComponent: the error report (VEZHA-211)', () => {
     fixture.componentRef.setInput('clusterId', 'c1');
     fixture.componentRef.setInput('serverId', 's1');
     fixture.detectChanges();
-    await vi.waitFor(() => expect(fixture.componentInstance.loading()).toBe(false));
+    await vi.waitFor(() => expect(fixture.componentInstance.loading()).toBe(false), WAIT);
     fixture.detectChanges();
     return fixture.nativeElement as HTMLElement;
   }
@@ -66,14 +75,23 @@ describe('WebStatsComponent: the error report (VEZHA-211)', () => {
   const button = (page: HTMLElement) => page.querySelector('[data-testid="web-stats-report"]');
   const roleTag = (page: HTMLElement) => page.querySelector('[data-testid="web-stats-report-role"]');
 
-  beforeEach(() => {
+  beforeAll(async () => {
+    resetMocks();
+    await open(of({ role: 'Owner', isPlatformAdmin: false }));
+    fixture.destroy();
+    TestBed.resetTestingModule();
+  }, WARM_UP_TIMEOUT_MS);
+
+  beforeEach(resetMocks);
+
+  function resetMocks(): void {
     serverService = {
       getById: vi.fn(),
       startForensicReport: vi.fn(),
       deleteForensicReport: vi.fn().mockReturnValue(of({})),
     };
     message = { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() };
-  });
+  }
 
   const CASES: { name: string; role: MyRole; offered: boolean }[] = [
     { name: 'an Owner', role: { role: 'Owner', isPlatformAdmin: false }, offered: true },

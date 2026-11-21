@@ -82,19 +82,16 @@ cluster id empty
   db: no change
 
 valid OTP, owner BLOCKED
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_blocked"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner DELETED
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_deleted"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner platform-paused with a bogus licence level
-  -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_paused"
-    row: name="joiner-01" hostname="joiner-01" os="linux" pinned_ip="" paused=false ingest=Active
-  db: servers 1 -> 2 | join otp rows 1 -> 0 | licences of the owner 1 -> 2 | licence assignments 1 -> 2
+  -> NotFound [0x000C0002] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner with the Reject IP policy
   -> OK server=<new> bootstrap=<server>:<32 hex> pinned_ip="" cluster_name="c_reject"

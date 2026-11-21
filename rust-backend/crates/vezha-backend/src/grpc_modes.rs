@@ -21,6 +21,8 @@ use crate::hello_text::{
     AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
     stored_hello_text,
 };
+use crate::ingress_guard::StreamPermit;
+pub(crate) use crate::ingress_guard::{IngressGuard, IngressLimits};
 use crate::proto::v1 as grpc;
 #[cfg(test)]
 use crate::telemetry_ingest::TelemetryIngestStats;
@@ -2668,6 +2670,9 @@ pub struct GrpcRuntimeState {
     /// The lock-out protection of the enrolment codes (VEZHA-230): the cooldown of a locked
     /// code and the per-peer failure limit. The defaults until `with_enrolment_guard`.
     enrolment_guard: Arc<EnrolmentGuard>,
+    /// The hello deadline and the per-peer stream limits of the agent ingress (VEZHA-170). The
+    /// defaults until `with_ingress_guard`.
+    ingress_guard: Arc<IngressGuard>,
 }
 
 #[derive(Clone)]
@@ -2693,7 +2698,15 @@ impl GrpcRuntimeState {
             nats_client,
             ca: Arc::new(tokio::sync::OnceCell::new()),
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
+            ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
         }
+    }
+
+    /// This runtime with the given ingress protection (`MODE=ingress` builds it from the
+    /// environment; the tests from literals).
+    pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {
+        self.ingress_guard = guard;
+        self
     }
 
     /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
@@ -2861,6 +2874,10 @@ impl EnrollmentGrpcService {
         let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(&self.state.business_db, "join_with_otp", || async move {
             let db = this.state.db().await?;
+            // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+            if !cluster_owner_may_run_agents(&db, cluster_id).await? {
+                return Ok(false);
+            }
             validate_join_otp(&db, cluster_id, otp, now, cooldown).await
         })
         .await?;
@@ -2936,6 +2953,10 @@ impl EnrollmentGrpcService {
             "reconnect_with_otp",
             || async move {
                 let db = this.state.db().await?;
+                // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+                if !server_owner_may_run_agents(&db, server_id).await? {
+                    return Ok(false);
+                }
                 validate_reconnect_otp(&db, server_id, otp, now, cooldown).await
             },
         )
@@ -3000,6 +3021,15 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // connection.
         {
             let db = self.state.db().await?;
+            // the owner gate (VEZHA-163): a token issued while the owner was in good standing
+            // (it lives 30 minutes) mints nothing once the owner is out. The caller is told what
+            // it is told for any token that cannot be used (the token is spent either way), never
+            // the owner's state; a failing lookup fails closed.
+            if !server_owner_may_run_agents(&db, server_id).await? {
+                return Err(Status::unauthenticated(
+                    "[0x000C0004] Invalid bootstrap token",
+                ));
+            }
             ensure_server_exists(&db, server_id).await?;
         }
 
@@ -3079,6 +3109,15 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // metadata entry set by the ingress — first value in the
         // left-to-right chain is the original client.
         let forwarded_ip = extract_forwarded_ip(request.metadata());
+        // VEZHA-170: the slot of this stream in the per-peer limits (`ingress_guard.rs`). The
+        // permit is the stream's life: every way out of this handler (the `?`s, a handler dropped
+        // by tonic) releases it, and the two paths that outlive the handler (the registered
+        // stream's task, the linger of a rejected one) take it with them.
+        let ingress = self.state.ingress_guard.clone();
+        let peer_key = ingress.peer_key(request.metadata(), request.remote_addr());
+        let mut permit = ingress
+            .admit(peer_key.clone())
+            .map_err(|refusal| refusal.status())?;
         let mut inbound = request.into_inner();
         // Outbound channel: server → agent. Carries EVERYTHING the backend
         // sends to a given agent — Commands (Start/StopTerminal,
@@ -3104,13 +3143,32 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // v1.11.x — the fix matches the buffer ladder used elsewhere
         // (agent outbound mpsc 2048, backend tunnel 2048).
         let (tx, rx) = mpsc::channel(2048);
-        let first = read_first_message(&mut inbound).await?;
+        // The hello is waited for at most `hello_timeout` (VEZHA-170): a stream that says
+        // nothing is ended with a status instead of being held for ever. The deadline is ONE
+        // instant for the whole of the handshake (the whole first message, however slowly its
+        // bytes come, and the admission below), so a client that dribbles the hello byte by byte
+        // or a database that does not answer cannot hold the slot for longer.
+        let deadline = tokio::time::Instant::now() + ingress.limits().hello_timeout;
+        let first = match tokio::time::timeout_at(deadline, read_first_message(&mut inbound)).await
+        {
+            Ok(first) => first?,
+            Err(_) => {
+                ingress.note_hello_timeout(peer_key.as_deref());
+                return Err(Status::deadline_exceeded(
+                    "[0x000C0013] no hello received in time",
+                ));
+            }
+        };
         let Some(first_message) = first else {
             return Ok(wrap_stream(rx));
         };
         let hello = extract_hello(first_message)?;
         let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
-        let (server_id, admitted) = {
+        // The admission (a pooled connection and the queries behind the hello) is under the same
+        // deadline: a database that does not answer ends the stream with the deadline status
+        // instead of holding an unauthenticated slot. Dropping the admission mid-way changes
+        // nothing in this process (it only reads and best-effort updates `servers.last_seen_at`).
+        let admission = async {
             let db = self.state.db().await?;
             resolve_admission(
                 &db,
@@ -3119,8 +3177,27 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
             )
-            .await?
+            .await
         };
+        let (server_id, admitted) = match tokio::time::timeout_at(deadline, admission).await {
+            Ok(admission) => admission?,
+            Err(_) => {
+                ingress.note_hello_timeout(peer_key.as_deref());
+                return Err(Status::deadline_exceeded(
+                    "[0x000C0013] hello not admitted in time",
+                ));
+            }
+        };
+        if let Some(sid) = server_id {
+            // Admitted: the stream now counts against the peer's total, not its unauthenticated
+            // streams. An agent reconnecting after a drop the server has not noticed yet (its old
+            // stream is still registered) replaces that stream below, which frees a slot, so it is
+            // let through whatever the count (`ingress_guard.rs`).
+            let replaces_live = self.state.agent_hub.is_online(sid).await;
+            permit
+                .authenticate(replaces_live)
+                .map_err(|refusal| refusal.status())?;
+        }
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
             let hub = self.state.agent_hub.clone();
@@ -3140,6 +3217,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let generation = registration.generation;
                 // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
                 let evicted = registration.cancel;
+                // the policy refresh ends the stream through the same token when the owner is out
+                let owner_out = evicted.clone();
                 // Ensure a long-lived NATS relay exists for this server
                 // (survives agent reconnects)
                 hub.ensure_nats_relay(sid, nats.clone()).await;
@@ -3159,6 +3238,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         geo.as_deref(),
                         &policy_tx,
                         cancel_clone,
+                        owner_out,
                     )
                     .await;
                 });
@@ -3183,6 +3263,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // in the hub, and evicted it: its loop above ended because of that) the
                 // newer registration stays (VEZHA-153, VEZHA-175).
                 hub.deregister_relaying(sid, generation, &nats).await;
+                // the slot of the stream goes back last, after its registration is gone
+                drop(permit);
             });
             // answer only once the agent is registered (as before: the welcome and the first
             // commands then find a routable server)
@@ -3190,7 +3272,9 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 .await
                 .map_err(|_| Status::internal("agent registration did not complete"))?;
         } else {
-            hold_stream_open(tx, inbound);
+            // a rejected hello: the reason is already queued; the stream is closed after the
+            // bounded linger, not held open (VEZHA-170)
+            close_rejected_stream(tx, inbound, permit, ingress);
         }
         Ok(wrap_stream(rx))
     }
@@ -3290,6 +3374,10 @@ async fn resolve_admission(
         warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
         return Ok((None, rejected_welcome("Identity proof required")));
     }
+    // the owner gate (VEZHA-163): before anything is written for this hello
+    if !server_owner_may_run_agents(db, server_id).await? {
+        return Ok((None, cluster_disabled_welcome()));
+    }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
     //
@@ -3360,17 +3448,32 @@ fn wrap_stream(
     Response::new(Box::pin(ReceiverStream::new(rx)))
 }
 
-fn hold_stream_open(
+/// Keeps the stream of a REJECTED hello open for the linger (`IngressLimits::reject_linger`, a few
+/// seconds) so the rejected `Welcome` that is queued reaches the agent, reads and drops whatever the
+/// agent sends meanwhile, and then closes it (the response ends cleanly: the agent already handles
+/// the end of a stream). It ends sooner when the agent closes its side first. Before VEZHA-170 this
+/// held the stream open for as long as the client cared to (40 of 40 after an hour of stream time).
+/// The permit is released with the task, on every way out.
+fn close_rejected_stream(
     tx: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
+    permit: StreamPermit,
+    ingress: Arc<IngressGuard>,
 ) {
+    let linger = ingress.limits().reject_linger;
     tokio::spawn(async move {
+        let _permit = permit;
         let _hold = tx;
-        loop {
-            match inbound.message().await {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+        let drain = async {
+            loop {
+                match inbound.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
             }
+        };
+        if tokio::time::timeout(linger, drain).await.is_err() {
+            ingress.note_reject_closed_by_linger();
         }
     });
 }
@@ -3404,7 +3507,7 @@ async fn run_agent_loop(
         let message = tokio::select! {
             biased;
             _ = evicted.cancelled() => {
-                info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                 break;
             }
             message = inbound.message() => message,
@@ -3432,7 +3535,7 @@ async fn run_agent_loop(
                 tokio::select! {
                     biased;
                     _ = evicted.cancelled() => {
-                        info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                        info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                         break;
                     }
                     _ = handle_agent_message(hub, server_id, generation, msg, &redis, &nats) => {}
@@ -3968,6 +4071,10 @@ struct ServerPolicy {
     effective_ip: String,
     pinned_ip: String,
     enabled_collectors: Vec<String>,
+    /// The standing of the server's owner, read by the same statement (VEZHA-163: the 30 s
+    /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
+    /// query per stream).
+    owner: crate::owner_standing::OwnerStanding,
 }
 
 async fn resolve_server_policy(
@@ -3978,18 +4085,23 @@ async fn resolve_server_policy(
 ) -> Result<ServerPolicy, Status> {
     let row = db
         .query_opt(
-            "SELECT s.cluster_id, s.platform_paused, \
-                    COALESCE(s.pinned_ip, '') AS pinned_ip, \
-                    s.ingest_mode, c.owner_id, \
-                    c.enabled_collectors_json \
-             FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id \
-             WHERE s.id = $1",
+            &format!(
+                "SELECT s.cluster_id, s.platform_paused, \
+                        COALESCE(s.pinned_ip, '') AS pinned_ip, \
+                        s.ingest_mode, c.owner_id, \
+                        c.enabled_collectors_json, {} \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN app_users u ON u.id = c.owner_id \
+                 WHERE s.id = $1",
+                crate::owner_standing::COLUMNS
+            ),
             &[&server_id],
         )
         .await
         .map_err(db_status)?
         .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
+    let owner = crate::owner_standing::standing_of(&row);
 
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
@@ -4045,6 +4157,7 @@ async fn resolve_server_policy(
         effective_ip,
         pinned_ip,
         enabled_collectors,
+        owner,
     })
 }
 
@@ -4191,6 +4304,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_policy_loop(
     pool: &crate::PgPool,
     hub: &AgentHub,
@@ -4199,6 +4313,7 @@ async fn run_policy_loop(
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
+    owner_out: tokio_util::sync::CancellationToken,
 ) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
@@ -4214,6 +4329,7 @@ async fn run_policy_loop(
                 continue;
             }
         };
+        // (the policy statement also reads the owner's standing: no second query per stream)
         let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
             Ok(p) => p,
             Err(e) => {
@@ -4221,6 +4337,16 @@ async fn run_policy_loop(
                 continue;
             }
         };
+        // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
+        // paused since the hello ends this stream at its next refresh (the agent reconnects and
+        // its hello is refused until the owner is restored). Only a read that says the owner is
+        // out ends it; a refresh that fails (above) keeps the stream, as it always did (a blip
+        // of the database must not drop every connected agent: a NEW stream, which needs the
+        // answer, fails closed in the hello). Nothing is sent or cached for an owner who is out.
+        if !owner_gate(Some(policy.owner), "server", server_id) {
+            owner_out.cancel();
+            break;
+        }
 
         // Cache license days for live-view injection
         let days = compute_license_days(&db, server_id).await;
@@ -4280,6 +4406,74 @@ pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
         }
         _ => -1.0,
     }
+}
+
+/// The owner gate of the agent side (VEZHA-163): ONE question, asked by every way in (the join,
+/// the reconnect, the hello) and by the 30 s refresh of a live stream. `None` means the id names
+/// no cluster or server: there is no owner to judge, and the caller's own check answers as it
+/// always did. Only an `Active` owner (`owner_standing::OwnerState::may_run_agents`) lets an
+/// agent through; the state is read from the database every time (nothing is cached), so an
+/// owner who is restored is let through by the next call.
+///
+/// The reason a caller sees is never the state: join and reconnect answer like a wrong code (the
+/// caller is not authenticated as the owner, so the answer must not tell a blocked owner from a
+/// mistyped code), the hello answers `CLUSTER_DISABLED` without the cause. The state goes to the
+/// log only.
+fn owner_gate(
+    standing: Option<crate::owner_standing::OwnerStanding>,
+    what: &str,
+    id: Uuid,
+) -> bool {
+    match standing {
+        None => true,
+        Some(standing) if standing.state.may_run_agents() => true,
+        Some(standing) => {
+            // An owner who is out has every agent retrying every few seconds (and a human's
+            // joins): one line per window, counting what it held back (the `WarnThrottle` of
+            // VEZHA-213), not one line per refusal.
+            if let Some(held_back) =
+                OWNER_REFUSED_WARN.admit(std::time::Instant::now(), OWNER_REFUSED_WARN_WINDOW)
+            {
+                warn!(
+                    %id,
+                    what,
+                    owner_state = standing.state.label(),
+                    similar_refusals_held_back = held_back,
+                    "owner may not run agents: refused"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Bounds the refusal warning of [`owner_gate`]: one line per window for the whole process.
+static OWNER_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+const OWNER_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+
+/// [`owner_gate`] for a cluster (join). A failing lookup is the database failure of every other
+/// failing statement (fail closed: the caller stops, nothing is created).
+async fn cluster_owner_may_run_agents(db: &Client, cluster_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_cluster(db, cluster_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "cluster", cluster_id))
+}
+
+/// [`owner_gate`] for a server (reconnect, hello, and the refresh of a live stream).
+async fn server_owner_may_run_agents(db: &Client, server_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_server(db, server_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "server", server_id))
+}
+
+/// The hello of a server whose owner may not run agents: the existing `CLUSTER_DISABLED` reason,
+/// and a text that does not say which state the owner is in.
+fn cluster_disabled_welcome() -> grpc::Welcome {
+    let mut welcome = rejected_welcome("Cluster disabled");
+    welcome.rejection_reason = grpc::RejectionReason::ClusterDisabled as i32;
+    welcome
 }
 
 fn rejected_welcome(message: &str) -> grpc::Welcome {

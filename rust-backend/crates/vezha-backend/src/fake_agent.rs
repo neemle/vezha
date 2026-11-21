@@ -124,6 +124,7 @@ pub(crate) struct Ingress {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    guard: Arc<crate::grpc_modes::IngressGuard>,
 }
 
 /// What the ingress under test is wired to beyond the hub and the database
@@ -190,17 +191,54 @@ impl Ingress {
 
     /// [`Ingress::start`] with a GeoIP reader and / or a NATS client.
     pub(crate) async fn start_with(state: &AppState, options: IngressOptions) -> Ingress {
+        Self::start_guarded(
+            state,
+            options,
+            crate::grpc_modes::IngressLimits::default(),
+            0,
+        )
+        .await
+    }
+
+    /// [`Ingress::start_with`] with the ingress protection (VEZHA-170) set by the test: the
+    /// hello deadline, the linger, the per-peer limits and the `TRUSTED_PROXY_COUNT`.
+    pub(crate) async fn start_guarded(
+        state: &AppState,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+    ) -> Ingress {
         let pool = state
             .business_db
             .clone()
             .expect("the ingress server needs the business database");
-        let runtime = Arc::new(crate::grpc_modes::GrpcRuntimeState::new(
-            pool,
-            state.agent_hub.clone(),
-            options.geoip,
-            options.redis,
-            options.nats,
+        Self::start_on_pool(state, pool, options, limits, trusted_proxy_count).await
+    }
+
+    /// [`Ingress::start_guarded`] on a business pool of the test's own (VEZHA-170 QA: a pool
+    /// that connects through a `db_fault_harness::FaultyPostgres::forwarding` endpoint, so the
+    /// admission of a hello meets a database that does not answer).
+    pub(crate) async fn start_on_pool(
+        state: &AppState,
+        pool: crate::PgPool,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+    ) -> Ingress {
+        let guard = Arc::new(crate::grpc_modes::IngressGuard::new(
+            limits,
+            trusted_proxy_count,
         ));
+        let runtime = Arc::new(
+            crate::grpc_modes::GrpcRuntimeState::new(
+                pool,
+                state.agent_hub.clone(),
+                options.geoip,
+                options.redis,
+                options.nats,
+            )
+            .with_ingress_guard(guard.clone()),
+        );
         let (addr, tx, task) = start_on_free_port("ingress", |addr, rx| {
             let runtime = runtime.clone();
             tokio::spawn(async move {
@@ -215,11 +253,17 @@ impl Ingress {
             addr,
             shutdown: Some(tx),
             task,
+            guard,
         }
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The ingress protection of this server (VEZHA-170): its counters and its table.
+    pub(crate) fn guard(&self) -> &Arc<crate::grpc_modes::IngressGuard> {
+        &self.guard
     }
 
     /// A connected h2c channel to the ingress server.

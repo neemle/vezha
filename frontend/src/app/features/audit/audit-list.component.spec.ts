@@ -11,7 +11,15 @@ import { AuditService } from '../../core/api/audit.service';
 import { AuditLogPage } from '../../core/models/audit-log.model';
 import { PageEvent } from '../../shared/components';
 
-describe('AuditListComponent', () => {
+// The FIRST render of this page in a worker pays the lazy-load and JIT cost, 3-10x a warm one,
+// and under CPU load (cargo beside containers, load average 20+) the first rendering case
+// ('should wrap a long typed command...') crossed the 5 s default. The first render is done once
+// in beforeAll, outside the budget of any assertion; the cases keep a ceiling a loaded host
+// cannot reach. Neither changes what is asserted.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+
+describe('AuditListComponent', { timeout: CASE_TIMEOUT_MS }, () => {
   let component: AuditListComponent;
   let fixture: ComponentFixture<AuditListComponent>;
   let componentRef: ComponentRef<AuditListComponent>;
@@ -36,7 +44,18 @@ describe('AuditListComponent', () => {
     ],
   };
 
-  beforeEach(async () => {
+  beforeAll(async () => {
+    await setUp();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+  }, WARM_UP_TIMEOUT_MS);
+
+  beforeEach(setUp);
+
+  async function setUp(): Promise<void> {
     auditServiceSpy = { getByCluster: vi.fn() };
     auditServiceSpy.getByCluster.mockReturnValue(of(mockPage));
 
@@ -56,7 +75,7 @@ describe('AuditListComponent', () => {
     componentRef = fixture.componentRef;
 
     componentRef.setInput('id', 'cluster-1');
-  });
+  }
 
   it('should create', () => {
     expect(component).toBeTruthy();
