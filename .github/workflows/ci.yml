@@ -100,6 +100,15 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/check-toolchain-pin.sh
 
+      # VEZHA-243: these three steps (and the calls in scripts/ci/setup-rust.sh, which every Rust job
+      # runs) are themselves guarded: check-ci-guards.sh fails every job that installs the toolchain
+      # when one of them is deleted, commented out, made conditional or non-fatal, or when the clippy
+      # canary of clippy.toml is gone. Keep each as a plain one-line `run: bash scripts/ci/<name>`
+      # step without `if:` / `continue-on-error:`.
+      - name: CI guards present (guard steps, setup-rust.sh calls, clippy canary)
+        timeout-minutes: 2
+        run: bash scripts/ci/check-ci-guards.sh
+
       - name: Toolchain pin guard self-test (planted mismatches)
         timeout-minutes: 2
         run: bash scripts/ci/test-toolchain-pin.sh
@@ -110,7 +119,10 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-agent-tests.sh
 
+      # setup-rust.sh runs the pin guard first (VEZHA-243): on drift this step fails and the gates
+      # below are skipped instead of running against the runner's default toolchain.
       - name: Install pinned Rust toolchain
+        id: setup-rust
         timeout-minutes: 10
         run: bash scripts/ci/setup-rust.sh
 
@@ -131,18 +143,22 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/ci/fmt-gate.sh backend
 
+      # VEZHA-243: the gates below still report independently of each other (!cancelled(): a rustfmt
+      # failure does not hide clippy), but only on the pinned toolchain. Not `always()`: after a
+      # failed guard or toolchain install that would run them on the runner's default Rust, whose
+      # baseline diffs bury the one real failure. The failed guard step stays the red one.
       - name: rustfmt (agent, baseline)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.setup-rust.outcome == 'success' }}
         timeout-minutes: 5
         run: bash scripts/ci/fmt-gate.sh agent
 
       - name: clippy (backend, baseline)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.setup-rust.outcome == 'success' }}
         timeout-minutes: 20
         run: bash scripts/ci/clippy-gate.sh backend
 
       - name: clippy (agent, baseline)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.setup-rust.outcome == 'success' }}
         timeout-minutes: 20
         run: bash scripts/ci/clippy-gate.sh agent
 
