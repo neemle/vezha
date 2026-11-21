@@ -28,8 +28,12 @@
 //! records every delivered message ([`SmtpStub::messages`]) and every
 //! connection ([`SmtpStub::connections`]). [`MailMode`] makes it refuse the
 //! recipient, refuse the message body, refuse the login, or drop the
-//! connection right after the greeting.
+//! connection right after the greeting, or [`MailMode::Hang`]: accept the connection and never
+//! answer it (VEZHA-134). The stub also counts the connections that are open at the same time
+//! ([`SmtpStub::open_connections`], [`SmtpStub::peak_open_connections`]): a connection is open
+//! until the client closes it or the stub ends the dialogue.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -55,6 +59,9 @@ pub(crate) enum MailMode {
     RefuseLogin,
     /// Accepts the TCP connection and closes it without a greeting.
     Drop,
+    /// Accepts the TCP connection and never says a word (no greeting), like a relay that
+    /// stopped responding; the connection is held until the client closes it.
+    Hang,
 }
 
 /// One delivered message, as the server received it.
@@ -111,6 +118,26 @@ struct Inner {
     mode: Mutex<MailMode>,
     messages: Mutex<Vec<MailMessage>>,
     connections: Mutex<Vec<MailConnection>>,
+    /// Connections open right now, and the most there ever were at once.
+    open: AtomicUsize,
+    peak_open: AtomicUsize,
+}
+
+/// Counts one open connection for as long as it lives.
+struct OpenGuard(Arc<Inner>);
+
+impl OpenGuard {
+    fn new(inner: &Arc<Inner>) -> OpenGuard {
+        let now = inner.open.fetch_add(1, Ordering::SeqCst) + 1;
+        inner.peak_open.fetch_max(now, Ordering::SeqCst);
+        OpenGuard(inner.clone())
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct SmtpStub {
@@ -156,12 +183,20 @@ fn decode_b64(text: &str) -> String {
 
 async fn serve(inner: Arc<Inner>, stream: TcpStream) {
     let mode = *inner.mode.lock().unwrap();
+    let _open = OpenGuard::new(&inner);
     let index = {
         let mut connections = inner.connections.lock().unwrap();
         connections.push(MailConnection::default());
         connections.len() - 1
     };
     if mode == MailMode::Drop {
+        return;
+    }
+    if mode == MailMode::Hang {
+        // never answer; end only when the client hangs up
+        let (mut read, _write) = stream.into_split();
+        let mut sink = [0u8; 512];
+        while matches!(tokio::io::AsyncReadExt::read(&mut read, &mut sink).await, Ok(n) if n > 0) {}
         return;
     }
     let (read, mut write) = stream.into_split();
@@ -314,6 +349,8 @@ impl SmtpStub {
             mode: Mutex::new(MailMode::Accept),
             messages: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            open: AtomicUsize::new(0),
+            peak_open: AtomicUsize::new(0),
         });
         let accept_inner = inner.clone();
         let task = tokio::spawn(async move {
@@ -343,6 +380,16 @@ impl SmtpStub {
 
     pub(crate) fn connections(&self) -> Vec<MailConnection> {
         self.inner.connections.lock().unwrap().clone()
+    }
+
+    /// Connections open right now.
+    pub(crate) fn open_connections(&self) -> usize {
+        self.inner.open.load(Ordering::SeqCst)
+    }
+
+    /// The most connections that were ever open at the same time.
+    pub(crate) fn peak_open_connections(&self) -> usize {
+        self.inner.peak_open.load(Ordering::SeqCst)
     }
 }
 

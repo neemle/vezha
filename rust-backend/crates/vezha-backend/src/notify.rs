@@ -4,14 +4,100 @@
 //!   emails via SMTP or Telegram messages via the Bot API.
 //! - Long-polls the Telegram Bot API for `/link <token>` commands to
 //!   complete channel linking.
+//!
+//! Delivery is concurrent and bounded (VEZHA-134). The worker loop only reads and validates a
+//! request; the delivery runs in its own task, at most [`NOTIFY_MAX_IN_FLIGHT`] at a time (a
+//! semaphore permit is taken BEFORE the task is spawned, so a flood is held in the NATS client's
+//! buffer, not in memory here), and every delivery is bounded: one HTTP client built once with a
+//! connect and a total timeout, the SMTP connect timeout, and an outer `tokio::time::timeout`
+//! around the whole delivery (lettre's async transport does not bound a relay that accepts the
+//! connection and goes silent). A delivery that hangs therefore holds a permit for at most
+//! [`NOTIFY_DELIVERY_TIMEOUT`] and the requests behind it are served meanwhile.
+//!
+//! ORDER: nothing in the worker or in the request depends on order (a request carries no incident
+//! id or sequence, the worker keeps no state between requests), so order is NOT preserved: the
+//! deliveries START in the order the requests were received (the semaphore is first in, first
+//! out) but run concurrently, so a slow delivery can be overtaken by a later one, for example a
+//! "Resolved" notice by-passing the "Alert" of the same incident when the Alert's relay is slow.
+//! Delivery stays at-most-once with no retry or dead-letter (VEZHA-116).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{PgPool, SmtpConfig};
+
+/// The bound on opening a connection to the Telegram Bot API.
+pub(crate) const NOTIFY_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The bound on one whole Telegram request (connect, send, the response).
+pub(crate) const NOTIFY_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// The bound on connecting to the SMTP relay (`send_email_within`).
+pub(crate) const NOTIFY_SMTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The outer bound on one delivery, mail included (the whole SMTP dialogue is only bounded here).
+pub(crate) const NOTIFY_DELIVERY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How many deliveries run at the same time.
+pub(crate) const NOTIFY_MAX_IN_FLIGHT: usize = 8;
+
+/// The bounds one worker runs with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeliveryLimits {
+    pub(crate) http_connect: Duration,
+    pub(crate) http_total: Duration,
+    pub(crate) smtp_connect: Duration,
+    pub(crate) delivery: Duration,
+    pub(crate) max_in_flight: usize,
+}
+
+impl DeliveryLimits {
+    pub(crate) const PRODUCTION: DeliveryLimits = DeliveryLimits {
+        http_connect: NOTIFY_HTTP_CONNECT_TIMEOUT,
+        http_total: NOTIFY_HTTP_TOTAL_TIMEOUT,
+        smtp_connect: NOTIFY_SMTP_CONNECT_TIMEOUT,
+        delivery: NOTIFY_DELIVERY_TIMEOUT,
+        max_in_flight: NOTIFY_MAX_IN_FLIGHT,
+    };
+}
+
+/// What `run` uses.
+#[cfg(not(test))]
+const RUN_LIMITS: DeliveryLimits = DeliveryLimits::PRODUCTION;
+/// The same in a test process, with timeouts long enough never to fire by themselves (the reason
+/// of `OIDC_HTTP_TIMEOUT`: the suites share a few threads, a loopback round trip can wait for the
+/// CPU for longer than a production bound). The bounds are tested through `run_with` with short
+/// limits of their own.
+#[cfg(test)]
+const RUN_LIMITS: DeliveryLimits = DeliveryLimits {
+    http_connect: Duration::from_secs(300),
+    http_total: Duration::from_secs(300),
+    smtp_connect: Duration::from_secs(300),
+    delivery: Duration::from_secs(300),
+    max_in_flight: NOTIFY_MAX_IN_FLIGHT,
+};
+
+/// What the worker did with the deliveries, for the log lines and for the tests.
+#[derive(Debug, Default)]
+pub(crate) struct DeliveryStats {
+    pub(crate) delivered: AtomicU64,
+    /// Every failed delivery, the timed-out ones included.
+    pub(crate) failed: AtomicU64,
+    /// The deliveries that hit a bound (HTTP timeout or the outer guard).
+    pub(crate) timed_out: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Delivered,
+    Failed,
+    TimedOut,
+}
 
 #[derive(Deserialize)]
 struct NotificationRequest {
@@ -22,9 +108,50 @@ struct NotificationRequest {
     body: String,
 }
 
+/// One validated request, ready to deliver.
+enum Delivery {
+    Email {
+        config: SmtpConfig,
+        to: String,
+        user_id: Uuid,
+        subject: String,
+        body: String,
+    },
+    Telegram {
+        token: String,
+        chat_id: i64,
+        text: String,
+    },
+}
+
+/// What every delivery task shares.
+struct Shared {
+    http: reqwest::Client,
+    limits: DeliveryLimits,
+    stats: Arc<DeliveryStats>,
+}
+
 /// Main notification dispatcher — runs forever.
 pub async fn run(
     _business_pool: PgPool,
+    nats: async_nats::Client,
+    smtp_config: Option<SmtpConfig>,
+    telegram_bot_token: Option<String>,
+) {
+    run_with(
+        RUN_LIMITS,
+        Arc::new(DeliveryStats::default()),
+        nats,
+        smtp_config,
+        telegram_bot_token,
+    )
+    .await;
+}
+
+/// [`run`] with explicit bounds and counters (the tests use short bounds).
+pub(crate) async fn run_with(
+    limits: DeliveryLimits,
+    stats: Arc<DeliveryStats>,
     nats: async_nats::Client,
     smtp_config: Option<SmtpConfig>,
     telegram_bot_token: Option<String>,
@@ -40,9 +167,33 @@ pub async fn run(
     };
 
     let mut sub = sub;
-    let http = reqwest::Client::new();
+    // ONE client for the life of the worker: connection pool, bounded connect and total time.
+    let http = match reqwest::Client::builder()
+        .connect_timeout(limits.http_connect)
+        .timeout(limits.http_total)
+        .build()
+    {
+        Ok(http) => http,
+        Err(e) => {
+            error!(%e, "[0x00060001] failed to build the notification HTTP client");
+            return;
+        }
+    };
+    let shared = Arc::new(Shared {
+        http,
+        limits,
+        stats,
+    });
+    let permits = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
+    // Owns the delivery tasks: dropping the worker aborts them, and a finished one is reaped.
+    let mut tasks: JoinSet<()> = JoinSet::new();
 
     while let Some(msg) = sub.next().await {
+        while let Some(done) = tasks.try_join_next() {
+            if let Err(e) = done {
+                error!(%e, "a notification delivery task failed");
+            }
+        }
         let req: NotificationRequest = match serde_json::from_slice(&msg.payload) {
             Ok(r) => r,
             Err(e) => {
@@ -50,51 +201,199 @@ pub async fn run(
                 continue;
             }
         };
-
-        match req.channel_type.as_str() {
-            "Email" => {
-                if let Some(ref config) = smtp_config {
-                    let email = resolve_email(&req.config_json).or_else(|| {
-                        // lookup_user_email is a no-op currently;
-                        // if needed, acquire pool client here.
-                        None
-                    });
-                    if let Some(email) = email {
-                        dispatch_email(config, &email, req.user_id, &req.subject, &req.body).await;
-                    } else {
-                        warn!(user_id = %req.user_id, "no email address for notification");
-                    }
-                } else {
-                    warn!("SMTP not configured, skipping email notification");
-                }
-            }
-            "Telegram" => {
-                if let Some(ref token) = telegram_bot_token {
-                    let chat_id = resolve_telegram_chat_id(&req.config_json);
-                    if let Some(chat_id) = chat_id {
-                        let text = format_telegram_html(&req.subject, &req.body);
-                        if let Err(e) = send_telegram(&http, token, chat_id, &text).await {
-                            error!(%e, %chat_id, "[0x00060003] failed to send telegram notification");
-                        }
-                    } else {
-                        warn!("invalid Telegram config for notification");
-                    }
-                } else {
-                    warn!("Telegram bot token not configured");
-                }
-            }
-            other => {
-                warn!(channel_type = %other, "unsupported notification channel type");
-            }
-        }
+        let Some(delivery) = prepare(smtp_config.as_ref(), telegram_bot_token.as_deref(), req)
+        else {
+            continue;
+        };
+        // Bounds the deliveries in flight. A hung one frees its permit within
+        // `limits.delivery`, so this wait is bounded too; the queue is read again then.
+        let Ok(permit) = permits.clone().acquire_owned().await else {
+            break;
+        };
+        let shared = shared.clone();
+        tasks.spawn(async move {
+            deliver(&shared, delivery).await;
+            drop(permit);
+        });
     }
 
     info!("Notification dispatcher NATS subscription ended");
+    // In-flight deliveries finish or hit their bound; wait for them, but not longer than one bound.
+    let _ = tokio::time::timeout(limits.delivery, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+/// Validates one request (the checks the loop always made) and turns it into a delivery.
+fn prepare(
+    smtp_config: Option<&SmtpConfig>,
+    telegram_bot_token: Option<&str>,
+    req: NotificationRequest,
+) -> Option<Delivery> {
+    match req.channel_type.as_str() {
+        "Email" => {
+            let Some(config) = smtp_config else {
+                warn!("SMTP not configured, skipping email notification");
+                return None;
+            };
+            // the email should already be in config_json (no user lookup)
+            let Some(email) = resolve_email(&req.config_json) else {
+                warn!(user_id = %req.user_id, "no email address for notification");
+                return None;
+            };
+            Some(Delivery::Email {
+                config: config.clone(),
+                to: email,
+                user_id: req.user_id,
+                subject: req.subject,
+                body: req.body,
+            })
+        }
+        "Telegram" => {
+            let Some(token) = telegram_bot_token else {
+                warn!("Telegram bot token not configured");
+                return None;
+            };
+            let Some(chat_id) = resolve_telegram_chat_id(&req.config_json) else {
+                warn!("invalid Telegram config for notification");
+                return None;
+            };
+            Some(Delivery::Telegram {
+                token: token.to_string(),
+                chat_id,
+                text: format_telegram_html(&req.subject, &req.body),
+            })
+        }
+        other => {
+            warn!(channel_type = %other, "unsupported notification channel type");
+            None
+        }
+    }
+}
+
+/// One delivery under the outer bound; the outcome is counted and every failure is logged
+/// (mail: the recipient's domain, Telegram: the chat id; never an address or a bot token).
+async fn deliver(shared: &Shared, delivery: Delivery) {
+    let limits = shared.limits;
+    let outcome = match tokio::time::timeout(limits.delivery, attempt(shared, &delivery)).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            // the counter is bumped first so that the line carries the new total
+            let total = shared.stats.timed_out.fetch_add(1, Ordering::Relaxed) + 1;
+            match &delivery {
+                Delivery::Email { to, user_id, .. } => error!(
+                    recipient_domain = %crate::mail_log_recipient(to),
+                    %user_id,
+                    bound_ms = limits.delivery.as_millis() as u64,
+                    timed_out_total = total,
+                    "[0x00060002] notification email delivery timed out"
+                ),
+                Delivery::Telegram { chat_id, .. } => error!(
+                    %chat_id,
+                    bound_ms = limits.delivery.as_millis() as u64,
+                    timed_out_total = total,
+                    "[0x00060003] telegram notification delivery timed out"
+                ),
+            }
+            // already counted as a timeout above
+            shared.stats.failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    match outcome {
+        Outcome::Delivered => {
+            shared.stats.delivered.fetch_add(1, Ordering::Relaxed);
+        }
+        Outcome::Failed => {
+            shared.stats.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        Outcome::TimedOut => {
+            shared.stats.failed.fetch_add(1, Ordering::Relaxed);
+            shared.stats.timed_out.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The delivery itself, without the outer bound.
+async fn attempt(shared: &Shared, delivery: &Delivery) -> Outcome {
+    match delivery {
+        Delivery::Email {
+            config,
+            to,
+            user_id,
+            subject,
+            body,
+        } => {
+            if dispatch_email_within(
+                config,
+                to,
+                *user_id,
+                subject,
+                body,
+                shared.limits.smtp_connect,
+            )
+            .await
+            {
+                Outcome::Delivered
+            } else {
+                Outcome::Failed
+            }
+        }
+        Delivery::Telegram {
+            token,
+            chat_id,
+            text,
+        } => match send_telegram(&shared.http, token, *chat_id, text).await {
+            Ok(()) => Outcome::Delivered,
+            Err(e) => {
+                let timed_out = e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout);
+                // the reqwest error has its URL removed (it carries the bot token); the text is
+                // also scrubbed of the token as a second line of defence
+                error!(
+                    error = %scrub_secret(&error_chain(e.as_ref()), token),
+                    %chat_id,
+                    timed_out,
+                    "[0x00060003] failed to send telegram notification"
+                );
+                if timed_out {
+                    Outcome::TimedOut
+                } else {
+                    Outcome::Failed
+                }
+            }
+        },
+    }
+}
+
+/// `e` and its sources, `: ` apart (reqwest keeps the cause one level down).
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        source = s.source();
+    }
+    text
+}
+
+/// `text` without any occurrence of `secret`.
+fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "<redacted>")
+    }
 }
 
 /// Sends one alert mail. A failure is logged (never retried) with the recipient's DOMAIN, the user
 /// and the error, never the address: it is the channel owner's verified mailbox, and the error text
-/// that `send_email` returns has already been scrubbed of it (VEZHA-201 / VEZHA-239).
+/// that `send_email` returns has already been scrubbed of it (VEZHA-201 / VEZHA-239). The worker
+/// calls [`dispatch_email_within`]; this is the same with the default bound, for the tests.
+#[cfg(test)]
 async fn dispatch_email(
     config: &SmtpConfig,
     email: &str,
@@ -102,13 +401,37 @@ async fn dispatch_email(
     subject: &str,
     body: &str,
 ) {
-    if let Err(e) = crate::send_email(config, email, subject, body).await {
-        error!(
-            ?e,
-            recipient_domain = %crate::mail_log_recipient(email),
-            %user_id,
-            "[0x00060002] failed to send notification email"
-        );
+    dispatch_email_within(
+        config,
+        email,
+        user_id,
+        subject,
+        body,
+        NOTIFY_SMTP_CONNECT_TIMEOUT,
+    )
+    .await;
+}
+
+/// [`dispatch_email`] with its own SMTP connect bound; `true` when the mail was accepted.
+async fn dispatch_email_within(
+    config: &SmtpConfig,
+    email: &str,
+    user_id: Uuid,
+    subject: &str,
+    body: &str,
+    smtp_connect: Duration,
+) -> bool {
+    match crate::send_email_within(config, email, subject, body, smtp_connect).await {
+        Ok(()) => true,
+        Err(e) => {
+            error!(
+                ?e,
+                recipient_domain = %crate::mail_log_recipient(email),
+                %user_id,
+                "[0x00060002] failed to send notification email"
+            );
+            false
+        }
     }
 }
 
@@ -225,7 +548,10 @@ async fn send_telegram(
             "parse_mode": "HTML",
         }))
         .send()
-        .await?;
+        .await
+        // the request URL carries the bot token (`/bot<token>/sendMessage`) and reqwest prints
+        // it in the error text: the error must never reach a log with it
+        .map_err(reqwest::Error::without_url)?;
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("Telegram API error: {body}").into());
@@ -233,8 +559,64 @@ async fn send_telegram(
     Ok(())
 }
 
+/// How long Telegram may hold one `getUpdates` request (the `timeout` query parameter).
+const TELEGRAM_LONG_POLL_SECS: u64 = 30;
+/// The bound on opening a connection to the Telegram Bot API from the poller (VEZHA-134).
+pub(crate) const TELEGRAM_POLL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The bound on one poller request. A `getUpdates` is held by Telegram for up to
+/// [`TELEGRAM_LONG_POLL_SECS`], so the total bound is that plus 15 s: a peer that stops
+/// answering is cut instead of hanging the poller for ever (VEZHA-134).
+pub(crate) const TELEGRAM_POLL_TOTAL_TIMEOUT: Duration =
+    Duration::from_secs(TELEGRAM_LONG_POLL_SECS + 15);
+/// The pause after a failed poll before the next one.
+pub(crate) const TELEGRAM_POLL_RETRY_PAUSE: Duration = Duration::from_secs(5);
+
+/// The bounds one poller runs with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollLimits {
+    pub(crate) connect: Duration,
+    pub(crate) total: Duration,
+    pub(crate) retry_pause: Duration,
+}
+
+impl PollLimits {
+    pub(crate) const PRODUCTION: PollLimits = PollLimits {
+        connect: TELEGRAM_POLL_CONNECT_TIMEOUT,
+        total: TELEGRAM_POLL_TOTAL_TIMEOUT,
+        retry_pause: TELEGRAM_POLL_RETRY_PAUSE,
+    };
+}
+
+/// What `telegram_poll` uses.
+#[cfg(not(test))]
+const POLL_LIMITS: PollLimits = PollLimits::PRODUCTION;
+/// The same in a test process, with timeouts long enough never to fire by themselves (the reason
+/// of `RUN_LIMITS`); the bounds are tested through `telegram_poll_with` with short limits.
+#[cfg(test)]
+const POLL_LIMITS: PollLimits = PollLimits {
+    connect: Duration::from_secs(300),
+    total: Duration::from_secs(300),
+    retry_pause: TELEGRAM_POLL_RETRY_PAUSE,
+};
+
+/// The text of a failed Telegram request for a log line: the error and its causes, without the
+/// request URL (it carries the bot token: `/bot<token>/getUpdates`) and, as a second line of
+/// defence, without any occurrence of the token.
+fn telegram_error_text(e: reqwest::Error, bot_token: &str) -> String {
+    scrub_secret(&error_chain(&e.without_url()), bot_token)
+}
+
 /// Telegram bot long-poller — handles `/link <token>` commands.
 pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<String>) {
+    telegram_poll_with(POLL_LIMITS, business_pool, telegram_bot_token).await;
+}
+
+/// [`telegram_poll`] with explicit bounds (the tests use short ones).
+pub(crate) async fn telegram_poll_with(
+    limits: PollLimits,
+    business_pool: PgPool,
+    telegram_bot_token: Option<String>,
+) {
     let Some(bot_token) = telegram_bot_token else {
         warn!("Telegram bot token not configured, polling disabled");
         return;
@@ -246,7 +628,19 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
     }
 
     info!("Telegram bot polling started");
-    let http = reqwest::Client::new();
+    // Bounded like the worker's client: without a timeout a peer that accepts the request and
+    // never answers would hang the poller for ever.
+    let http = match reqwest::Client::builder()
+        .connect_timeout(limits.connect)
+        .timeout(limits.total)
+        .build()
+    {
+        Ok(http) => http,
+        Err(e) => {
+            error!(%e, "[0x00060004] failed to build the Telegram poller HTTP client");
+            return;
+        }
+    };
 
     // Delete any stale webhook
     let _ = http
@@ -261,14 +655,18 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
 
     loop {
         let url = format!(
-            "{}/bot{bot_token}/getUpdates?timeout=30&offset={offset}",
+            "{}/bot{bot_token}/getUpdates?timeout={TELEGRAM_LONG_POLL_SECS}&offset={offset}",
             telegram_api_base(&bot_token)
         );
         let resp = match http.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(%e, "Telegram polling error");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // the error text names the request URL, which carries the bot token
+                warn!(
+                    error = %telegram_error_text(e, &bot_token),
+                    "Telegram polling error"
+                );
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
@@ -276,7 +674,7 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
         let body = match resp.text().await {
             Ok(b) => b,
             Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
@@ -284,7 +682,7 @@ pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<Str
         let doc: serde_json::Value = match serde_json::from_str(&body) {
             Ok(v) => v,
             Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(limits.retry_pause).await;
                 continue;
             }
         };
