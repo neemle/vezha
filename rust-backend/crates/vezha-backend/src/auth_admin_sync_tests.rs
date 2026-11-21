@@ -101,9 +101,9 @@ async fn verdict_of_each_error_class_with_a_working_jwks() {
             AdminVerdict::NotAdmin,
         ),
         (
-            "valid token without realm_access",
+            "valid token without realm_access (VEZHA-219: silent, no decision)",
             stub.mint(&TokenSpec::user("a@vezha.test").no_realm_access()),
-            AdminVerdict::NotAdmin,
+            AdminVerdict::NoClaim,
         ),
         (
             "bad signature (published kid, wrong key)",
@@ -153,8 +153,12 @@ async fn verdict_of_each_error_class_with_a_working_jwks() {
         );
         assert_eq!(
             verdict.decided(),
-            Some(expected == AdminVerdict::Admin),
-            "{label}: both are decisions the caller may write"
+            if expected == AdminVerdict::NoClaim {
+                None
+            } else {
+                Some(expected == AdminVerdict::Admin)
+            },
+            "{label}: Admin and NotAdmin are decisions the caller may write, NoClaim is not"
         );
     }
     assert_eq!(AdminVerdict::Unknown.decided(), None);
@@ -1049,6 +1053,100 @@ async fn db_a_jwks_failure_leaves_the_flag_whatever_the_token_claims() {
             user.email
         );
     }
+}
+
+/// VEZHA-219 (the TL decision on the stored flag): a valid token with NO `realm_access.roles`
+/// claim (a narrower-scope client of the same user) is silent. The request is not elevated
+/// (403 on the admin route, still authenticated), the stored flag is not written either way (a
+/// stored admin stays one, a stored non-admin is not promoted by a claim that is not there), a
+/// first login through such a token creates an ordinary user, and a token of the same user that
+/// DOES carry a role list without the role still demotes (the decision is only the claim's).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() {
+    let (app, fx) = seeded_app().await;
+    let (admin, outsider) = (&fx.platform_admin, &fx.outsider);
+    assert!(stored_admin_flag(&app, admin.id).await, "premise");
+    assert!(!stored_admin_flag(&app, outsider.id).await, "premise");
+    let silent_admin = app.stub.mint(&admin.token_spec().no_realm_access());
+    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&silent_admin)).await;
+    assert_not_admin_but_authenticated(status, &body, "a silent token of a stored admin");
+    assert!(
+        stored_admin_flag(&app, admin.id).await,
+        "a token that says nothing must not demote a stored admin"
+    );
+    let silent_outsider = app.stub.mint(&outsider.token_spec().no_realm_access());
+    let (status, body) = app
+        .request("GET", ADMIN_ROUTE, Some(&silent_outsider))
+        .await;
+    assert_not_admin_but_authenticated(status, &body, "a silent token of a non-admin");
+    assert!(!stored_admin_flag(&app, outsider.id).await);
+
+    // a first login through a silent token: an ordinary user
+    let newcomer = SeedUser::new("newcomer@vezha.test");
+    let token = app.stub.mint(&newcomer.token_spec().no_realm_access());
+    assert_eq!(
+        app.request("GET", USER_ROUTE, Some(&token)).await.0,
+        StatusCode::OK
+    );
+    // (the row of a first login takes the token's `sub` as its id)
+    assert!(!stored_admin_flag(&app, newcomer.id).await);
+
+    // a role list that is there and lacks the role is still a decision
+    let withdrawn = app.stub.mint(&admin.token_spec());
+    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&withdrawn)).await;
+    assert_not_admin_but_authenticated(status, &body, "a role list without the role");
+    assert!(
+        !stored_admin_flag(&app, admin.id).await,
+        "a verified role list without the role demotes"
+    );
+}
+
+/// The in-memory twin of the test above (the in-memory store follows the same rule).
+#[tokio::test]
+async fn app_in_memory_a_token_without_the_realm_role_claim_neither_demotes_nor_promotes() {
+    let app = TestApp::in_memory().await;
+    let admin = app
+        .stub
+        .mint(&TokenSpec::user("root@vezha.test").admin());
+    assert_eq!(
+        app.request("GET", ADMIN_ROUTE, Some(&admin)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        in_memory_admin_flag(&app, "root@vezha.test").await,
+        Some(true)
+    );
+    let silent = app
+        .stub
+        .mint(&TokenSpec::user("root@vezha.test").no_realm_access());
+    let (status, body) = app.request("GET", ADMIN_ROUTE, Some(&silent)).await;
+    assert_not_admin_but_authenticated(status, &body, "a silent token of a stored admin");
+    assert_eq!(
+        in_memory_admin_flag(&app, "root@vezha.test").await,
+        Some(true),
+        "a token that says nothing must not demote a stored admin"
+    );
+    // nobody is promoted by it either, and a first login through it is an ordinary user
+    let fresh = app
+        .stub
+        .mint(&TokenSpec::user("fresh@vezha.test").no_realm_access());
+    assert_eq!(
+        app.request("GET", USER_ROUTE, Some(&fresh)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        in_memory_admin_flag(&app, "fresh@vezha.test").await,
+        Some(false)
+    );
+    // a role list without the role is a decision
+    let withdrawn = app.stub.mint(&TokenSpec::user("root@vezha.test"));
+    let (status, _) = app.request("GET", ADMIN_ROUTE, Some(&withdrawn)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        in_memory_admin_flag(&app, "root@vezha.test").await,
+        Some(false)
+    );
 }
 
 /// A key set that answers but holds no usable key (`{"keys":[]}` from a broken proxy, only

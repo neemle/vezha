@@ -56,15 +56,11 @@ async fn verifier_accepts_a_valid_admin_token() {
 async fn verifier_denies_admin_without_the_platform_admin_role() {
     let stub = OidcStub::start().await;
     let oidc = stub.oidc_config();
-    let cases: [(&str, TokenSpec); 5] = [
+    let cases: [(&str, TokenSpec); 4] = [
         ("ordinary role list", TokenSpec::user("a@vezha.test")),
         (
             "empty role list",
             TokenSpec::user("a@vezha.test").roles(&[]),
-        ),
-        (
-            "no realm_access claim",
-            TokenSpec::user("a@vezha.test").no_realm_access(),
         ),
         (
             "role name differs in case",
@@ -83,6 +79,21 @@ async fn verifier_denies_admin_without_the_platform_admin_role() {
             "{label}"
         );
     }
+}
+
+/// VEZHA-219: a valid token with no `realm_access` claim at all (a client whose scope leaves
+/// the realm roles out) is silent, not a "no": it does not elevate, and it is no decision the
+/// caller may write into the stored flag (a role list that is present and lacks the role, in
+/// the test above, is `NotAdmin` and is).
+#[tokio::test]
+async fn verifier_is_silent_for_a_token_without_the_realm_role_claim() {
+    let stub = OidcStub::start().await;
+    let oidc = stub.oidc_config();
+    let token = stub.mint(&TokenSpec::user("a@vezha.test").no_realm_access());
+    let verdict = verify_admin_role(&oidc, &token).await;
+    assert_eq!(verdict, AdminVerdict::NoClaim);
+    assert!(!verdict.is_admin(), "silent is not elevated");
+    assert_eq!(verdict.decided(), None, "silent decides nothing");
 }
 
 #[tokio::test]
