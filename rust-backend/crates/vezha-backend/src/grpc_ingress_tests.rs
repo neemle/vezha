@@ -176,7 +176,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "enrollment_persisted_rows",
-        "SEVERITY LOW. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
+        "SEVERITY LOW. Enrolment, reconnect, certificate minting and agent connection write NO audit_log row (0 rows for a whole enrolment; the web route's OTP mint writes its own JoinOtpGenerate row since VEZHA-226, counted apart), so who enrolled a server and when is not recorded; the unified `otps` row that the web route also writes is never consumed (the legacy `cluster_join_otps` row is), so a spent code stays in `otps`. Proof: snapshot (VEZHA-167)",
     ),
     (
         "a_bootstrap_token_is_valid_only_in_the_process_that_issued_it",
@@ -2384,6 +2384,14 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
             "SELECT count(*) FROM otps WHERE otp_type = 'cluster_join' AND subject_id = '{cluster}'"
         ))
         .await;
+    // VEZHA-226: the web route's OTP mint writes its own `JoinOtpGenerate` row, which `probe`
+    // counts with everything else; the line below is about the ENROLMENT (JoinWithOtp, MintCert),
+    // so that row is taken out of it.
+    let mint_audit_rows = world
+        .count(&format!(
+            "SELECT count(*) FROM audit_log WHERE cluster_id = '{cluster}' AND action = 'JoinOtpGenerate'"
+        ))
+        .await;
     let rows = format!(
         "Rows after OTP (web API route) -> JoinWithOtp -> MintCert, read from the database\n\n\
          servers row\n  name = hostname = {:?} (what the agent said), os = {:?}, pinned_ip = {:?}\n  platform_paused = {}, ingest_mode = {}, ip_stick_mode = {}\n  \
@@ -2416,7 +2424,7 @@ async fn the_minted_certificate_verifies_against_the_internal_ca_and_the_rows_ar
         join_otp_left,
         unified_left,
         probe_delta(&before, &after),
-        after.audit - before.audit,
+        after.audit - before.audit - mint_audit_rows,
     );
     record("enrollment_persisted_rows", &rows);
     assert_eq!(join_otp_left, 0);
