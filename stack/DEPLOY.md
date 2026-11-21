@@ -128,6 +128,7 @@ client and the backend.
 | Traefik (this stack) faces the clients directly | `1` |
 | A CDN / load balancer in front of Traefik, and Traefik's entrypoint trusts it (`forwardedHeaders.trustedIPs`) | `2` |
 | Nothing in front (backend port exposed to clients directly, development) | `0` |
+| One more proxy between Traefik and the backend that appends to `X-Forwarded-For` (for example the standalone nginx of `frontend/nginx.conf`, which is not part of `stack.yml`) | add `1` to the row above |
 
 Check it after the deploy: sign in from a known address and read the audit log (or send a request
 with a forged `X-Forwarded-For: 6.6.6.6` and confirm the audit row shows your own address, not
