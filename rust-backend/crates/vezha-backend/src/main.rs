@@ -38,6 +38,8 @@ mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
 #[cfg(test)]
+mod alert_rule_validation_tests;
+#[cfg(test)]
 mod app_config_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
@@ -986,11 +988,12 @@ struct CreateAlertRuleRequest {
     dimension_filter_json: Option<String>,
     comparator: String,
     warn_enabled: bool,
-    #[serde(default)]
-    warn_threshold: i32,
+    /// Absent (or `null`) is refused when `warnEnabled` is true (VEZHA-107); a disabled level
+    /// stores 0.
+    warn_threshold: Option<i32>,
     crit_enabled: bool,
-    #[serde(default)]
-    crit_threshold: i32,
+    /// As `warn_threshold`.
+    crit_threshold: Option<i32>,
     cooldown_seconds: Option<i32>,
     channels_json: Option<String>,
     target_user_id: Option<String>,
@@ -6456,10 +6459,147 @@ async fn generate_reconnect_otp(
     }))
 }
 
+/// Lower bound of an alert rule's `cooldownSeconds` (VEZHA-107). The evaluator raises anything
+/// below 60 s to 60 s when it fires (`fire_incident`), so 1 .. 59 are accepted but behave as 60;
+/// 0 and negative numbers used to be stored and are what this bound refuses.
+const ALERT_COOLDOWN_MIN_SECONDS: i32 = 1;
+/// Upper bound of an alert rule's `cooldownSeconds` (VEZHA-107): one day.
+const ALERT_COOLDOWN_MAX_SECONDS: i32 = 86_400;
+
+/// What one alert level (warning or critical) of a create or update request says.
+#[derive(Clone, Copy)]
+struct AlertLevelInput {
+    /// The request switches the level on: on create, `enabled` is true; on update, the request
+    /// says `enabled: true` for a level that is stored as off (a level that is already on keeps
+    /// its stored threshold, so a request that only repeats `enabled: true` is not "enabling").
+    enabling: bool,
+    /// The request carries a threshold for the level (an explicit 0 counts; absent and `null`
+    /// do not).
+    threshold_given: bool,
+}
+
+/// The fields of a create or update request that [`validate_alert_rule_input`] looks at; `None`
+/// means "not in the request" (always the case for `comparator` and `cooldown_seconds` on
+/// create, where the cooldown defaults to 300 s).
+struct AlertRuleInput<'a> {
+    comparator: Option<&'a str>,
+    cooldown_seconds: Option<i32>,
+    warn: AlertLevelInput,
+    crit: AlertLevelInput,
+}
+
+impl<'a> AlertRuleInput<'a> {
+    fn for_create(payload: &'a CreateAlertRuleRequest) -> Self {
+        Self {
+            comparator: Some(payload.comparator.as_str()),
+            cooldown_seconds: payload.cooldown_seconds,
+            warn: AlertLevelInput {
+                enabling: payload.warn_enabled,
+                threshold_given: payload.warn_threshold.is_some(),
+            },
+            crit: AlertLevelInput {
+                enabling: payload.crit_enabled,
+                threshold_given: payload.crit_threshold.is_some(),
+            },
+        }
+    }
+
+    /// `stored_warn_enabled` / `stored_crit_enabled` are the flags of the rule being updated.
+    fn for_update(
+        payload: &'a UpdateAlertRuleRequest,
+        stored_warn_enabled: bool,
+        stored_crit_enabled: bool,
+    ) -> Self {
+        Self {
+            comparator: payload.comparator.as_deref(),
+            cooldown_seconds: payload.cooldown_seconds,
+            warn: AlertLevelInput {
+                enabling: payload.warn_enabled == Some(true) && !stored_warn_enabled,
+                threshold_given: payload.warn_threshold.is_some(),
+            },
+            crit: AlertLevelInput {
+                enabling: payload.crit_enabled == Some(true) && !stored_crit_enabled,
+                threshold_given: payload.crit_threshold.is_some(),
+            },
+        }
+    }
+}
+
+/// Reject an alert rule the evaluator could not run as written (VEZHA-107), for the create and
+/// the update route alike and on both storage paths. Each refusal is a 400 whose text names the
+/// field and never repeats what the caller sent:
+///
+/// * `0x00050020` the comparator is not one the evaluator knows ([`alert_eval::Comparator`]: the
+///   list is the evaluator's own constant, there is no second copy); such a rule never fired,
+///   silently;
+/// * `0x00050021` the cooldown is outside [`ALERT_COOLDOWN_MIN_SECONDS`] ..=
+///   [`ALERT_COOLDOWN_MAX_SECONDS`];
+/// * `0x00050022` a level is enabled without a threshold in the request. A threshold used to
+///   default to 0, so "warning on, no threshold" meant "fire as soon as the average reaches 0".
+///   An explicit 0 is still a threshold.
+///
+/// The order of the thresholds (warning on the inner side of critical) is NOT checked: the
+/// evaluator tests critical first and does not assume an order (misordered thresholds are
+/// VEZHA-115). Rules stored before this check are not re-validated; the evaluator is unchanged.
+fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError> {
+    if let Some(comparator) = input.comparator
+        && alert_eval::Comparator::parse(comparator).is_none()
+    {
+        return Err(ApiError::bad_request(
+            0x00050020,
+            format!(
+                "comparator must be one of: {}",
+                alert_eval::Comparator::spellings()
+            ),
+        ));
+    }
+    if let Some(cooldown) = input.cooldown_seconds
+        && !(ALERT_COOLDOWN_MIN_SECONDS..=ALERT_COOLDOWN_MAX_SECONDS).contains(&cooldown)
+    {
+        return Err(ApiError::bad_request(
+            0x00050021,
+            format!(
+                "cooldownSeconds must be between {ALERT_COOLDOWN_MIN_SECONDS} and \
+                 {ALERT_COOLDOWN_MAX_SECONDS}"
+            ),
+        ));
+    }
+    for (level, enabled_field, threshold_field) in [
+        (input.warn, "warnEnabled", "warnThreshold"),
+        (input.crit, "critEnabled", "critThreshold"),
+    ] {
+        if level.enabling && !level.threshold_given {
+            return Err(ApiError::bad_request(
+                0x00050022,
+                format!("{threshold_field} is required when {enabled_field} is true"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107).
+/// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
+/// what is wrong with the body. `stored_*_enabled` are the flags of the stored rule.
+fn validate_alert_rule_update(
+    payload: &UpdateAlertRuleRequest,
+    stored_warn_enabled: bool,
+    stored_crit_enabled: bool,
+) -> Result<(), ApiError> {
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_update(
+        payload,
+        stored_warn_enabled,
+        stored_crit_enabled,
+    ))
+}
+
 /// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
 /// update route alike. A filter that does not parse used to be stored and then matched every
-/// label set. The message is a fixed reason and never echoes the filter. Runs before any lookup, so
-/// the in-memory and the database stores answer alike.
+/// label set. The message is a fixed reason and never echoes the filter. On create it runs
+/// before any lookup, so the in-memory and the database stores answer alike; on update it runs
+/// after the 404 / 403 gates with the rest of the body checks (VEZHA-107 TL).
 fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
     match filter.map(alert_eval::validate_dimension_filter) {
         Some(Err(reason)) => Err(ApiError::bad_request(
@@ -6478,7 +6618,9 @@ async fn create_alert_rule(
 ) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107, VEZHA-109).
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6516,9 +6658,9 @@ async fn create_alert_rule(
             dimension_filter_json: payload.dimension_filter_json,
             comparator: payload.comparator,
             warn_enabled: payload.warn_enabled,
-            warn_threshold: payload.warn_threshold,
+            warn_threshold: payload.warn_threshold.unwrap_or(0),
             crit_enabled: payload.crit_enabled,
-            crit_threshold: payload.crit_threshold,
+            crit_threshold: payload.crit_threshold.unwrap_or(0),
             cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
             channels_json: payload.channels_json,
             target_user_id,
@@ -6589,9 +6731,9 @@ async fn create_alert_rule(
         dimension_filter_json: payload.dimension_filter_json,
         comparator: payload.comparator,
         warn_enabled: payload.warn_enabled,
-        warn_threshold: payload.warn_threshold,
+        warn_threshold: payload.warn_threshold.unwrap_or(0),
         crit_enabled: payload.crit_enabled,
-        crit_threshold: payload.crit_threshold,
+        crit_threshold: payload.crit_threshold.unwrap_or(0),
         cooldown_seconds: payload.cooldown_seconds.unwrap_or(300),
         channels_json: payload.channels_json,
         target_user_id,
@@ -6650,7 +6792,6 @@ async fn update_alert_rule(
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
-    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6667,6 +6808,13 @@ async fn update_alert_rule(
         if existing_rule.user_id != auth.user_id && !auth.is_admin {
             return Err(ApiError::forbidden(0x00050006, "alert rule update denied"));
         }
+        // After the access check, on the request merged with the stored flags; nothing is
+        // written before it passes (VEZHA-107).
+        validate_alert_rule_update(
+            &payload,
+            existing_rule.warn_enabled,
+            existing_rule.crit_enabled,
+        )?;
 
         let mut set_clauses = Vec::new();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
@@ -6763,6 +6911,11 @@ async fn update_alert_rule(
     if rule.user_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
+    // Same checks as the database path, before the first field is applied (VEZHA-107).
+    validate_alert_rule_update(&payload, rule.warn_enabled, rule.crit_enabled)?;
+    // A group id that is no uuid is refused here too, not after the fields above it were
+    // applied (the database path parses it before it writes).
+    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
 
     if let Some(v) = payload.metric_key {
         rule.metric_key = v;
@@ -6791,8 +6944,8 @@ async fn update_alert_rule(
     if let Some(v) = payload.channels_json {
         rule.channels_json = Some(v);
     }
-    if let Some(ref v) = payload.group_id {
-        rule.group_id = Some(parse_uuid(v)?);
+    if let Some(gid) = group_id {
+        rule.group_id = Some(gid);
     }
 
     Ok(Json(alert_rule_to_response(rule)))

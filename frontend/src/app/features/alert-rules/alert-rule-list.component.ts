@@ -490,8 +490,34 @@ export class AlertRuleListComponent implements OnInit {
     }
   }
 
+  /**
+   * The API refuses (400) an enabled level without a threshold and a cooldown outside
+   * 1..86400 s (VEZHA-107). Say so before sending, in the form's own words; the API check stays
+   * the authority. `null` means the field is empty: an empty cooldown is left to the API
+   * (default 300 s on create, unchanged on update).
+   */
+  private formProblem(): string | null {
+    const f = this.formState;
+    if (f.warnEnabled && f.warnThreshold == null) {
+      return 'Enter a warning threshold, or switch the warning level off';
+    }
+    if (f.critEnabled && f.critThreshold == null) {
+      return 'Enter a critical threshold, or switch the critical level off';
+    }
+    const cooldown = f.cooldownSeconds;
+    if (cooldown != null && (!Number.isInteger(cooldown) || cooldown < 1 || cooldown > 86400)) {
+      return 'Cooldown must be a whole number of seconds between 1 and 86400';
+    }
+    return null;
+  }
+
   onCreate(): void {
     if (!this.formState.clusterId || !this.formState.metricKey || !this.formState.comparator) {
+      return;
+    }
+    const problem = this.formProblem();
+    if (problem) {
+      this.message.error(problem);
       return;
     }
 
@@ -542,6 +568,11 @@ export class AlertRuleListComponent implements OnInit {
   onUpdate(): void {
     const ruleId = this.editingRuleId();
     if (!ruleId || !this.formState.metricKey || !this.formState.comparator) {
+      return;
+    }
+    const problem = this.formProblem();
+    if (problem) {
+      this.message.error(problem);
       return;
     }
 

@@ -673,8 +673,10 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
   empty or whitespace-only value, a control character, more than 16 keys, a key over 128
-  bytes, a value over 1024 bytes or text over 4096 bytes (the check runs after the token and
-  before any lookup, so a caller without access to the cluster gets the same 400). The
+  bytes, a value over 1024 bytes or text over 4096 bytes (on POST the check runs after the token
+  and before any lookup, so a caller without access to the cluster gets the same 400; on PUT it
+  runs after the 404 and 403 gates, like every other body check of VEZHA-107, so only the rule's
+  owner and a platform admin are told). The
   evaluator selects NOTHING with a stored filter that does not parse (it used to select
   everything) and logs `alert rule has a malformed dimension filter` once per rule id and
   process, with the `rule_id` and never the filter or a label value; a rule fixed and then
@@ -698,6 +700,19 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   (`capture_warnings`) and look only at the lines that name their own rule id: a capture
   scoped to the thread (`set_default`) loses events when another test reaches the same
   `warn!` at the same time and failed 5 runs in 12 (VEZHA-165).
+- **Rule input checks (VEZHA-107).** POST and PUT of an alert rule answer 400 `0x00050020` for
+  a comparator the evaluator does not know (the list is `alert_eval::Comparator`, the one the
+  evaluator itself matches on: `Above`, `above`, `Below`, `below`, exact), `0x00050021` for a
+  `cooldownSeconds` outside 1 to 86400 (1 to 59 are accepted and fire as 60 s) and `0x00050022`
+  for a level that is switched on without a threshold in the request (an explicit 0 is a
+  threshold; on PUT only a level that is stored as off and is switched on needs one). The texts
+  name the field and never echo the input. Order: POST checks the token, then the body (dimension
+  filter, comparator, cooldown, thresholds), then the cluster; PUT checks the token, the rule
+  id, the 404, the 403 and only then the same body checks, before the first field is written
+  (both stores: `alert_rule_validation_tests.rs`, in memory in every `cargo test`, the database
+  copies under `--ignored`). Rules stored before the checks are not re-validated. Not checked:
+  the order of the warning and critical thresholds (VEZHA-115) and the `cooldownSeconds` of an
+  alert rule GROUP (any integer is stored, the evaluator clamps it to 60 s).
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they

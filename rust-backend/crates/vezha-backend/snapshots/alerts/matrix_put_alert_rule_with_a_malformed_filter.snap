@@ -7,9 +7,9 @@ PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
   anonymous       401 0x00010023 missing bearer token | db: unchanged
   platform admin  400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
   owner           400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
-  Admin           400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
-  Manager         400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
-  Viewer          400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
-  outsider        400 0x0005001F invalid dimensionFilterJson: it must be a JSON object of string keys to string values | db: unchanged
+  Admin           403 0x00050006 alert rule update denied | db: unchanged
+  Manager         403 0x00050006 alert rule update denied | db: unchanged
+  Viewer          403 0x00050006 alert rule update denied | db: unchanged
+  outsider        403 0x00050006 alert rule update denied | db: unchanged
   blocked         403 0x00010017 account has been blocked | db: unchanged
   deleted         403 0x00010016 account has been deleted | db: unchanged

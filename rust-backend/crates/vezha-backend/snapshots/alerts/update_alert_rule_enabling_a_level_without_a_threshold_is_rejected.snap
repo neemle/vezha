@@ -1,0 +1,12 @@
+PUT /api/clusters/{cluster_id}/alert-rules/{manager_rule_id}
+> auth: bearer token of a cluster Manager member
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"critEnabled":true}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x00050022",
+  "error": "critThreshold is required when critEnabled is true"
+}
