@@ -8,7 +8,6 @@ POST /api/clusters/{cluster_id}/servers/{server_id}/upgrade
 
 503 Service Unavailable
 content-type: application/json
-retry-after: 5
 
 {
   "code": "0x000D0016",

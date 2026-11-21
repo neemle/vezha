@@ -340,11 +340,17 @@ from what the session already holds and never from a query that could fail in th
 (`SessionRecheck::holds_admin_authority`): the dashboard socket, every tunnel and the historical
 stream (the Admin gate admits platform admins, cluster Owners, Admins and grant holders only), a
 platform admin's live stream, and a live stream that shows full command lines (re-read at each tick);
-a Manager's or Viewer's live stream is not exempt. The exemption is the authority of the upgrade: a
-demotion during an outage applies at the first tick that can ask. The live-telemetry stream
+a Manager's or Viewer's live stream is not exempt. The exemption is the authority of the upgrade, as the last tick
+that could ask left it: a demotion during an outage applies at the first tick that can ask, and a
+platform admin whose flag an answered tick found withdrawn (a Viewer or Manager member who was
+only a platform admin by the flag, whose stream the membership keeps) is an ordinary member for the
+count from then on (`TickOutcome::admin_withdrawn`; an Owner or Admin member keeps the cluster's own
+exemption). The live-telemetry stream
 (VEZHA-139) and the historical stream (VEZHA-220) run the same watchdog, so both get the bound.
 Tests: `src/session_grace_tests.rs` (the counting table, the setting's bounds, the configuration,
-who is exempt, the real watchdog on a cut database) and, against the real Postgres,
+who is exempt, the real watchdog on a cut database),
+`ws_platform_admin_recheck_tests` (QA: the withdrawn-flag report of a tick and the exemption that
+ends with it, also against the real Postgres) and, against the real Postgres,
 `ws_session_recheck_tests::db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets_and_admins_stay`.
 
 Tests, all in `src/ws_session_recheck_tests.rs`: plain tier on `FaultyPostgres::never_answering_a_query`

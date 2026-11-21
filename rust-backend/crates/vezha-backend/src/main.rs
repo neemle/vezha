@@ -17700,8 +17700,14 @@ impl SessionRecheck {
     ///
     /// The limits of that data: it is the authority of the UPGRADE (or the last tick that could
     /// ask): a user demoted while the database is unreachable is still exempt until a tick can
-    /// ask, which then applies the demotion as ever.
-    fn holds_admin_authority(&self) -> bool {
+    /// ask, which then applies the demotion as ever. `admin_withdrawn` is what an answered tick
+    /// last found about the platform flag the session was captured with
+    /// (`UnansweredTicks::admin_withdrawn`, VEZHA-214 QA): a stream that stays open only because
+    /// its caller is a member (a Viewer or Manager who was a platform admin at the upgrade and no
+    /// longer is) must not keep the exemption of its upgrade through every later outage. The
+    /// tunnels need no such input (the Admin gate at the tick ended them), and a stream with full
+    /// command lines keeps the cluster's own Admin authority, which the tick re-reads.
+    fn holds_admin_authority(&self, admin_withdrawn: bool) -> bool {
         match self {
             SessionRecheck::PlatformAdmin | SessionRecheck::RemoteControl { .. } => true,
             SessionRecheck::ServerAccess {
@@ -17709,7 +17715,7 @@ impl SessionRecheck {
                 full_command_lines,
                 ..
             } => {
-                auth.is_admin
+                (auth.is_admin && !admin_withdrawn)
                     || full_command_lines
                         .as_ref()
                         .is_some_and(|flag| flag.load(AtomicOrdering::SeqCst))
@@ -17791,6 +17797,13 @@ struct TickOutcome {
     /// `false`: the tick got no answer it could decide on (the account status could not be read,
     /// the gate's lookup failed, or the bound ran out) and kept the session only for that reason.
     answered: bool,
+    /// What this tick learned about the platform-admin flag the session was captured with:
+    /// `Some(true)` when the STORED flag is no longer set although the session holds it (a platform
+    /// admin demoted since the upgrade), `Some(false)` when it is still as captured, `None` when
+    /// the tick did not read it (or the flag is not part of what the session holds). The count
+    /// of unanswered ticks keeps the last thing learned (VEZHA-214 QA): an exemption read from the
+    /// upgrade alone would outlive a demotion that an answered tick had already seen.
+    admin_withdrawn: Option<bool>,
 }
 
 impl TickOutcome {
@@ -17798,6 +17811,7 @@ impl TickOutcome {
         Self {
             verdict,
             answered: true,
+            admin_withdrawn: None,
         }
     }
 
@@ -17805,6 +17819,7 @@ impl TickOutcome {
         Self {
             verdict: SessionVerdict::Keep,
             answered: false,
+            admin_withdrawn: None,
         }
     }
 }
@@ -17888,6 +17903,13 @@ async fn ask_the_session_gates(
             return TickOutcome::answered(SessionVerdict::End);
         }
     };
+    // what the stored flag says about the platform authority the session was captured with
+    let admin_withdrawn = match recheck {
+        SessionRecheck::PlatformAdmin => None,
+        SessionRecheck::RemoteControl { auth, .. } | SessionRecheck::ServerAccess { auth, .. } => {
+            Some(auth.is_admin && !stored_admin)
+        }
+    };
     let (server_id, gate) = match recheck {
         SessionRecheck::PlatformAdmin => {
             if stored_admin {
@@ -17963,6 +17985,7 @@ async fn ask_the_session_gates(
     TickOutcome {
         verdict: gate_verdict(user_id, server_id, gate),
         answered,
+        admin_withdrawn,
     }
 }
 
@@ -18034,10 +18057,11 @@ async fn session_watchdog_within(
     loop {
         interval.tick().await;
         let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+        grace.learn(&outcome);
         let verdict = grace.after_tick(
             outcome,
             state.session_unanswered_tick_limit,
-            recheck.holds_admin_authority(),
+            recheck.holds_admin_authority(grace.admin_withdrawn),
         );
         if verdict == SessionVerdict::End {
             if outcome.verdict == SessionVerdict::Keep {
@@ -18088,9 +18112,21 @@ fn parse_session_unanswered_tick_limit(raw: Option<&str>) -> Result<u32, String>
 #[derive(Default)]
 struct UnansweredTicks {
     count: u32,
+    /// The last thing a tick learned about the session's platform-admin flag (`TickOutcome::admin_withdrawn`):
+    /// once a tick has seen it withdrawn, the session is no administrator's for the count, whatever
+    /// the authority of its upgrade said.
+    admin_withdrawn: bool,
 }
 
 impl UnansweredTicks {
+    /// Remembers what the tick learned about the session's platform-admin flag; call it BEFORE
+    /// asking `SessionRecheck::holds_admin_authority(self.admin_withdrawn)` for the tick.
+    fn learn(&mut self, outcome: &TickOutcome) {
+        if let Some(withdrawn) = outcome.admin_withdrawn {
+            self.admin_withdrawn = withdrawn;
+        }
+    }
+
     /// Takes the outcome of a tick and decides: a tick that decided something ends or keeps the
     /// session as it said and RESETS the count (the database answered, so the revocation check
     /// works again); an unanswered one adds to the count and ends the session of a
@@ -18954,18 +18990,34 @@ const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;
 /// not a promise. The owner may change the number here (one place).
 const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 
+/// The 503s that are NOT a passing condition: a retry changes nothing until an operator acts, so
+/// they carry no `Retry-After` (a hint to retry in 5 s is a lie there, and a client that obeys
+/// it only hammers a server that cannot help). Today: the agent upgrade refused because the
+/// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
+/// 503 of that kind here; the default of a 503 is the hint.
+const NOT_TRANSIENT_503_CODES: &[u64] = &[ERR_UPGRADE_BASE_URL_UNSET];
+
+impl ApiError {
+    /// The `Retry-After` of this answer in seconds: only a transient 503 has one.
+    fn retry_after_secs(&self) -> Option<u64> {
+        (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && !NOT_TRANSIENT_503_CODES.contains(&self.code))
+        .then_some(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = serde_json::json!({
             "error": self.message,
             "code": format!("0x{:08X}", self.code),
         });
+        let retry_after = self.retry_after_secs();
         let mut response = (self.status, Json(body)).into_response();
-        if self.status == StatusCode::SERVICE_UNAVAILABLE {
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS),
-            );
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         response
     }

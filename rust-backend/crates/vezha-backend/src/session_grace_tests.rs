@@ -23,10 +23,12 @@ const END: SessionVerdict = SessionVerdict::End;
 const ANSWERED: TickOutcome = TickOutcome {
     verdict: SessionVerdict::Keep,
     answered: true,
+    admin_withdrawn: None,
 };
 const UNANSWERED: TickOutcome = TickOutcome {
     verdict: SessionVerdict::Keep,
     answered: false,
+    admin_withdrawn: None,
 };
 
 /// The counting rule: consecutive unanswered ticks, reset by an answered one, ended at the limit
@@ -81,6 +83,7 @@ fn unanswered_ticks_are_counted_in_a_row_and_end_a_non_admin_at_the_limit() {
     let ended = TickOutcome {
         verdict: SessionVerdict::End,
         answered: true,
+        admin_withdrawn: None,
     };
     for admin in [false, true] {
         assert_eq!(UnansweredTicks::default().after_tick(ended, 5, admin), END);
@@ -174,29 +177,29 @@ fn only_administrators_sessions_are_exempt() {
         auth: auth.clone(),
         full_command_lines: flag.map(|f| Arc::new(AtomicBool::new(f))),
     };
-    assert!(SessionRecheck::PlatformAdmin.holds_admin_authority());
+    assert!(SessionRecheck::PlatformAdmin.holds_admin_authority(false));
     for auth in [&member, &platform] {
         assert!(
             SessionRecheck::RemoteControl {
                 server_id: server,
                 auth: auth.clone()
             }
-            .holds_admin_authority(),
+            .holds_admin_authority(false),
             "a tunnel passed the Admin gate"
         );
     }
-    assert!(stream(&platform, None).holds_admin_authority());
-    assert!(stream(&platform, Some(false)).holds_admin_authority());
+    assert!(stream(&platform, None).holds_admin_authority(false));
+    assert!(stream(&platform, Some(false)).holds_admin_authority(false));
     assert!(
-        stream(&member, Some(true)).holds_admin_authority(),
+        stream(&member, Some(true)).holds_admin_authority(false),
         "full command lines"
     );
     assert!(
-        !stream(&member, Some(false)).holds_admin_authority(),
+        !stream(&member, Some(false)).holds_admin_authority(false),
         "redacted lines"
     );
     assert!(
-        !stream(&member, None).holds_admin_authority(),
+        !stream(&member, None).holds_admin_authority(false),
         "a plain member"
     );
     // the flag is read at every tick: a demotion that clears it ends the exemption
@@ -206,9 +209,9 @@ fn only_administrators_sessions_are_exempt() {
         auth: member,
         full_command_lines: Some(flag.clone()),
     };
-    assert!(live.holds_admin_authority());
+    assert!(live.holds_admin_authority(false));
     flag.store(false, AtomicOrdering::SeqCst);
-    assert!(!live.holds_admin_authority());
+    assert!(!live.holds_admin_authority(false));
 }
 
 /// The jump of the clock that lets one watchdog tick run (the interval is 60 s; paused for the
