@@ -100,6 +100,8 @@ mod route_inventory_tests;
 #[cfg(test)]
 mod server_role_gate_tests;
 #[cfg(test)]
+mod session_grace_tests;
+#[cfg(test)]
 mod snapshot;
 #[cfg(test)]
 mod socket_harness;
@@ -519,6 +521,9 @@ struct AppState {
     /// Who counts as the caller of an HTTP request: the TCP peer, or an entry of
     /// `X-Forwarded-For` counted from the right (`TRUSTED_PROXY_COUNT`, VEZHA-209).
     client_ip: Arc<client_ip::ClientIpPolicy>,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
+    /// reach the database after which a non-administrator's session ends; 0 = no bound.
+    session_unanswered_tick_limit: u32,
 }
 
 #[derive(Clone)]
@@ -3573,6 +3578,9 @@ struct AppConfig {
     /// `TRUSTED_PROXY_COUNT` (VEZHA-209): the number of reverse proxies in front of the
     /// HTTP API; 0 (the default) trusts no forwarded header.
     trusted_proxy_count: usize,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214, see [`DEFAULT_SESSION_UNANSWERED_TICK_LIMIT`]):
+    /// 5 when unset, 0 = no bound.
+    session_unanswered_tick_limit: u32,
 }
 
 /// What the start-up says about where the agents download their upgrade from.
@@ -3683,9 +3691,13 @@ impl AppConfig {
         let trusted_proxy_count =
             client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
                 .map_err(|message| anyhow!(message))?;
+        let session_unanswered_tick_limit =
+            parse_session_unanswered_tick_limit(lookup("SESSION_UNANSWERED_TICK_LIMIT").as_deref())
+                .map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
+            session_unanswered_tick_limit,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
@@ -3725,6 +3737,7 @@ async fn build_app_state_from(
         dev_upgrade_url_from_headers,
         production,
         trusted_proxy_count,
+        session_unanswered_tick_limit,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3835,6 +3848,7 @@ async fn build_app_state_from(
         public_base_url,
         dev_upgrade_url_from_headers,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
+        session_unanswered_tick_limit,
     }))
 }
 
@@ -17512,10 +17526,16 @@ fn extract_streaming_token<'a>(
 /// [`LookupFailure::Surface`]); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
 /// (a database that drops packets instead of refusing: the socket stays open and a statement
 /// waits for the operating system, minutes) is given up on and counts the same. All keep the
-/// session and ask again at the next tick, with NO bound on the number of such ticks, so a user
-/// revoked while this process cannot reach the database keeps the session for the length of the
-/// outage plus up to a minute (closing after N consecutive failed ticks instead is an open
-/// product decision, VEZHA-214). Only a 403 / 404 closes.
+/// session and ask again at the next tick. The number of such ticks IN A ROW is bounded for
+/// NON-administrators (VEZHA-214, `UnansweredTicks`, `SESSION_UNANSWERED_TICK_LIMIT`, 5 by
+/// default): at the limit the session ends with a log line; an answered tick resets the count.
+/// Administrators are exempt (`SessionRecheck::holds_admin_authority`: their tunnels are the
+/// repair terminals of the very outage), decided from what the session already holds, never from
+/// a query. So a non-administrator revoked while this process cannot reach the database keeps
+/// the session for at most the limit's worth of ticks (up to a minute more for the revocation
+/// itself); an administrator, until a tick can ask. This is a conservative default of an OWNER
+/// decision (the limit, and whether 0 = no bound is wanted, are the owner's to change by the
+/// variable). Only a 403 / 404 closes otherwise.
 ///
 /// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
 /// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
@@ -17561,6 +17581,42 @@ enum SessionRecheck {
     },
 }
 
+impl SessionRecheck {
+    /// Does this session hold the authority of an administrator (VEZHA-214)? Such a session is
+    /// never ended by the count of unanswered ticks (`UnansweredTicks`): during an outage it is
+    /// what an operator repairs the platform with. Decided from what the session already holds,
+    /// never from a query (an outage is exactly when a query fails):
+    ///
+    /// * the platform-admin dashboard socket: a platform admin by definition;
+    /// * the terminal, VNC and docker-exec tunnels, and the history stream that uses their gate:
+    ///   their upgrade passed the Admin gate, which only a platform admin, a cluster Owner, an
+    ///   Admin member or a grant holder (counted as Owner) passes;
+    /// * the live-telemetry stream: a platform admin (`auth.is_admin`, from the upgrade), or a
+    ///   stream that shows full command lines, which is the same ladder (Owner, Admin, platform
+    ///   admin, grant holder, VEZHA-215) and is re-read here at every tick, so a stream that
+    ///   dropped to redacted lines after a demotion is an ordinary session from then on. A
+    ///   Manager's or a Viewer's stream is not an administrator's.
+    ///
+    /// The limits of that data: it is the authority of the UPGRADE (or the last tick that could
+    /// ask): a user demoted while the database is unreachable is still exempt until a tick can
+    /// ask, which then applies the demotion as ever.
+    fn holds_admin_authority(&self) -> bool {
+        match self {
+            SessionRecheck::PlatformAdmin | SessionRecheck::RemoteControl { .. } => true,
+            SessionRecheck::ServerAccess {
+                auth,
+                full_command_lines,
+                ..
+            } => {
+                auth.is_admin
+                    || full_command_lines
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(AtomicOrdering::SeqCst))
+            }
+        }
+    }
+}
+
 /// What one tick of the watchdog decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionVerdict {
@@ -17585,7 +17641,8 @@ fn is_access_refusal(err: &ApiError) -> bool {
 /// The bound also discards a slow answer that would have come: while every tick takes longer than
 /// this, a revoked session is kept, where the late answer used to close it. That is the price of
 /// not waiting for the operating system on a socket that never answers, and it only exists in an
-/// outage (VEZHA-214: no bound on the number of kept ticks).
+/// outage (a non-administrator's session ends after `SESSION_UNANSWERED_TICK_LIMIT` such ticks
+/// in a row, VEZHA-214).
 const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
 /// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
@@ -17615,6 +17672,44 @@ async fn session_tick_within(
     recheck: &SessionRecheck,
     limit: StdDuration,
 ) -> SessionVerdict {
+    session_tick_outcome_within(state, user_id, recheck, limit)
+        .await
+        .verdict
+}
+
+/// What one tick decided, and whether it could ask at all (VEZHA-214: the watchdog counts the
+/// ticks that could not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickOutcome {
+    verdict: SessionVerdict,
+    /// `false`: the tick got no answer it could decide on (the account status could not be read,
+    /// the gate's lookup failed, or the bound ran out) and kept the session only for that reason.
+    answered: bool,
+}
+
+impl TickOutcome {
+    fn answered(verdict: SessionVerdict) -> Self {
+        Self {
+            verdict,
+            answered: true,
+        }
+    }
+
+    fn unanswered() -> Self {
+        Self {
+            verdict: SessionVerdict::Keep,
+            answered: false,
+        }
+    }
+}
+
+/// `session_tick_within` that also says whether the tick was answered (see [`TickOutcome`]).
+async fn session_tick_outcome_within(
+    state: &AppState,
+    user_id: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> TickOutcome {
     // the connection the tick asked last is the one to condemn (see `TICK_CONNECTION`)
     let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let tick = TICK_CONNECTION.scope(
@@ -17622,7 +17717,7 @@ async fn session_tick_within(
         ask_the_session_gates(state, user_id, recheck),
     );
     match tokio::time::timeout(limit, tick).await {
-        Ok(verdict) => verdict,
+        Ok(outcome) => outcome,
         Err(_elapsed) => {
             // (the tick future is gone, its share of the connection with it)
             let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
@@ -17644,7 +17739,7 @@ async fn session_tick_within(
                     "session re-check got no answer from the database within its bound (still stalled)",
                 );
             }
-            SessionVerdict::Keep
+            TickOutcome::unanswered()
         }
     }
 }
@@ -17654,7 +17749,7 @@ async fn ask_the_session_gates(
     state: &AppState,
     user_id: Uuid,
     recheck: &SessionRecheck,
-) -> SessionVerdict {
+) -> TickOutcome {
     let stored_admin = match read_account_standing(state, &user_id).await {
         Ok(AccountRow::Stored { is_admin }) => is_admin,
         // no row: no platform authority either (the user is not known to us)
@@ -17676,7 +17771,7 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session re-check could not read the account status; keeping the session until the next tick",
             );
-            return SessionVerdict::Keep;
+            return TickOutcome::unanswered();
         }
         Err(err) => {
             tracing::info!(
@@ -17684,19 +17779,19 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session invalidated mid-flight (user blocked/deleted); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
         }
     };
     let (server_id, gate) = match recheck {
         SessionRecheck::PlatformAdmin => {
             if stored_admin {
-                return SessionVerdict::Keep;
+                return TickOutcome::answered(SessionVerdict::Keep);
             }
             tracing::info!(
                 user_id = %user_id,
                 "session invalidated mid-flight (platform admin role withdrawn); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
         }
         SessionRecheck::RemoteControl { server_id, auth } => {
             let auth = current_authority(user_id, auth, stored_admin);
@@ -17756,7 +17851,13 @@ async fn ask_the_session_gates(
             )
         }
     };
-    gate_verdict(user_id, server_id, gate)
+    // a gate that could not ask (a failed lookup: 500, an unreadable status: 503) kept the
+    // session without deciding anything: that tick was not answered
+    let answered = !matches!(&gate, Err(err) if !is_access_refusal(err));
+    TickOutcome {
+        verdict: gate_verdict(user_id, server_id, gate),
+        answered,
+    }
 }
 
 /// The authority a session holds at this tick (VEZHA-219): the one captured at its upgrade,
@@ -17811,13 +17912,95 @@ fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) ->
 /// Resolves when a tick decides the session must end (never otherwise). Shared by the
 /// WebSocket wrapper below and the SSE stream (`take_until`).
 async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+    session_watchdog_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
+}
+
+/// `session_watchdog` with the bound of one tick as a parameter (the tests use a short one).
+async fn session_watchdog_within(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+    tick_limit: StdDuration,
+) {
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
+    let mut grace = UnansweredTicks::default();
     loop {
         interval.tick().await;
-        if session_tick(&state, user_id, &recheck).await == SessionVerdict::End {
+        let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+        let verdict = grace.after_tick(
+            outcome,
+            state.session_unanswered_tick_limit,
+            recheck.holds_admin_authority(),
+        );
+        if verdict == SessionVerdict::End {
+            if outcome.verdict == SessionVerdict::Keep {
+                tracing::warn!(
+                    user_id = %user_id,
+                    unanswered_ticks = grace.count,
+                    limit = state.session_unanswered_tick_limit,
+                    "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
+                );
+            }
             return;
         }
+    }
+}
+
+/// The default of `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): the number of CONSECUTIVE
+/// watchdog ticks that could not be answered (the database could not be asked) after which the
+/// session of a non-administrator ends. 5 ticks of 60 s = about 5 minutes of outage. This is
+/// the conservative default of a decision that is the OWNER'S (VEZHA-214 left it open: without
+/// a bound a user revoked while a session-holding process cannot reach the database keeps the
+/// session for the outage plus up to a minute; a bound also ends sessions that a short
+/// outage should not). It is changed with the environment variable, no rebuild: a larger number
+/// is a longer grace, 0 turns the bound off (the behaviour before VEZHA-214).
+const DEFAULT_SESSION_UNANSWERED_TICK_LIMIT: u32 = 5;
+
+/// The largest value of `SESSION_UNANSWERED_TICK_LIMIT`: 1440 ticks of 60 s = one day. Start-up
+/// refuses more (a typo such as 100000 would be "never" by another name).
+const MAX_SESSION_UNANSWERED_TICK_LIMIT: u32 = 1440;
+
+/// Reads `SESSION_UNANSWERED_TICK_LIMIT`: unset or blank = the default, otherwise a whole number
+/// from 0 (no bound) to `MAX_SESSION_UNANSWERED_TICK_LIMIT`; anything else is an error that
+/// stops the start-up (the same rule as `TRUSTED_PROXY_COUNT`).
+fn parse_session_unanswered_tick_limit(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_SESSION_UNANSWERED_TICK_LIMIT);
+    };
+    match raw.parse::<u32>() {
+        Ok(limit) if limit <= MAX_SESSION_UNANSWERED_TICK_LIMIT => Ok(limit),
+        _ => Err(format!(
+            "SESSION_UNANSWERED_TICK_LIMIT must be a whole number from 0 (no bound) to \
+             {MAX_SESSION_UNANSWERED_TICK_LIMIT} (consecutive 60 s watchdog ticks that could not \
+             reach the database before a non-administrator's session ends), got {raw:?}"
+        )),
+    }
+}
+
+/// The count of consecutive unanswered ticks of ONE session (VEZHA-214).
+#[derive(Default)]
+struct UnansweredTicks {
+    count: u32,
+}
+
+impl UnansweredTicks {
+    /// Takes the outcome of a tick and decides: a tick that decided something ends or keeps the
+    /// session as it said and RESETS the count (the database answered, so the revocation check
+    /// works again); an unanswered one adds to the count and ends the session of a
+    /// non-administrator once the count reaches `limit` (0 = no bound). `admin` sessions
+    /// (`SessionRecheck::holds_admin_authority`) are never ended by the count: their tunnels
+    /// are the repair terminals of an outage.
+    fn after_tick(&mut self, outcome: TickOutcome, limit: u32, admin: bool) -> SessionVerdict {
+        if outcome.answered {
+            self.count = 0;
+            return outcome.verdict;
+        }
+        self.count = self.count.saturating_add(1);
+        if limit > 0 && self.count >= limit && !admin {
+            return SessionVerdict::End;
+        }
+        outcome.verdict
     }
 }
 
