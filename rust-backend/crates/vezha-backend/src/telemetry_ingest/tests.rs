@@ -1025,3 +1025,23 @@ fn unicode_whitespace_around_a_reserved_name_is_trimmed_and_a_zero_width_prefix_
         assert!(!is_reserved_metric_key(key), "{key:?}");
     }
 }
+
+#[test]
+fn the_documented_caps() {
+    // The numbers of the module documentation and of TESTING.md: a change of one is a decision,
+    // made here and there together.
+    assert_eq!(MAX_METRICS_PER_SAMPLE, 10_000);
+    assert_eq!(NATS_METRICS_BUDGET_BYTES, 900_000);
+    assert!(
+        NATS_METRICS_BUDGET_BYTES < 1_048_576,
+        "under the default `max_payload` of a NATS server (1 MiB), with room for the envelope"
+    );
+    assert_eq!(MAX_LIST_ENTRIES, 5_000);
+    assert_eq!(MAX_METRICS_PER_GROUP, 100);
+    assert_eq!(MAX_METRIC_KEY_BYTES, 256);
+    assert_eq!(MAX_LABELS, 32);
+    assert_eq!(MAX_LABEL_KEY_BYTES, 128);
+    assert_eq!(MAX_LABEL_VALUE_BYTES, 4_096);
+    assert_eq!(MAX_GROUP_ID_BYTES, 1_024);
+    assert_eq!(MAX_SESSION_ID_BYTES, 256);
+}

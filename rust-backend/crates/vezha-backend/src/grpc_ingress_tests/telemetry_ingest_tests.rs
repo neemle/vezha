@@ -763,3 +763,32 @@ async fn a_session_id_over_the_limit_drops_the_frame_and_the_stream_stays_open()
     assert!(hub.is_online(server).await);
     let _keep = (&agent, &t.metrics);
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn postgres_refuses_a_nul_in_a_metric_key_which_is_why_the_ingress_drops_it() {
+    // The premise of `a_metric_key_with_a_nul_is_dropped_...`: the evaluator writes the metrics
+    // of a sample in ONE `INSERT`, and a text value with a NUL fails it, taking the valid rows
+    // of the sample with it.
+    let t = telemetry_world().await;
+    let nul_key = "bad\0key".to_string();
+    let refused = t
+        .metrics_db
+        .execute(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, labels_json) \
+             VALUES ('s', 'ok', 1.0, ''), ('s', $1, 2.0, '')",
+            &[&nul_key],
+        )
+        .await;
+    assert!(refused.is_err(), "a NUL in text is refused by Postgres");
+    let stored: i64 = t
+        .metrics_db
+        .query_one(
+            "SELECT COUNT(*) FROM metric_samples WHERE server_id = 's'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 0, "the valid row of the same INSERT is lost too");
+}
