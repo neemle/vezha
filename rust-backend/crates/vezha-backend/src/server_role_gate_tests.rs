@@ -736,7 +736,11 @@ fn only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome() {
         "the client-visible text is part of the contract with the audit"
     );
     for message in ["Send to agent failed", "irrelevant", ""] {
-        assert_eq!(unknown_outcome_reason(&hub_error(message)), None, "{message}");
+        assert_eq!(
+            unknown_outcome_reason(&hub_error(message)),
+            None,
+            "{message}"
+        );
     }
     // the relay's reply subscription closed after the publish
     assert_eq!(

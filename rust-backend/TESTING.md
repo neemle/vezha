@@ -848,16 +848,24 @@ an agent that is really connected to the hub.
   is metadata only, there is no column for it); (c) no row when the command never left (no agent: 502
   `0x000D0011`, a failed publish), when the agent said `success: false` (500 `0x000D0033`) or refused
   inside a success (`{"ok": false, ...}`, a bare `error`), and, a decision recorded here, when the agent
-  answered that nothing changed: a watch delete `{"ok": true, "note": "watch did not exist"}` and a
-  snapshot run `{"ok": true, "started": false, "busy": true}`. Why not audited as no-ops: an audit row is
+  answered that nothing changed: a watch delete `{"ok": true, "note": "watch did not exist"}`, a
+  forensic delete `{"ok": true, "note": "report not found"}` (added by the QA: same kind of reply) and a
+  snapshot run `{"ok": true, "started": false, "busy": true}` (the diff delete answers a plain
+  `{"ok": true}` whether the report existed or not, so it cannot be told and is audited). Why not audited as no-ops: an audit row is
   the record of an action on the host, those two replies are accepted but nothing happened, the policy
   already leaves out a refusal and an agent failure for the same reason, a row "watch deleted" for a
   watch that was not there would mislead whoever reads it, and the caller gets the note in the reply it
   is shown; to record them instead, drop the `agent_reply_changed_nothing` condition and give the row
   `"outcome": "noop"`. **Refused callers are NOT recorded** (a role or membership 403 stops before
-  anything is sent; whether to audit attempts at all stays with VEZHA-142). Left alone: 500
-  `0x000D0008` (the hub lost the waiter, or failed to send) is not told apart by code, so it is not
-  recorded either. Tests (suite 5, DB):
+  anything is sent; whether to audit attempts at all stays with VEZHA-142). The 500 `0x000D0008` is
+  shared by two hub errors: `Send to agent failed` (the command never left: no row) and `Command
+  waiter dropped` (the command was sent: the row, `"reason": "reply_lost"`, told apart by the hub's
+  text, which is a constant of `grpc_modes.rs` used on both sides; the client sees the same code and
+  text as before). The relay's 502 `0x000D0014` (the reply subscription closed after the publish) is
+  `reply_lost` too. An agent that disconnects while a command is out does NOT drop the waiter (it
+  stays registered, only `await_result` removes it): the call ends in the 30 s 504 and leaves the
+  `timeout` row (`an_agent_that_disconnects_mid_command_leaves_a_timeout_row`); the waiter is dropped
+  only when the hub itself is. Tests (suite 5, DB):
   `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
   `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
   `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` (both shapes),

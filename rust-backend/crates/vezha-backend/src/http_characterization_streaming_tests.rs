@@ -8516,7 +8516,11 @@ async fn integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknow
     use super::characterization::AgentReply;
     for (reply, code, agent_text) in [
         (AgentReply::NotJson, "0x000D0034", "this is not json"),
-        (AgentReply::BadEnvelope, "0x00FF000D", "this is not an envelope"),
+        (
+            AgentReply::BadEnvelope,
+            "0x00FF000D",
+            "this is not an envelope",
+        ),
     ] {
         let dirs = TestDirs::create();
         let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
@@ -8870,7 +8874,9 @@ async fn integrity_write_routes_refuse_every_credential_that_is_no_identity() {
             ),
             (
                 "static scrape-style bearer",
-                with_body(TestRequest::new(route.method, &path).bearer("static-scrape-token-for-qa")),
+                with_body(
+                    TestRequest::new(route.method, &path).bearer("static-scrape-token-for-qa"),
+                ),
             ),
             (
                 "expired Owner bearer",
@@ -8882,7 +8888,10 @@ async fn integrity_write_routes_refuse_every_credential_that_is_no_identity() {
                     TestRequest::new(route.method, &path).header("authorization", "Basic dTpw"),
                 ),
             ),
-            ("no credential", with_body(TestRequest::new(route.method, &path))),
+            (
+                "no credential",
+                with_body(TestRequest::new(route.method, &path)),
+            ),
         ];
         for (label, request) in requests {
             let response = built.app.fetch(request).await;
@@ -8966,7 +8975,10 @@ async fn a_manager_reaches_only_the_non_blinding_commands_and_a_create_never_nam
     kept.sort_unstable();
     assert_eq!(types, kept);
     for blinding in [26, 27] {
-        assert!(!types.contains(&blinding), "a Manager sent command {blinding}");
+        assert!(
+            !types.contains(&blinding),
+            "a Manager sent command {blinding}"
+        );
     }
 }
 
@@ -9001,6 +9013,49 @@ async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
         response.text()
     );
     assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    // and the row reads back through the audit route as the platform admin and the Owner, with the
+    // fixed vocabulary only; a Manager may not read the log at all
+    for who in [Who::Admin, Who::Owner] {
+        let response = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        let items = response.json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let row = items
+            .iter()
+            .find(|item| item["action"] == route.action)
+            .unwrap_or_else(|| panic!("{who:?}: no {} row in {items:?}", route.action));
+        assert_eq!(row["metadata"]["outcome"], "unknown", "{who:?}: {row}");
+        assert_eq!(row["metadata"]["reason"], "timeout", "{who:?}: {row}");
+        assert!(!row.to_string().contains("Command timed out"), "{row}");
+    }
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        response.text()
+    );
 }
 
 #[tokio::test]

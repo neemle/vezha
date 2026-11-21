@@ -969,7 +969,9 @@ async fn start_stubs(env: Env) -> Stubs {
                     AgentReply::NoOp => (
                         true,
                         match command_type.as_i64() {
-                            Some(26) => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+                            Some(26) => {
+                                serde_json::json!({"ok": true, "note": "watch did not exist"})
+                            }
                             Some(23) => serde_json::json!({"ok": true, "note": "report not found"}),
                             Some(33) => {
                                 serde_json::json!({"ok": true, "started": false, "busy": true})

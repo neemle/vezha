@@ -18139,9 +18139,7 @@ async fn run_agent_json_command_audited(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let outcome = run_agent_json_command(state, server_id, cmd_type, params).await;
     let metadata = match &outcome {
-        Ok(Json(reply))
-            if agent_reply_accepted(reply) && !agent_reply_changed_nothing(reply) =>
-        {
+        Ok(Json(reply)) if agent_reply_accepted(reply) && !agent_reply_changed_nothing(reply) => {
             Some(audit.metadata.clone())
         }
         Ok(_) => None,
