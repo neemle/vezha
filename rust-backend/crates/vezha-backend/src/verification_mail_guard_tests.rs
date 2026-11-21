@@ -103,7 +103,10 @@ fn the_startup_note_says_the_source_budget_is_inactive_without_a_proxy_count() {
         None,
         "the per-source budget is off: nothing to say"
     );
-    assert_eq!(VerificationMailLimits::default().startup_note(0), Some(note));
+    assert_eq!(
+        VerificationMailLimits::default().startup_note(0),
+        Some(note)
+    );
 }
 
 fn config_with(pairs: &[(&'static str, &'static str)]) -> anyhow::Result<AppConfig> {
