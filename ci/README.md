@@ -144,7 +144,8 @@ then the only red step.
   lines. The other CRLF files in the index (`.gitignore`, `agent/Cargo.toml`, `agent/src/process/docker.rs`
   and five frontend files) are not scripts and break no tooling.
 - The `ci/baselines/` floors are refreshed at the train gate, not by these tickets (the agent clippy
-  baseline 28/22 is stale against the real 27/21, the agent test floor 87 is far below the real count).
+  baseline 28/22 is stale against the real 27/21, and the agent test floor 116 is below the 119 tests of
+  the merged tree).
 - Optional: `.gitattributes` `eol` rules for `.github/**`, `*.toml` and `*.rs` (the meta-check tolerates
   CRLF there, so it is hygiene only).
 
