@@ -522,9 +522,9 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
         KEEP
     );
     assert_eq!(
-        answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0009_0001),
+        answer(StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
         KEEP,
-        "pool cannot connect"
+        "pool cannot connect (a 503 since VEZHA-214)"
     );
     assert_eq!(
         answer(StatusCode::INTERNAL_SERVER_ERROR, 0x0003_0023),
@@ -586,7 +586,13 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
         let err = has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Surface)
             .await
             .expect_err("the watchdog is told the lookup failed");
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR, "{round}");
+        // a failed statement is the lookup's own 500; no connection is the pool's 503 (VEZHA-214)
+        let expected = if round == "no connection" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        assert_eq!(err.status, expected, "{round}");
         assert!(!is_access_refusal(&err), "{round}: not a refusal");
     }
     assert_eq!(
@@ -1744,7 +1750,7 @@ async fn outage_then_revocation(kind: Kind) {
     tokio::time::sleep(StdDuration::from_millis(200)).await;
     assert!(
         !task.is_finished(),
-        "{kind:?}: the outage lasts, so does the session (no bound: VEZHA-214)"
+        "{kind:?}: the outage lasts, so does the session (2 unanswered ticks, below the limit: VEZHA-214)"
     );
 
     // the database is back: the next tick sees the removal
@@ -1850,7 +1856,7 @@ async fn blackhole_then_revocation(kind: Kind) {
     tokio::time::sleep(StdDuration::from_millis(200)).await;
     assert!(
         !task.is_finished(),
-        "{kind:?}: the outage lasts, so does the session (no bound: VEZHA-214)"
+        "{kind:?}: the outage lasts, so does the session (2 unanswered ticks, below the limit: VEZHA-214)"
     );
 
     // the network is back: the next tick can reach the database and closes the revoked session
@@ -1873,6 +1879,149 @@ async fn db_a_blackhole_cannot_hold_a_removed_admins_tunnel_past_the_first_tick_
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_blackhole_cannot_hold_a_removed_members_stream_past_the_first_tick_that_can_ask() {
     blackhole_then_revocation(Kind::Stream).await;
+}
+
+/// VEZHA-214 against the real database: the bound on the unanswered ticks, with the limit at 3.
+/// A cut database; a member's (Viewer's) stream and its count: two unanswered ticks, an answered
+/// one (the database is back: the member is still a member, so the session is kept and the count
+/// is RESET), two more unanswered ones (4 in all, but not 3 in a row: still open), and the third
+/// in a row ends it. Five administrators' sessions (the Admin's tunnel, the Admin's stream with
+/// full command lines, a platform admin's dashboard socket and stream, an Admin member's
+/// tunnel) are open throughout, through the answered tick too.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_unanswered_ticks_end_a_members_session_at_the_limit_an_answer_resets_and_admins_stay() {
+    let (db, _client, users, _cluster, _other, server) = DatabaseWorld::seed(false).await;
+    let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
+    let app = TestApp::builder()
+        .database_through(db, endpoint.url())
+        .build()
+        .await;
+    let pool = app.state.business_db.clone().unwrap();
+    let mut state = (*app.state).clone();
+    state.session_unanswered_tick_limit = 3;
+    let state = Arc::new(state);
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    let auth = |name: &str, is_admin: bool| AuthContext {
+        user_id: users[name],
+        is_admin,
+    };
+    let viewer = users["viewer"];
+    let member_stream = tokio::spawn(session_watchdog(
+        state.clone(),
+        viewer,
+        stream_recheck(Kind::Stream, server, auth("viewer", false)),
+    ));
+    let admins = vec![
+        (
+            "admin tunnel",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["admin"],
+                SessionRecheck::RemoteControl {
+                    server_id: server,
+                    auth: auth("admin", false),
+                },
+                std::future::pending::<()>(),
+            )),
+        ),
+        (
+            "admin stream with command lines",
+            tokio::spawn(session_watchdog(
+                state.clone(),
+                users["admin"],
+                stream_recheck(Kind::StreamWithCommandLines, server, auth("admin", false)),
+            )),
+        ),
+        (
+            "platform dashboard",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["platform"],
+                SessionRecheck::PlatformAdmin,
+                std::future::pending::<()>(),
+            )),
+        ),
+        (
+            "platform stream",
+            tokio::spawn(session_watchdog(
+                state.clone(),
+                users["platform"],
+                stream_recheck(Kind::Stream, server, auth("platform", true)),
+            )),
+        ),
+        (
+            "owner tunnel",
+            tokio::spawn(run_ws_with_session_watchdog(
+                state.clone(),
+                users["owner"],
+                SessionRecheck::RemoteControl {
+                    server_id: server,
+                    auth: auth("owner", false),
+                },
+                std::future::pending::<()>(),
+            )),
+        ),
+    ];
+    // let the watchdogs create their intervals before the clock moves
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    // a tick that gets through (each of the six sessions asks) and one that cannot
+    let tick = || async {
+        let_the_watchdog_run().await;
+        tokio::time::sleep(StdDuration::from_millis(500)).await;
+    };
+    endpoint.cut();
+    wait_until_closed(&pool).await;
+    tick().await;
+    tick().await;
+    assert!(!member_stream.is_finished(), "2 unanswered ticks: kept");
+
+    endpoint.restore();
+    tick().await;
+    assert!(
+        !member_stream.is_finished(),
+        "the database answered: the member is still a member, the session stays"
+    );
+
+    endpoint.cut();
+    wait_until_closed(&pool).await;
+    tick().await;
+    tick().await;
+    assert!(
+        !member_stream.is_finished(),
+        "2 unanswered ticks after an answered one: the count was reset, not 4 in a row"
+    );
+    tick().await;
+    assert!(
+        member_stream.is_finished(),
+        "the 3rd unanswered tick in a row ends the member's session"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("SESSION_UNANSWERED_TICK_LIMIT")
+            && log.contains(&viewer.to_string())
+            && log.contains("unanswered_ticks=3"),
+        "the end is logged: {log}"
+    );
+
+    // the outage goes on, far past the limit: the administrators' sessions stay
+    for _ in 0..4 {
+        tick().await;
+    }
+    for (name, task) in &admins {
+        assert!(!task.is_finished(), "{name}: exempt from the bound");
+    }
+    // and they are still decided by a tick that can ask: the database is back, the sessions
+    // are all still authorised
+    endpoint.restore();
+    tick().await;
+    for (name, task) in &admins {
+        assert!(!task.is_finished(), "{name}: still authorised, still open");
+    }
+    for (_, task) in admins {
+        task.abort();
+    }
 }
 
 /// The tick itself, on the pool the application uses, through a network that drops packets: the

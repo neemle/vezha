@@ -3,7 +3,7 @@
   "info": {
     "title": "Vezha Business API",
     "version": "v1",
-    "description": "Monitoring platform API — cluster management, alert rules, incidents, notifications, and platform admin governance."
+    "description": "Monitoring platform API — cluster management, alert rules, incidents, notifications, and platform admin governance. Any route that reads the database answers 503 with a Retry-After header while the database cannot answer."
   },
   "tags": [
     {"name": "Auth", "description": "OIDC token delegation endpoints"},
@@ -31,6 +31,15 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT"
+      }
+    },
+    "responses": {
+      "ServiceUnavailable": {
+        "description": "A dependency of the request (the database) cannot answer right now. Any route that reads the database can answer this; retry after the number of seconds in Retry-After. The code in the body names the cause (0x00090001: no database connection; 0x00010028: the account status cannot be read).",
+        "headers": {
+          "Retry-After": {"description": "Seconds to wait before retrying", "schema": {"type": "integer"}}
+        },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
       }
     },
     "schemas": {
@@ -651,7 +660,8 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
         "responses": {
           "200": {"description": "Authenticated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthResponse"}}}},
-          "401": {"description": "Invalid credentials", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "401": {"description": "Invalid credentials", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }
     },
@@ -663,7 +673,8 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RefreshRequest"}}}},
         "responses": {
           "200": {"description": "Token refreshed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthResponse"}}}},
-          "401": {"description": "Invalid or expired refresh token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "401": {"description": "Invalid or expired refresh token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }
     },

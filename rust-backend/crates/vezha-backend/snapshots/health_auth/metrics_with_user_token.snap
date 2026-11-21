@@ -16,5 +16,8 @@ vezha_total_clusters 0
 # HELP vezha_total_users Total users.
 # TYPE vezha_total_users gauge
 vezha_total_users 0
+# HELP vezha_db_up 1 when the last scrape could read the business database for the gauges, 0 when they are stale.
+# TYPE vezha_db_up gauge
+vezha_db_up 1
 # EOF
 <ends with a newline>

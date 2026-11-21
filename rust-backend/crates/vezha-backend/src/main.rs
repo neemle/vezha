@@ -69,6 +69,8 @@ mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
 #[cfg(test)]
+mod fail_silent_tests;
+#[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
@@ -95,6 +97,8 @@ mod notify;
 mod oidc_stub;
 #[cfg(test)]
 mod pg_test_harness;
+#[cfg(test)]
+mod pool_backoff_tests;
 mod proto;
 #[cfg(test)]
 mod redis_stub;
@@ -102,6 +106,8 @@ mod redis_stub;
 mod route_inventory_tests;
 #[cfg(test)]
 mod server_role_gate_tests;
+#[cfg(test)]
+mod session_grace_tests;
 #[cfg(test)]
 mod snapshot;
 #[cfg(test)]
@@ -216,16 +222,90 @@ struct PoolHealth {
     /// the last of them minutes late (VEZHA-218: a condemned connection makes every caller
     /// try, and the database it stalled on is likely to be the one that does not answer).
     connect_failures: std::sync::atomic::AtomicU64,
+    /// The short hold-off after a reconnect that FAILED (VEZHA-214, see [`ReconnectBackoff`]).
+    backoff: ReconnectBackoff,
+    /// The bound of one reconnect attempt: `POSTGRES_CONNECT_TIMEOUT`, except in a test that
+    /// needs a short one (`PgPool::with_reconnect_settings`).
+    connect_limit: StdDuration,
 }
 
 impl PoolHealth {
     fn new() -> Arc<PoolHealth> {
+        Self::with_backoff(
+            ReconnectBackoff::new(RECONNECT_BACKOFF, Arc::new(Instant::now)),
+            POSTGRES_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn with_backoff(backoff: ReconnectBackoff, connect_limit: StdDuration) -> Arc<PoolHealth> {
         Arc::new(PoolHealth {
+            connect_limit,
             generation: std::sync::atomic::AtomicU64::new(1),
             stalled: std::sync::atomic::AtomicU64::new(0),
             reconnecting: tokio::sync::Mutex::new(()),
             connect_failures: std::sync::atomic::AtomicU64::new(0),
+            backoff,
         })
+    }
+}
+
+/// How long `PgPool::get` refuses to try the database again after a reconnect FAILED
+/// (VEZHA-214). The callers that queued on the failing attempt already share its failure
+/// (`PoolHealth::connect_failures`); this covers the ones that ask just AFTER it: against a
+/// database that does not answer each of them would make an attempt of its own, a whole connect
+/// bound (10 s) long, one after another under the reconnect lock (N callers: about N x 10 s,
+/// the last of them minutes late). Within this window they get the pool's 503 at once instead,
+/// and the first caller after it tries for all. Short on purpose: a database that comes back is
+/// never masked for longer than this (the `Retry-After` of the 503, 5 s, is longer, so a client
+/// that obeys it finds the pool willing to try). The owner may change it here (one place).
+#[cfg(not(test))]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(1);
+/// No hold-off in a test process, unless the test asks for one (`PgPool::with_reconnect_settings`):
+/// the suites cut a database and restore it and expect the very next request to reconnect, which
+/// the production window would refuse for a second (the same remedy as `POSTGRES_CONNECT_TIMEOUT`).
+/// The window itself is tested with its own value and a clock the test moves; a source check pins
+/// the production value.
+#[cfg(test)]
+const RECONNECT_BACKOFF: StdDuration = StdDuration::ZERO;
+
+/// The source of time of [`ReconnectBackoff`]: `Instant::now` in production, a test's own
+/// clock in the tests (they move it by hand instead of waiting).
+type BackoffClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A negative cache for the reconnect of a [`PgPool`]: remembers when the last reconnect failed
+/// and says, for `window` after that, that no new attempt should be made. A success clears it
+/// (`succeeded`), so a recovered database is used at once.
+struct ReconnectBackoff {
+    window: StdDuration,
+    clock: BackoffClock,
+    failed_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ReconnectBackoff {
+    fn new(window: StdDuration, clock: BackoffClock) -> Self {
+        Self {
+            window,
+            clock,
+            failed_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Is the last failure younger than the window?
+    fn holding_off(&self) -> bool {
+        let now = (self.clock)();
+        let failed_at = self.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        failed_at.is_some_and(|at| now.saturating_duration_since(at) < self.window)
+    }
+
+    /// A reconnect failed just now.
+    fn failed(&self) {
+        let now = (self.clock)();
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+
+    /// A connection was made: no memory of failures.
+    fn succeeded(&self) {
+        *self.failed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -259,14 +339,30 @@ impl PgPool {
         })
     }
 
+    /// TEST-ONLY: the same pool with its own reconnect bound, hold-off window and clock (a test
+    /// cannot wait 10 s per attempt, nor wait out the window, and moves the clock by hand).
+    #[cfg(test)]
+    fn with_reconnect_settings(
+        mut self,
+        connect_limit: StdDuration,
+        backoff_window: StdDuration,
+        clock: BackoffClock,
+    ) -> Self {
+        self.health =
+            PoolHealth::with_backoff(ReconnectBackoff::new(backoff_window, clock), connect_limit);
+        self
+    }
+
     /// Puts `new_client` in place of the connection of the pool (a brief write lock: no
-    /// statement runs under it).
+    /// statement runs under it). A connection was made, so the hold-off after a failed
+    /// reconnect is over.
     async fn install(&self, new_client: tokio_postgres::Client) {
         let mut guard = self.client.write().await;
         *guard = Arc::new(new_client);
         self.health
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.health.backoff.succeeded();
     }
 
     /// The identity of the connection the pool holds now (it changes with every replacement).
@@ -346,13 +442,18 @@ impl PgPool {
         {
             // the reconnect this caller waited for failed: that is its answer too (see
             // `PoolHealth::connect_failures`); the next caller after it tries again
-            return Err(ApiError::internal(
-                0x00090001,
-                "database temporarily unavailable",
-            ));
+            return Err(ApiError::pool_unavailable());
+        }
+        if self.health.backoff.holding_off() {
+            // a reconnect failed a moment ago (`RECONNECT_BACKOFF`): no attempt of this caller's
+            // own, which against a database that does not answer would last the whole connect
+            // bound; the first caller after the window tries for everybody
+            tracing::debug!("database reconnect held off after a recent failure");
+            return Err(ApiError::pool_unavailable());
         }
         info!("reconnecting to database");
-        match connect_postgres(&self.conn_str, "reconnect").await {
+        match connect_postgres_within(&self.conn_str, "reconnect", self.health.connect_limit).await
+        {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database reconnected");
@@ -366,10 +467,8 @@ impl PgPool {
                 self.health
                     .connect_failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(ApiError::internal(
-                    0x00090001,
-                    "database temporarily unavailable",
-                ));
+                self.health.backoff.failed();
+                return Err(ApiError::pool_unavailable());
             }
         }
         let current = self.client.read().await;
@@ -387,12 +486,15 @@ impl PgPool {
     /// error from a connection that died mid-operation).
     pub async fn force_reconnect(&self) {
         let _reconnecting = self.health.reconnecting.lock().await;
-        match connect_postgres(&self.conn_str, "force-reconnect").await {
+        match connect_postgres_within(&self.conn_str, "force-reconnect", self.health.connect_limit)
+            .await
+        {
             Ok(new_client) => {
                 self.install(new_client).await;
                 info!("database force-reconnected");
             }
             Err(e) => {
+                self.health.backoff.failed();
                 warn!(e = %format_args!("{e:#}"), "database force-reconnect failed");
             }
         }
@@ -426,6 +528,9 @@ struct AppState {
     /// Who counts as the caller of an HTTP request: the TCP peer, or an entry of
     /// `X-Forwarded-For` counted from the right (`TRUSTED_PROXY_COUNT`, VEZHA-209).
     client_ip: Arc<client_ip::ClientIpPolicy>,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
+    /// reach the database after which a non-administrator's session ends; 0 = no bound.
+    session_unanswered_tick_limit: u32,
 }
 
 #[derive(Clone)]
@@ -3529,6 +3634,9 @@ struct AppConfig {
     /// `TRUSTED_PROXY_COUNT` (VEZHA-209): the number of reverse proxies in front of the
     /// HTTP API; 0 (the default) trusts no forwarded header.
     trusted_proxy_count: usize,
+    /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214, see [`DEFAULT_SESSION_UNANSWERED_TICK_LIMIT`]):
+    /// 5 when unset, 0 = no bound.
+    session_unanswered_tick_limit: u32,
 }
 
 /// What the start-up says about where the agents download their upgrade from.
@@ -3639,9 +3747,13 @@ impl AppConfig {
         let trusted_proxy_count =
             client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())
                 .map_err(|message| anyhow!(message))?;
+        let session_unanswered_tick_limit =
+            parse_session_unanswered_tick_limit(lookup("SESSION_UNANSWERED_TICK_LIMIT").as_deref())
+                .map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
+            session_unanswered_tick_limit,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
@@ -3681,6 +3793,7 @@ async fn build_app_state_from(
         dev_upgrade_url_from_headers,
         production,
         trusted_proxy_count,
+        session_unanswered_tick_limit,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3791,6 +3904,7 @@ async fn build_app_state_from(
         public_base_url,
         dev_upgrade_url_from_headers,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
+        session_unanswered_tick_limit,
     }))
 }
 
@@ -4307,28 +4421,7 @@ async fn serve_metrics(
     let agent_count = state.agent_hub.connected_count().await;
     state.metrics.connected_agents.set(agent_count as i64);
 
-    // Update DB-derived gauges
-    if let Some(ref pool) = state.business_db {
-        if let Ok(client) = pool.get().await {
-            if let Ok(row) = client
-                .query_one(
-                    "SELECT \
-                     (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
-                     (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
-                     (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
-                    &[],
-                )
-                .await
-            {
-                let servers: i64 = row.get("servers");
-                let clusters: i64 = row.get("clusters");
-                let users: i64 = row.get("users");
-                state.metrics.total_servers.set(servers);
-                state.metrics.total_clusters.set(clusters);
-                state.metrics.total_users.set(users);
-            }
-        }
-    }
+    refresh_db_gauges(&state).await;
 
     let body = state.metrics.encode();
     Ok((
@@ -4339,6 +4432,50 @@ async fn serve_metrics(
         )],
         body,
     ))
+}
+
+/// Update the DB-derived gauges of `/metrics` from the business database (no database, no
+/// update). A scrape that cannot read them (VEZHA-214: the pool has no connection or the
+/// statement fails) keeps serving, as before, the LAST values of the gauges, and now says so:
+/// `vezha_db_up` is 0 while they are stale and 1 when the last scrape could read them. The
+/// existing gauges keep their names and values. The first failure after a good scrape is
+/// logged once at warn, and the recovery at info, not one line per scrape of an outage.
+async fn refresh_db_gauges(state: &AppState) {
+    let Some(ref pool) = state.business_db else {
+        return;
+    };
+    let read = async {
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| format!("pool: 0x{:08X}", e.code))?;
+        let row = client
+            .query_one(
+                "SELECT \
+                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
+                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
+                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("query: {e}"))?;
+        Ok::<(i64, i64, i64), String>((row.get("servers"), row.get("clusters"), row.get("users")))
+    };
+    match read.await {
+        Ok((servers, clusters, users)) => {
+            state.metrics.total_servers.set(servers);
+            state.metrics.total_clusters.set(clusters);
+            state.metrics.total_users.set(users);
+            if state.metrics.db_up.set(1) == 0 {
+                info!("metrics: the database answers again; the gauges are fresh");
+            }
+        }
+        Err(cause) => {
+            if state.metrics.db_up.set(0) != 0 {
+                warn!(%cause, "metrics: the database could not be read; serving the last gauges (vezha_db_up 0)");
+            }
+        }
+    }
 }
 
 async fn metrics_empty() -> (StatusCode, &'static str) {
@@ -10940,6 +11077,13 @@ fn default_prometheus_minutes() -> i64 {
     5
 }
 
+/// Is `presented` the configured static scrape token? An empty configured token never matches
+/// (an unset-looking variable must not let an empty bearer in), and the comparison has no early
+/// exit on the first differing byte (`constant_time_eq`, VEZHA-214: it was a plain `==`).
+fn is_static_prometheus_token(configured: &str, presented: &str) -> bool {
+    !configured.is_empty() && constant_time_eq(configured.as_bytes(), presented.as_bytes())
+}
+
 /// Authenticate for Prometheus endpoints.
 /// Supports both OIDC tokens and static Prometheus bearer tokens.
 /// For static tokens, the user_id in the URL path is trusted (the token just proves the
@@ -10954,7 +11098,7 @@ async fn require_prometheus_auth(
 
     // Check if this is a static Prometheus token
     if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
-        if !static_token.is_empty() && token == static_token {
+        if is_static_prometheus_token(&static_token, token) {
             // Static token matches — return a synthetic admin auth context
             // The caller is responsible for scoping by user_id / server_id in the URL
             return Ok(AuthContext {
@@ -13302,7 +13446,53 @@ async fn write_audit_log(
     .await;
 
     if let Err(e) = result {
-        warn!(%e, %action, "audit_log write failed on primary connection");
+        record_audit_write_failure(action, &format!("insert failed: {e}"));
+    }
+}
+
+/// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,
+/// the running total is in the line) and logged at ERROR, so a gap in the audit trail is
+/// visible to an operator instead of silent. Never fails the request or the session that asked
+/// for the row, and never carries the row's content (the metadata of a terminal row is the
+/// typed command line): only the action, the cause and the count. `cause` must not hold
+/// content either: it is the pool's message or the database's own error text.
+fn record_audit_write_failure(action: &str, cause: &str) {
+    let total = metrics::audit_write_failures().inc() + 1;
+    error!(%action, %cause, failures_total = total, "audit row NOT written");
+}
+
+/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
+/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
+/// not connect dropped them without a trace. Now that failure is recorded like a failed
+/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+async fn write_audit_log_on_pool(
+    pool: &PgPool,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    match pool.get().await {
+        Ok(db) => {
+            write_audit_log(
+                &db,
+                cluster_id,
+                actor_id,
+                action,
+                resource_type,
+                resource_id,
+                metadata_json,
+                ip,
+            )
+            .await;
+        }
+        Err(e) => record_audit_write_failure(
+            action,
+            &format!("no database connection (code 0x{:08X})", e.code),
+        ),
     }
 }
 
@@ -14473,10 +14663,25 @@ fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
+/// The effective license level of a server for DISPLAY: `None` for "no active license" and, as
+/// before, for a lookup that failed (an absent value is shown as "no data"). A gate that
+/// decides on the level must tell the two apart: [`try_effective_license_level`].
 async fn resolve_effective_license_level(
     client: &tokio_postgres::Client,
     server_id: Uuid,
 ) -> Option<String> {
+    try_effective_license_level(client, server_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The effective license level of a server: `Ok(None)` when no license is active (the server
+/// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
+async fn try_effective_license_level(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+) -> Result<Option<String>, tokio_postgres::Error> {
     let row = client
         .query_opt(
             "SELECT l.level FROM server_license_assignments sla \
@@ -14490,9 +14695,8 @@ async fn resolve_effective_license_level(
              ORDER BY sla.activates_at DESC LIMIT 1",
             &[&server_id],
         )
-        .await
-        .ok()?;
-    row.map(|r| r.get::<_, String>("level"))
+        .await?;
+    Ok(row.map(|r| r.get::<_, String>("level")))
 }
 
 fn server_to_response(server: &Server) -> ServerResponse {
@@ -16195,6 +16399,10 @@ fn validate_report_id(s: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Code of the 503 `require_total_license` answers when it cannot read the license level
+/// (VEZHA-214); the next free code of the 0x000D family.
+const ERR_LICENSE_LEVEL_UNAVAILABLE: u64 = 0x000D0047;
+
 async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
     let Some(ref pool) = state.business_db else {
         // In-memory store is used in dev/tests only; skip enforcement.
@@ -16202,9 +16410,18 @@ async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), 
     };
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
-    let level = resolve_effective_license_level(client, server_id)
-        .await
-        .unwrap_or_else(|| "Free".to_string());
+    // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
+    // the outage contract, not a 403 that tells a licensed user the license is missing
+    let level = match try_effective_license_level(client, server_id).await {
+        Ok(level) => level.unwrap_or_else(|| "Free".to_string()),
+        Err(err) => {
+            warn!(%server_id, error = %err, "license level lookup failed; answering 503");
+            return Err(ApiError::service_unavailable(
+                ERR_LICENSE_LEVEL_UNAVAILABLE,
+                "license level temporarily unavailable",
+            ));
+        }
+    };
     if level == "Total" {
         Ok(())
     } else {
@@ -16641,19 +16858,17 @@ async fn ws_terminal(
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalOpen",
-                        "Server",
-                        Some(server_id),
-                        Some(&open_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalOpen",
+                    "Server",
+                    Some(server_id),
+                    Some(&open_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
             run_ws_with_session_watchdog(
                 watchdog_state,
@@ -16664,19 +16879,17 @@ async fn ws_terminal(
             .await;
             let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalClose",
-                        "Server",
-                        Some(server_id),
-                        Some(&close_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalClose",
+                    "Server",
+                    Some(server_id),
+                    Some(&close_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
         }
     }))
@@ -16868,19 +17081,17 @@ impl TerminalAuditCtx {
             })
             .to_string();
 
-            if let Ok(db) = pool.get().await {
-                write_audit_log(
-                    &db,
-                    cluster_id,
-                    user_id,
-                    "TerminalCommand",
-                    "Server",
-                    Some(server_id),
-                    Some(&metadata),
-                    ip.as_deref(),
-                )
-                .await;
-            }
+            write_audit_log_on_pool(
+                &pool,
+                cluster_id,
+                user_id,
+                "TerminalCommand",
+                "Server",
+                Some(server_id),
+                Some(&metadata),
+                ip.as_deref(),
+            )
+            .await;
         });
     }
 
@@ -17932,8 +18143,10 @@ fn extract_streaming_token<'a>(
 /// Without it a session is authorised once, at its upgrade, and a user blocked, deleted,
 /// removed from the cluster or demoted mid-session keeps it until they close the tab.
 ///
-/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so that revoking a user takes
-/// effect within a minute) and asks our own database, in this order:
+/// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s). A revocation takes effect up to 60 s
+/// later while the database answers; during a database outage, at the next tick that can read the
+/// status (VEZHA-214; see the unanswered-tick limit below). It asks our own database, in this
+/// order:
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
@@ -17972,10 +18185,16 @@ fn extract_streaming_token<'a>(
 /// [`LookupFailure::Surface`]); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
 /// (a database that drops packets instead of refusing: the socket stays open and a statement
 /// waits for the operating system, minutes) is given up on and counts the same. All keep the
-/// session and ask again at the next tick, with NO bound on the number of such ticks, so a user
-/// revoked while this process cannot reach the database keeps the session for the length of the
-/// outage plus up to a minute (closing after N consecutive failed ticks instead is an open
-/// product decision, VEZHA-214). Only a 403 / 404 closes.
+/// session and ask again at the next tick. The number of such ticks IN A ROW is bounded for
+/// NON-administrators (VEZHA-214, `UnansweredTicks`, `SESSION_UNANSWERED_TICK_LIMIT`, 5 by
+/// default): at the limit the session ends with a log line; an answered tick resets the count.
+/// Administrators are exempt (`SessionRecheck::holds_admin_authority`: their tunnels are the
+/// repair terminals of the very outage), decided from what the session already holds, never from
+/// a query. So the revocation latency is up to 60 s while the database answers; during a database
+/// outage a non-administrator's session is kept for at most the limit's worth of ticks and an
+/// administrator's until the next tick that can read the status. This is a conservative default of an OWNER
+/// decision (the limit, and whether 0 = no bound is wanted, are the owner's to change by the
+/// variable). Only a 403 / 404 closes otherwise.
 ///
 /// It deliberately does NOT round-trip Keycloak's userinfo endpoint with the streaming-token
 /// snapshot from upgrade time: the access cookie has a 5-min TTL but sessions routinely run
@@ -18021,6 +18240,48 @@ enum SessionRecheck {
     },
 }
 
+impl SessionRecheck {
+    /// Does this session hold the authority of an administrator (VEZHA-214)? Such a session is
+    /// never ended by the count of unanswered ticks (`UnansweredTicks`): during an outage it is
+    /// what an operator repairs the platform with. Decided from what the session already holds,
+    /// never from a query (an outage is exactly when a query fails):
+    ///
+    /// * the platform-admin dashboard socket: a platform admin by definition;
+    /// * the terminal, VNC and docker-exec tunnels, and the history stream that uses their gate:
+    ///   their upgrade passed the Admin gate, which only a platform admin, a cluster Owner, an
+    ///   Admin member or a grant holder (counted as Owner) passes;
+    /// * the live-telemetry stream: a platform admin (`auth.is_admin`, from the upgrade), or a
+    ///   stream that shows full command lines, which is the same ladder (Owner, Admin, platform
+    ///   admin, grant holder, VEZHA-215) and is re-read here at every tick, so a stream that
+    ///   dropped to redacted lines after a demotion is an ordinary session from then on. A
+    ///   Manager's or a Viewer's stream is not an administrator's.
+    ///
+    /// The limits of that data: it is the authority of the UPGRADE (or the last tick that could
+    /// ask): a user demoted while the database is unreachable is still exempt until a tick can
+    /// ask, which then applies the demotion as ever. `admin_withdrawn` is what an answered tick
+    /// last found about the platform flag the session was captured with
+    /// (`UnansweredTicks::admin_withdrawn`, VEZHA-214 QA): a stream that stays open only because
+    /// its caller is a member (a Viewer or Manager who was a platform admin at the upgrade and no
+    /// longer is) must not keep the exemption of its upgrade through every later outage. The
+    /// tunnels need no such input (the Admin gate at the tick ended them), and a stream with full
+    /// command lines keeps the cluster's own Admin authority, which the tick re-reads.
+    fn holds_admin_authority(&self, admin_withdrawn: bool) -> bool {
+        match self {
+            SessionRecheck::PlatformAdmin | SessionRecheck::RemoteControl { .. } => true,
+            SessionRecheck::ServerAccess {
+                auth,
+                full_command_lines,
+                ..
+            } => {
+                (auth.is_admin && !admin_withdrawn)
+                    || full_command_lines
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(AtomicOrdering::SeqCst))
+            }
+        }
+    }
+}
+
 /// What one tick of the watchdog decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionVerdict {
@@ -18045,15 +18306,20 @@ fn is_access_refusal(err: &ApiError) -> bool {
 /// The bound also discards a slow answer that would have come: while every tick takes longer than
 /// this, a revoked session is kept, where the late answer used to close it. That is the price of
 /// not waiting for the operating system on a socket that never answers, and it only exists in an
-/// outage (VEZHA-214: no bound on the number of kept ticks).
+/// outage (a non-administrator's session ends after `SESSION_UNANSWERED_TICK_LIMIT` such ticks
+/// in a row, VEZHA-214).
 const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
-/// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
+/// One tick, bounded: the account status, then the gate of `recheck`; the verdict only. See
+/// `WS_REAUTH_INTERVAL`. The watchdog itself uses `session_tick_outcome_within` (it also needs to
+/// know whether the tick was answered, VEZHA-214), so this form exists for the tests.
+#[cfg(test)]
 async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck) -> SessionVerdict {
     session_tick_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
 }
 
-/// `session_tick` with the bound as a parameter (the tests use a short one).
+/// `session_tick` with the bound as a parameter (the tests use a short one). What follows
+/// describes the tick of `session_tick_outcome_within`, which does the work.
 ///
 /// A database that drops packets (no RST: a firewall, a dead route, a failed-over node) does
 /// not fail a statement, it never answers it, and the single connection of the pool is shared:
@@ -18069,12 +18335,60 @@ async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck)
 /// the pool is told (`PgPool::mark_stalled`) and the next `get()`, the next tick's first step,
 /// replaces the connection instead of reusing it. The first tick after the database is
 /// reachable again therefore asks on a fresh connection, and a revoked session is closed there.
+#[cfg(test)]
 async fn session_tick_within(
     state: &AppState,
     user_id: Uuid,
     recheck: &SessionRecheck,
     limit: StdDuration,
 ) -> SessionVerdict {
+    session_tick_outcome_within(state, user_id, recheck, limit)
+        .await
+        .verdict
+}
+
+/// What one tick decided, and whether it could ask at all (VEZHA-214: the watchdog counts the
+/// ticks that could not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickOutcome {
+    verdict: SessionVerdict,
+    /// `false`: the tick got no answer it could decide on (the account status could not be read,
+    /// the gate's lookup failed, or the bound ran out) and kept the session only for that reason.
+    answered: bool,
+    /// What this tick learned about the platform-admin flag the session was captured with:
+    /// `Some(true)` when the STORED flag is no longer set although the session holds it (a platform
+    /// admin demoted since the upgrade), `Some(false)` when it is still as captured, `None` when
+    /// the tick did not read it (or the flag is not part of what the session holds). The count
+    /// of unanswered ticks keeps the last thing learned (VEZHA-214 QA): an exemption read from the
+    /// upgrade alone would outlive a demotion that an answered tick had already seen.
+    admin_withdrawn: Option<bool>,
+}
+
+impl TickOutcome {
+    fn answered(verdict: SessionVerdict) -> Self {
+        Self {
+            verdict,
+            answered: true,
+            admin_withdrawn: None,
+        }
+    }
+
+    fn unanswered() -> Self {
+        Self {
+            verdict: SessionVerdict::Keep,
+            answered: false,
+            admin_withdrawn: None,
+        }
+    }
+}
+
+/// `session_tick_within` that also says whether the tick was answered (see [`TickOutcome`]).
+async fn session_tick_outcome_within(
+    state: &AppState,
+    user_id: Uuid,
+    recheck: &SessionRecheck,
+    limit: StdDuration,
+) -> TickOutcome {
     // the connection the tick asked last is the one to condemn (see `TICK_CONNECTION`)
     let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let tick = TICK_CONNECTION.scope(
@@ -18082,7 +18396,7 @@ async fn session_tick_within(
         ask_the_session_gates(state, user_id, recheck),
     );
     match tokio::time::timeout(limit, tick).await {
-        Ok(verdict) => verdict,
+        Ok(outcome) => outcome,
         Err(_elapsed) => {
             // (the tick future is gone, its share of the connection with it)
             let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
@@ -18104,7 +18418,7 @@ async fn session_tick_within(
                     "session re-check got no answer from the database within its bound (still stalled)",
                 );
             }
-            SessionVerdict::Keep
+            TickOutcome::unanswered()
         }
     }
 }
@@ -18114,7 +18428,7 @@ async fn ask_the_session_gates(
     state: &AppState,
     user_id: Uuid,
     recheck: &SessionRecheck,
-) -> SessionVerdict {
+) -> TickOutcome {
     let stored_admin = match read_account_standing(state, &user_id).await {
         Ok(AccountRow::Stored { is_admin }) => is_admin,
         // no row: no platform authority either (the user is not known to us)
@@ -18136,7 +18450,7 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session re-check could not read the account status; keeping the session until the next tick",
             );
-            return SessionVerdict::Keep;
+            return TickOutcome::unanswered();
         }
         Err(err) => {
             tracing::info!(
@@ -18144,19 +18458,26 @@ async fn ask_the_session_gates(
                 user_id = %user_id,
                 "session invalidated mid-flight (user blocked/deleted); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
+        }
+    };
+    // what the stored flag says about the platform authority the session was captured with
+    let admin_withdrawn = match recheck {
+        SessionRecheck::PlatformAdmin => None,
+        SessionRecheck::RemoteControl { auth, .. } | SessionRecheck::ServerAccess { auth, .. } => {
+            Some(auth.is_admin && !stored_admin)
         }
     };
     let (server_id, gate) = match recheck {
         SessionRecheck::PlatformAdmin => {
             if stored_admin {
-                return SessionVerdict::Keep;
+                return TickOutcome::answered(SessionVerdict::Keep);
             }
             tracing::info!(
                 user_id = %user_id,
                 "session invalidated mid-flight (platform admin role withdrawn); closing",
             );
-            return SessionVerdict::End;
+            return TickOutcome::answered(SessionVerdict::End);
         }
         SessionRecheck::RemoteControl { server_id, auth } => {
             let auth = current_authority(user_id, auth, stored_admin);
@@ -18216,7 +18537,14 @@ async fn ask_the_session_gates(
             )
         }
     };
-    gate_verdict(user_id, server_id, gate)
+    // a gate that could not ask (a failed lookup: 500, an unreadable status: 503) kept the
+    // session without deciding anything: that tick was not answered
+    let answered = !matches!(&gate, Err(err) if !is_access_refusal(err));
+    TickOutcome {
+        verdict: gate_verdict(user_id, server_id, gate),
+        answered,
+        admin_withdrawn,
+    }
 }
 
 /// The authority a session holds at this tick (VEZHA-219): the one captured at its upgrade,
@@ -18271,13 +18599,108 @@ fn gate_verdict(user_id: Uuid, server_id: Uuid, gate: Result<Uuid, ApiError>) ->
 /// Resolves when a tick decides the session must end (never otherwise). Shared by the
 /// WebSocket wrapper below and the SSE stream (`take_until`).
 async fn session_watchdog(state: Arc<AppState>, user_id: Uuid, recheck: SessionRecheck) {
+    session_watchdog_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
+}
+
+/// `session_watchdog` with the bound of one tick as a parameter (the tests use a short one).
+async fn session_watchdog_within(
+    state: Arc<AppState>,
+    user_id: Uuid,
+    recheck: SessionRecheck,
+    tick_limit: StdDuration,
+) {
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
+    let mut grace = UnansweredTicks::default();
     loop {
         interval.tick().await;
-        if session_tick(&state, user_id, &recheck).await == SessionVerdict::End {
+        let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+        grace.learn(&outcome);
+        let verdict = grace.after_tick(
+            outcome,
+            state.session_unanswered_tick_limit,
+            recheck.holds_admin_authority(grace.admin_withdrawn),
+        );
+        if verdict == SessionVerdict::End {
+            if outcome.verdict == SessionVerdict::Keep {
+                tracing::warn!(
+                    user_id = %user_id,
+                    unanswered_ticks = grace.count,
+                    limit = state.session_unanswered_tick_limit,
+                    "session ended: the re-check could not be answered for too many ticks in a row (SESSION_UNANSWERED_TICK_LIMIT); the session is not an administrator's",
+                );
+            }
             return;
         }
+    }
+}
+
+/// The default of `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): the number of CONSECUTIVE
+/// watchdog ticks that could not be answered (the database could not be asked) after which the
+/// session of a non-administrator ends. 5 ticks of 60 s = about 5 minutes of outage. This is
+/// the conservative default of a decision that is the OWNER'S (VEZHA-214 left it open: without
+/// a bound a user revoked while a session-holding process cannot reach the database keeps the
+/// session for the outage plus up to a minute; a bound also ends sessions that a short
+/// outage should not). It is changed with the environment variable, no rebuild: a larger number
+/// is a longer grace, 0 turns the bound off (the behaviour before VEZHA-214).
+const DEFAULT_SESSION_UNANSWERED_TICK_LIMIT: u32 = 5;
+
+/// The largest value of `SESSION_UNANSWERED_TICK_LIMIT`: 1440 ticks of 60 s = one day. Start-up
+/// refuses more (a typo such as 100000 would be "never" by another name).
+const MAX_SESSION_UNANSWERED_TICK_LIMIT: u32 = 1440;
+
+/// Reads `SESSION_UNANSWERED_TICK_LIMIT`: unset or blank = the default, otherwise a whole number
+/// from 0 (no bound) to `MAX_SESSION_UNANSWERED_TICK_LIMIT`; anything else is an error that
+/// stops the start-up (the same rule as `TRUSTED_PROXY_COUNT`).
+fn parse_session_unanswered_tick_limit(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_SESSION_UNANSWERED_TICK_LIMIT);
+    };
+    match raw.parse::<u32>() {
+        Ok(limit) if limit <= MAX_SESSION_UNANSWERED_TICK_LIMIT => Ok(limit),
+        _ => Err(format!(
+            "SESSION_UNANSWERED_TICK_LIMIT must be a whole number from 0 (no bound) to \
+             {MAX_SESSION_UNANSWERED_TICK_LIMIT} (consecutive 60 s watchdog ticks that could not \
+             reach the database before a non-administrator's session ends), got {raw:?}"
+        )),
+    }
+}
+
+/// The count of consecutive unanswered ticks of ONE session (VEZHA-214).
+#[derive(Default)]
+struct UnansweredTicks {
+    count: u32,
+    /// The last thing a tick learned about the session's platform-admin flag (`TickOutcome::admin_withdrawn`):
+    /// once a tick has seen it withdrawn, the session is no administrator's for the count, whatever
+    /// the authority of its upgrade said.
+    admin_withdrawn: bool,
+}
+
+impl UnansweredTicks {
+    /// Remembers what the tick learned about the session's platform-admin flag; call it BEFORE
+    /// asking `SessionRecheck::holds_admin_authority(self.admin_withdrawn)` for the tick.
+    fn learn(&mut self, outcome: &TickOutcome) {
+        if let Some(withdrawn) = outcome.admin_withdrawn {
+            self.admin_withdrawn = withdrawn;
+        }
+    }
+
+    /// Takes the outcome of a tick and decides: a tick that decided something ends or keeps the
+    /// session as it said and RESETS the count (the database answered, so the revocation check
+    /// works again); an unanswered one adds to the count and ends the session of a
+    /// non-administrator once the count reaches `limit` (0 = no bound). `admin` sessions
+    /// (`SessionRecheck::holds_admin_authority`) are never ended by the count: their tunnels
+    /// are the repair terminals of an outage.
+    fn after_tick(&mut self, outcome: TickOutcome, limit: u32, admin: bool) -> SessionVerdict {
+        if outcome.answered {
+            self.count = 0;
+            return outcome.verdict;
+        }
+        self.count = self.count.saturating_add(1);
+        if limit > 0 && self.count >= limit && !admin {
+            return SessionVerdict::End;
+        }
+        outcome.verdict
     }
 }
 
@@ -18584,8 +19007,9 @@ fn agent_reply_accepted(reply: &serde_json::Value) -> bool {
 /// shape of the terminal rows: `resource_type` "Server", `resource_id` the
 /// server, the client IP, small JSON metadata. Written under the cluster of
 /// the server (the value `verify_server_*` returned), never the path's. A
-/// failed write is only logged (like every other audit row of this API), so the
-/// action the user asked for is never failed by it; with no business database
+/// failed write is counted and logged at ERROR (like every other audit row of this API,
+/// `record_audit_write_failure`), so the action the user asked for is never failed by it
+/// and the gap is not silent; with no business database
 /// (the in-memory store) nothing is written.
 async fn audit_server_write(
     state: &AppState,
@@ -18599,16 +19023,9 @@ async fn audit_server_write(
     let Some(ref pool) = state.business_db else {
         return;
     };
-    let db = match pool.get().await {
-        Ok(db) => db,
-        Err(e) => {
-            warn!(code = e.code, error = %e.message, %action, "audit_log write skipped: no database connection");
-            return;
-        }
-    };
     let ip = extract_client_ip(headers);
-    write_audit_log(
-        &db,
+    write_audit_log_on_pool(
+        pool,
         cluster_id,
         auth.user_id,
         action,
@@ -19248,6 +19665,41 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    /// The one answer of a database that cannot be reached (VEZHA-214): `PgPool::get` could not
+    /// hand out a connection (the reconnect failed or is being held off). A 503 like the status
+    /// check's `0x00010028`, so the same outage reads the same in whichever lookup meets it
+    /// first; the code stays the pool's own (`0x00090001`), which is in no snapshot and in the
+    /// logs and the alerts that already name it.
+    fn pool_unavailable() -> Self {
+        Self::service_unavailable(ERR_POOL_UNAVAILABLE, "database temporarily unavailable")
+    }
+}
+
+/// Code of the 503 `PgPool::get` answers when it cannot hand out a connection.
+const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;
+
+/// The `Retry-After` of every 503 an [`ApiError`] answers (VEZHA-214), in seconds. Short on
+/// purpose: the outages these answers describe are a restarting database or a dropped
+/// connection, and a client that backs off by this long (the frontend's refresh policy reads
+/// the header) neither hammers a recovering database nor waits long after it is back. A hint,
+/// not a promise. The owner may change the number here (one place).
+const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
+
+/// The 503s that are NOT a passing condition: a retry changes nothing until an operator acts, so
+/// they carry no `Retry-After` (a hint to retry in 5 s is a lie there, and a client that obeys
+/// it only hammers a server that cannot help). Today: the agent upgrade refused because the
+/// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
+/// 503 of that kind here; the default of a 503 is the hint.
+const NOT_TRANSIENT_503_CODES: &[u64] = &[ERR_UPGRADE_BASE_URL_UNSET];
+
+impl ApiError {
+    /// The `Retry-After` of this answer in seconds: only a transient 503 has one.
+    fn retry_after_secs(&self) -> Option<u64> {
+        (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && !NOT_TRANSIENT_503_CODES.contains(&self.code))
+        .then_some(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -19256,7 +19708,14 @@ impl IntoResponse for ApiError {
             "error": self.message,
             "code": format!("0x{:08X}", self.code),
         });
-        (self.status, Json(body)).into_response()
+        let retry_after = self.retry_after_secs();
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        response
     }
 }
 
