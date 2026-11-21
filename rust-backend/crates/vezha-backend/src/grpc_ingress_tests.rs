@@ -6889,6 +6889,184 @@ async fn a_slow_tunnel_consumer_that_keeps_reading_inside_the_bound_keeps_its_tu
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_healthy_bursty_tunnel_beside_a_stalled_one_keeps_every_frame_in_order_and_is_not_closed()
+{
+    // VEZHA-171 QA, the false-positive check of the bound: the stalled tunnel `sa` costs its agent
+    // one bound and is closed; `burst`, a healthy tunnel of the SAME agent with frames queued when
+    // the wait began (it takes a frame every 20 ms, a human pasting a screenful at a slow pace),
+    // is not a stalled one: its consumer takes frames all through the wait, so it is not closed
+    // with the stalled one, loses nothing and keeps order. `idle` holds nothing and is untouched.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    let a = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let stalled = hub
+        .register_tunnel_with_stop(a, "sa".to_string(), tx, Some(9))
+        .await;
+    let (tx_burst, mut rx_burst) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let burst = hub
+        .register_tunnel_with_stop(a, "burst".to_string(), tx_burst, Some(9))
+        .await;
+    let (tx_idle, _rx_idle) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let idle = hub
+        .register_tunnel_with_stop(a, "idle".to_string(), tx_idle, Some(9))
+        .await;
+    let mark = agent.mark();
+    // the healthy consumer: one frame every 20 ms, from the start
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while got.len() < 60 {
+            match tokio::time::timeout(Duration::from_secs(20), rx_burst.recv()).await {
+                Ok(Some(frame)) => got.push(frame),
+                _ => break,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        got
+    });
+    // frames into `burst` first (the first ones fill its channel, the agent is held back by the
+    // slow reader without any stall), then the stalled tunnel's frames, then more for `burst`
+    for n in 0..30u8 {
+        agent.send_terminal("burst", &[n], 1).await;
+    }
+    for n in 0..3u8 {
+        agent.send_terminal("sa", &[n], 1).await;
+    }
+    for n in 30..60u8 {
+        agent.send_terminal("burst", &[n], 1).await;
+    }
+    agent
+        .send_telemetry({
+            let mut t = sample_telemetry(a);
+            t.seq = 931;
+            t
+        })
+        .await;
+    let command = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.send_command(a, 10, std::collections::HashMap::new())
+                .await
+        })
+    };
+    // the stalled tunnel is closed at the bound and the agent goes on, behind `burst`'s own frames
+    wait_sample(&hub, a, 931).await;
+    let answer = within("the command result", STEP, command)
+        .await
+        .expect("the command task")
+        .expect("the agent answers");
+    assert!(answer.success);
+    assert!(
+        stalled.closed_for_stall(),
+        "the stalled tunnel was not closed"
+    );
+    let got = within("the healthy tunnel's frames", STEP, reader)
+        .await
+        .expect("the reader");
+    assert_eq!(
+        got,
+        (0..60u8).map(|n| vec![n]).collect::<Vec<_>>(),
+        "the healthy tunnel lost frames or lost its order"
+    );
+    assert!(
+        !burst.agent_stream_ended() && !idle.agent_stream_ended(),
+        "a healthy tunnel was closed with the stalled one"
+    );
+    assert_eq!(hub.tunnel_count().await, 2);
+    assert_eq!(hub.tunnel_relay_stats().stalled_closed, 1);
+    let stops = agent.received_since(mark);
+    assert_eq!(
+        stops
+            .iter()
+            .filter(|r| stop_of("sa", 9)(r).is_some())
+            .count(),
+        1
+    );
+    assert!(
+        !stops
+            .iter()
+            .any(|r| stop_of("burst", 9)(r).is_some() || stop_of("idle", 9)(r).is_some()),
+        "the agent was told to stop a healthy session"
+    );
+    assert_eq!(recv_exact(&mut rx, "the queued frame").await, vec![0]);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_wedged_nats_connection_does_not_hold_the_agents_inbound_loop() {
+    // VEZHA-171 QA: the stream task awaits the NATS publish of every sample it accepts. A client
+    // whose connection is down and whose queue is full (here: never connected, four commands of
+    // room, and the ingress's own subscriptions take some) used to hold the loop for good: no
+    // telemetry stored, no command result, no cleanup at the end of the stream. The publish is
+    // bounded now (dropped, counted, the NATS publishes pause) and the loop goes on.
+    let world = World::create().await;
+    let wedged = async_nats::ConnectOptions::new()
+        .retry_on_initial_connect()
+        .client_capacity(4)
+        .connect("nats://127.0.0.1:1")
+        .await
+        .expect("a client that retries in the background");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(wedged),
+            redis: None,
+        },
+    )
+    .await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_nats_publish_bound(Duration::from_millis(500));
+    let a = world.id("s_total");
+    let mut agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    let started = std::time::Instant::now();
+    for seq in 1..=20u64 {
+        agent
+            .send_telemetry({
+                let mut t = sample_telemetry(a);
+                t.seq = seq;
+                t
+            })
+            .await;
+    }
+    let command = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.send_command(a, 10, std::collections::HashMap::new())
+                .await
+        })
+    };
+    wait_sample(&hub, a, 20).await;
+    let answer = within("the command result", STEP, command)
+        .await
+        .expect("the command task")
+        .expect("the agent answers");
+    assert!(answer.success);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "20 samples and a command took {:?} with a wedged NATS: more than one bound",
+        started.elapsed()
+    );
+    assert!(hub.tunnel_relay_stats().nats_publish_dropped >= 1);
+    // the end of the stream is cleaned up at once too
+    let cleanups = hub.stream_cleanups();
+    agent.disconnect();
+    within("the cleanup of the stream", STEP, async {
+        while hub.stream_cleanups() < cleanups + 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(!hub.is_online(a).await);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_evicted_stream_stuck_on_a_stalled_tunnel_consumer_still_ends_and_cleans_up() {
     // VEZHA-175: the read loop of the old stream can be INSIDE a handler when it is evicted: a
     // tunnel frame waiting for room in the full channel of a consumer that stopped reading (see

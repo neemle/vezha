@@ -93,6 +93,19 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// A working policy of the orchestrator of VEZHA-241 (the owner may change the value); tests
 /// lower it per hub (`AgentHub::set_tunnel_send_timeout`).
 pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// The longest ONE publish to NATS may hold an agent's inbound loop (VEZHA-171): the loop awaits
+/// `nats.publish` for the telemetry it accepted and for the tunnel frames of a NATS-relayed
+/// session, and the client's command queue (2048 slots) is full when the connection is wedged or
+/// down for long, so an unbounded publish would stop every agent's telemetry, command results and
+/// stream-end cleanup behind it, not one tunnel's. A publish that does not finish within this is
+/// dropped (counted, one warn) and, for [`NATS_PUBLISH_COOLDOWN_FACTOR`] times this, the loops
+/// publish nothing to NATS (dropped and counted, no wait) before one of them tries again: without
+/// the pause every message would cost the loop one bound in turn. Lowered per hub by tests
+/// (`AgentHub::set_nats_publish_bound`).
+pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// How many bounds of [`NATS_PUBLISH_BOUND`] the NATS publishes of the agent loops stay paused
+/// after one timed out (so a fully wedged NATS costs a loop at most one bound in five).
+const NATS_PUBLISH_COOLDOWN_FACTOR: u32 = 4;
 /// The text of the hub error for a command whose waiter was dropped AFTER the command was sent
 /// (`AgentHub::await_result`). The backend maps it, like `Send to agent failed` (the command
 /// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
@@ -274,6 +287,9 @@ struct TunnelRelayCounters {
     /// [`TUNNEL_SEND_TIMEOUT`] (VEZHA-241, counted by VEZHA-171). One per tunnel actually
     /// removed: a late timeout that finds its entry gone or replaced counts nothing.
     stalled_closed: AtomicU64,
+    /// NATS publishes of the agents' inbound loops that were given up (VEZHA-171): the one that
+    /// waited the whole [`NATS_PUBLISH_BOUND`] and the ones skipped while the publishes are paused.
+    nats_publish_dropped: AtomicU64,
 }
 
 /// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
@@ -306,6 +322,9 @@ pub(crate) struct TunnelRelayStats {
     /// Tunnels closed because their consumer stopped reading for the whole send bound
     /// (VEZHA-171).
     pub stalled_closed: u64,
+    /// NATS publishes of the agent loops given up: timed out, or skipped while paused
+    /// (VEZHA-171).
+    pub nats_publish_dropped: u64,
 }
 
 /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
@@ -676,6 +695,11 @@ pub struct AgentHub {
     /// The bound of the wait for room in a tunnel's channel, in milliseconds (VEZHA-241):
     /// [`TUNNEL_SEND_TIMEOUT`], lowered by tests only.
     tunnel_send_timeout_ms: AtomicU64,
+    /// The bound of one NATS publish of an agent's inbound loop, in milliseconds (VEZHA-171):
+    /// [`NATS_PUBLISH_BOUND`], lowered by tests only.
+    nats_publish_bound_ms: AtomicU64,
+    /// Until when the agent loops publish nothing to NATS (set when a publish timed out).
+    nats_publish_paused_until: Mutex<Option<tokio::time::Instant>>,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
@@ -719,6 +743,10 @@ impl AgentHub {
             tunnel_send_timeout_ms: AtomicU64::new(
                 u64::try_from(TUNNEL_SEND_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
+            nats_publish_bound_ms: AtomicU64::new(
+                u64::try_from(NATS_PUBLISH_BOUND.as_millis()).unwrap_or(u64::MAX),
+            ),
+            nats_publish_paused_until: Mutex::new(None),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
@@ -2035,6 +2063,7 @@ impl AgentHub {
                 .out_closed_unattributed_ignored
                 .load(Ordering::Relaxed),
             stalled_closed: c.stalled_closed.load(Ordering::Relaxed),
+            nats_publish_dropped: c.nats_publish_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -2232,6 +2261,59 @@ impl AgentHub {
     pub(crate) fn set_tunnel_send_timeout(&self, bound: StdDuration) {
         let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
         self.tunnel_send_timeout_ms.store(millis, Ordering::Relaxed);
+    }
+
+    /// Runs one NATS publish of an agent's inbound loop with a bound (VEZHA-171): `publish`
+    /// resolves to whether the client took the message. A publish that does not finish within
+    /// [`NATS_PUBLISH_BOUND`] is cancelled (the message is not queued: the client's send is cancel
+    /// safe), counted and logged once, and the publishes of every loop are skipped (counted, no
+    /// wait) for [`NATS_PUBLISH_COOLDOWN_FACTOR`] bounds, so a wedged connection holds a loop one
+    /// bound and not one per message. Returns whether the message was published.
+    async fn publish_to_nats_bounded(
+        &self,
+        what: &'static str,
+        publish: impl Future<Output = bool>,
+    ) -> bool {
+        let paused_until = *self
+            .nats_publish_paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if paused_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+            self.tunnel_relay
+                .nats_publish_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let bound = StdDuration::from_millis(self.nats_publish_bound_ms.load(Ordering::Relaxed));
+        if let Ok(published) = tokio::time::timeout(bound, publish).await {
+            return published;
+        }
+        let total = self
+            .tunnel_relay
+            .nats_publish_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let pause = bound.saturating_mul(NATS_PUBLISH_COOLDOWN_FACTOR);
+        *self
+            .nats_publish_paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tokio::time::Instant::now() + pause);
+        warn!(
+            what,
+            total,
+            bound_ms = bound.as_millis() as u64,
+            pause_ms = pause.as_millis() as u64,
+            "a NATS publish held the agent stream for the whole bound (the connection is wedged \
+             or down); it is dropped and the NATS publishes of the agent streams pause",
+        );
+        false
+    }
+
+    /// TEST ONLY (VEZHA-171): the bound of one NATS publish of an agent's inbound loop.
+    #[cfg(test)]
+    pub(crate) fn set_nats_publish_bound(&self, bound: StdDuration) {
+        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.nats_publish_bound_ms.store(millis, Ordering::Relaxed);
     }
 
     /// Closes the ONE tunnel whose consumer stopped reading (VEZHA-241): its entry is removed
@@ -3209,7 +3291,7 @@ async fn handle_agent_message(
                 .await
             {
                 publish_telemetry_to_redis(redis, server_id, &sample).await;
-                publish_telemetry_to_nats(nats, server_id, &sample).await;
+                publish_telemetry_to_nats(hub, nats, server_id, &sample).await;
             }
         }
         grpc::agent_to_server::Payload::CommandResult(result) => {
@@ -3258,6 +3340,7 @@ async fn publish_telemetry_to_redis(
 /// Publish telemetry to NATS for the AlertEvaluator to consume.
 /// Serialises the protobuf sample as JSON with server_id and session metadata.
 async fn publish_telemetry_to_nats(
+    hub: &AgentHub,
     nats: &Option<async_nats::Client>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
@@ -3281,7 +3364,13 @@ async fn publish_telemetry_to_nats(
         "metrics": metrics,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let _ = nats.publish("vezha.telemetry.accepted", bytes.into()).await;
+    // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop, the sample is stored
+    hub.publish_to_nats_bounded("telemetry", async {
+        nats.publish("vezha.telemetry.accepted", bytes.into())
+            .await
+            .is_ok()
+    })
+    .await;
 }
 
 /// Publishes a tunnel frame of the agent behind `server_id` for the browser node of the session,
@@ -3309,7 +3398,13 @@ async fn relay_tunnel_to_nats(
         return;
     }
     let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
-    if nats.publish(subject, data.to_vec().into()).await.is_ok() {
+    // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop; the frame is dropped
+    if hub
+        .publish_to_nats_bounded("tunnel frame", async {
+            nats.publish(subject, data.to_vec().into()).await.is_ok()
+        })
+        .await
+    {
         hub.tunnel_relay.published.fetch_add(1, Ordering::Relaxed);
     }
 }
