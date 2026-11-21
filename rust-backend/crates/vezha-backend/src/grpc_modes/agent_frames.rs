@@ -219,7 +219,7 @@ impl AgentFrameCounters {
                 %server_id,
                 generation,
                 grpc_code = ?code,
-                "agent stream: the connection failed; the stream ends"
+                "agent stream read failed: the connection failed; the stream ends"
             );
             false
         } else {
@@ -228,7 +228,7 @@ impl AgentFrameCounters {
                 %server_id,
                 generation,
                 grpc_code = ?code,
-                "agent stream: a message could not be read (undecodable, cut off or over the size \
+                "agent stream read failed: a message could not be read (undecodable, cut off or over the size \
                  limit); the stream ends and the agent is told the fixed status"
             );
             true
