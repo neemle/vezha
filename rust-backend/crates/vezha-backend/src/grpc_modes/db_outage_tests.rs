@@ -372,7 +372,7 @@ async fn a_failed_statement_is_logged_without_the_detail_of_the_database_error()
     let marker = Uuid::new_v4();
     let (status, api) = async {
         let guard = pool.get().await.unwrap();
-        let client: &tokio_postgres::Client = &*guard;
+        let client: &tokio_postgres::Client = &guard;
         let first = client
             .query_opt("SELECT 1", &[])
             .await
@@ -387,7 +387,10 @@ async fn a_failed_statement_is_logged_without_the_detail_of_the_database_error()
             "fault-hint-secret",
             "fault-where-secret",
         ] {
-            assert!(debug.contains(part), "premise: the Debug form carries {part}");
+            assert!(
+                debug.contains(part),
+                "premise: the Debug form carries {part}"
+            );
         }
         (
             db_status(first),
@@ -413,7 +416,10 @@ async fn a_failed_statement_is_logged_without_the_detail_of_the_database_error()
             "SQLSTATE 57014",
             "constraint fault_check_name",
         ] {
-            assert!(line.contains(kept), "the diagnostic `{kept}` is lost: {line}");
+            assert!(
+                line.contains(kept),
+                "the diagnostic `{kept}` is lost: {line}"
+            );
         }
         for leaked in [
             "fault-detail-secret-row",
