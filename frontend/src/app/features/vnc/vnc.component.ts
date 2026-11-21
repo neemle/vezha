@@ -114,6 +114,12 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
 
   /** VEZHA-242: "agent restarted: new session" notice (role=status). */
   readonly restartBanner = new RestartBanner();
+  /**
+   * True from a reconnect until the first frame of the NEW session arrives:
+   * the canvas still holds the dead session's last frame, which is dimmed so
+   * it is not mistaken for live content (QA, VEZHA-242).
+   */
+  readonly awaitingFrame = signal(false);
 
   private wsConn: ReconnectingConnection | null = null;
   private canvasWidth = 0;
@@ -294,6 +300,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         // revocation.
         onReconnected: () => {
           if (this.revoked()) return;
+          this.awaitingFrame.set(true);
           this.restartBanner.show();
         },
         // VNC frames arrive ~10 fps, so anything past 10 s of silence
@@ -327,12 +334,14 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private onSocketMessage(data: ArrayBuffer): void {
     if (!data || data.byteLength === 0) return;
     if (!this.isWindows()) {
+      this.awaitingFrame.set(false);
       this.drawJpeg(data);
       return;
     }
     const tag = new Uint8Array(data, 0, 1)[0];
     switch (tag) {
       case TAG_FRAME:
+        this.awaitingFrame.set(false);
         this.drawJpeg(data.slice(1));
         break;
       case TAG_AUDIO:

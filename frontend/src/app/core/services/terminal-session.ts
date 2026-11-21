@@ -49,6 +49,22 @@ export class RestartBanner {
 export interface SeparatorTerminal {
   rows: number;
   write(data: string): void;
+  /** xterm's `Terminal.buffer`; optional so light fakes work (treated as the normal screen). */
+  buffer?: {
+    active: { type: string };
+    normal?: { cursorX: number; cursorY: number };
+  };
+}
+
+/**
+ * Re-home the viewport WITHOUT a second separator: used when a new session
+ * flapped before printing anything but a "[disconnected, reconnecting...]"
+ * note was written into the empty viewport meanwhile. The note scrolls into
+ * the scrollback and the cursor goes home again, so the next PTY still starts
+ * at the viewport origin (QA, VEZHA-242).
+ */
+export function writeViewportHome(term: SeparatorTerminal): void {
+  term.write('\r\n'.repeat(Math.max(1, term.rows)) + '\x1b[H');
 }
 
 /**
@@ -71,12 +87,22 @@ export interface SeparatorTerminal {
  */
 export function writeSessionSeparator(term: SeparatorTerminal, message: string): void {
   const safe = message.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+  const alt = term.buffer?.active.type === 'alternate';
+  const normal = term.buffer?.normal;
   const reset =
-    '\x1b[?1049l' + // leave the alternate screen, if the old TUI was on it
+    // Leave the alternate screen, but ONLY when the old TUI is on it (QA,
+    // VEZHA-242). Not `?1049l`: xterm applies its cursor restore (DECRC) even
+    // on the normal screen, jumping the cursor to a stale saved spot so the
+    // separator overwrote old lines. `?47l` only switches buffers, but xterm
+    // then carries the TUI's last cursor position over, so the shell's own
+    // position (kept in the normal buffer) is put back explicitly below.
+    (alt ? '\x1b[?47l' : '') +
     '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l' + // mouse tracking off
     '\x1b[?2004l\x1b[?1l' + // bracketed paste, application cursor keys off
     '\x1b[!p' + // DECSTR soft reset: attributes, scroll region, cursor visible
-    '\x1b[0m';
+    '\x1b[0m' +
+    // After DECSTR (origin mode off): back to where the shell was.
+    (alt && normal ? `\x1b[${normal.cursorY + 1};${normal.cursorX + 1}H` : '');
   const line = `\r\n\x1b[2m── ${safe} ──\x1b[0m\r\n`;
   const pushToScrollback = '\r\n'.repeat(Math.max(1, term.rows));
   term.write(reset + line + pushToScrollback + '\x1b[H');

@@ -178,9 +178,10 @@ describe('TerminalComponent reconnect keeps context (VEZHA-242)', () => {
   it('pushes the old viewport into scrollback and leaves the alt screen so a TUI keeps its origin', () => {
     firstOpen();
     opts.onMessage?.(frame());
+    (term() as unknown as { buffer: { active: { type: string } } }).buffer.active.type = 'alternate';
     reconnectOpen();
     const t = text();
-    expect(t).toContain('\x1b[?1049l'); // leave a dead TUI's alternate screen
+    expect(t).toContain('\x1b[?47l'); // leave a dead TUI's alternate screen
     expect(t).toContain('\r\n'.repeat(term().rows)); // old rows scroll into scrollback
     expect(t.endsWith('\x1b[H')).toBe(true); // new PTY starts at the viewport origin
   });
@@ -195,6 +196,95 @@ describe('TerminalComponent reconnect keeps context (VEZHA-242)', () => {
     // A stray late reconnect callback must not paint a separator either.
     opts.onReconnected?.({ attempt: 1 });
     expect(separators()).toBe(0);
+  });
+
+  // ---- QA additions (VEZHA-242) ----
+  const note = () => opts.onReconnecting?.({ reason: 'close', idleMs: 0, delayMs: 500, attempt: 1 });
+  const homes = () => text().split('\x1b[H').length - 1;
+
+  it('QA: 3 rapid flaps with notes: one separator, the viewport re-homed after each later note', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    note();
+    reconnectOpen(); // separator + home
+    note();
+    reconnectOpen(); // note only: re-home, no 2nd separator
+    note();
+    reconnectOpen(); // same
+    expect(separators()).toBe(1);
+    expect(homes()).toBe(3);
+    // Each re-home pushes a full viewport, so a following prompt starts at row 0.
+    expect(text().split('\r\n'.repeat(term().rows)).length - 1).toBeGreaterThanOrEqual(3);
+  });
+
+  it('QA: a duplicate re-open callback with no note in between writes nothing extra', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    reconnectOpen();
+    const before = term().written.length;
+    reconnectOpen();
+    expect(term().written.length).toBe(before);
+  });
+
+  it('QA: after output, a note and a new restart: a second separator (note not mistaken for a skip)', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    reconnectOpen();
+    opts.onMessage?.(frame());
+    note();
+    reconnectOpen();
+    expect(separators()).toBe(2);
+    expect(homes()).toBe(2); // no extra re-home: the separator already homes
+  });
+
+  it('QA: on the normal screen no alt-screen leave is written (1049l would jump the cursor and overwrite old lines)', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    reconnectOpen();
+    expect(text()).not.toContain('\x1b[?1049l');
+    expect(text()).not.toContain('\x1b[?47l');
+  });
+
+  it('QA: order of the reset sequence: modes off, then separator, then viewport push, then home', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    (term() as unknown as { buffer: { active: { type: string } } }).buffer.active.type = 'alternate';
+    reconnectOpen();
+    const t = text();
+    const leave = t.indexOf('\x1b[?47l');
+    const mouse = t.indexOf('\x1b[?1000l');
+    const paste = t.indexOf('\x1b[?2004l');
+    const sep = t.indexOf(SEPARATOR);
+    const push = t.indexOf('\r\n'.repeat(term().rows));
+    const home = t.lastIndexOf('\x1b[H');
+    expect(leave).toBeGreaterThanOrEqual(0);
+    expect(mouse).toBeGreaterThan(leave);
+    expect(paste).toBeGreaterThan(mouse);
+    expect(sep).toBeGreaterThan(paste);
+    expect(push).toBeGreaterThan(sep);
+    expect(home).toBeGreaterThan(push);
+  });
+
+  it('QA: a revocation after a reconnect: late reconnect callbacks add nothing to the buffer', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    note();
+    reconnectOpen();
+    opts.onRevoked?.();
+    const before = term().written.length;
+    reconnectOpen();
+    opts.onReconnected?.({ attempt: 2 });
+    expect(term().written.length).toBe(before);
+    expect(separators()).toBe(1);
+  });
+
+  it('QA: destroying the component stops further separators and disposes once', () => {
+    firstOpen();
+    opts.onMessage?.(frame());
+    fixture.destroy();
+    expect(term().disposed).toBe(true);
+    // The real service detaches its handlers on close(); a stray callback must still not throw.
+    expect(() => opts.onReconnected?.({ attempt: 1 })).not.toThrow();
   });
 
   it('disposes the xterm only when the component is destroyed', () => {

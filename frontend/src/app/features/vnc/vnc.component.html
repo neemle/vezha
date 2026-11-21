@@ -80,6 +80,7 @@
         #vncCanvas
         class="vnc-canvas"
         [class.vnc-hidden]="isWindows() && rdpState() !== 'connected'"
+        [class.vnc-stale]="awaitingFrame()"
         tabindex="0"
         (mousemove)="onMouseMove($event)"
         (mousedown)="onMouseDown($event)"

@@ -24,6 +24,7 @@ import {
   RestartBanner,
   TERMINAL_SCROLLBACK_LINES,
   writeSessionSeparator,
+  writeViewportHome,
 } from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
@@ -59,6 +60,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
   readonly restartBanner = new RestartBanner();
   /** See terminal.component.ts: dedupes separators on a rapid flap. */
   private outputSinceSeparator = true;
+  private noteSinceSeparator = false;
 
   ngOnInit(): void {
     this.loadServer();
@@ -170,8 +172,16 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
       onReconnected: () => {
         if (this.revoked() || !this.terminal) return;
         this.restartBanner.show();
-        if (!this.outputSinceSeparator) return;
+        if (!this.outputSinceSeparator) {
+          // See terminal.component.ts: keep the new PTY at the origin.
+          if (this.noteSinceSeparator) {
+            this.noteSinceSeparator = false;
+            writeViewportHome(this.terminal);
+          }
+          return;
+        }
         this.outputSinceSeparator = false;
+        this.noteSinceSeparator = false;
         writeSessionSeparator(this.terminal, this.translate.instant('sessionRestart.banner'));
       },
       onMessage: (ev) => {
@@ -187,6 +197,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
           reason === 'stale'
             ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
             : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+        this.noteSinceSeparator = true;
         this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
       },
     });

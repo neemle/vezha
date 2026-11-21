@@ -124,6 +124,85 @@ describe('WebSocketService onReconnected (VEZHA-242)', () => {
     conn.close();
   });
 
+  // ---- QA additions (VEZHA-242) ----
+  it('QA: three rapid flaps (open then drop at once) notify exactly once per re-open', async () => {
+    const conn = connect();
+    await vi.advanceTimersByTimeAsync(0);
+    last().accept();
+    for (let i = 1; i <= 3; i++) {
+      last().drop();
+      await vi.advanceTimersByTimeAsync(5000);
+      last().accept(); // re-open, then the stream ends again at once
+      expect(onReconnected).toHaveBeenCalledTimes(i);
+    }
+    conn.close();
+    expect(onReconnected).toHaveBeenCalledTimes(3);
+  });
+
+  it('QA: a revocation found after a successful reconnect stops all further notifications', async () => {
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200, headers: { get: () => 'application/json' }, body: null } as unknown as Response)
+      .mockResolvedValue({ ok: false, status: 404, headers: { get: () => 'application/json' }, body: null } as unknown as Response);
+    const conn = connect({ accessProbeUrl: PROBE_URL });
+    await vi.advanceTimersByTimeAsync(0);
+    last().accept();
+    last().drop();
+    await vi.advanceTimersByTimeAsync(5000);
+    last().accept(); // probe said 200: a real reconnect
+    expect(onReconnected).toHaveBeenCalledTimes(1);
+    // Message so the next drop is probed at once, then the probe says 404.
+    last().onmessage?.({ data: new ArrayBuffer(1) });
+    last().drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onRevoked).toHaveBeenCalledTimes(1);
+    const sockets = FakeSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeSocket.instances).toHaveLength(sockets);
+    expect(onReconnected).toHaveBeenCalledTimes(1);
+    conn.close();
+  });
+
+  it('QA: close() while a reconnect is pending (cookie refresh in flight) never notifies', async () => {
+    let releaseRefresh: (v: boolean) => void = () => undefined;
+    TestBed.configureTestingModule({
+      providers: [
+        WebSocketService,
+        { provide: AuthService, useValue: { silentRefresh: vi.fn(() => new Promise<boolean>((r) => (releaseRefresh = r))) } },
+      ],
+    });
+    const conn = TestBed.inject(WebSocketService).connectReconnecting('/api/clusters/c1/servers/s1/terminal', {
+      staleThresholdMs: 0,
+      firstByteTimeoutMs: 0,
+      clientKeepaliveMs: 0,
+      onOpen,
+      onReconnected,
+    } as ReconnectingOptions);
+    await vi.advanceTimersByTimeAsync(0);
+    last().accept();
+    last().drop();
+    await vi.advanceTimersByTimeAsync(5000); // reconnect timer fired, waiting on the refresh
+    const sockets = FakeSocket.instances.length;
+    conn.close();
+    releaseRefresh(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(FakeSocket.instances).toHaveLength(sockets); // no new socket after close
+    expect(onReconnected).not.toHaveBeenCalled();
+  });
+
+  it('QA: with the 20 s keepalive and the stale watchdog armed, a re-open still notifies once and keeps no stray timers after close', async () => {
+    const conn = connect({ clientKeepaliveMs: 20_000, staleThresholdMs: 15_000, firstByteTimeoutMs: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    last().accept();
+    last().drop();
+    await vi.advanceTimersByTimeAsync(5000);
+    last().accept();
+    expect(onReconnected).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000); // keepalive ticks do not notify
+    expect(onReconnected).toHaveBeenCalledTimes(1);
+    conn.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('is not called once the connection was closed', async () => {
     const conn = connect();
     await vi.advanceTimersByTimeAsync(0);

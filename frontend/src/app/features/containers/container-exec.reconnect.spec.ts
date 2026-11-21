@@ -140,6 +140,62 @@ describe('ContainerExecComponent reconnect keeps context (VEZHA-242)', () => {
     expect(banners().length).toBe(0);
   });
 
+  // ---- QA additions (VEZHA-242): parity with the terminal view ----
+  const note = () => opts.onReconnecting?.({ reason: 'stale', idleMs: 75_000, delayMs: 500, attempt: 1 });
+  const homes = () => text().split('\x1b[H').length - 1;
+
+  it('QA parity: 3 rapid flaps with notes: one separator, re-homed after each later note, one banner', () => {
+    vi.useFakeTimers();
+    opts.onMessage?.(frame());
+    note();
+    opts.onReconnected?.({ attempt: 1 });
+    note();
+    opts.onReconnected?.({ attempt: 1 });
+    note();
+    opts.onReconnected?.({ attempt: 1 });
+    fixture.detectChanges();
+    expect(separators()).toBe(1);
+    expect(homes()).toBe(3);
+    expect(banners().length).toBe(1);
+  });
+
+  it('QA parity: leaves the alt screen only when on it, and drops mouse/paste modes before the separator', () => {
+    opts.onMessage?.(frame());
+    (term() as unknown as { buffer: unknown }).buffer = {
+      active: { type: 'alternate' },
+      normal: { cursorX: 4, cursorY: 9 },
+    };
+    opts.onReconnected?.({ attempt: 1 });
+    const t = text();
+    expect(t).toContain('\x1b[?47l');
+    expect(t).toContain('\x1b[10;5H'); // the shell's own cursor spot, put back after the soft reset
+    expect(t.indexOf('\x1b[?1000l')).toBeLessThan(t.indexOf('sessionRestart.banner'));
+    expect(t.indexOf('\x1b[?2004l')).toBeLessThan(t.indexOf('sessionRestart.banner'));
+  });
+
+  it('QA parity: destroying during the banner timer leaves no pending timer and no banner', () => {
+    vi.useFakeTimers();
+    opts.onReconnected?.({ attempt: 1 });
+    fixture.destroy();
+    vi.advanceTimersByTime(1); // flush Angular's own zero-delay scheduler timers
+    expect(vi.getTimerCount()).toBe(0); // the 6 s banner timer is gone
+    expect(() => vi.advanceTimersByTime(RESTART_BANNER_MS * 2)).not.toThrow();
+  });
+
+  it('QA parity: a revocation after a reconnect hides the banner and later callbacks add nothing', () => {
+    vi.useFakeTimers();
+    opts.onMessage?.(frame());
+    opts.onReconnected?.({ attempt: 1 });
+    fixture.detectChanges();
+    expect(banners().length).toBe(1);
+    opts.onRevoked?.();
+    const before = term().written.length;
+    opts.onReconnected?.({ attempt: 2 });
+    fixture.detectChanges();
+    expect(banners().length).toBe(0);
+    expect(term().written.length).toBe(before);
+  });
+
   it('a revocation: no separator, no banner', () => {
     opts.onMessage?.(frame());
     opts.onRevoked?.();

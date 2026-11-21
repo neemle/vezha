@@ -20,7 +20,11 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
-import { TERMINAL_SCROLLBACK_LINES, writeSessionSeparator } from '../../core/services/terminal-session';
+import {
+  TERMINAL_SCROLLBACK_LINES,
+  writeSessionSeparator,
+  writeViewportHome,
+} from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -60,6 +64,8 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
    * on a rapid flap.
    */
   private outputSinceSeparator = true;
+  /** A reconnect note was written since the last separator (see onReconnected). */
+  private noteSinceSeparator = false;
 
   ngOnInit(): void {
     this.loadServer();
@@ -190,8 +196,17 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
           if (this.revoked() || !this.terminal) return;
           // One separator per new session: a flap that opens and closes
           // before any output arrives must not stack separators.
-          if (!this.outputSinceSeparator) return;
+          if (!this.outputSinceSeparator) {
+            // The flap printed only a "[disconnected...]" note into the
+            // empty viewport: push it away so the new PTY keeps the origin.
+            if (this.noteSinceSeparator) {
+              this.noteSinceSeparator = false;
+              writeViewportHome(this.terminal);
+            }
+            return;
+          }
           this.outputSinceSeparator = false;
+          this.noteSinceSeparator = false;
           writeSessionSeparator(this.terminal, this.translate.instant('sessionRestart.banner'));
         },
         onMessage: (ev) => {
@@ -208,6 +223,7 @@ export class TerminalComponent implements OnInit, AfterViewInit, OnDestroy {
             reason === 'stale'
               ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
               : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+          this.noteSinceSeparator = true;
           this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
         },
       },
