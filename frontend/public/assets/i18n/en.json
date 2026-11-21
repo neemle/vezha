@@ -392,6 +392,9 @@
     "hint": "Your account was removed from the cluster or blocked, or the server was deleted. A change takes effect within about a minute. Ask a cluster owner if you need access again, then reload this page.",
     "terminalNote": "[access to this server was revoked, session ended]"
   },
+  "sessionRestart": {
+    "banner": "agent restarted: new session"
+  },
   "terminal": {
     "title": "Terminal:",
     "connected": "Connected",

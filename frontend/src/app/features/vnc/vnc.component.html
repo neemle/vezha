@@ -17,6 +17,10 @@
       </div>
     }
 
+    @if (restartBanner.visible()) {
+      <div class="restart-banner" role="status">{{ 'sessionRestart.banner' | translate }}</div>
+    }
+
     @if (isWindows() && rdpState() === 'connected') {
       <div class="rdp-toolbar">
         <button nz-button nzSize="small" type="button" (click)="sendCtrlAltDel()">
@@ -76,6 +80,7 @@
         #vncCanvas
         class="vnc-canvas"
         [class.vnc-hidden]="isWindows() && rdpState() !== 'connected'"
+        [class.vnc-stale]="awaitingFrame()"
         tabindex="0"
         (mousemove)="onMouseMove($event)"
         (mousedown)="onMouseDown($event)"

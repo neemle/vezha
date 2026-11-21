@@ -20,6 +20,12 @@ import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
 import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
+import {
+  RestartBanner,
+  TERMINAL_SCROLLBACK_LINES,
+  writeSessionSeparator,
+  writeViewportHome,
+} from '../../core/services/terminal-session';
 import { Server } from '../../core/models/server.model';
 
 @Component({
@@ -50,6 +56,11 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
   private fitAddon: FitAddon | null = null;
   private wsConn: ReconnectingConnection | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  /** VEZHA-242: "agent restarted: new session" notice (role=status). */
+  readonly restartBanner = new RestartBanner();
+  /** See terminal.component.ts: dedupes separators on a rapid flap. */
+  private outputSinceSeparator = true;
+  private noteSinceSeparator = false;
 
   ngOnInit(): void {
     this.loadServer();
@@ -60,6 +71,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   ngOnDestroy(): void {
+    this.restartBanner.hide();
     this.resizeObserver?.disconnect();
     this.wsConn?.close();
     this.terminal?.dispose();
@@ -92,6 +104,8 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
 
     this.terminal = new Terminal({
       cursorBlink: true,
+      // VEZHA-242: the buffer survives reconnects, so bound it explicitly.
+      scrollback: TERMINAL_SCROLLBACK_LINES,
       fontSize: 14,
       // See terminal.component.ts for rationale on the font stack
       // and the full ANSI palette.
@@ -141,29 +155,41 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
       // VEZHA-221: see terminal.component.ts.
       accessProbeUrl: serverAccessProbeUrl(this.clusterId(), this.serverId()),
       onRevoked: () => {
+        this.restartBanner.hide();
         this.connected.set(false);
         this.revoked.set(true);
         const note = this.translate.instant('accessRevoked.terminalNote');
         this.terminal?.write(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
       },
-      onOpen: ({ reconnect }) => {
+      onOpen: () => {
         this.connected.set(true);
-        // Reset xterm before the new exec session emits — see
-        // terminal.component.ts for rationale (reconnect destroys
-        // the prior PTY anyway, so we have nothing to preserve and
-        // appending fresh init bytes on top of the dead buffer
-        // shifts mouse coordinates in TUIs like Far / vim / nano).
-        // \x1bc (RIS) plus reset() — belt-and-suspenders.
-        this.terminal?.write('\x1bc');
-        this.terminal?.reset();
         this.sendResize();
-        if (reconnect) {
-          this.terminal?.write('\x1b[32m[reconnected]\x1b[0m\r\n');
+      },
+      // VEZHA-242: see terminal.component.ts. The old buffer stays; a
+      // separator marks the new exec session, and a role=status notice
+      // makes it visible outside the canvas too. Never for the first
+      // connect or after a revocation.
+      onReconnected: () => {
+        if (this.revoked() || !this.terminal) return;
+        this.restartBanner.show();
+        if (!this.outputSinceSeparator) {
+          // See terminal.component.ts: keep the new PTY at the origin.
+          if (this.noteSinceSeparator) {
+            this.noteSinceSeparator = false;
+            writeViewportHome(this.terminal);
+          }
+          return;
         }
+        this.outputSinceSeparator = false;
+        this.noteSinceSeparator = false;
+        writeSessionSeparator(this.terminal, this.translate.instant('sessionRestart.banner'));
       },
       onMessage: (ev) => {
         const data = new Uint8Array(ev.data as ArrayBuffer);
-        if (data.byteLength > 0) this.terminal?.write(data);
+        if (data.byteLength > 0) {
+          this.outputSinceSeparator = true;
+          this.terminal?.write(data);
+        }
       },
       onReconnecting: ({ reason, idleMs, delayMs }) => {
         this.connected.set(false);
@@ -171,6 +197,7 @@ export class ContainerExecComponent implements OnInit, AfterViewInit, OnDestroy 
           reason === 'stale'
             ? `[no data for ${Math.round(idleMs / 1000)}s, reconnecting in ${Math.round(delayMs / 1000)}s…]`
             : `[disconnected, reconnecting in ${Math.round(delayMs / 1000)}s…]`;
+        this.noteSinceSeparator = true;
         this.terminal?.write(`\r\n\x1b[33m${note}\x1b[0m\r\n`);
       },
     });
