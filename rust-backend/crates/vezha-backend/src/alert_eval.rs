@@ -402,7 +402,16 @@ pub async fn run(
 /// counted by the database from its own `CURRENT_DATE`, the date the filter above uses and the
 /// one every licence check uses (VEZHA-180): counting from the application's UTC date was a day
 /// off whenever the database's time zone is not UTC.
+///
+/// Any `license.*` metric already in the message is removed first (VEZHA-172): the hub adds its
+/// own cached `license.days_until_expiry` to each message, so without this a stored sample had
+/// two identical rows; and the NATS subject has no authentication yet (VEZHA-210), so a publisher
+/// there must not be able to leave its own licence state in the rows or the rule windows. The
+/// value computed here, from the database, is the only one that is stored and evaluated.
 async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
+    telemetry
+        .metrics
+        .retain(|m| !crate::telemetry_ingest::is_reserved_metric_key(&m.metric_key));
     let row = db
         .query_opt(
             "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \

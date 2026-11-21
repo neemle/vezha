@@ -60,6 +60,8 @@ use super::proto::v1 as grpc;
 use super::snapshot::{Normalizer, recorded_names, snapshots_dir, verify_snapshot};
 use super::socket_harness::{STEP, within};
 
+mod telemetry_ingest_tests;
+
 const SUITE: &str = "grpc";
 
 /// Every snapshot this suite writes (the guard compares this with the files).
@@ -197,8 +199,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW (was LOW-MEDIUM: bounded by VEZHA-241, what is left is listed here). A tunnel consumer that stops reading holds its OWN agent's whole inbound loop (telemetry and command results queue behind the tunnel frame that waits for room) for as long as the wait lasts: at most `TUNNEL_SEND_TIMEOUT` (5 s) once its channel is full, then THAT tunnel is closed and the agent goes on (`a_tunnel_consumer_stalled_past_the_bound_is_closed_and_its_agent_carries_on`); a consumer that is slow but reading keeps its tunnel however long a flood lasts. The registry-wide part of the finding (`deliver_tunnel_data` waited for room holding the read lock of the tunnel registry, so a waiting writer froze every other agent's tunnel data and every registration) was fixed by VEZHA-199 QA: the sender is cloned and the lock released first. This test pins the stall SHORTER than the bound (the bound is raised to an hour for it): the agent is held, nothing else is, nothing is cut off. Proof: test (channel capacity 1 stands for a full 2048-slot channel) (VEZHA-171)",
     ),
     (
-        "telemetry_acceptance",
-        "SEVERITY MEDIUM. Telemetry content is not validated: one NaN value makes the whole sample unreadable for the evaluator and every valid metric of that sample is lost; sequence numbers are neither ordered nor deduplicated (the hub keeps the latest ARRIVAL); an agent can send its own `license.days_until_expiry` which is stored next to the real one and can feed alert rules; 50 000 metrics in one sample and 300 samples back to back are accepted (no rate limit). Proof: snapshot (VEZHA-172)",
+        "code reading (telemetry_ingest.rs, what the ingress validation leaves)",
+        "SEVERITY LOW (was MEDIUM: VEZHA-172 validates telemetry at the ingress, `telemetry_ingest`: a non-finite value is dropped alone, an agent's `license.*` metric is dropped, a repeated or lower sequence number within a stream is dropped, a stream is limited to 5 samples a second with a burst of 30, one sample is capped (20 000 metrics, 5 000 entries per list, key, label and id lengths, no control character in a metric key) and non-finite numbers are dropped from every list too; what is left is listed here). (a) The sequence rule and the bucket are per stream: an agent that reconnects for every frame starts a fresh expectation and a full bucket each time (the connection side is limited by the handshake and the flap breaker, not here). (b) The bucket is read when the stream's loop reads a frame: when the hub stalls (Redis, NATS) for longer than 30 s, the frames queued meanwhile are read back to back and those over 30 are dropped (they are stale). (c) The NATS subject `vezha.telemetry.accepted` has no authentication (see `nats_relay`): anything that can publish there can still feed the evaluator any other metric, and the evaluator window keys and `metric_samples` rows are not bounded by the ingress for such a publisher; the evaluator itself now removes every `license.*` metric of a message before it adds its own (one stored licence row per sample), so a licence state cannot be forged there. (d) The per-metric windows of the evaluator restart after a gap of the sequence number, so a metric that is dropped from a sample (a NaN) or a sample that is rate limited restarts that metric's window. Proof: code reading, test (VEZHA-172)",
     ),
     (
         "frames_matrix / code reading (last_seen_at is written only by the hello)",
@@ -6733,48 +6735,71 @@ async fn telemetry_acceptance() {
     );
     assert!(t.rows_of(other).await.is_empty());
 
-    // 2. out of order and replayed sequence numbers: accepted, the newest ARRIVAL wins
+    // 2. out of order and replayed sequence numbers (VEZHA-172): a repeat or a lower number
+    // within one stream is dropped whole, a higher one is accepted
     for seq in [3u64, 7, 3] {
         let mut sample = sample_telemetry(server);
         sample.seq = seq;
         sample.metrics = vec![metric("cpu.total", seq as f64)];
         agent.send_telemetry(sample).await;
     }
-    t.wait_accepted(4).await;
-    let after = wait_sample(&hub, server, 3).await;
+    let mut next = sample_telemetry(server);
+    next.seq = 8;
+    next.metrics = vec![metric("cpu.total", 8.0)];
+    agent.send_telemetry(next).await;
+    t.wait_accepted(2).await;
+    let after = wait_sample(&hub, server, 8).await;
+    let stats = hub.telemetry_ingest_stats();
     lines.push(format!(
-        "sequence numbers 3, 7, 3 after 7: all published ({} NATS messages), the hub holds seq {} (no monotonic check, no replay check)",
-        t.accepted().len() - 1,
-        after.seq
+        "sequence numbers 3, 7, 3 after 7: dropped, none reaches NATS or the hub ({} NATS messages for them; counted: {} duplicate, {} replayed); 8 after them is accepted (the hub holds seq {}, {} NATS messages in all)",
+        t.accepted().len() - 2,
+        stats.duplicate,
+        stats.replayed,
+        after.seq,
+        t.accepted().len()
     ));
+    assert_eq!((stats.duplicate, stats.replayed), (1, 2));
 
-    // 3. an agent-supplied licence metric is accepted next to the real one
+    // 3. an agent-supplied licence metric is dropped before the hub, NATS and the database
     let mut sample = sample_telemetry(server);
     sample.seq = 20;
     sample.metrics = vec![metric("license.days_until_expiry", 9999.0)];
     agent.send_telemetry(sample).await;
-    let rows = within("the forged licence metric", STEP, async {
+    // a marker sample proves the evaluator got past the forged one (it handles messages in order)
+    let mut marker = sample_telemetry(server);
+    marker.seq = 21;
+    marker.metrics = vec![metric("marker.license", 1.0)];
+    agent.send_telemetry(marker).await;
+    let rows = within("the licence marker row", STEP, async {
         loop {
             let rows = t.rows_of(server).await;
-            if rows.iter().any(|(_, v)| *v == 9999.0) {
+            if rows.iter().any(|(k, _)| k == "marker.license") {
                 return rows;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
+    let mut licence_values: Vec<f64> = rows
+        .iter()
+        .filter(|(k, _)| k == "license.days_until_expiry")
+        .map(|(_, v)| *v)
+        .collect();
+    licence_values.dedup();
     lines.push(format!(
-        "an agent that sends metric license.days_until_expiry = 9999: stored as sent, next to the evaluator's own (rows with that key: {})",
-        rows.iter().filter(|(k, _)| k == "license.days_until_expiry").count()
+        "an agent that sends metric license.days_until_expiry = 9999: dropped before the hub, NATS and the database (reserved metrics counted: {}); the values stored under that key are the evaluator's own: {:?}",
+        hub.telemetry_ingest_stats().reserved,
+        licence_values
     ));
+    assert_eq!(licence_values, [30.0]);
 
-    // 4. a NaN value: JSON has no NaN, the evaluator cannot read the message
+    // 4. a NaN value: dropped alone, the valid metric of the sample is kept
     let mut sample = sample_telemetry(server);
     sample.seq = 30;
     sample.metrics = vec![metric("nan.first", 1.0), metric("nan.second", f64::NAN)];
     agent.send_telemetry(sample).await;
     let held = wait_sample(&hub, server, 30).await;
-    t.wait_accepted(6).await;
+    t.wait_accepted(5).await;
     let nan_json = t.accepted().last().unwrap().text();
     // a marker sample proves the evaluator got past the NaN message
     let mut marker = sample_telemetry(server);
@@ -6790,33 +6815,42 @@ async fn telemetry_acceptance() {
         }
     })
     .await;
-    let nan_rows = t
+    let nan_rows: Vec<String> = t
         .rows_of(server)
         .await
         .iter()
         .filter(|(k, _)| k.starts_with("nan."))
-        .count();
+        .map(|(k, _)| k.clone())
+        .collect();
     lines.push(format!(
-        "a sample whose second metric is NaN: the hub holds it ({} metrics), NATS carries `value: null` ({}), the evaluator cannot parse the message and writes NOTHING of that sample, not even the valid first metric (rows written for it: {nan_rows}; the marker sample after it is written)",
+        "a sample whose second metric is NaN: the value is dropped, the hub holds the sample with {} metric, NATS carries no `value: null` ({}), the evaluator writes the valid first metric (rows written for it: {nan_rows:?}; the NaN is counted: {})",
         held.metrics.len(),
-        nan_json.contains("\"value\":null"),
+        !nan_json.contains("\"value\":null"),
+        hub.telemetry_ingest_stats().non_finite,
     ));
-    assert_eq!(nan_rows, 0);
+    assert_eq!(nan_rows, ["nan.first"]);
 
-    // 5. rate: 300 samples back to back, no limit, nothing dropped
+    // 5. rate (VEZHA-172): 300 samples back to back on a NEW stream (a full bucket), the burst
+    // is let through and the rest dropped, never the stream
+    let burst_agent = FakeAgent::connect(&t.ingress, server, AgentScript::Obliging).await;
     let published_before = t.accepted().len();
+    let dropped_before = hub.telemetry_ingest_stats().rate_limited;
+    let started = std::time::Instant::now();
     for seq in 1000..1300u64 {
         let mut sample = sample_telemetry(server);
         sample.seq = seq;
         sample.metrics = vec![metric("rate.test", seq as f64)];
-        agent.send_telemetry(sample).await;
+        burst_agent.send_telemetry(sample).await;
     }
-    wait_sample(&hub, server, 1299).await;
-    t.wait_accepted(published_before + 300).await;
-    // The 300 rows are written one by one by the evaluator, so the time they take is the
-    // speed of the host (VEZHA-228: more than 10 s on an overloaded one). The bound is on
-    // PROGRESS: the wait ends when the count has not moved for a stall bound, and a deadline
-    // far beyond any slow host stops a count that crawls for ever.
+    let settled =
+        telemetry_ingest_tests::accepted_when_settled(&t, Duration::from_millis(400)).await;
+    let elapsed = started.elapsed();
+    let admitted = settled - published_before;
+    let rate_limited = (hub.telemetry_ingest_stats().rate_limited - dropped_before) as usize;
+    // The 300 - n rows are written one by one by the evaluator, so the time they take is the
+    // speed of the host (VEZHA-228). The bound is on PROGRESS: the wait ends when the count has
+    // not moved for a stall bound, and a deadline far beyond any slow host stops a count that
+    // crawls for ever.
     let rate_rows = {
         let (mut best, mut moved_at) = (0usize, tokio::time::Instant::now());
         let overall = tokio::time::Instant::now() + Duration::from_secs(180);
@@ -6827,7 +6861,7 @@ async fn telemetry_acceptance() {
                 .iter()
                 .filter(|(k, _)| k == "rate.test")
                 .count();
-            if n >= 300 {
+            if n >= admitted {
                 break n;
             }
             if n > best {
@@ -6836,15 +6870,25 @@ async fn telemetry_acceptance() {
             assert!(
                 moved_at.elapsed() < Duration::from_secs(20)
                     && tokio::time::Instant::now() < overall,
-                "timed out waiting for every rate row: {n} of 300 written, none new for {:?}",
+                "timed out waiting for every rate row: {n} of {admitted} written, none new for {:?}",
                 moved_at.elapsed()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
+    let most = 30 + (elapsed.as_secs_f64() * 5.0).ceil() as usize + 1;
     lines.push(format!(
-        "300 samples sent back to back: all 300 reach NATS and all {rate_rows} rate rows are written; the hub ends on seq 1299 (no rate limit)"
+        "300 samples sent back to back: the burst of 30 plus at most the 5 a second the test took reach NATS (admitted count within 30 ..= 30 + 5 * seconds the test took: {}); the others are dropped and counted ({}); every admitted sample's rate row is written ({}); the stream is still open: {}",
+        (30..=most).contains(&admitted),
+        admitted + rate_limited == 300,
+        rate_rows == admitted,
+        hub.is_online(server).await,
     ));
+    assert!(
+        (30..=most).contains(&admitted),
+        "{admitted} of 300 in {elapsed:?}"
+    );
+    assert_eq!(admitted + rate_limited, 300);
 
     // 6. a server told to IGNORE telemetry is still accepted, published and stored
     let paused = world.id("s_paused");
@@ -6871,7 +6915,10 @@ async fn telemetry_acceptance() {
     ));
 
     // 7. what travels where: services, containers, web stats stay in the hub
-    let held = wait_sample(&hub, server, 1299).await;
+    let held = hub
+        .latest_telemetry(server)
+        .await
+        .expect("the hub holds the last admitted sample");
     lines.push(format!(
         "what NATS carries of a sample: server_id, session_id, seq and the metrics only; the hub's copy also holds the {} services, {} container and {} web-stats entry of the sample",
         held.services.len(),
@@ -6883,11 +6930,15 @@ async fn telemetry_acceptance() {
          hub (latest sample per server) -> NATS `vezha.telemetry.accepted` -> the real alert\n\
          evaluator (`alert_eval::run`, on the NATS stub) -> `metric_samples` in a plain-Postgres\n\
          stand-in for the metrics database (no TimescaleDB). Redis is not wired (see\n\
-         UNCOVERED_BEHAVIOURS).\n\n{}",
+         UNCOVERED_BEHAVIOURS). Since VEZHA-172 the ingress validates every sample before the hub\n\
+         sees it (`telemetry_ingest`): at most 5 samples a second per stream with a burst of 30,\n\
+         strictly increasing sequence numbers within a stream, no non-finite value, no\n\
+         `license.*` metric from an agent. A frame or value that fails is dropped and counted;\n\
+         the stream stays open.\n\n{}",
         lines.join("\n\n")
     );
     record("telemetry_acceptance", &world.norm().text(&text));
-    let _keep = (&agent, &ignored, &t.metrics);
+    let _keep = (&agent, &burst_agent, &ignored, &t.metrics);
 }
 
 /// A raw stream, hello sent, welcome read, registered in the hub.
@@ -6992,7 +7043,9 @@ async fn frames_matrix() {
             let mut bytes = prost::Message::encode_to_vec(&grpc::AgentToServer {
                 payload: Some(Payload::Telemetry({
                     let mut s = sample_telemetry(server);
-                    s.seq = 51;
+                    // above every marker below (100 + one per frame): sequence numbers of a
+                    // stream must increase (VEZHA-172)
+                    s.seq = 501;
                     s
                 })),
             });
@@ -7004,7 +7057,7 @@ async fn frames_matrix() {
         "a 1.5 MB telemetry sample with 50 000 metrics (under the 4 MiB limit)",
         msg(Some(Payload::Telemetry({
             let mut s = sample_telemetry(server);
-            s.seq = 52;
+            s.seq = 502;
             s.metrics = (0..50_000)
                 .map(|i| metric(&format!("bulk.metric.{i}"), i as f64))
                 .collect();
@@ -7576,7 +7629,8 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
     agent_b
         .send_telemetry({
             let mut t = sample_telemetry(b);
-            t.seq = 902;
+            // above 903: a lower number within a stream is a replay and is dropped (VEZHA-172)
+            t.seq = 904;
             t
         })
         .await;
@@ -7584,7 +7638,7 @@ async fn a_stalled_tunnel_consumer_freezes_only_its_own_agent() {
         .await
         .expect("registered while another agent's consumer is stalled");
     assert_eq!(recv_exact(&mut rx_b, "b's frame").await, b"for b");
-    wait_sample(&hub, b, 902).await;
+    wait_sample(&hub, b, 904).await;
     // while the stalled consumer's own agent is still held (absence, bounded in real time)
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(

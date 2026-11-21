@@ -126,6 +126,7 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod telegram_stub;
+mod telemetry_ingest;
 #[cfg(test)]
 mod telemetry_redaction_tests;
 #[cfg(test)]

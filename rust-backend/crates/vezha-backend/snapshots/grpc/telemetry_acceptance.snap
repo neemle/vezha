@@ -2,7 +2,11 @@ gRPC AgentControl: what happens to a telemetry sample after the Hello. Path: str
 hub (latest sample per server) -> NATS `vezha.telemetry.accepted` -> the real alert
 evaluator (`alert_eval::run`, on the NATS stub) -> `metric_samples` in a plain-Postgres
 stand-in for the metrics database (no TimescaleDB). Redis is not wired (see
-UNCOVERED_BEHAVIOURS).
+UNCOVERED_BEHAVIOURS). Since VEZHA-172 the ingress validates every sample before the hub
+sees it (`telemetry_ingest`): at most 5 samples a second per stream with a burst of 30,
+strictly increasing sequence numbers within a stream, no non-finite value, no
+`license.*` metric from an agent. A frame or value that fails is dropped and counted;
+the stream stays open.
 
 before any frame: agent in the hub true, telemetry held false, NATS messages 0
 
@@ -12,13 +16,13 @@ sample 1 (cpu.total 12.5, mem.used_pct 40, body server_id = ANOTHER server):
   metrics database rows for the authenticated server: [("cpu.total", 12.5), ("license.days_until_expiry", 30.0), ("mem.used_pct", 40.0)]
   metrics database rows for the claimed server: 0
 
-sequence numbers 3, 7, 3 after 7: all published (3 NATS messages), the hub holds seq 3 (no monotonic check, no replay check)
+sequence numbers 3, 7, 3 after 7: dropped, none reaches NATS or the hub (0 NATS messages for them; counted: 1 duplicate, 2 replayed); 8 after them is accepted (the hub holds seq 8, 2 NATS messages in all)
 
-an agent that sends metric license.days_until_expiry = 9999: stored as sent, next to the evaluator's own (rows with that key: 6)
+an agent that sends metric license.days_until_expiry = 9999: dropped before the hub, NATS and the database (reserved metrics counted: 1); the values stored under that key are the evaluator's own: [30.0]
 
-a sample whose second metric is NaN: the hub holds it (2 metrics), NATS carries `value: null` (true), the evaluator cannot parse the message and writes NOTHING of that sample, not even the valid first metric (rows written for it: 0; the marker sample after it is written)
+a sample whose second metric is NaN: the value is dropped, the hub holds the sample with 1 metric, NATS carries no `value: null` (true), the evaluator writes the valid first metric (rows written for it: ["nan.first"]; the NaN is counted: 1)
 
-300 samples sent back to back: all 300 reach NATS and all 300 rate rows are written; the hub ends on seq 1299 (no rate limit)
+300 samples sent back to back: the burst of 30 plus at most the 5 a second the test took reach NATS (admitted count within 30 ..= 30 + 5 * seconds the test took: true); the others are dropped and counted (true); every admitted sample's rate row is written (true); the stream is still open: true
 
 a platform-paused server (Welcome says ingest=Ignore) that sends telemetry anyway: held by the hub, published, and 2 metric rows written (enforcement is the agent's)
 

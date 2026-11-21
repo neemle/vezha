@@ -479,6 +479,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/agent_hub_tests.rs` | (VEZHA-153) the ownership rule of the agent hub's registrations, no database and no sockets, 79 tests in every `cargo test` (14 of VEZHA-153, 24 of VEZHA-175 (see "Evicting a replaced stream"), 7 of its TL review (the streams the breaker refused are told when the owner ends) and 6 of its QA (the viewer counts of a server survive an eviction and the next viewer reaches the new stream, a storm of 1000 registrations, 50 servers replaced at once, two servers swapping ids, three stalled agents evicted in a row, the breaker memory for 100 000 servers), 12 of VEZHA-199 on the tunnels of a stream, 5 of its QA and 11 of its TL review, see "Closing the tunnels of an ended stream"): `register` returns a generation, a stream's cleanup `deregister_if_current` removes the registration and the telemetry only while the registration is still that stream's (an old stream ending after the agent reconnected changes nothing; every order of three overlapping streams; every one of the 2520 interleavings of four streams checked against a reference model; the old stream ending before the new one registers; another server's generation), the replaced registration's sender is released, two tests that a send waiting for room in one agent's full channel (a command, a config update) does not stall the other servers of the hub, and three stress tests on a multi-thread runtime, no sleeps, each under one 60 s timeout so that a deadlock fails instead of hanging (stale cleanups against a newer registration, a cleanup racing the registration that replaces it, many streams registering and ending at once). The same scenario through the real ingress is `a_reconnecting_agent_stays_online_when_its_old_stream_ends` and its two neighbours in suite 5; they wait for `AgentHub::stream_cleanups` (a `cfg(test)` counter of finished stream cleanups), because the cleanup of a replaced stream changes nothing a test could otherwise observe |
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
+| `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name; VEZHA-176's `0x000C0007`, to be removed when that ticket lands), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
@@ -1490,9 +1491,41 @@ contains a certificate, a key, the test identity secret or a port.
 - **Telemetry** (`telemetry_acceptance`): the ingress gets a NATS client, the real
   alert evaluator runs on the same NATS stub (`alert_pipeline::Pipeline`) and
   writes `metric_samples` into a plain-Postgres metrics database, so a sample is
-  followed hub -> NATS -> database; out of order and replayed sequence numbers,
-  a NaN, 300 samples back to back, a server told to Ignore. `frames_matrix`: every
+  followed hub -> NATS -> database; out of order and replayed sequence numbers
+  (dropped, VEZHA-172), a NaN (dropped alone), an agent-sent `license.days_until_expiry`
+  (dropped), 300 samples back to back (the burst is let through, the rest dropped),
+  a server told to Ignore. `frames_matrix`: every
   other frame an agent can send, and the two fatal malformed ones.
+- **Telemetry validation at the ingress** (VEZHA-172; `src/telemetry_ingest.rs`, `telemetry_ingest/tests.rs`,
+  `grpc_ingress_tests/telemetry_ingest_tests.rs`). Before the hub holds a sample, `screen_telemetry` (called by
+  the stream's read loop, `run_agent_loop`) applies four rules, in this order, with the state of THAT stream
+  (`StreamIngest`: a reconnect is a new stream and starts fresh):
+  - **Rate** (`TokenBucket`): `RATE_PER_SECOND` = 5 sustained, `BURST` = 30, constants in `telemetry_ingest.rs`
+    only; the real agent sends one sample a second. The clock is an argument (`try_take(now)`), so the unit tests
+    build their own timeline and the stream tests jump the paused tokio clock (`jump_clock`).
+  - **Sequence** (`SequenceGuard`): within a stream the number must increase; a repeat is a duplicate, a lower
+    number a replay, a gap is accepted, the first frame of a stream is accepted whatever its number (the agent
+    starts again at 1 after a reconnect; a number rejected does not move the expectation).
+  - **Values** (`filter_metrics`): NaN, +Inf and -Inf are dropped per METRIC, the rest of the sample goes on.
+  - **Reserved names** (`is_reserved_metric_key`): `license` / `licence` and everything under `license.` /
+    `licence.`, trimmed and ASCII case-insensitive, are dropped; `licensed.users`, `license_total` and
+    `my.license.x` are not in the namespace and pass. The backend's own `license.days_until_expiry` is added
+    AFTER the filter (the hub's cached value in `handle_agent_message`, the evaluator's in `inject_license_metric`).
+  A frame that fails is dropped whole and the stream is never closed. Counts are in `TelemetryIngestCounters`
+  (process-lifetime, per hub; tests read them with `AgentHub::telemetry_ingest_stats`), the log line is counts
+  only (no metric name, no value), one per 10 s per stream. The body-supplied server id of a sample stays ignored
+  (`the_body_supplied_server_id_stays_ignored_next_to_the_new_checks`).
+  - **Shape and size** (QA follow-up of VEZHA-172): the metrics of a sample are cut to `MAX_METRICS_PER_SAMPLE`
+    (20 000, first kept), a metric key is at most `MAX_METRIC_KEY_BYTES` and has no control character (a NUL makes
+    the single `INSERT` of the sample fail in Postgres), a label set has at most `MAX_LABELS` labels within
+    `MAX_LABEL_KEY_BYTES` / `MAX_LABEL_VALUE_BYTES`; `filter_lists` cuts every other list (process groups, process
+    entries, services, containers, web statistics, stream web) to `MAX_LIST_ENTRIES`, drops an entry that has a
+    non-finite number (a NaN would be `null` in the live JSON), drops a process group with a bad id or labels and
+    filters the metrics of a group. The constants say what a real agent sends and are generous (a 1 000-core host
+    with 2 000 virtual hosts is not touched: `the_largest_realistic_host_is_not_touched`).
+  - **One licence row**: the evaluator removes any `license.*` metric of a NATS message before it adds its own, so
+    one stored sample has one `license.days_until_expiry` row (the hub's cached copy used to make a second).
+  What is left open is the last `PINNED_QUESTIONABLE` entry of VEZHA-172 (the unauthenticated NATS subject, VEZHA-210).
 - **Commands, tunnels, relay** (`command_round_trip`, `tunnel_data`, `nats_relay`):
   success, an agent error, 104 params, odd command types, 20 at once, the 30 s
   timeout on the paused clock, a late result, a result from another agent
