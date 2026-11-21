@@ -286,7 +286,8 @@ fn matches(filter: Option<&str>, labels: &HashMap<String, String>) -> bool {
 #[test]
 fn valid_filters_are_parsed_exactly_as_before() {
     // (filter, labels, expected)
-    let table: &[(&str, &[(&str, &str)], bool)] = &[
+    type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+    let table: &[Row] = &[
         // exact match, one key
         (r#"{"mount":"/"}"#, &[("mount", "/")], true),
         (r#"{"mount":"/"}"#, &[("mount", "/data")], false),
@@ -317,14 +318,26 @@ fn valid_filters_are_parsed_exactly_as_before() {
         (" { } ", &[("a", "b")], true),
         // whitespace around and inside the JSON text is JSON whitespace
         (" {\"mount\" : \"/\"}\n", &[("mount", "/")], true),
-        ("{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}", &[("mount", "/"), ("fstype", "ext4")], true),
+        (
+            "{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}",
+            &[("mount", "/"), ("fstype", "ext4")],
+            true,
+        ),
         // no wildcard, no prefix, no case folding
         (r#"{"mount":"/da*"}"#, &[("mount", "/data")], false),
         (r#"{"mount":"/da"}"#, &[("mount", "/data")], false),
         (r#"{"mount":"/DATA"}"#, &[("mount", "/data")], false),
         // spaces inside a value are part of it
-        (r#"{"mount":"/mnt/my disk"}"#, &[("mount", "/mnt/my disk")], true),
-        (r#"{"mount":"/mnt/my disk"}"#, &[("mount", "/mnt/my_disk")], false),
+        (
+            r#"{"mount":"/mnt/my disk"}"#,
+            &[("mount", "/mnt/my disk")],
+            true,
+        ),
+        (
+            r#"{"mount":"/mnt/my disk"}"#,
+            &[("mount", "/mnt/my_disk")],
+            false,
+        ),
         // unicode, escapes
         (r#"{"точка":"/дані"}"#, &[("точка", "/дані")], true),
         (r#"{"точка":"/дані"}"#, &[("точка", "/data")], false),
@@ -460,8 +473,16 @@ fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
     assert_eq!(log.malformed_filter_lines().len(), 1, "{}", log.text());
     assert!(log.text().contains(&first.to_string()));
 
-    assert!(!matches_dimension_filter(second, Some("[]"), &secret_labels));
-    assert!(!matches_dimension_filter(second, Some("[]"), &secret_labels));
+    assert!(!matches_dimension_filter(
+        second,
+        Some("[]"),
+        &secret_labels
+    ));
+    assert!(!matches_dimension_filter(
+        second,
+        Some("[]"),
+        &secret_labels
+    ));
     assert_eq!(log.malformed_filter_lines().len(), 2, "{}", log.text());
     assert!(log.text().contains(&second.to_string()));
 
@@ -475,7 +496,12 @@ fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
 fn valid_filters_are_never_logged() {
     let (log, _guard) = capture_warnings();
     let id = Uuid::new_v4();
-    for filter in [None, Some("{}"), Some(r#"{"mount":"/"}"#), Some(r#"{"mount":""}"#)] {
+    for filter in [
+        None,
+        Some("{}"),
+        Some(r#"{"mount":"/"}"#),
+        Some(r#"{"mount":""}"#),
+    ] {
         matches_dimension_filter(id, filter, &labels(&[("mount", "/")]));
     }
     assert_eq!(log.text(), "");
@@ -501,7 +527,11 @@ fn the_memory_of_logged_filters_is_bounded() {
         );
     }
     assert_eq!(
-        track_malformed_filter(&mut reported, &mut overflowed, ids[MAX_REPORTED_MALFORMED_FILTERS]),
+        track_malformed_filter(
+            &mut reported,
+            &mut overflowed,
+            ids[MAX_REPORTED_MALFORMED_FILTERS]
+        ),
         MalformedFilterReport::Overflow
     );
     for id in &ids[MAX_REPORTED_MALFORMED_FILTERS..] {
@@ -559,7 +589,10 @@ fn validate_dimension_filter_accepts_the_valid_forms() {
 
 #[test]
 fn validate_dimension_filter_rejects_the_malformed_forms() {
-    let too_long_value = format!(r#"{{"cmdline":"{}"}}"#, "x".repeat(MAX_FILTER_VALUE_BYTES + 1));
+    let too_long_value = format!(
+        r#"{{"cmdline":"{}"}}"#,
+        "x".repeat(MAX_FILTER_VALUE_BYTES + 1)
+    );
     let too_long_key = format!(r#"{{"{}":"v"}}"#, "k".repeat(MAX_FILTER_KEY_BYTES + 1));
     let too_many = format!(
         "{{{}}}",
@@ -1743,7 +1776,11 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
         "a malformed filter matches no label set"
     );
     let lines = log.malformed_filter_lines();
-    assert_eq!(lines.len(), 1, "once per rule id, not per sample: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "once per rule id, not per sample: {lines:?}"
+    );
     assert!(lines[0].contains(&filtered.id.to_string()), "{lines:?}");
 
     // the same rule with a valid filter fires on the label set it names
