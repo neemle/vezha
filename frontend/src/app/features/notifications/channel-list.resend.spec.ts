@@ -94,6 +94,22 @@ describe('ChannelListComponent resend after a lockout (VEZHA-202)', () => {
     fixture.detectChanges();
   });
 
+  describe('acceptance: a locked-out channel can request a new code from the UI', () => {
+    // DOM and service only (no new component API), so the same test runs against the page as it
+    // was before VEZHA-202, where it fails: after 0x00060018 the code box stayed open with only a
+    // Verify button and the user could not ask for a new code.
+    it('after 0x00060018 a click on the new-code button calls send-otp for that channel', () => {
+      failVerify(USED_UP);
+      service['sendVerifyOtp'].mockReturnValue(of({ message: 'sent' }));
+
+      const button = el().querySelector<HTMLButtonElement>('.resend-code');
+      expect(button).not.toBeNull();
+      button?.click();
+
+      expect(service['sendVerifyOtp']).toHaveBeenCalledWith('ch-email');
+    });
+  });
+
   describe('which lockout gets a button', () => {
     it('the used-up code (0x00060018) shows its note and ONE send-a-new-code button', () => {
       failVerify(USED_UP);
