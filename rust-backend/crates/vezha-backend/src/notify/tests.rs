@@ -1636,3 +1636,27 @@ async fn a_slow_but_working_telegram_peer_is_delivered_and_does_not_hold_the_mai
     assert_eq!(count(&worker.stats.failed), 0);
     assert_eq!(count(&worker.stats.timed_out), 0);
 }
+
+/// A panic inside one delivery task is reaped by the worker (it keeps running, the permit is freed
+/// by the unwind) and counted as a failed delivery, not only logged; a task that ended normally
+/// adds nothing here (`deliver` counted its own outcome).
+#[tokio::test]
+async fn a_delivery_task_that_panics_is_counted_as_failed() {
+    let stats = DeliveryStats::default();
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    tasks.spawn(async {});
+    tasks.spawn(async { panic!("planted panic in a delivery") });
+    let mut seen = 0;
+    while let Some(done) = tasks.join_next().await {
+        count_task_end(&stats, done);
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    assert_eq!(
+        count(&stats.failed),
+        1,
+        "only the panicked task is a failure"
+    );
+    assert_eq!(count(&stats.delivered), 0);
+    assert_eq!(count(&stats.timed_out), 0);
+}

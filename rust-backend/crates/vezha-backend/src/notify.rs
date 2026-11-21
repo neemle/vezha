@@ -20,6 +20,12 @@
 //! out) but run concurrently, so a slow delivery can be overtaken by a later one, for example a
 //! "Resolved" notice by-passing the "Alert" of the same incident when the Alert's relay is slow.
 //! Delivery stays at-most-once with no retry or dead-letter (VEZHA-116).
+//!
+//! LOG CODES: the `[0x0006xxxx]` codes in this file are for log lines only. They share the
+//! module prefix with the codes of the alert and channel routes and REUSE some of them
+//! (`0x00060001`..`0x00060004`, as the worker did from the start): there is no registry or
+//! uniqueness check for log codes in the repo, and a log line is found by its text and fields,
+//! not by the code alone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,12 +194,19 @@ pub(crate) async fn run_with(
     // Owns the delivery tasks: dropping the worker aborts them, and a finished one is reaped.
     let mut tasks: JoinSet<()> = JoinSet::new();
 
-    while let Some(msg) = sub.next().await {
-        while let Some(done) = tasks.try_join_next() {
-            if let Err(e) = done {
-                error!(%e, "a notification delivery task failed");
+    loop {
+        // A task that ended (a panic is the only way it can fail) is reaped as soon as it ends,
+        // not at the next request: the panic is logged and counted when it happens.
+        let msg = tokio::select! {
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                count_task_end(&shared.stats, done);
+                continue;
             }
-        }
+            msg = sub.next() => match msg {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         let req: NotificationRequest = match serde_json::from_slice(&msg.payload) {
             Ok(r) => r,
             Err(e) => {
@@ -220,9 +233,20 @@ pub(crate) async fn run_with(
     info!("Notification dispatcher NATS subscription ended");
     // In-flight deliveries finish or hit their bound; wait for them, but not longer than one bound.
     let _ = tokio::time::timeout(limits.delivery, async {
-        while tasks.join_next().await.is_some() {}
+        while let Some(done) = tasks.join_next().await {
+            count_task_end(&shared.stats, done);
+        }
     })
     .await;
+}
+
+/// A delivery task that ended abnormally (a panic inside the delivery, or an abort) is logged
+/// and counted as a failed delivery; a normal end was counted by [`deliver`] itself.
+fn count_task_end(stats: &DeliveryStats, done: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = done {
+        stats.failed.fetch_add(1, Ordering::Relaxed);
+        error!(%e, panicked = e.is_panic(), "a notification delivery task failed");
+    }
 }
 
 /// Validates one request (the checks the loop always made) and turns it into a delivery.

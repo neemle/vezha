@@ -2100,6 +2100,40 @@ request out (the backend waits 30 s), so a test must register a responder for a
 request it provokes. `flush` on a NATS client only empties the client's buffer;
 tests that read what the evaluator published publish a marker and wait for it.
 
+### Notification delivery bounds (VEZHA-134)
+
+The notification worker (`src/notify.rs`) delivers concurrently and every delivery is
+bounded: one `reqwest` client built at worker start (connect 5 s, total 15 s), the SMTP
+connect timeout (5 s), and an outer `tokio::time::timeout` of 20 s around the whole delivery
+(lettre's `timeout` covers only the TCP connect, so a relay that accepts and goes silent is
+cut by the outer guard alone; `send-otp` gets the same 20 s bound through `send_email`). At
+most 8 deliveries run at once (`NOTIFY_MAX_IN_FLIGHT`); a permit is taken before the task is
+spawned, so a flood waits in the NATS client's buffer, which drops on overflow without a log
+line or a counter. A hung delivery therefore costs one permit for at most one bound and the
+deliveries behind it go on. Order is not guaranteed: deliveries START in arrival order but
+finish independently, so a "Resolved" notice can overtake the "Alert" of the same incident
+when the Alert's relay is slow (a per-destination queue would bring the stall back and is a
+redesign, not done). Delivery stays at-most-once, no retry, no dead-letter (VEZHA-116). The
+worker counts `delivered`, `failed` (a delivery task that panicked counts here) and
+`timed_out` in process only; failures are logged with the chat id or the recipient's domain,
+never an address or a bot token (the `reqwest` error text carries the token in its URL, so
+the URL is stripped and the token scrubbed). The log codes `0x00060001`..`0x00060004` in
+this file are log-only and reuse codes of the alert routes.
+
+Test builds use 300 s bounds (the convention of `OIDC_HTTP_TIMEOUT`); the bounds are tested
+through `run_with`, `telegram_poll_with` and `send_email_bounded` with short limits of their
+own. `MailMode::Hang` and `TelegramMode::Hang` / `Slow` model a peer that never answers or
+answers late; both stubs count requests or connections in flight and their peak.
+
+Not covered: the connect timeout against a blackholed host (the test seam refuses
+non-loopback hosts), real STARTTLS and Telegram TLS.
+
+The notifier has NO deduplication and NO rate limit of its own: every notification request
+becomes one delivery. Since the alert cooldown became per rule and dimension (VEZHA-110), a
+server with several rules or dimensions can raise more incidents, and so more mails and
+Telegram messages, than before; the 8-in-flight bound limits the load on the relays, not the
+number of messages a recipient receives.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
