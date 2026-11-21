@@ -6,6 +6,7 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { ContainerListComponent } from './container-list.component';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
 
 /**
  * VEZHA-221: when the live stream of the container list ends CLOSED (the
@@ -65,7 +66,11 @@ describe('ContainerListComponent closed live stream (VEZHA-221)', () => {
         { provide: NzMessageService, useValue: { success: vi.fn(), error: vi.fn() } },
         {
           provide: ServerService,
-          useValue: { getById: vi.fn().mockReturnValue(of({ id: 's1', name: 'srv', hostname: 'h', alias: null })) },
+          useValue: { getById: vi.fn().mockReturnValue(of({ id: 's1', clusterId: 'c1', name: 'srv', hostname: 'h', alias: null })) },
+        },
+        {
+          provide: ClusterService,
+          useValue: { getMyRole: vi.fn().mockReturnValue(of({ role: 'Viewer', isPlatformAdmin: false })) },
         },
       ],
     }).compileComponents();

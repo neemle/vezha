@@ -24,32 +24,14 @@ import { ClusterService } from '../../core/api/cluster.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
 import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
-
-/** Cluster roles that may mint a join / reconnect OTP: Admin and above on the ladder
- *  Owner > Admin > Manager > Viewer. Mirrors `OTP_MINT_MIN_ROLE = "Admin"` (VEZHA-197); a
- *  product decision to let Managers mint is a change of that constant AND this list. */
-const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
-
-/** Cluster roles that may pause / resume a server, start an agent upgrade or delete a server
- *  (VEZHA-227). Mirrors `require_server_cluster_admin_db` (and its in-memory twin) behind
- *  `pause_server`, `upgrade_agent` and `delete_server` in rust-backend main.rs: rank
- *  `<= cluster_role_rank("Admin")`, i.e. Owner or Admin, platform admins always pass. A separate
- *  list from `OTP_MINT_ROLES` on purpose: the backend has two gates (a hard-coded Admin there,
- *  `OTP_MINT_MIN_ROLE` for the OTP routes) that can move independently. */
-const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
-
-/** Cluster roles that may open the Terminal and Remote Desktop tunnels (VEZHA-227). Mirrors
- *  `verify_server_admin_access` in main.rs (`cluster_role_rank("Admin")`, code 0x000B0009, "Admin
- *  or Owner role required for remote-control sessions") behind `ws_terminal` and `ws_vnc`: Owner
- *  or Admin, platform admins always pass, grant holders count as Owner. A third list on purpose:
- *  it is a third backend gate. Processes and Live View are NOT in this family: their route
- *  (`live-telemetry`) only needs membership, so those items stay visible to every role. */
-const REMOTE_CONTROL_ROLES: readonly string[] = ['Owner', 'Admin'];
-
-interface MyRole {
-  role: string | null;
-  isPlatformAdmin: boolean;
-}
+import {
+  isGrantHolderAnswer,
+  MyRole,
+  OTP_MINT_ROLES,
+  REMOTE_CONTROL_ROLES,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+} from '../../core/utils/server-roles';
 
 @Component({
   selector: 'app-server-list',
@@ -99,17 +81,15 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   /** The server list of this cluster loaded: the caller has access to the cluster. */
   private readonly accessConfirmed = signal(false);
 
+  /** The role lists and the grant-holder rule live in core/utils/server-roles.ts (VEZHA-217). */
   private roleAllows(roles: readonly string[]): boolean {
-    const mine = this.myRole();
-    if (mine !== null && (mine.isPlatformAdmin || (mine.role !== null && roles.includes(mine.role)))) {
-      return true;
-    }
-    return this.myRoleForbidden() && this.accessConfirmed();
+    return roleAllows(this.myRole(), roles, this.myRoleForbidden() && this.accessConfirmed());
   }
 
   /** Join OTP button and reconnect OTP menu item. */
   readonly canMintOtp = computed(() => this.roleAllows(OTP_MINT_ROLES));
-  /** Pause / resume, agent upgrade (menu item and the tag of the version column) and delete. */
+  /** Pause / resume, agent upgrade (menu item and the tag of the version column) and delete:
+   *  the backend's Admin gate `require_server_cluster_admin_db` (VEZHA-227). */
   readonly canAdminServers = computed(() => this.roleAllows(SERVER_ADMIN_ROLES));
   /** Terminal and Remote Desktop menu items (the licence modal stays for those who see them). */
   readonly canRemoteControl = computed(() => this.roleAllows(REMOTE_CONTROL_ROLES));
@@ -326,7 +306,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: (err: unknown) => {
         this.myRole.set(null);
-        this.myRoleForbidden.set(err instanceof HttpErrorResponse && err.status === 403);
+        this.myRoleForbidden.set(isGrantHolderAnswer(err));
       },
     });
   }
