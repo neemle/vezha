@@ -1,7 +1,7 @@
 POST /api/clusters/{cluster_id}/alert-rules
 > auth: bearer token of a cluster owner
 > database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
-> body: {"clusterId":"{cluster_id}","comparator":"Above","cooldownSeconds":-5,"critEnabled":false,"metricKey":"cpu.total","warnEnabled":true,"warnThreshold":80}
+> body: {"clusterId":"{cluster_id}","comparator":"below","cooldownSeconds":86400,"critEnabled":true,"critThreshold":-5,"metricKey":"cpu.total","warnEnabled":true,"warnThreshold":0}
 
 201 Created
 content-type: application/json
@@ -9,11 +9,11 @@ content-type: application/json
 {
   "channelsJson": null,
   "clusterId": "<cluster-a>",
-  "comparator": "Above",
-  "cooldownSeconds": -5,
+  "comparator": "below",
+  "cooldownSeconds": 86400,
   "createdAt": "<ts>",
-  "critEnabled": false,
-  "critThreshold": 0,
+  "critEnabled": true,
+  "critThreshold": -5,
   "dimensionFilterJson": null,
   "groupId": null,
   "id": "<uuid-1>",
@@ -21,5 +21,8 @@ content-type: application/json
   "targetUserId": null,
   "userId": "<owner>",
   "warnEnabled": true,
-  "warnThreshold": 80
+  "warnThreshold": 0
 }
+
+database rows, before -> after the call:
+  alert rules of cluster A: 3 -> 4
