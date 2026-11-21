@@ -2278,10 +2278,13 @@ impl AgentHub {
                 }
             }
             Some((expected, _)) => {
-                warn!(
-                    %command_id, %from_server_id, expected = %expected,
-                    "command_result from wrong server_id; dropping",
-                );
+                // counted, and one line a second (QA of VEZHA-173)
+                if let Some(suppressed) = self.agent_frames.note_wrong_server_command_result() {
+                    warn!(
+                        %command_id, %from_server_id, expected = %expected, suppressed,
+                        "command_result from wrong server_id; dropping",
+                    );
+                }
             }
             None => {
                 // Either timed out / cancelled, or never registered: dropped, COUNTED (VEZHA-173)
@@ -2333,10 +2336,13 @@ impl AgentHub {
                     Some(TunnelHandle::of(session_id, tunnel))
                 }
                 Some(tunnel) => {
-                    warn!(
-                        %session_id, %from_server_id, expected = %tunnel.server_id,
-                        "tunnel_data from wrong server_id; dropping",
-                    );
+                    // counted, and one line a second (QA of VEZHA-173)
+                    if let Some(suppressed) = self.agent_frames.note_wrong_server_tunnel_frame() {
+                        warn!(
+                            %session_id, %from_server_id, expected = %tunnel.server_id, suppressed,
+                            "tunnel_data from wrong server_id; dropping",
+                        );
+                    }
                     None
                 }
                 None => {

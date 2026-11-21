@@ -87,6 +87,13 @@ pub(crate) struct AgentFrameCounters {
     unmatched_command_results: AtomicU64,
     /// `TerminalData` / `VncData` frames that named no open tunnel session.
     unrouted_tunnel_frames: AtomicU64,
+    /// `CommandResult` / `TerminalData` / `VncData` frames that named a command or a session of
+    /// ANOTHER server: refused (QA of VEZHA-173: they were refused with a warn line per frame, so
+    /// a hostile agent could write a line per packet; now counted, one line a second).
+    wrong_server_command_results: AtomicU64,
+    wrong_server_tunnel_frames: AtomicU64,
+    log_wrong_command: RefusalLogGate,
+    log_wrong_tunnel: RefusalLogGate,
     /// Refresh statements that ran and were answered.
     last_seen_written: AtomicU64,
     /// Refresh statements that failed or were not answered within [`LAST_SEEN_UPDATE_BOUND`].
@@ -123,6 +130,8 @@ pub(crate) struct AgentFrameStats {
     pub repeated_hellos: u64,
     pub unmatched_command_results: u64,
     pub unrouted_tunnel_frames: u64,
+    pub wrong_server_command_results: u64,
+    pub wrong_server_tunnel_frames: u64,
     pub last_seen_written: u64,
     pub last_seen_failed: u64,
     pub last_seen_skipped_cooling: u64,
@@ -165,6 +174,21 @@ impl AgentFrameCounters {
     pub(super) fn note_unmatched_command_result(&self) {
         self.unmatched_command_results
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A `CommandResult` for a command waiting on another server: counted; `Some(lines held
+    /// back)` when the warn line may be written now.
+    pub(super) fn note_wrong_server_command_result(&self) -> Option<u64> {
+        self.wrong_server_command_results
+            .fetch_add(1, Ordering::Relaxed);
+        self.log_wrong_command.permit(std::time::Instant::now())
+    }
+
+    /// A tunnel frame for a session of another server: as above.
+    pub(super) fn note_wrong_server_tunnel_frame(&self) -> Option<u64> {
+        self.wrong_server_tunnel_frames
+            .fetch_add(1, Ordering::Relaxed);
+        self.log_wrong_tunnel.permit(std::time::Instant::now())
     }
 
     /// A tunnel frame that named no open session.
@@ -245,6 +269,8 @@ impl AgentFrameCounters {
             repeated_hellos: get(&self.repeated_hellos),
             unmatched_command_results: get(&self.unmatched_command_results),
             unrouted_tunnel_frames: get(&self.unrouted_tunnel_frames),
+            wrong_server_command_results: get(&self.wrong_server_command_results),
+            wrong_server_tunnel_frames: get(&self.wrong_server_tunnel_frames),
             last_seen_written: get(&self.last_seen_written),
             last_seen_failed: get(&self.last_seen_failed),
             last_seen_skipped_cooling: get(&self.last_seen_skipped_cooling),

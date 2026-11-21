@@ -116,3 +116,59 @@ fn a_connection_failure_is_told_apart_from_an_unreadable_message() {
         (unreadable.len() as u64, connection.len() as u64)
     );
 }
+
+/// A frame that names a command or a tunnel session of ANOTHER server is refused and COUNTED, one
+/// counter for each, apart from the frames nobody waits for: nothing of it reaches the waiter or
+/// the session, and the real owner's own frames still do.
+#[tokio::test]
+async fn a_frame_for_another_servers_command_or_session_is_counted_and_never_delivered() {
+    let hub = AgentHub::new();
+    let (owner, intruder) = (Uuid::new_v4(), Uuid::new_v4());
+    let command = Uuid::new_v4().to_string();
+    let (waiter, mut result) = oneshot::channel();
+    hub.command_waiters
+        .write()
+        .await
+        .insert(command.clone(), (owner, waiter));
+    let (agent_tx, _agent_rx) = mpsc::channel(8);
+    let _registration = hub.register(owner, agent_tx).await;
+    let (tunnel_tx, mut tunnel_rx) = mpsc::channel(16);
+    let _guard = hub
+        .register_tunnel_guarded(owner, "session-1".to_string(), tunnel_tx)
+        .await;
+
+    for _ in 0..500 {
+        hub.deliver_command_result(&command, grpc::CommandResult::default(), intruder)
+            .await;
+        hub.deliver_tunnel_data("session-1", b"x".to_vec(), intruder)
+            .await;
+    }
+    let stats = hub.agent_frame_stats();
+    assert_eq!(
+        (
+            stats.wrong_server_command_results,
+            stats.wrong_server_tunnel_frames
+        ),
+        (500, 500),
+        "{stats:?}"
+    );
+    assert_eq!(
+        (
+            stats.unmatched_command_results,
+            stats.unrouted_tunnel_frames
+        ),
+        (0, 0),
+        "a frame for another server's command is not one nobody waits for: {stats:?}"
+    );
+    assert!(result.try_recv().is_err(), "the waiter got nothing");
+    assert!(tunnel_rx.try_recv().is_err(), "the session got nothing");
+
+    // the owner's own frames are delivered and move no counter
+    hub.deliver_tunnel_data("session-1", b"mine".to_vec(), owner)
+        .await;
+    assert_eq!(tunnel_rx.try_recv().expect("the owner's bytes"), b"mine");
+    hub.deliver_command_result(&command, grpc::CommandResult::default(), owner)
+        .await;
+    assert!(result.try_recv().is_ok(), "the owner's result");
+    assert_eq!(hub.agent_frame_stats(), stats);
+}
