@@ -270,10 +270,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
-        "a_page_number_near_the_i64_limit_overflows_the_offset (dedicated test)",
-        "GET incidents computes `(page - 1) * page_size` on i64 with no upper bound on `page`: `page=9223372036854775807&pageSize=2` overflows - the handler panics in a debug build (observed here) and wraps to a negative OFFSET in a release build, which Postgres refuses (a 500). Proven by the dedicated test in the build it runs in (VEZHA-130)",
-    ),
-    (
         "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
         "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots (VEZHA-131)",
     ),
@@ -5941,46 +5937,168 @@ async fn a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_page_number_near_the_i64_limit_overflows_the_offset() {
-    use futures_util::FutureExt;
-
+async fn a_page_number_near_the_i64_limit_is_an_empty_page_not_an_overflow() {
+    // VEZHA-130: `(page - 1) * page_size` used to overflow for `page=9223372036854775807&pageSize=2`
+    // (a panic in a debug build, a negative OFFSET and a 500 in a release build). The offset now
+    // saturates, so the page is simply past the end: 200, no items, the totals of page one. The
+    // three roles take three different SQL branches, each with its own OFFSET.
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    // (page - 1) * page_size: the largest page that still fits with page size 1
-    // is fine (an empty last page) ...
-    let fits = call(
-        &built,
-        Some(Who::Owner),
-        "GET",
-        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=1",
-        None,
-    )
-    .await;
-    // ... but the offset of the same page with page size 2 does not fit in an i64
-    let outcome = std::panic::AssertUnwindSafe(call(
-        &built,
-        Some(Who::Owner),
-        "GET",
-        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=2",
-        None,
-    ))
-    .catch_unwind()
-    .await;
-    assert_eq!(fits.status, StatusCode::OK, "{}", fits.text());
-    if cfg!(debug_assertions) {
-        assert!(
-            outcome.is_err(),
-            "a debug build panics on the overflow; got {:?}",
-            outcome.map(|r| (r.status, r.text()))
-        );
-    } else {
-        let response = outcome.expect("a release build wraps instead of panicking");
+    for who in [Who::Owner, Who::Manager, Who::Viewer] {
+        let first = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/incidents",
+            None,
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK, "{who:?}: {}", first.text());
+        // (requested pageSize, page size served): 0 and 100000 are clamped, 1 and 2 fit
+        for (asked, served) in [("1", 1), ("2", 2), ("100", 100), ("100000", 100), ("0", 1)] {
+            let path = format!(
+                "/api/clusters/{{cluster_id}}/incidents?page=9223372036854775807&pageSize={asked}"
+            );
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {path}: {}",
+                response.text()
+            );
+            let body = response.json();
+            assert_eq!(body["items"], serde_json::json!([]), "{who:?} {path}");
+            assert_eq!(body["page"].as_i64(), Some(i64::MAX), "{who:?} {path}");
+            assert_eq!(body["pageSize"].as_i64(), Some(served), "{who:?} {path}");
+            assert_eq!(body["total"], first.json()["total"], "{who:?} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_incident_pages_add_up_and_a_page_that_wrapped_before_is_empty() {
+    // VEZHA-130 QA. The three role branches each have their own LIMIT / OFFSET: walking the pages
+    // of every size must visit every row the role sees exactly once (an off-by-one in the offset
+    // loses or repeats a row), a page or size below 1 is page 1 / size 1, and what the query
+    // extractor cannot read is a 400 and never reaches the window. On a release build of the base
+    // 0e64e03 `page=4611686018427387905&pageSize=100` wrapped to offset 0 and answered the FIRST
+    // page instead of an empty one (observed on the real binary), `pageSize=2` answered a 500.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let ids = |response: &HttpResponse| -> Vec<String> {
+        response.json()["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("an id").to_string())
+            .collect()
+    };
+    for who in [Who::Owner, Who::Manager, Who::Viewer] {
+        let list = |query: &str| {
+            let path = format!("/api/clusters/{{cluster_id}}/incidents?{query}");
+            let built = &built;
+            async move { call(built, Some(who), "GET", &path, None).await }
+        };
+        let all = list("page=1&pageSize=100").await;
+        assert_eq!(all.status, StatusCode::OK, "{who:?}: {}", all.text());
+        let total = all.json()["total"].as_i64().expect("a total") as usize;
+        let mut everything = ids(&all);
+        everything.sort();
         assert_eq!(
-            response.status,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{}",
-            response.text()
+            everything.len(),
+            total,
+            "{who:?}: one page of 100 holds them all"
         );
+        assert!(
+            total >= 1 || !matches!(who, Who::Owner),
+            "the owner sees the fixture incidents"
+        );
+
+        for size in [1usize, 2, 3] {
+            let mut seen = Vec::new();
+            let pages = total.div_ceil(size);
+            for page in 1..=pages + 2 {
+                let response = list(&format!("page={page}&pageSize={size}")).await;
+                assert_eq!(response.status, StatusCode::OK, "{who:?} {page}/{size}");
+                let body = response.json();
+                assert_eq!(body["page"].as_u64(), Some(page as u64));
+                assert_eq!(body["pageSize"].as_u64(), Some(size as u64));
+                assert_eq!(body["total"].as_u64(), Some(total as u64));
+                let on_page = ids(&response);
+                if page <= pages {
+                    let expected = if page < pages {
+                        size
+                    } else {
+                        total - size * (pages - 1)
+                    };
+                    assert_eq!(
+                        on_page.len(),
+                        expected,
+                        "{who:?} page {page} of size {size}"
+                    );
+                } else {
+                    assert!(on_page.is_empty(), "{who:?} page {page} is past the end");
+                }
+                seen.extend(on_page);
+            }
+            seen.sort();
+            assert_eq!(
+                seen, everything,
+                "{who:?} size {size}: every row once, none lost"
+            );
+        }
+
+        // a page or a size below 1 is page 1 / size 1, as in range
+        let first = list("page=1&pageSize=2").await;
+        for query in [
+            "page=0&pageSize=2",
+            "page=-1&pageSize=2",
+            "page=-9223372036854775808&pageSize=2",
+        ] {
+            let response = list(query).await;
+            assert_eq!(response.status, StatusCode::OK, "{who:?} {query}");
+            assert_eq!(response.json()["page"].as_i64(), Some(1), "{who:?} {query}");
+            assert_eq!(ids(&response), ids(&first), "{who:?} {query}");
+        }
+        let one = list("pageSize=0").await;
+        assert_eq!(one.json()["pageSize"].as_i64(), Some(1), "{who:?}");
+        assert_eq!(ids(&one).len(), 1, "{who:?}");
+
+        // the first page that overflows for size 2 and the pages the base wrapped to a small offset
+        for query in [
+            "page=4611686018427387904&pageSize=2",
+            "page=4611686018427387905&pageSize=2",
+            "page=4611686018427387905&pageSize=100",
+            "page=4294967296&pageSize=100",
+        ] {
+            let response = list(query).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {query}: {}",
+                response.text()
+            );
+            assert!(ids(&response).is_empty(), "{who:?} {query} is past the end");
+            assert_eq!(
+                response.json()["total"].as_u64(),
+                Some(total as u64),
+                "{who:?} {query}"
+            );
+        }
+
+        // not readable as an i64: refused by the extractor
+        for query in [
+            "page=9223372036854775808",
+            "page=18446744073709551615",
+            "pageSize=9223372036854775808",
+            "page=abc",
+            "page=1.5",
+            "page=1&page=2",
+        ] {
+            let response = list(query).await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST, "{who:?} {query}");
+        }
     }
 }
 
