@@ -4880,6 +4880,79 @@ async fn sse_historical_stream_ends_with_the_error_event_when_the_metrics_databa
     );
 }
 
+/// The pool has no connection to hand out BETWEEN two chunks (the `pool.get()` of a chunk, not
+/// its query): chunk query 3 is held at the gate; meanwhile the pool condemns its connection
+/// (`mark_stalled`, as a caller that gave up on a silent database does) and the database stops
+/// accepting new connections, WITHOUT cutting the one the held query runs on. Query 3 then
+/// finishes on its old connection and is delivered, and the `get()` of chunk 4 has to reconnect
+/// and cannot: the stream ends with the same single error event, no fourth chunk, no `done`,
+/// and the log names the pool's own answer, not a parameter of the query.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_ends_with_the_error_event_when_the_pool_fails_between_chunks() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    allow_chunks(&gate, 2).await;
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let (log, _guard) = super::auth_db_outage_tests::capture_warnings();
+    let mut stream = open_sse(&built, Who::Owner, HISTORY).await;
+    for index in 0..2 {
+        let chunk = next_data_event(&mut stream, "a chunk before the failure").await;
+        assert_eq!(chunk["chunk"], index);
+    }
+    // the third chunk query is in flight, held at the gate
+    wait_for_chunk_query(&gate, 3).await;
+    let pool = built
+        .app
+        .state
+        .metrics_db
+        .as_ref()
+        .expect("a metrics pool")
+        .clone();
+    assert!(
+        pool.mark_stalled(pool.generation()),
+        "the first report on the connection of the held query"
+    );
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let admin = connect_postgres(metrics.admin_url(), "history-no-connection")
+        .await
+        .expect("connect to the admin database");
+    // (no pg_terminate_backend: the held query must finish on its connection)
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {name} ALLOW_CONNECTIONS false",
+            name = metrics.name()
+        ))
+        .await
+        .expect("stop the metrics database accepting connections");
+    allow_chunks(&gate, 3).await;
+    let events = stream.read_to_end(STEP, 400).await;
+    assert!(stream.ended(), "the stream hangs: {events:?}");
+    assert_eq!(events.len(), 2, "chunk 3, then the error: {events:?}");
+    let third = data_json(&events[0]);
+    assert_eq!(third["chunk"], 2, "{third}");
+    assert_eq!(third["done"], false);
+    assert_the_history_error_event(&events[1]);
+    assert!(
+        stream.next_event(STEP).await.is_none(),
+        "nothing follows the error"
+    );
+    let log = log.text();
+    assert!(
+        log.contains("historical stream chunk: no metrics connection"),
+        "the pool's own answer is logged: {log}"
+    );
+    assert!(
+        !log.contains("historical stream chunk query failed"),
+        "the failure was in the pool, not in a query: {log}"
+    );
+    assert!(
+        !log.contains(&server.to_string()),
+        "a parameter of the query was logged: {log}"
+    );
+}
+
 // ---- the bytes of the historical stream on the wire (VEZHA-150 QA) --------------------
 //
 // The tests above read the stream as events (lines between blank lines). These read it as BYTES

@@ -943,9 +943,9 @@ an agent that is really connected to the hub.
   old swallow test, now with a real undefined-table error), `..._ends_with_the_error_event_when_the_metrics_database_goes_away`
   (the database stops accepting connections and its sessions are terminated while a chunk query is held:
   the same event, no hang), `..._when_healthy_is_unnamed_data_events_then_done_with_no_error`; the 2400-chunk
-  cap stays pinned by `..._of_a_very_old_sparse_history_is_bounded`. Not proven separately: the
-  `pool.get()` branch (the pool has no connection BETWEEN two chunks) shares the one error arm with the
-  failed query and needs a fault endpoint for the metrics pool, which the harness does not have.
+  cap stays pinned by `..._of_a_very_old_sparse_history_is_bounded`. The `pool.get()` branch (the pool
+  has no connection BETWEEN two chunks) shares the one error arm with the failed query; the dev round
+  left it untested and the TL review pinned it (see the TL round below).
   **QA round (VEZHA-150).** (1) The wire: `..._wire_bytes_of_a_failed_chunk_end_with_exactly_one_error_event`
   reads the BODY as bytes (not as parsed events) for a failure at the first, second and third of three
   chunks: the bytes of the healthy chunks before it, then exactly `event: error\ndata: {...}\n\n`, no `id:`,
@@ -960,9 +960,17 @@ an agent that is really connected to the hub.
   the history view's `onerror` (which calls `close()`) stops it and the server saw ONE request in 7 s; a stream
   that merely ends WITHOUT closing the source is reconnected by the browser (3 requests in 7 s), which is why
   the component's `close()` in `onerror` and on `done` matters: both exist, so a failed history is neither
-  replayed nor looped (no frontend change, no frontend test run). Still not proven by a test: the `pool.get()`
-  failure between two chunks (the pool is one shared connection, so it fails only when that connection died
-  AND the reconnect fails, and the gate of the harness holds a chunk query, not the gap between two).
+  replayed nor looped (no frontend change, no frontend test run).
+  **TL round (VEZHA-150).** The `pool.get()` failure between two chunks is pinned by
+  `sse_historical_stream_ends_with_the_error_event_when_the_pool_fails_between_chunks`: the gap itself
+  cannot be held, but the state that decides it can be made before it. With chunk query 3 of a long history
+  held at the gate, the test condemns the pool's one connection (`PgPool::mark_stalled`, what a caller that
+  gave up on a silent database does) and makes the metrics database refuse new connections
+  (`ALLOW_CONNECTIONS false`, no `pg_terminate_backend`, so the held query is not cut); the held query
+  finishes on its old connection and chunk 3 is delivered, the `get()` of chunk 4 must reconnect and cannot
+  (the pool answers 503 0x00090001 to it), and the stream ends with the same ONE error event, no fourth chunk
+  and no `done`; the log has the pool's line (`historical stream chunk: no metrics connection`), not the
+  query failure line, and no server id.
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control
