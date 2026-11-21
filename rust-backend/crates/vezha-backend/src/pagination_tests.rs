@@ -158,7 +158,7 @@ fn before_audit(page: Option<u32>, size: Option<u32>) -> (u32, u32, i64) {
 
 fn before_customers(page: Option<u32>, size: Option<u32>) -> (u32, u32, i64) {
     let page = page.unwrap_or(1).max(1);
-    let size = size.unwrap_or(50).max(1).min(200);
+    let size = size.unwrap_or(50).clamp(1, 200); // was `.max(1).min(200)`, the same for a u32
     (
         page,
         size,
