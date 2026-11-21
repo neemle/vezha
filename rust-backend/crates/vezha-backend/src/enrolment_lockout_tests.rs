@@ -448,9 +448,10 @@ fn a_throttled_peer_is_refused_before_the_code_is_touched_and_with_the_same_answ
         "async fn do_reconnect_with_otp(",
         "#[tonic::async_trait]\nimpl grpc::enrollment_server::Enrollment for",
     );
-    for (body, refusal) in [
-        (join, "[0x000C0002] Invalid or expired OTP"),
-        (reconnect, "[0x000C0003] Invalid or expired OTP"),
+    // the join has a third: the answer of a join that lost the race for the code (VEZHA-166)
+    for (body, refusal, literals) in [
+        (join, "[0x000C0002] Invalid or expired OTP", 3),
+        (reconnect, "[0x000C0003] Invalid or expired OTP", 2),
     ] {
         let throttled = position(body, "guard.peer_throttled(");
         let check = position(body, "retry_once_if_closed(");
@@ -466,8 +467,8 @@ fn a_throttled_peer_is_refused_before_the_code_is_touched_and_with_the_same_answ
         assert_eq!(
             body.matches(&format!("Status::not_found(\"{refusal}\")"))
                 .count(),
-            2,
-            "the throttled answer and the wrong-code answer are the same literal: {body}"
+            literals,
+            "the throttled answer, the wrong-code answer (and a lost race on the join) are the same literal: {body}"
         );
         // the throttle branch returns before anything else happens
         let branch = &body[throttled..check];
