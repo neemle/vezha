@@ -628,6 +628,10 @@ impl PgPool {
     /// Force-reconnect the pool regardless of current is_closed() state.
     /// Used as recovery after a transient query failure (e.g. "Closed"
     /// error from a connection that died mid-operation).
+    ///
+    /// Only the tests call it (the standard class); production's one caller, the enrolment
+    /// retry, asks for its own class through `force_reconnect_as` (VEZHA-251).
+    #[cfg(test)]
     pub async fn force_reconnect(&self) {
         self.force_reconnect_as(CallerClass::Standard).await;
     }
