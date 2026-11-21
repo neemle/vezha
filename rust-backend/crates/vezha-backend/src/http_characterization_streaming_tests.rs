@@ -3734,6 +3734,437 @@ async fn sse_historical_stream_survives_a_tick_nobody_answers_and_ends_at_the_ne
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
 
+// ---- the historical stream's watchdog: QA of VEZHA-220 -------------------------
+
+/// What the historical stream of `who` carries when nothing is held and no tick comes (the
+/// reference of the tests below), and the gate rewound and holding after three chunks.
+async fn reference_history_of(
+    built: &Built,
+    gate: &tokio_postgres::Client,
+    who: Who,
+) -> Vec<serde_json::Value> {
+    allow_chunks(gate, 1_000_000).await;
+    let mut stream = open_sse(built, who, HISTORY).await;
+    let events = data_events(&stream.read_to_end(STEP, 400).await);
+    assert!(events.len() as i64 > LONG_HISTORY_HOURS, "{}", events.len());
+    assert_eq!(events.last().unwrap()["done"], true);
+    rewind_the_gate(gate).await;
+    events
+}
+
+/// Opens the stream of `who` with the gate holding it after `delivered` chunks, reads those and
+/// waits until the next chunk query stands at the gate.
+async fn open_held_after(
+    built: &Built,
+    gate: &tokio_postgres::Client,
+    who: Who,
+    delivered: i64,
+) -> (SseStream, Vec<serde_json::Value>) {
+    allow_chunks(gate, delivered).await;
+    let mut stream = open_sse(built, who, HISTORY).await;
+    let mut got = Vec::new();
+    for _ in 0..delivered {
+        got.push(next_data_event(&mut stream, "a chunk before the hold").await);
+    }
+    wait_for_chunk_query(gate, delivered + 1).await;
+    (stream, got)
+}
+
+/// A platform admin (`is_admin` of the token: no membership, not the owner) is let in by the
+/// Admin gate of the route and kept by every tick: `SessionRecheck::RemoteControl` decides a
+/// platform admin as `require_server_cluster_admin_db` does. Held half way across four ticks the
+/// stream still ends with the whole history, identical to the reference.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_platform_admin_who_is_not_a_member_is_the_whole_history_across_ticks()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let membership = scalar(
+        &built,
+        "SELECT ((SELECT count(*) FROM cluster_members WHERE user_id = '{platform_admin_user_id}') \
+              + (SELECT count(*) FROM clusters WHERE owner_id = '{platform_admin_user_id}'))::text",
+    )
+    .await;
+    assert_eq!(
+        membership, "0",
+        "the platform admin of the fixture is a member"
+    );
+
+    let expected = reference_history_of(&built, &gate, Who::Admin).await;
+    let (mut stream, mut got) = open_held_after(&built, &gate, Who::Admin, 3).await;
+    for tick in 1..=4 {
+        tick_and_settle().await;
+        assert!(
+            sse_is_still_open(&mut stream).await,
+            "the stream of a platform admin ended at tick {tick}"
+        );
+    }
+    allow_chunks(&gate, 1_000_000).await;
+    got.extend(data_events(&stream.read_to_end(STEP, 400).await));
+    assert!(stream.ended());
+    assert_eq!(got, expected, "the history changed");
+}
+
+/// The same platform admin, blocked: the account status comes first at the tick, so the stream
+/// is cut like any other user's (a platform admin is no exception to a block).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_platform_admin_ends_at_the_next_tick_when_the_admin_is_blocked()
+{
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let (mut stream, _) = open_held_after(&built, &gate, Who::Admin, 3).await;
+    tick_and_settle().await;
+    assert!(sse_is_still_open(&mut stream).await);
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "history-block-platform-admin",
+        &Revoke::Block.sql(fixture, "platform_admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(stream.ended(), "a blocked platform admin's stream went on");
+    assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
+}
+
+/// A history that is over before the first tick is never asked about: the member is removed while
+/// the stream is held, no tick comes (the clock stays short of `WS_REAUTH_INTERVAL`), and the
+/// whole history, `done` included, is delivered to the removed member. This pins the window
+/// the design accepts (nothing is checked per chunk).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_that_is_over_before_its_first_tick_is_delivered_whole_to_a_removed_member()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let expected = reference_history_of(&built, &gate, Who::ClusterAdmin).await;
+    let (mut stream, mut got) = open_held_after(&built, &gate, Who::ClusterAdmin, 3).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "history-remove-before-the-first-tick",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    // well short of the first tick (60 s from the start of the stream; margin for real time)
+    jump(Duration::from_secs(40)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "the stream ended before its first tick"
+    );
+    allow_chunks(&gate, 1_000_000).await;
+    got.extend(data_events(&stream.read_to_end(STEP, 400).await));
+    assert!(stream.ended());
+    assert_eq!(got, expected);
+}
+
+/// The first tick is a full interval after the start of the stream, not before and not
+/// later: held and revoked, the stream stands at +40 s and is over at +40 s plus 25.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_is_cut_by_its_first_tick_and_not_before() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let (mut stream, _) = open_held_after(&built, &gate, Who::ClusterAdmin, 3).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "history-remove-first-tick",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    jump(Duration::from_secs(40)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a tick came before the interval was over"
+    );
+    jump(Duration::from_secs(25)).await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(stream.ended(), "the first tick did not cut the stream");
+    assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
+}
+
+/// A tick that lands while the LAST chunk is still being read: kept for a member who still has
+/// access (the last chunk and `done` follow, the whole history), cut for a removed one (neither
+/// the last chunk nor `done`: a client that waits for `done` can tell it is incomplete).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_with_a_tick_at_its_last_chunk_is_whole_when_kept_and_has_no_done_when_cut()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let expected = reference_history_of(&built, &gate, Who::Owner).await;
+    let total = expected[0]["totalChunks"].as_i64().unwrap();
+
+    for (who, revoke) in [(Who::Owner, false), (Who::ClusterAdmin, true)] {
+        let (mut stream, mut got) = open_held_after(&built, &gate, who, 3).await;
+        allow_chunks(&gate, total - 1).await;
+        for _ in 3..total - 1 {
+            got.push(next_data_event(&mut stream, "a chunk before the last").await);
+        }
+        wait_for_chunk_query(&gate, total).await;
+        assert_eq!(got.len() as i64, total - 1);
+        if revoke {
+            run_sql(
+                &built,
+                "history-remove-at-the-last-chunk",
+                &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+            )
+            .await;
+            let_the_watchdog_run().await;
+            let leftovers = stream.read_to_end(STEP, 6).await;
+            assert!(stream.ended(), "the tick at the last chunk did not cut");
+            assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
+            allow_chunks(&gate, 1_000_000).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                stream
+                    .next_event(Duration::from_millis(300))
+                    .await
+                    .is_none()
+            );
+            assert!(
+                got.iter().all(|event| event["done"] == false),
+                "a done event reached a cut stream"
+            );
+        } else {
+            tick_and_settle().await;
+            assert!(sse_is_still_open(&mut stream).await);
+            allow_chunks(&gate, 1_000_000).await;
+            got.extend(data_events(&stream.read_to_end(STEP, 400).await));
+            assert!(stream.ended());
+            assert_eq!(got, expected);
+            rewind_the_gate(&gate).await;
+        }
+    }
+}
+
+/// Every chunk query takes `millis` more (a slow history that FLOWS: the gate is open). The two
+/// streams of a test then run side by side on the one connection of the metrics pool, which
+/// hands the chunks to them in turn (a statement held at the gate would block the other stream's
+/// whole route, the pool has a single connection).
+async fn pace_the_history(gate: &tokio_postgres::Client, millis: i64) {
+    gate.batch_execute(&format!(
+        "CREATE OR REPLACE FUNCTION history_gate_wait() RETURNS int LANGUAGE plpgsql AS $$
+         DECLARE n bigint := nextval('history_calls');
+         BEGIN
+             LOOP
+                 EXIT WHEN n <= (SELECT allowed FROM history_gate);
+                 PERFORM pg_sleep(0.01);
+             END LOOP;
+             PERFORM pg_sleep({millis} / 1000.0);
+             RETURN 1;
+         END $$"
+    ))
+    .await
+    .expect("pace the history");
+}
+
+/// Two members stream the history of one server, both flowing (50 ms a chunk); one is removed
+/// mid-stream. The tick ends only that stream (each has its own watchdog and its own user: the
+/// cut one stops short of `done`), the other is never disturbed and delivers the whole history.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_streams_of_two_members_only_the_removed_ones_is_cut() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let expected = reference_history_of(&built, &gate, Who::Owner).await;
+    allow_chunks(&gate, 1_000_000).await;
+    pace_the_history(&gate, 50).await;
+
+    let mut removed = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    let mut kept = open_sse(&built, Who::Owner, HISTORY).await;
+    let mut removed_got = Vec::new();
+    let mut kept_got = Vec::new();
+    for _ in 0..5 {
+        removed_got.push(next_data_event(&mut removed, "a chunk of the removed one").await);
+        kept_got.push(next_data_event(&mut kept, "a chunk of the kept one").await);
+    }
+    run_sql(
+        &built,
+        "history-remove-one-of-two",
+        &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
+    )
+    .await;
+    let_the_watchdog_run().await;
+    removed_got.extend(data_events(&removed.read_to_end(STEP, 400).await));
+    assert!(removed.ended());
+    assert!(
+        removed_got.iter().all(|event| event["done"] == false),
+        "the removed member's stream went on to its end: {} events",
+        removed_got.len()
+    );
+    kept_got.extend(data_events(&kept.read_to_end(STEP, 400).await));
+    assert!(kept.ended());
+    assert_eq!(kept_got, expected, "the kept member's history changed");
+}
+
+/// A member removed and added again between two ticks never loses the stream (the tick asks
+/// the database as it is at that moment); one removed at a tick loses it for good: the stream
+/// that was cut does not come back when the member is added again, and a NEW stream of the same
+/// member opens and delivers the whole history.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_member_removed_and_added_again_is_kept_between_ticks_and_not_revived_after_a_cut()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let gate = gate_the_history(&built).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let expected = reference_history_of(&built, &gate, Who::ClusterAdmin).await;
+    let remove = Revoke::RemoveMember.sql(fixture, "admin_user_id");
+    let add_again = format!(
+        "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{}', '{}', 'Admin')",
+        fixture.id("cluster_id"),
+        fixture.id("admin_user_id")
+    );
+
+    let (mut stream, _) = open_held_after(&built, &gate, Who::ClusterAdmin, 3).await;
+    // removed and added again before the tick: the tick finds a member
+    run_sql(
+        &built,
+        "history-remove-readd",
+        &format!("{remove}; {add_again}"),
+    )
+    .await;
+    tick_and_settle().await;
+    assert!(
+        sse_is_still_open(&mut stream).await,
+        "a member added again before the tick lost the stream"
+    );
+    // removed at the next tick: cut
+    run_sql(&built, "history-remove", &remove).await;
+    let_the_watchdog_run().await;
+    let leftovers = stream.read_to_end(STEP, 6).await;
+    assert!(stream.ended(), "the removed member's stream went on");
+    assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
+    // added again after the cut: the stream stays over, even once the hold is released
+    run_sql(&built, "history-add-again", &add_again).await;
+    allow_chunks(&gate, 1_000_000).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        stream
+            .next_event(Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+    // a new stream of the member is a whole history
+    let mut again = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    let got = data_events(&again.read_to_end(STEP, 400).await);
+    assert_eq!(got, expected, "the new stream of the re-added member");
+}
+
+/// A client that leaves while its history is being read leaves nothing behind: once the server
+/// notices (at the next write: a keep-alive comment) the response body, and the watchdog that is
+/// part of it, are dropped, so no tick of that stream asks the database again (the business
+/// connection is cut, so a tick has to reconnect, and the endpoint counts reconnects) and no
+/// task outlives the connection. The metrics connection is free for the next stream, which
+/// streams the whole history. A stream that stays open is the control: its tick DOES reconnect.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_client_that_leaves_leaves_no_tick_and_no_task_behind() {
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let dirs = TestDirs::create();
+    let (built, endpoint) =
+        super::characterization::build_database_app_behind_faults(&SUITE, Env::Metrics, &dirs)
+            .await;
+    let gate = gate_the_history(&built).await;
+    // warm every pool and the listener with one whole history, then take the baseline
+    let expected = reference_history_of(&built, &gate, Who::ClusterAdmin).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let baseline = alive();
+
+    let (stream, _) = open_held_after(&built, &gate, Who::ClusterAdmin, 3).await;
+    assert!(alive() > baseline, "an open stream holds no task at all?");
+    drop(stream);
+    // the server notices the closed socket when it next writes: the keep-alive comments
+    let mut jumps = 0;
+    while alive() > baseline && jumps <= 6 {
+        jump(Duration::from_secs(16)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        jumps += 1;
+    }
+    assert!(
+        alive() <= baseline,
+        "the tasks of a stream whose client left outlived {jumps} keep-alive intervals"
+    );
+
+    // nothing of that stream ticks any more: the business connection is cut (and the network is
+    // back at once), so a tick would have to reconnect, and every reconnect is counted
+    endpoint.cut();
+    endpoint.restore();
+    let reconnects = endpoint.accepted();
+    jump(Duration::from_secs(61)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    jump(Duration::from_secs(61)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        endpoint.accepted(),
+        reconnects,
+        "a tick of a stream whose client left still asked the database"
+    );
+
+    // the control: a stream that stays open IS asked. The statement the dropped stream left
+    // running in Postgres (as when any client leaves) finishes once the gate opens, and the
+    // gate is then closed again for the control stream.
+    allow_chunks(&gate, 1_000_000).await;
+    within("the left-over chunk statement to finish", STEP, async {
+        loop {
+            let busy: i64 = gate
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND state = 'active' AND pid <> pg_backend_pid() \
+                     AND query LIKE '%FROM metric_samples_1m%'",
+                    &[],
+                )
+                .await
+                .expect("read pg_stat_activity")
+                .get(0);
+            if busy == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    rewind_the_gate(&gate).await;
+    let mut open = open_sse(&built, Who::ClusterAdmin, HISTORY).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    endpoint.cut();
+    endpoint.restore();
+    let reconnects = endpoint.accepted();
+    jump(Duration::from_secs(61)).await;
+    eventually("the tick of the open stream to reconnect", || {
+        endpoint.accepted() > reconnects
+    })
+    .await;
+    // the metrics connection of the dropped stream is free: the open stream is the whole history
+    allow_chunks(&gate, 1_000_000).await;
+    let got = data_events(&open.read_to_end(STEP, 400).await);
+    assert_eq!(got, expected, "the history after a client left");
+    eventually("every task of the streams to be gone", || {
+        alive() <= baseline
+    })
+    .await;
+}
+
 // ---- the hub path of the agent proxies (suite 4's routes, live agent) ---------
 
 #[tokio::test]

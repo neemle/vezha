@@ -12833,7 +12833,9 @@ async fn stream_historical_metrics(
 
     // VEZHA-220: the stream is authorised once, above, and used to run to the end of the history
     // for a member removed (or blocked, deleted, demoted) meanwhile. The same watchdog as the
-    // live stream asks again every `WS_REAUTH_INTERVAL`, as a SEPARATE task of the response body
+    // live stream asks again every `WS_REAUTH_INTERVAL`, as a SEPARATE future of the response body
+    // (polled with the stream by `take_until`, not spawned: it goes with the body when the client
+    // leaves)
     // (never per chunk: a healthy long history is no slower), with the gate this route used at
     // its start: the Admin gate `require_server_cluster_admin_db`, whose decision
     // `SessionRecheck::RemoteControl` (`verify_server_admin_access_with`) repeats for every kind
