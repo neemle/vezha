@@ -1156,7 +1156,7 @@ async fn callers_that_find_the_connection_lost_share_one_reconnect() {
 /// get the pool's error until a connection can be made. That is DECIDED, not an accident (the TL
 /// review of VEZHA-218): a connection that a tick gave up on is suspect by definition, a
 /// statement on it may be answered never (a network that drops packets: the very case that
-/// condemns), and a caller that is answered with a 503 at once is better served than one that
+/// condemns), and a caller that is answered with an error at once is better served than one that
 /// hangs behind it for as long as the operating system takes; a database that is only slow gets
 /// its connection replaced as soon as it can accept one.
 #[tokio::test]
