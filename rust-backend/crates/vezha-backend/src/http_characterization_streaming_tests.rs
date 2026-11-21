@@ -3719,9 +3719,12 @@ async fn tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing() {
         &all_bytes(),
     );
     assert_eq!(expect_binary(&mut ws, "NATS output").await, all_bytes());
-    // the NATS path audits the terminal too: the open row, and the typed line
-    ws.send_binary(b"ls -l\r").await;
-    nats_publishes(&built, to_agent("terminal-data"), b"ls -l\r".to_vec()).await;
+    // the NATS path audits the terminal too: the open row, and the typed line. The 256-byte frame
+    // above ends in printable bytes with no terminator after them: that tail is a line still
+    // being typed (VEZHA-156: an unterminated tail stays pending, it is no longer flushed with
+    // the frame), so Ctrl+C drops it before the line this test looks for
+    ws.send_binary(b"\x03ls -l\r").await;
+    nats_publishes(&built, to_agent("terminal-data"), b"\x03ls -l\r".to_vec()).await;
     wait_for_count(
         &built,
         "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalOpen'",
