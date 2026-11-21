@@ -1182,7 +1182,11 @@ async fn a_failed_reconnect_leaves_the_pool_usable_and_the_next_get_recovers() {
     assert_eq!(fake.accepted(), 1 + 3, "every caller tried to reconnect");
 
     fake.restore();
-    let fresh = pool.get().await.expect("the pool recovers");
+    // (`first` is still held here: a replacement that waited for its holders would hang this)
+    let fresh = tokio::time::timeout(StdDuration::from_secs(5), pool.get())
+        .await
+        .expect("the replacement must not wait for the holder of the old connection")
+        .expect("the pool recovers");
     assert_eq!(pool.generation(), first_generation + 1);
     assert!(pool.get().await.is_ok());
     assert_eq!(fake.accepted(), 1 + 3 + 1, "one successful reconnect");
