@@ -1246,10 +1246,11 @@ accident). Now:
   sent, and again as soon as the backlog is half of it. The relay's send then completes about once per frame
   the network takes, so the wait for room tracks the browser's reading to within the chunks the reader itself
   works in (a client that reads the socket in 64 KiB pieces frees a slot every 64 KiB / its rate): MEASURED on the real stack (release
-  binaries, loopback, a client that reads 64 KiB pieces, the 5 s bound, a `yes` flood): 30 frames/s of 4 KiB
-  (110 KB/s), 50, 70, 100 and 150 frames/s kept their sessions for 60 s each (before: 30 and 50 were stopped at
-  5.7 s and 10.2 s); 15 frames/s (35 KB/s) kept it for 45 s, 20 frames/s (52 KB/s) was stopped at 31.8 s, 10 and
-  5 frames/s (24 and 11 KB/s) at 5.5 s. So the floor under a SUSTAINED flood is some tens of KB/s (about the
+  binaries, loopback, a client that reads 64 KiB pieces, the 5 s bound, a `yes` flood, the final binary): 30, 50, 70, 100 and
+  150 frames/s of 4 KiB (85 to 355 KB/s as the client counted them) kept their sessions for 60 s each (before: 30
+  and 50 were stopped at 5.7 s and 10.2 s); 20 frames/s (72 KB/s) kept it for 45 s, 15 frames/s (30 KB/s) was
+  stopped at 35.7 s, 10 and 5 frames/s (28 and 18 KB/s) at 10.2 s and 5.4 s (with a lowat of 128 KiB 20 frames/s
+  was stopped once at 31.8 s and 15 once at 8.5 s: the samples are noisy). So the floor under a SUSTAINED flood is some tens of KB/s (about the
   client's chunk divided by the bound, and a client stack that opens its window in larger chunks has a higher
   one); a bound of 10 s would halve it. Options weighed and
   rejected: counting bytes at the socket (the kernel signals writability as coarsely as it does, so a counting
@@ -1259,7 +1260,9 @@ accident). Now:
   frames of a full channel (a terminal needs every byte: it changes the semantics). On other systems (the
   Windows and macOS development machines) the option is not set and the kernel's own behaviour remains.
   *D2, the serial cost.* Every stalled tunnel of an agent used to cost its stream one bound in turn (4 stalled
-  browsers: 16 s before the agent's other traffic moved). The frame that waited now also closes the OTHER
+  browsers: 16 s before the agent's other traffic moved; real stack, seconds until a probe terminal of the agent
+  answered, before: N=2 10.6 and 10.8, N=3 11.1, N=4 6.1, 20.2 and 21.0; after: N=2 5.6, 5.9 and 10.3, N=3 5.8, N=4
+  5.1, 5.5, 5.8, 6.0 and 6.2). The frame that waited now also closes the OTHER
   tunnels of the same stream that held frames when the wait began and had none taken by its end: this task is
   the only sender into any of them and it was right here, so a channel that holds as much as it did has not had
   a frame read for the whole bound, which is the very test the frame that waited failed. An idle tunnel
@@ -1267,7 +1270,10 @@ accident). Now:
   (a `try_send` and a timer per tunnel in a side task) was rejected: it needs somewhere to put the frames of a
   slow reader, and any bound on that place closes a slow-but-reading consumer under a flood, which is the
   policy it must not; the wait is also the only backpressure the agent has (one gRPC stream carries all its
-  tunnels, so a slow reader slows its agent's other tunnels to its pace, which is not new).
+  tunnels, so a slow reader slows its agent's other tunnels to its pace, which is not new). What stays: a tunnel
+  that is not yet stalled when the first one is found (its kernel buffers and its channel are still filling, because
+  the stream task cannot deliver to it while it waits) costs its own bound afterwards, so the worst case is still
+  N bounds when the stalled tunnels fill one after another (one sample of nine: N=2 at 10.3 s).
   *D4, telling the browser.* The relay of the three local kinds sends through `relay_send`, which races
   `socket.send` against `TunnelGuard::stalled` (woken by the hub when it closes a tunnel for a stall): a relay
   stuck in a send to a browser whose window is closed used to stay, with its socket, until the browser read

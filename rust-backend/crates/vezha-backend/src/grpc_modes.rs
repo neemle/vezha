@@ -80,11 +80,11 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// `TCP_NOTSENT_LOWAT` on the browser sockets (`browser_socket.rs`) that is about one frame after
 /// the network took one, plus whatever the reader's own TCP stack holds back (it opens its window
 /// in chunks). MEASURED on the real stack (release binaries, loopback, a client that reads 64 KiB
-/// pieces, this bound): readers of 30 frames/s of 4 KiB (110 KB/s) and more kept their tunnel for
-/// 60 s, one at 15 frames/s (35 KB/s) for 45 s, one at 20 frames/s (52 KB/s) was cut off at 31.8 s,
-/// one at 10 and one at 5 frames/s (24 and 11 KB/s) at 5.5 s: the floor is some tens of KB/s under
-/// a SUSTAINED flood (about the client's chunk divided by the bound) and below it a reader is cut
-/// off. (Without the option the kernel reports a socket writable again only
+/// pieces, this bound, lowat 32 KiB): readers of 30, 50, 70, 100 and 150 frames/s of 4 KiB (85 to
+/// 355 KB/s as the client counted them) kept their tunnel for 60 s each, one at 20 frames/s (72 KB/s)
+/// for 45 s, one at 15 frames/s (30 KB/s) was cut off at 35.7 s, one at 10 and one at 5 frames/s
+/// (28 and 18 KB/s) at 10.2 s and 5.4 s: the floor is some tens of KB/s under a SUSTAINED flood
+/// (about the client's chunk divided by the bound) and below it a reader is cut off. (Without the option the kernel reports a socket writable again only
 /// after half of its 4 MiB send buffer drained, and the same bound cut off readers of a few
 /// hundred KB/s: VEZHA-241 QA, defect D1.) A dead browser is found when its buffers are full
 /// (the channel's 8 MiB plus the kernel's) plus one bound.
