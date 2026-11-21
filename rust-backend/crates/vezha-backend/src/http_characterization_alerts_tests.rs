@@ -234,11 +234,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- roles are applied unevenly -----------------------------------------
     (
         "list_incidents_as_manager_who_targets_a_rule_sees_every_servers_incidents / list_incidents_as_viewer_shows_only_global_ones",
-        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule) (VEZHA-122)",
-    ),
-    (
-        "get_incident_as_viewer_of_a_non_global_incident_is_accepted / matrix_get_incident / matrix_get_incident_events / matrix_get_incident_metrics",
-        "the incident list hides non-global incidents from a Viewer, but GET incident, its events and its metric samples answer a Viewer for any incident of the cluster by id (access is 'is a member'); the role filter is a presentation filter, not an access rule. Proven by the snapshots (VEZHA-123)",
+        "the Manager's incident filter is 'global, or any server of a cluster in which some rule has this user as target': the join is on the cluster, not the server, so one rule targeting the Manager (anywhere in the cluster) shows them every server's incidents - the snapshot is identical to the owner's - while the comment in the code promises 'their own servers'. Proven by the snapshots; that a Manager targeted by no rule sees only global incidents is CODE READING (no case removes the rule; the consistency test of VEZHA-123 removes it and only compares the list with the by-id reads). Since VEZHA-123 the three by-id incident reads apply this same predicate (`incident_visibility`), so a fix of the join changes the list and those reads together (VEZHA-122)",
     ),
     (
         "acknowledge_incident_by_a_manager_of_a_non_global_incident / acknowledge_incident_twice_keeps_the_first_acknowledger_but_audits_again / acknowledge_incident_that_has_ended_is_accepted / an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_path (dedicated test)",
@@ -1498,7 +1494,7 @@ fn incident_cases() -> Vec<Case> {
             "/api/clusters/{cluster_id}/incidents/{acked_incident_id}")
             .bearer_of(Owner)
             .shared_db(),
-        case("get_incident_as_viewer_of_a_non_global_incident_is_accepted", "GET", INCIDENT)
+        case("get_incident_as_viewer_of_a_non_global_incident_is_not_found", "GET", INCIDENT)
             .bearer_of(Viewer)
             .shared_db(),
         case("get_incident_through_another_clusters_path_is_accepted", "GET",
@@ -7266,6 +7262,754 @@ async fn an_incident_notifies_every_verified_channel_of_the_rules_creator_not_it
     drop(pipeline);
 }
 
+// ---------------------------------------------------------------------------
+// VEZHA-123: the by-id incident reads apply the list's visibility rule.
+//
+// Before: the list showed a Viewer the global incidents only, but GET incident, its events and its
+// metric samples answered a Viewer for any incident of the cluster by id (a member was enough), so
+// the filter was a presentation filter. Now the list and the three reads share one predicate
+// (`incident_visibility`): an incident the list hides from the caller answers as an unknown id
+// (404, the route's own code, the same bytes), after the 401 / 403 of the access checks.
+// ---------------------------------------------------------------------------
+
+/// The three by-id reads of one incident: `(route, path, the code of its unknown-id answer)`.
+fn incident_reads(id: &str) -> [(&'static str, String, &'static str); 3] {
+    let base = format!("/api/clusters/{{cluster_id}}/incidents/{id}");
+    [
+        ("incident", base.clone(), "0x00040005"),
+        ("events", format!("{base}/events"), "0x0004000B"),
+        ("metrics", format!("{base}/metrics"), "0x00040012"),
+    ]
+}
+
+const NO_SUCH_INCIDENT: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The path of the same route for an id no row has.
+fn unknown_incident_path(route: &str) -> String {
+    incident_reads(NO_SUCH_INCIDENT)
+        .into_iter()
+        .find(|(name, _, _)| *name == route)
+        .expect("one of the three routes")
+        .1
+}
+
+/// The ids of the incidents of cluster A (the fixture's `{cluster_id}`).
+async fn cluster_incident_ids(built: &Built) -> Vec<String> {
+    scalar(
+        built,
+        "SELECT string_agg(id::text, ',' ORDER BY id) FROM incidents WHERE cluster_id = '{cluster_id}'",
+    )
+    .await
+    .split(',')
+    .map(str::to_string)
+    .collect()
+}
+
+/// The ids the list returns to `who` (one page of 100 holds every incident of the fixture).
+async fn listed_incident_ids(built: &Built, who: Who) -> Vec<String> {
+    let response = call(
+        built,
+        Some(who),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents?pageSize=100",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::OK,
+        "{who:?}: {}",
+        response.text()
+    );
+    let body = response.json();
+    let ids: Vec<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("an id").to_string())
+        .collect();
+    assert_eq!(body["total"].as_u64(), Some(ids.len() as u64), "{who:?}");
+    ids
+}
+
+/// Status, content type and body: everything a caller can compare (the two answers must not differ
+/// in any of them).
+fn wire_bytes(response: &HttpResponse) -> (StatusCode, Option<String>, Vec<u8>) {
+    (
+        response.status,
+        response
+            .headers
+            .get("content-type")
+            .map(|value| value.to_str().unwrap_or_default().to_string()),
+        response.body.to_vec(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_viewer_gets_the_unknown_id_answer_for_every_hidden_incident_on_all_three_routes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let listed = listed_incident_ids(&built, Who::Viewer).await;
+    let mut hidden = 0;
+    for id in cluster_incident_ids(&built).await {
+        if listed.contains(&id) {
+            continue;
+        }
+        hidden += 1;
+        for (route, path, code) in incident_reads(&id) {
+            let unknown = call(
+                &built,
+                Some(Who::Viewer),
+                "GET",
+                &unknown_incident_path(route),
+                None,
+            )
+            .await;
+            let refused = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+            assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{route}");
+            assert_eq!(code_of(&unknown).as_deref(), Some(code), "{route}");
+            assert_eq!(
+                refused.status,
+                StatusCode::NOT_FOUND,
+                "{route} of the hidden incident {id}: {}",
+                refused.text()
+            );
+            assert_eq!(
+                wire_bytes(&refused),
+                wire_bytes(&unknown),
+                "{route}: a hidden incident must answer with the very bytes of an unknown id"
+            );
+        }
+    }
+    assert!(
+        hidden >= 4,
+        "the fixture has at least four non-global incidents in the cluster, found {hidden}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_viewer_still_reads_the_global_incident_on_all_three_routes() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let global = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("cluster_incident_id")
+        .to_string();
+    assert_eq!(
+        listed_incident_ids(&built, Who::Viewer).await.as_slice(),
+        std::slice::from_ref(&global),
+        "the list shows the Viewer the one global incident"
+    );
+    for (route, path, _) in incident_reads(&global) {
+        let viewer = call(&built, Some(Who::Viewer), "GET", &path, None).await;
+        let owner = call(&built, Some(Who::Owner), "GET", &path, None).await;
+        assert_eq!(viewer.status, StatusCode::OK, "{route}: {}", viewer.text());
+        assert_eq!(
+            wire_bytes(&viewer),
+            wire_bytes(&owner),
+            "{route}: the Viewer reads the global incident as the owner does"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn manager_admin_owner_and_platform_admin_read_a_hidden_incident_and_outsiders_are_refused_first()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let hidden = built
+        .fixture
+        .as_ref()
+        .unwrap()
+        .id("incident_id")
+        .to_string();
+    assert!(
+        !listed_incident_ids(&built, Who::Viewer)
+            .await
+            .contains(&hidden),
+        "the incident is hidden from the Viewer"
+    );
+    for (route, path, _) in incident_reads(&hidden) {
+        let owner = call(&built, Some(Who::Owner), "GET", &path, None).await;
+        assert_eq!(owner.status, StatusCode::OK, "{route}: {}", owner.text());
+        for who in [Who::Admin, Who::ClusterAdmin, Who::Manager] {
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(response.status, StatusCode::OK, "{who:?} {route}");
+            assert_eq!(
+                wire_bytes(&response),
+                wire_bytes(&owner),
+                "{who:?} {route}: the same answer as the owner's"
+            );
+        }
+    }
+    // the order of the answers: a caller without access is refused (403) before visibility is
+    // looked at, a missing token before anything
+    for (route, path, _) in incident_reads(&hidden) {
+        let outsider = call(&built, Some(Who::Outsider), "GET", &path, None).await;
+        assert_eq!(outsider.status, StatusCode::FORBIDDEN, "{route}");
+        assert_eq!(
+            outsider.json()["error"],
+            "incident access denied",
+            "{route}: the outsider is told about access, not about the incident"
+        );
+        let anonymous = call(&built, None, "GET", &path, None).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{route}");
+    }
+}
+
+/// Reads every incident of cluster A by id as `who` and compares with what the list shows `who`:
+/// a listed one must be readable on the three routes, a hidden one must answer exactly as an
+/// unknown id. Returns `(listed, hidden)`.
+async fn check_list_against_reads(
+    built: &Built,
+    who: Who,
+    all: &[String],
+    label: &str,
+) -> (usize, usize) {
+    let listed = listed_incident_ids(built, who).await;
+    for id in &listed {
+        assert!(
+            all.contains(id),
+            "{label}: the list returned an incident of another cluster: {id}"
+        );
+    }
+    for id in all {
+        let visible = listed.contains(id);
+        for (route, path, _) in incident_reads(id) {
+            let response = call(built, Some(who), "GET", &path, None).await;
+            if visible {
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{label} {route}: the list shows {id}, so it must be readable: {}",
+                    response.text()
+                );
+            } else {
+                let unknown =
+                    call(built, Some(who), "GET", &unknown_incident_path(route), None).await;
+                assert_eq!(
+                    wire_bytes(&response),
+                    wire_bytes(&unknown),
+                    "{label} {route}: the list hides {id}, so it must answer as an unknown id"
+                );
+            }
+        }
+    }
+    (listed.len(), all.len() - listed.len())
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not() {
+    // The consistency test: the list and the three reads must never disagree, for any role, so
+    // that a later change of either one is caught here. The Manager is checked twice: while a
+    // rule targets them (the fixture) and after none does (their list is then the global incident
+    // only); whichever incidents their list shows, the by-id reads follow it.
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let all = cluster_incident_ids(&built).await;
+    assert!(all.len() >= 5, "{all:?}");
+
+    for who in [Who::Admin, Who::Owner, Who::ClusterAdmin] {
+        let counts = check_list_against_reads(&built, who, &all, &format!("{who:?}")).await;
+        assert_eq!(counts, (all.len(), 0), "{who:?} sees everything");
+    }
+    let (listed, _) = check_list_against_reads(&built, Who::Manager, &all, "Manager").await;
+    assert!(listed >= 1, "the Manager sees at least the global incident");
+    let counts = check_list_against_reads(&built, Who::Viewer, &all, "Viewer").await;
+    assert_eq!(counts, (1, all.len() - 1), "the Viewer sees the global one");
+
+    // no rule targets the Manager any more
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-probe",
+    )
+    .await
+    .expect("connect the probe");
+    let untarget = built.fixture.as_ref().unwrap().resolve(
+        "UPDATE alert_rules SET target_user_id = NULL WHERE target_user_id = '{manager_user_id}'",
+    );
+    let changed = client
+        .execute(untarget.as_str(), &[])
+        .await
+        .expect("untarget the Manager");
+    assert!(changed >= 1, "the fixture targets the Manager with a rule");
+    let (listed, hidden) =
+        check_list_against_reads(&built, Who::Manager, &all, "Manager (no rule)").await;
+    assert!(listed >= 1, "the Manager still sees the global incident");
+    assert!(hidden >= 1, "the Manager no longer sees every incident");
+}
+
+// ---------------------------------------------------------------------------
+// VEZHA-123 QA: the shared predicate against the three queries it replaced, the edges of the
+// data, a caller of the legacy grant table, and the in-memory mode.
+// ---------------------------------------------------------------------------
+
+/// Incidents the fixture does not have: no server, a server no row has, a server of another
+/// cluster, a global incident with and without a server, an incident of a rule that is gone, an
+/// incident of a rule group, a global incident of another cluster, and 13 more with every kind of
+/// server reference. Every `created_at` is distinct, so the order never depends on a tie.
+const EDGE_INCIDENTS_SQL: &str = r#"
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json) VALUES
+  (gen_random_uuid(), '{cluster_id}', 'edge: no server', NULL, 'MetricAlert', 'Warning', false, NOW() - interval '100 minutes', NOW() - interval '100 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'edge: dangling server', gen_random_uuid(), 'MetricAlert', 'Warning', false, NOW() - interval '101 minutes', NOW() - interval '101 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'edge: server of another cluster', '{other_server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '102 minutes', NOW() - interval '102 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'edge: global, no server', NULL, 'MetricAlert', 'Warning', true, NOW() - interval '103 minutes', NOW() - interval '103 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'edge: global, dangling server', gen_random_uuid(), 'MetricAlert', 'Warning', true, NOW() - interval '104 minutes', NOW() - interval '104 minutes', NULL),
+  (gen_random_uuid(), '{cluster_id}', 'edge: rule is gone', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '105 minutes', NOW() - interval '105 minutes', '{"rule_id":"11111111-1111-1111-1111-111111111111"}'),
+  (gen_random_uuid(), '{cluster_id}', 'edge: rule group', '{server_id}', 'MetricAlert', 'Warning', false, NOW() - interval '106 minutes', NOW() - interval '106 minutes', '{"rule_id":"{rule_id}","group_id":"{group_id}"}'),
+  (gen_random_uuid(), '{other_cluster_id}', 'edge: global of another cluster', NULL, 'MetricAlert', 'Warning', true, NOW() - interval '107 minutes', NOW() - interval '107 minutes', NULL);
+INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at, created_at, metadata_json)
+SELECT gen_random_uuid(), '{cluster_id}', 'bulk ' || g,
+       CASE g % 4 WHEN 0 THEN NULL WHEN 1 THEN '{server_id}'::uuid WHEN 2 THEN '{db_server_id}'::uuid ELSE gen_random_uuid() END,
+       'MetricAlert', 'Warning', g % 3 = 0,
+       NOW() - interval '200 minutes' - g * interval '1 minute', NOW() - interval '200 minutes' - g * interval '1 minute', NULL
+FROM generate_series(1, 13) g;
+"#;
+
+/// A rule of ANOTHER cluster that targets the Manager: it must widen nothing in this cluster.
+const FOREIGN_RULE_TARGETING_THE_MANAGER_SQL: &str = r#"
+INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, dimension_filter_json, comparator, warn_enabled,
+                         warn_threshold, crit_enabled, crit_threshold, cooldown_seconds, channels_json,
+                         target_user_id, group_id, created_at)
+VALUES (gen_random_uuid(), '{other_owner_user_id}', '{other_cluster_id}', 'cpu.total', NULL, 'Above', true, 85,
+        false, 0, 300, NULL, '{manager_user_id}', NULL, NOW());
+"#;
+
+const UNTARGET_THE_MANAGER_SQL: &str =
+    "UPDATE alert_rules SET target_user_id = NULL WHERE target_user_id = '{manager_user_id}'";
+
+/// The count and the page the list ran BEFORE VEZHA-123, one query pair per role, copied verbatim
+/// from the base: the reference the shared predicate must reproduce for every page.
+async fn pre_vezha_123_list(
+    client: &tokio_postgres::Client,
+    role: &str,
+    cluster: Uuid,
+    user: Uuid,
+    size: i64,
+    offset: i64,
+) -> (i64, Vec<String>) {
+    let (total, rows) = match role {
+        "Viewer" => (
+            client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+                     WHERE cluster_id = $1 AND is_global = TRUE",
+                    &[&cluster],
+                )
+                .await,
+            client
+                .query(
+                    "SELECT * FROM incidents \
+                     WHERE cluster_id = $1 AND is_global = TRUE \
+                     ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                    &[&cluster, &size, &offset],
+                )
+                .await,
+        ),
+        "Manager" => (
+            client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+                     WHERE cluster_id = $1 AND (is_global = TRUE \
+                     OR server_id IN ( \
+                       SELECT DISTINCT s.id FROM servers s \
+                       JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
+                       WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
+                    &[&cluster, &user],
+                )
+                .await,
+            client
+                .query(
+                    "SELECT * FROM incidents \
+                     WHERE cluster_id = $1 AND (is_global = TRUE \
+                     OR server_id IN ( \
+                       SELECT DISTINCT s.id FROM servers s \
+                       JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
+                       WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
+                     ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                    &[&cluster, &user, &size, &offset],
+                )
+                .await,
+        ),
+        _ => (
+            client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT AS total FROM incidents WHERE cluster_id = $1",
+                    &[&cluster],
+                )
+                .await,
+            client
+                .query(
+                    "SELECT * FROM incidents WHERE cluster_id = $1 \
+                     ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                    &[&cluster, &size, &offset],
+                )
+                .await,
+        ),
+    };
+    (
+        total.expect("reference count").get::<_, i64>("total"),
+        rows.expect("reference page")
+            .iter()
+            .map(|row| row.get::<_, Uuid>("id").to_string())
+            .collect(),
+    )
+}
+
+fn ids_of_page(body: &serde_json::Value) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("an id").to_string())
+        .collect()
+}
+
+/// Every page of the list of `who` against the pre-VEZHA-123 queries: the total, the page the
+/// route echoes and the ids in order. Returns the total (the whole list of the role).
+async fn list_equals_the_old_queries(
+    built: &Built,
+    client: &tokio_postgres::Client,
+    who: Who,
+    role: &str,
+    label: &str,
+) -> i64 {
+    let fixture = built.fixture.as_ref().unwrap();
+    let cluster = fixture.id("cluster_id");
+    let user = match who {
+        Who::Manager => fixture.id("manager_user_id"),
+        _ => Uuid::nil(),
+    };
+    let (whole, _) = pre_vezha_123_list(client, role, cluster, user, 1000, 0).await;
+    let mut compared = 0;
+    for size in [1i64, 3, 7, 100] {
+        let last_page = (whole + size - 1) / size;
+        // page 0 clamps to the first page, `last_page + 1` is the first one past the end
+        for page in 0..=last_page + 1 {
+            let path =
+                format!("/api/clusters/{{cluster_id}}/incidents?page={page}&pageSize={size}");
+            let response = call(built, Some(who), "GET", &path, None).await;
+            assert_eq!(response.status, StatusCode::OK, "{label} {path}");
+            let body = response.json();
+            let served_page = body["page"].as_i64().expect("page");
+            let served_size = body["pageSize"].as_i64().expect("pageSize");
+            let (total, ids) = pre_vezha_123_list(
+                client,
+                role,
+                cluster,
+                user,
+                served_size,
+                (served_page - 1) * served_size,
+            )
+            .await;
+            assert_eq!(body["total"].as_i64(), Some(total), "{label} {path}: total");
+            assert_eq!(
+                ids_of_page(&body),
+                ids,
+                "{label} {path}: the page, in order"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared >= 15, "{label}: only {compared} pages compared");
+    // the default window (no query at all)
+    let response = call(
+        built,
+        Some(who),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents",
+        None,
+    )
+    .await;
+    let (total, ids) = pre_vezha_123_list(client, role, cluster, user, 20, 0).await;
+    let body = response.json();
+    assert_eq!(
+        body["total"].as_i64(),
+        Some(total),
+        "{label}: default window total"
+    );
+    assert_eq!(ids_of_page(&body), ids, "{label}: default window");
+    whole
+}
+
+async fn world_with_the_edge_incidents() -> (Built, tokio_postgres::Client) {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    run_sql(&built, EDGE_INCIDENTS_SQL).await;
+    let client = connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "incident-visibility-reference",
+    )
+    .await
+    .expect("connect the reference probe");
+    (built, client)
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_incident_list_is_what_the_three_queries_it_replaced_returned_for_every_role_and_page()
+{
+    // The three SQL branches of the list were collapsed into one pair of queries with a shared
+    // predicate; the pre-VEZHA-123 queries are kept above as the reference. Seeds: the fixture,
+    // the edge incidents (no server, a dangling server, a server of another cluster, global
+    // ones, a deleted rule, a rule group, another cluster's global one, 13 mixed ones), and the
+    // Manager targeted by a rule of this cluster, by none, and by a rule of another cluster only.
+    let (built, client) = world_with_the_edge_incidents().await;
+    let mut totals = Vec::new();
+    let mut everything = 0;
+    for phase in 0..3 {
+        match phase {
+            1 => run_sql(&built, UNTARGET_THE_MANAGER_SQL).await,
+            2 => run_sql(&built, FOREIGN_RULE_TARGETING_THE_MANAGER_SQL).await,
+            _ => {}
+        }
+        let label = |who: &str| format!("{who} (phase {phase})");
+        let viewer =
+            list_equals_the_old_queries(&built, &client, Who::Viewer, "Viewer", &label("Viewer"))
+                .await;
+        let manager = list_equals_the_old_queries(
+            &built,
+            &client,
+            Who::Manager,
+            "Manager",
+            &label("Manager"),
+        )
+        .await;
+        // the roles that see everything do not depend on the Manager's rules: checked once
+        if phase == 0 {
+            for (who, role) in [
+                (Who::Owner, "Owner"),
+                (Who::ClusterAdmin, "Admin"),
+                (Who::Admin, "platform admin"),
+            ] {
+                let seen =
+                    list_equals_the_old_queries(&built, &client, who, role, &label(role)).await;
+                assert!(everything == 0 || everything == seen, "{role}: {seen}");
+                everything = seen;
+            }
+        }
+        totals.push((viewer, manager, everything));
+    }
+    // the seeds really tell the roles apart (a reference that every role shares proves nothing)
+    let (viewer, manager_targeted, all) = totals[0];
+    assert!(
+        viewer >= 4 && viewer + 4 <= all,
+        "viewer {viewer}, all {all}"
+    );
+    // a targeted Manager sees every incident of a server of the cluster (VEZHA-122), but not the
+    // non-global ones with no server, a dangling server or a server of another cluster
+    assert!(
+        viewer < manager_targeted && manager_targeted < all,
+        "viewer {viewer}, targeted Manager {manager_targeted}, all {all}"
+    );
+    assert_eq!(
+        totals[1].1, viewer,
+        "an untargeted Manager sees what the Viewer sees"
+    );
+    assert_eq!(
+        totals[2].1, viewer,
+        "a rule of another cluster widens nothing here"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_by_id_reads_follow_the_list_on_incidents_with_no_server_a_dangling_one_and_a_rule_group()
+ {
+    let (built, _client) = world_with_the_edge_incidents().await;
+    let all = cluster_incident_ids(&built).await;
+    assert!(all.len() >= 25, "{} incidents", all.len());
+    let viewer = check_list_against_reads(&built, Who::Viewer, &all, "Viewer").await;
+    assert!(viewer.0 >= 4 && viewer.1 >= 10, "{viewer:?}");
+    for (phase, sql) in [
+        (0, ""),
+        (1, UNTARGET_THE_MANAGER_SQL),
+        (2, FOREIGN_RULE_TARGETING_THE_MANAGER_SQL),
+    ] {
+        if !sql.is_empty() {
+            run_sql(&built, sql).await;
+        }
+        let manager =
+            check_list_against_reads(&built, Who::Manager, &all, &format!("Manager {phase}")).await;
+        if phase == 0 {
+            assert!(
+                manager.0 > viewer.0 && manager.1 >= 3 && manager.1 < viewer.1,
+                "a targeted Manager sees the incidents of the cluster's servers (VEZHA-122), \
+                 not those with no server, a dangling one or one of another cluster: {manager:?} {viewer:?}"
+            );
+        } else {
+            assert_eq!(
+                manager, viewer,
+                "an untargeted Manager is held to the global ones"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_holder_of_a_legacy_access_grant_is_refused_by_the_incident_reads_as_by_the_list() {
+    // `cluster_access_grants` is a table of older deployments: the holder passes the access check
+    // (`has_cluster_access_db`) but has no member role, so the list answers 403 (nothing to
+    // filter by). The by-id reads must not be MORE permissive: before this was fixed they took the
+    // holder for a Viewer and read the global incidents. They answer the 403 of a caller without
+    // access, the same bytes for a global and a hidden incident; an unknown id stays the 404 that
+    // every caller gets before the access check (unchanged).
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let global = fixture.id("cluster_incident_id").to_string();
+    let hidden = fixture.id("incident_id").to_string();
+    let mut reads = Vec::new();
+    for id in [global, hidden, NO_SUCH_INCIDENT.to_string()] {
+        for (route, path, _) in incident_reads(&id) {
+            reads.push((route, id.clone(), path));
+        }
+    }
+    // the answers of an outsider with no grant (the table does not exist yet)
+    let mut without = Vec::new();
+    for (route, id, path) in &reads {
+        let response = call(&built, Some(Who::Outsider), "GET", path, None).await;
+        if id != NO_SUCH_INCIDENT {
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{route}");
+        }
+        without.push(wire_bytes(&response));
+    }
+    run_sql(
+        &built,
+        "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+         INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster_id}', '{outsider_user_id}')",
+    )
+    .await;
+    let list = call(
+        &built,
+        Some(Who::Outsider),
+        "GET",
+        "/api/clusters/{cluster_id}/incidents",
+        None,
+    )
+    .await;
+    assert_eq!(
+        list.status,
+        StatusCode::FORBIDDEN,
+        "the list refuses the holder"
+    );
+    assert_eq!(code_of(&list).as_deref(), Some("0x00040002"));
+    for ((route, id, path), before) in reads.iter().zip(&without) {
+        let response = call(&built, Some(Who::Outsider), "GET", path, None).await;
+        // an id no row has is answered before any access check (404, as for every caller)
+        let expected = if id == NO_SUCH_INCIDENT {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(
+            response.status,
+            expected,
+            "{route} of {id}: {}",
+            response.text()
+        );
+        assert_eq!(
+            &wire_bytes(&response),
+            before,
+            "{route} of {id}: the holder is refused as a caller without access, whatever the incident"
+        );
+    }
+}
+
+async fn get_in_memory(built: &Built, token: &str, path: &str) -> HttpResponse {
+    built
+        .app
+        .fetch(
+            TestRequest::new("GET", path)
+                .client_ip(&next_client_ip())
+                .bearer(token),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn without_a_database_the_incident_list_and_the_by_id_reads_are_unfiltered_alike() {
+    // The in-memory mode has no member roles: access is the owner or a platform admin, and the
+    // list shows every incident of the cluster. The by-id reads show the same incidents (the
+    // visibility predicate is a database-mode rule and must not leak into this path); the
+    // metrics read exists only with a database (500, as before).
+    assert_clean_environment();
+    let built = super::characterization::build_memory_app(Env::Plain, &TestDirs::create()).await;
+    let owner = built
+        .app
+        .stub
+        .mint(&super::characterization::token_spec(Who::User, None));
+    let admin = built
+        .app
+        .stub
+        .mint(&super::characterization::token_spec(Who::Admin, None));
+    let created = built
+        .app
+        .fetch(
+            TestRequest::new("POST", "/api/clusters")
+                .client_ip(&next_client_ip())
+                .bearer(&owner)
+                .json_body(r#"{"name":"in-memory"}"#),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let cluster = created.json()["id"].as_str().unwrap().to_string();
+    let cluster_id = Uuid::parse_str(&cluster).unwrap();
+    let (not_global, global) = (Uuid::new_v4(), Uuid::new_v4());
+    {
+        let mut store = built.app.state.store.write().await;
+        for (id, is_global) in [(not_global, false), (global, true)] {
+            store.incidents.insert(
+                id,
+                super::Incident {
+                    id,
+                    cluster_id,
+                    server_id: None,
+                    title: "in memory".to_string(),
+                    incident_type: "MetricAlert".to_string(),
+                    severity: "Warning".to_string(),
+                    is_global,
+                    started_at: Some(super::datetime::now()),
+                    ended_at: None,
+                    metadata_json: None,
+                    acknowledged_at: None,
+                    acknowledged_by: None,
+                    created_at: super::datetime::now(),
+                },
+            );
+        }
+    }
+    for token in [&owner, &admin] {
+        let list =
+            get_in_memory(&built, token, &format!("/api/clusters/{cluster}/incidents")).await;
+        assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+        assert_eq!(
+            list.json()["total"].as_i64(),
+            Some(2),
+            "both incidents are listed"
+        );
+        for id in [not_global, global] {
+            let base = format!("/api/clusters/{cluster}/incidents/{id}");
+            let one = get_in_memory(&built, token, &base).await;
+            assert_eq!(one.status, StatusCode::OK, "{id}: {}", one.text());
+            let events = get_in_memory(&built, token, &format!("{base}/events")).await;
+            assert_eq!(events.status, StatusCode::OK, "{id}: {}", events.text());
+            let metrics = get_in_memory(&built, token, &format!("{base}/metrics")).await;
+            assert_eq!(
+                metrics.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{id}: the metrics read needs a database"
+            );
+        }
+    }
+}
 // ---- VEZHA-235: the platform-wide limits on verification mail --------------------------------
 //
 // VEZHA-201 bounds one ACCOUNT (30 mails a day). With self-service registration N accounts were

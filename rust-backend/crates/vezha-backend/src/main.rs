@@ -91,6 +91,7 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod incident_visibility;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
@@ -7825,80 +7826,40 @@ async fn list_incidents_by_cluster(
             .await?
             .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
-        // Role-based filtering:
+        // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
         // Viewer: only global incidents
-        // Manager: global + own server incidents
+        // Manager: global + incidents of the servers they are targeted on
         // Admin/Owner: all
-        let (total, rows) = match role.as_str() {
-            "Viewer" => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            "Manager" => {
-                let user_id = auth.user_id;
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
-                        &[&cluster_id, &user_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
-                         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-                        &[&cluster_id, &user_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            _ => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents WHERE cluster_id = $1 \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-        };
+        let visibility =
+            incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
+        let filter = visibility.condition(2);
+        let bound_user = visibility.bound_user();
+        let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
+        if let Some(ref user_id) = bound_user {
+            filter_params.push(user_id);
+        }
+        let count_sql = format!(
+            "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+             WHERE cluster_id = $1 AND {filter}"
+        );
+        let t = client
+            .query_one(count_sql.as_str(), &filter_params)
+            .await
+            .map_err(|err| db_error("count incidents", err))?;
+        let total = t.get::<_, i64>("total");
+        let list_sql = format!(
+            "SELECT * FROM incidents WHERE cluster_id = $1 AND {filter} \
+             ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+            filter_params.len() + 1,
+            filter_params.len() + 2
+        );
+        let mut list_params = filter_params.clone();
+        list_params.push(&page_size);
+        list_params.push(&offset);
+        let rows = client
+            .query(list_sql.as_str(), &list_params)
+            .await
+            .map_err(|err| db_error("list incidents", err))?;
 
         let mut items: Vec<IncidentResponse> = rows
             .iter()
@@ -7993,7 +7954,7 @@ async fn get_incident(
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x00040005, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x00040005));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -8017,6 +7978,16 @@ async fn get_incident(
         if !has_access {
             return Err(ApiError::forbidden(0x00040007, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x00040005,
+            0x00040007,
+        )
+        .await?;
 
         let mut resp = incident_to_response(&incident);
         // Resolve server alias/name
@@ -8065,7 +8036,7 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident for events", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x0004000B, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x0004000B));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -8089,6 +8060,16 @@ async fn get_incident_events(
         if !has_access {
             return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x0004000B,
+            0x0004000D,
+        )
+        .await?;
 
         let event_rows = client
             .query(
@@ -8150,7 +8131,7 @@ async fn get_incident_metric_snapshots(
         .await
         .map_err(|e| db_error("load incident for metrics", e))?;
     let Some(incident_row) = incident_row else {
-        return Err(ApiError::not_found(0x00040012, "incident not found"));
+        return Err(incident_visibility::incident_not_found(0x00040012));
     };
     let incident = incident_from_row(&incident_row);
 
@@ -8171,6 +8152,16 @@ async fn get_incident_metric_snapshots(
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
+    // VEZHA-123: what the list hides from this caller does not exist for them either
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040012,
+        0x00040014,
+    )
+    .await?;
 
     // Determine cooldown from the alert rule that triggered this incident
     let cooldown_seconds: i64 = {
@@ -10367,28 +10358,40 @@ async fn cancel_license(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let existing = client
-        .query_opt(
-            "SELECT cancelled_at FROM licenses WHERE id = $1 \
-             AND deleted_at IS NULL",
-            &[&license_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to look up license", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
-
-    let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
-    if already.is_some() {
-        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
-    }
 
     let reason = payload
         .reason
         .unwrap_or_else(|| "Cancelled by admin".to_string());
     let comment = payload.comment;
 
-    let row = client
-        .query_one(
+    // A NUL byte in the reason or the comment is refused by Postgres when the UPDATE is bound,
+    // before its WHERE decides anything, so on this one input the statement below would answer
+    // 500 for an unknown, a deleted and an already cancelled licence alike. The code before
+    // VEZHA-98 read the licence first and answered 404 / 409 for those; it is kept for them (a
+    // licence that is still to be cancelled stays the 500 it always was, nothing is written).
+    // Plain input never takes this branch, and it writes nothing, so it opens no race.
+    if reason.contains('\0') || comment.as_deref().is_some_and(|c| c.contains('\0')) {
+        let existing = client
+            .query_opt(
+                "SELECT cancelled_at FROM licenses WHERE id = $1 AND deleted_at IS NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?
+            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+        let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
+        if already.is_some() {
+            return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+        }
+    }
+
+    // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the
+    // UPDATE itself, so there is no gap between a read and the write in which a second cancel
+    // could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the
+    // WHERE against the row the first one committed, matches nothing and answers 409: the time
+    // and the reason of the FIRST cancellation are never overwritten.
+    let cancelled = client
+        .query_opt(
             concat!(
                 "UPDATE licenses \
                  SET cancelled_at = NOW(), \
@@ -10396,6 +10399,8 @@ async fn cancel_license(
                      cancel_comment = $3, \
                      is_active = false \
                  WHERE id = $1 \
+                   AND deleted_at IS NULL \
+                   AND cancelled_at IS NULL \
                  RETURNING *, ",
                 license_is_active_today!()
             ),
@@ -10403,6 +10408,20 @@ async fn cancel_license(
         )
         .await
         .map_err(|e| db_error("failed to cancel license", e))?;
+
+    let Some(row) = cancelled else {
+        // Nothing was written. Tell an unknown (or deleted) licence from one that is already
+        // cancelled; a licence is never un-cancelled, so a row that is still there was cancelled.
+        client
+            .query_opt(
+                "SELECT 1 FROM licenses WHERE id = $1 AND deleted_at IS NULL",
+                &[&license_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to look up license", e))?
+            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
+        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+    };
 
     client
         .execute(

@@ -694,6 +694,33 @@ How the runner behaves (details in the `characterization.rs` header):
   waited for a block clears it; blocks racing unblocks leave the row blocked with a recent
   time or clear, never half; and a plain-tier test reads the SQL text of the block and
   unblock handlers (conditional, `deleted_at IS NULL`, written before Keycloak is asked).
+- Cancelling a licence (VEZHA-98): `PUT licenses/{id}/cancel` is ONE conditional statement,
+  `UPDATE licenses SET cancelled_at = NOW(), ... WHERE id = $1 AND deleted_at IS NULL AND
+  cancelled_at IS NULL RETURNING ...`, with no read before it; only when it matches no row does
+  the handler look the id up, to tell the 404 (unknown or deleted) from the 409 (already
+  cancelled), and the licence's assignments are deactivated only by the cancel that won. A second
+  cancel, concurrent or not, therefore keeps the time, reason and comment of the first, and the
+  answers are those pinned before the ticket (200 with the licence, 409 `0x00080009`, 404
+  `0x00080008`; no audit row is written, first or repeated), so no VEZHA-46 snapshot changed (the
+  case `cancel_license_that_is_already_cancelled` already pinned the 409 and the kept reason: the
+  overwrite was reachable only by two cancels in flight together, which a request/response
+  snapshot cannot express). Database-tier tests at the end of
+  `http_characterization_admin_tests.rs` prove the rest: a repeated cancel keeps the first
+  reason and time and touches nothing again; four concurrent cancels with four reasons leave
+  exactly one 200 and the winner's reason; a cancel held at the row lock (waiting in
+  `pg_stat_activity`, as in VEZHA-89's block test) keeps the cancellation another session
+  committed while it waited, and deactivates no assignment (the race without luck: a cancel that
+  read first and wrote after, or wrote unconditionally, fails it); an unknown id, a deleted
+  licence and a never-cancelled licence answer as before; and the VEZHA-162 resolver still reads
+  a cancelled licence as not licensing the server (after one, a repeated and four concurrent
+  cancels). The same lock-held method proves the delete race (a cancel waiting at the row lock
+  while another session soft-deletes the licence answers the 404 and neither cancels the licence
+  nor deactivates its assignment), and a licence that was cancelled and then deleted answers the
+  404, not the 409. A NUL byte in the reason or comment (Postgres refuses it when the UPDATE is
+  bound, before the WHERE) keeps the 404 / 409 that the lookup before the write gave for an
+  unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
+  still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
+  separate ticket and is untouched.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only
@@ -889,6 +916,33 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   creates a rule through the API, plays telemetry into the real `alert_eval::run`
   (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
   acknowledges it, and lets the evaluator resolve it.
+- **Incident visibility (VEZHA-123).** The incident list and the three by-id reads (the incident,
+  its events, its metric samples) apply ONE predicate (`src/incident_visibility.rs`: a Viewer sees
+  the global incidents, a Manager the global ones and those of the servers they are targeted on,
+  an Admin, the Owner and a platform admin everything). An incident the list hides from a caller
+  answers a by-id read like an unknown id: 404, the route's own code (`0x00040005`, `0x0004000B`,
+  `0x00040012`), the same bytes, after the 401 / 403 of the access checks. The Viewer rows of
+  `matrix_get_incident`, `matrix_get_incident_events` and `matrix_get_incident_metrics` and the
+  case `get_incident_as_viewer_of_a_non_global_incident_is_not_found` pin that (they pinned the
+  bypass before); dedicated database tests in the suite file compare the list with the three
+  reads for every role (`every_incident_the_list_returns_is_readable_by_id_and_every_hidden_one_is_not`)
+  and the hidden answer with the unknown-id answer byte for byte. The Manager's filter joins on
+  the cluster, not on the server (VEZHA-122, not changed here): the by-id reads inherit that
+  behaviour with the list. QA added: the list is compared page by page (sizes 1..100, page 0, one
+  past the end, the default window) with the three queries it replaced, kept verbatim in the suite
+  file, for every role over the fixture plus edge incidents (no server, a dangling server, a server
+  of another cluster, global ones, a deleted rule, a rule group, another cluster's global one) with
+  the Manager targeted by a rule of the cluster, by none, and by a rule of another cluster only
+  (`the_incident_list_is_what_the_three_queries_it_replaced_returned_for_every_role_and_page`);
+  the by-id reads follow the list on the same data. A holder of the legacy `cluster_access_grants`
+  table (access, no member role) is refused by the list (403 `0x00040002`) and now by the three
+  reads too (403 `0x00040007` / `0x0004000D` / `0x00040014`, the bytes of a caller without access,
+  for a global, a hidden and an unknown incident): they used to read the global incidents as a
+  Viewer. Without a database the list and the reads stay unfiltered alike (and the metrics read
+  needs a database). Not equalised: a hidden id costs about five queries and an unknown one a
+  single query (a timing difference); the 403 an outsider gets for an incident of a cluster it
+  cannot access, against the 404 of an unknown id, is the access check that runs first, a larger
+  existence signal than the timing one (owner decision).
 - **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
   to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
   evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
