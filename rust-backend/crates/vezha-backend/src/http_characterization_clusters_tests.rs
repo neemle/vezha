@@ -68,11 +68,12 @@ use axum::http::StatusCode;
 use sha2::{Digest, Sha256};
 
 use super::characterization::{
-    Actor, Case, Db, Env, FAKE_AGENT_BINARY, LINUX_AGENT_FILE, Matrix, Suite, TestDirs, Tier, Who,
-    assert_case_names_unique_and_snapshot_safe, assert_clean_environment,
-    assert_every_case_has_a_recorded_snapshot, assert_every_route_has_a_success_and_a_denial,
-    assert_in_scope_routes_covered_or_listed, assert_no_orphan_snapshots,
-    assert_reasons_documented, build_database_app, call, case, code_of, matrix, run_suite, scalar,
+    Actor, Built, Case, Db, Env, FAKE_AGENT_BINARY, LINUX_AGENT_FILE, Matrix, PUBLIC_BASE_URL,
+    Suite, TestDirs, Tier, Who, assert_case_names_unique_and_snapshot_safe,
+    assert_clean_environment, assert_every_case_has_a_recorded_snapshot,
+    assert_every_route_has_a_success_and_a_denial, assert_in_scope_routes_covered_or_listed,
+    assert_no_orphan_snapshots, assert_reasons_documented, build_database_app, call, case, code_of,
+    matrix, run_suite, scalar, token_spec,
 };
 use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
@@ -204,10 +205,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "get_server_access_follows_the_servers_cluster_not_the_path / delete_server_through_another_clusters_path_works_if_the_servers_cluster_allows_it / get_server_of_a_cluster_the_caller_cannot_access_is_denied",
         "every server route ignores {cluster_id} in the path: access is decided by the server's own cluster, so /clusters/B/servers/<server of A> works for someone who may access A, and the URL cannot be used to scope an authorisation or an audit entry",
-    ),
-    (
-        "upgrade_agent_download_url_follows_the_request_host_header",
-        "the download URL handed to the agent is built from the request's X-Forwarded-Host / Host header, i.e. from client input (only the SHA-256 and an optional signature bind the binary); safe only if the proxy overwrites the header",
     ),
     // ---- rank rules and dead code -------------------------------------------
     (
@@ -1262,14 +1259,40 @@ fn otp_and_upgrade_cases() -> Vec<Case> {
                 .shared_db()
                 .needs_no_app_downloads(),
         ),
+        // (VEZHA-225) Flipped: the download URL used to follow these headers.
         case(
-            "upgrade_agent_download_url_follows_the_request_host_header",
+            "upgrade_agent_download_url_ignores_the_request_host_headers",
             "POST",
             UPGRADE,
         )
         .bearer_of(Owner)
         .header("host", "attacker.example")
+        .header("x-forwarded-host", "attacker.example:8443")
+        .header("x-forwarded-proto", "http")
         .env(Env::AgentOnline)
+        .shared_db()
+        .needs_no_app_downloads(),
+        case(
+            "upgrade_agent_without_a_public_base_url_is_refused_whatever_the_headers_say",
+            "POST",
+            UPGRADE,
+        )
+        .bearer_of(Owner)
+        .header("host", "attacker.example")
+        .header("x-forwarded-host", "attacker.example:8443")
+        .header("x-forwarded-proto", "http")
+        .env(Env::AgentOnlineNoPublicBase)
+        .shared_db()
+        .needs_no_app_downloads(),
+        case(
+            "upgrade_agent_dev_flag_builds_the_url_from_the_request_headers",
+            "POST",
+            UPGRADE,
+        )
+        .bearer_of(Owner)
+        .header("x-forwarded-host", "dev.vezha.test:8443")
+        .header("x-forwarded-proto", "http")
+        .env(Env::AgentOnlineDevHeaders)
         .shared_db()
         .needs_no_app_downloads(),
         case("upgrade_agent_not_connected", "POST", UPGRADE)
@@ -1814,16 +1837,161 @@ async fn upgrade_hands_the_connected_agent_command_19_with_the_checksum_of_the_i
         command.params["target_version"],
         crate::LATEST_AGENT_VERSION
     );
-    assert!(
-        command.params["download_url"].ends_with(&format!("/api/downloads/{LINUX_AGENT_FILE}")),
+    assert_eq!(
+        command.params["download_url"],
+        format!("{PUBLIC_BASE_URL}/api/downloads/{LINUX_AGENT_FILE}"),
         "{:?}",
         command.params
+    );
+    assert_eq!(
+        command.params["expected_size"],
+        FAKE_AGENT_BINARY.len().to_string(),
+        "the agent bounds its download with the size of the installed binary"
     );
     assert_eq!(
         command.params["signature_b64"], "",
         "no .sig sidecar installed"
     );
     assert!(rx.try_recv().is_err(), "exactly one message");
+}
+
+/// What the agent was sent after one upgrade request: the parameters of its command 19.
+fn upgrade_params_sent(built: &mut Built) -> Option<std::collections::HashMap<String, String>> {
+    let rx = built.agent_rx.as_mut().expect("the fake agent connection");
+    let mut found = None;
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(crate::proto::v1::server_to_agent::Payload::Command(command)) = message.payload
+            && command.command_type == 19
+        {
+            found = Some(command.params);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn forged_host_headers_never_reach_the_download_url_the_agent_is_sent() {
+    assert_clean_environment();
+    let mut built = build_database_app(&SUITE, Env::AgentOnline, &TestDirs::create()).await;
+    for (what, headers) in [
+        ("Host", vec![("host", "attacker.example")]),
+        (
+            "X-Forwarded-Host and -Proto",
+            vec![
+                ("x-forwarded-host", "attacker.example:9999"),
+                ("x-forwarded-proto", "http"),
+            ],
+        ),
+        (
+            "all three, a list in X-Forwarded-Host",
+            vec![
+                ("host", "attacker.example"),
+                ("x-forwarded-host", "attacker.example, other.example"),
+                ("x-forwarded-proto", "http, https"),
+            ],
+        ),
+    ] {
+        let fixture = built.fixture.as_ref().expect("a database app");
+        let mut request = TestRequest::new("POST", &fixture.resolve(UPGRADE))
+            .client_ip(&next_client_ip())
+            .bearer(&built.app.stub.mint(&token_spec(Who::Owner, Some(fixture))));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = built.app.fetch(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::ACCEPTED,
+            "{what}: {}",
+            response.text()
+        );
+        let body = response.json();
+        let expected = format!("{PUBLIC_BASE_URL}/api/downloads/{LINUX_AGENT_FILE}");
+        assert_eq!(
+            body["downloadUrl"],
+            expected.as_str(),
+            "{what}: the response"
+        );
+        let params = upgrade_params_sent(&mut built).expect("the agent got command 19");
+        assert_eq!(
+            params["download_url"], expected,
+            "{what}: what the agent was sent"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_a_public_base_url_the_upgrade_is_refused_and_the_agent_is_sent_nothing() {
+    assert_clean_environment();
+    let mut built =
+        build_database_app(&SUITE, Env::AgentOnlineNoPublicBase, &TestDirs::create()).await;
+    let response = call(&built, Some(Who::Owner), "POST", UPGRADE, None).await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("0x000D0016")),
+        "{}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("PUBLIC_BASE_URL"),
+        "the refusal names the setting: {}",
+        response.text()
+    );
+    assert!(
+        upgrade_params_sent(&mut built).is_none(),
+        "nothing was sent to the agent"
+    );
+    // the role check still comes first: a Manager is told 403, not that the setting is missing
+    let manager = call(&built, Some(Who::Manager), "POST", UPGRADE, None).await;
+    assert_eq!(manager.status, StatusCode::FORBIDDEN, "{}", manager.text());
+}
+
+/// (VEZHA-225 QA) The refusal is a statement about the server's configuration, so only a caller
+/// who may upgrade the agent hears it: everyone else gets the answer the route gave before, and
+/// nothing is sent to the agent whoever asks.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_a_public_base_url_only_a_caller_who_may_upgrade_hears_about_it() {
+    assert_clean_environment();
+    let mut built =
+        build_database_app(&SUITE, Env::AgentOnlineNoPublicBase, &TestDirs::create()).await;
+    for who in [
+        Who::Viewer,
+        Who::Manager,
+        Who::Outsider,
+        Who::User,
+        Who::Blocked,
+        Who::Deleted,
+    ] {
+        let response = call(&built, Some(who), "POST", UPGRADE, None).await;
+        assert_ne!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(
+            !response.text().contains("PUBLIC_BASE_URL"),
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(upgrade_params_sent(&mut built).is_none(), "{}", who.label());
+    }
+    for who in [Who::Owner, Who::ClusterAdmin] {
+        let response = call(&built, Some(who), "POST", UPGRADE, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("0x000D0016")),
+            "{}: {}",
+            who.label(),
+            response.text()
+        );
+        assert!(upgrade_params_sent(&mut built).is_none(), "{}", who.label());
+    }
 }
 
 #[tokio::test]
