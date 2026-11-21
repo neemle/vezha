@@ -278,10 +278,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "body and query extractors run before the handler's authentication and are not in the `{code,error}` envelope: an anonymous request with a malformed body gets a text/plain 422 that names the missing field, not the JSON 401; a required body `clusterId` is demanded by the extractor although the handler never uses it (also pinned for suite 3). Proven by the snapshots (VEZHA-94)",
     ),
     (
-        "a_page_number_near_the_i64_limit_overflows_the_offset (dedicated test)",
-        "GET incidents computes `(page - 1) * page_size` on i64 with no upper bound on `page`: `page=9223372036854775807&pageSize=2` overflows - the handler panics in a debug build (observed here) and wraps to a negative OFFSET in a release build, which Postgres refuses (a 500). Proven by the dedicated test in the build it runs in (VEZHA-130)",
-    ),
-    (
         "matrix_memory_plain_user_every_route / create_group_in_memory_needs_a_database / create_favorite_in_memory_needs_a_database / acknowledge_incident_in_memory_needs_a_database / get_incident_metrics_in_memory_needs_a_database / verify_otp_in_memory_needs_a_database / send_otp_without_smtp_is_refused_before_anything_else / telegram_link_in_memory_hands_out_a_token_it_never_stores / create_channel_in_memory_works_without_a_database",
         "without a business database (a development fallback) groups, favorites, acknowledge, incident metrics and the code check answer 'DB required' / 'no database' as 500 (or 404 for reads and updates), the list routes answer [] , channel creation WORKS in memory only, and the Telegram link route hands out a token that is stored nowhere (it can never be redeemed). Send-otp checks the SMTP configuration before it looks at the channel, so an unconfigured server answers 500 0x00060009 even for a channel that does not exist. Proven by the snapshots (VEZHA-131)",
     ),
@@ -5829,46 +5825,41 @@ async fn a_favourite_stored_with_a_command_line_is_shown_whole_to_admins_and_as_
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_page_number_near_the_i64_limit_overflows_the_offset() {
-    use futures_util::FutureExt;
-
+async fn a_page_number_near_the_i64_limit_is_an_empty_page_not_an_overflow() {
+    // VEZHA-130: `(page - 1) * page_size` used to overflow for `page=9223372036854775807&pageSize=2`
+    // (a panic in a debug build, a negative OFFSET and a 500 in a release build). The offset now
+    // saturates, so the page is simply past the end: 200, no items, the totals of page one. The
+    // three roles take three different SQL branches, each with its own OFFSET.
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    // (page - 1) * page_size: the largest page that still fits with page size 1
-    // is fine (an empty last page) ...
-    let fits = call(
-        &built,
-        Some(Who::Owner),
-        "GET",
-        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=1",
-        None,
-    )
-    .await;
-    // ... but the offset of the same page with page size 2 does not fit in an i64
-    let outcome = std::panic::AssertUnwindSafe(call(
-        &built,
-        Some(Who::Owner),
-        "GET",
-        "/api/clusters/{cluster_id}/incidents?page=9223372036854775807&pageSize=2",
-        None,
-    ))
-    .catch_unwind()
-    .await;
-    assert_eq!(fits.status, StatusCode::OK, "{}", fits.text());
-    if cfg!(debug_assertions) {
-        assert!(
-            outcome.is_err(),
-            "a debug build panics on the overflow; got {:?}",
-            outcome.map(|r| (r.status, r.text()))
-        );
-    } else {
-        let response = outcome.expect("a release build wraps instead of panicking");
-        assert_eq!(
-            response.status,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{}",
-            response.text()
-        );
+    for who in [Who::Owner, Who::Manager, Who::Viewer] {
+        let first = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/incidents",
+            None,
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK, "{who:?}: {}", first.text());
+        // (requested pageSize, page size served): 0 and 100000 are clamped, 1 and 2 fit
+        for (asked, served) in [("1", 1), ("2", 2), ("100", 100), ("100000", 100), ("0", 1)] {
+            let path = format!(
+                "/api/clusters/{{cluster_id}}/incidents?page=9223372036854775807&pageSize={asked}"
+            );
+            let response = call(&built, Some(who), "GET", &path, None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {path}: {}",
+                response.text()
+            );
+            let body = response.json();
+            assert_eq!(body["items"], serde_json::json!([]), "{who:?} {path}");
+            assert_eq!(body["page"].as_i64(), Some(i64::MAX), "{who:?} {path}");
+            assert_eq!(body["pageSize"].as_i64(), Some(served), "{who:?} {path}");
+            assert_eq!(body["total"], first.json()["total"], "{who:?} {path}");
+        }
     }
 }
 

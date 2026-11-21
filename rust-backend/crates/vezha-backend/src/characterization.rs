@@ -1024,7 +1024,7 @@ pub(crate) const MAIL_USER: &str = "smtp-user-placeholder";
 pub(crate) const MAIL_PASS: &str = "smtp-pass-placeholder";
 pub(crate) const MAIL_FROM: &str = "Vezha <vezha@alerts.test>";
 
-async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
+pub(crate) async fn build_memory_app(env: Env, dirs: &TestDirs) -> Built {
     assert!(
         !matches!(env, Env::Agent(_)),
         "Env::Agent needs the database tier: the agent is admitted against the servers table"
