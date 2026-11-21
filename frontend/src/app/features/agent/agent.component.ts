@@ -8,6 +8,7 @@ import { NzTagModule } from 'ng-zorro-antd/tag';
 import { TranslateModule } from '@ngx-translate/core';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { inject } from '@angular/core';
+import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
 
 interface AgentDownload {
   platform: string;
@@ -70,9 +71,7 @@ export class AgentComponent {
 
   readonly downloads = signal(AGENT_DOWNLOADS);
   readonly detectedPlatform = signal(this.detectPlatform());
-  readonly grpcEndpoint = signal(
-    `${window.location.protocol}//grpc.${window.location.host}`,
-  );
+  readonly grpcEndpoint = signal(grpcEndpoint());
 
   readonly recommended = computed(() =>
     AGENT_DOWNLOADS.find(

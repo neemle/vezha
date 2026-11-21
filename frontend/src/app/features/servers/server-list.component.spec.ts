@@ -724,6 +724,23 @@ describe('ServerListComponent', () => {
       expect(help()).toBe('servers.otpHelp');
     });
 
+    it('the command carries --endpoint and --ingress-endpoint of this installation, join and reconnect (TL)', () => {
+      const endpoint = `${window.location.protocol}//grpc.${window.location.host}`;
+      const join = component.joinCommand(mockOtp);
+      expect(join).toContain(`--endpoint ${endpoint} \\`);
+      expect(join).toContain(`--ingress-endpoint ${endpoint}`);
+      expect(join).toContain('--cluster-id');
+      expect(join).not.toContain('--server-id');
+      const reconnect = component.joinCommand({ ...mockOtp, serverId: 'server-1' });
+      expect(reconnect).toContain('vezha-agent reconnect');
+      expect(reconnect).toContain('--server-id server-1');
+      expect(reconnect).toContain(`--endpoint ${endpoint} \\`);
+      expect(reconnect).toContain(`--ingress-endpoint ${endpoint}`);
+      // the otp stays before the endpoints and the last line has no trailing backslash
+      expect(join.trimEnd().endsWith(endpoint)).toBe(true);
+      expect(join.indexOf('--otp')).toBeLessThan(join.indexOf('--endpoint'));
+    });
+
     it('both card titles exist in English and Ukrainian (QA)', () => {
       for (const lang of [en, uk]) {
         expect(lang.servers.joinOtp).toBeTruthy();

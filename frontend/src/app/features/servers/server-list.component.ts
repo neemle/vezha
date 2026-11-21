@@ -23,6 +23,7 @@ import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
+import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
 
 /** Cluster roles that may mint a join / reconnect OTP: Admin and above on the ladder
  *  Owner > Admin > Manager > Viewer. Mirrors `OTP_MINT_MIN_ROLE = "Admin"` (VEZHA-197); a
@@ -122,10 +123,14 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
    *  reconnect (it already has the cluster association). Distinguished
    *  via OtpResponse.serverId (populated only for the reconnect flow). */
   joinCommand(otp: OtpResponse): string {
+    // VEZHA-232: --endpoint and --ingress-endpoint come from the same source as the Agent page;
+    // without them a self-hosted agent would use the CLI default grpc.app.vezha.io.
+    const endpoint = grpcEndpoint();
+    const endpoints = ` \\\n  --endpoint ${endpoint} \\\n  --ingress-endpoint ${endpoint}`;
     if (otp.serverId) {
-      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}`;
+      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}${endpoints}`;
     }
-    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}`;
+    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}${endpoints}`;
   }
 
   async copyJoinCommand(otp: OtpResponse): Promise<void> {
