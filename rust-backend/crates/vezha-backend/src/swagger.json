@@ -327,12 +327,12 @@
         "properties": {
           "metricKey": {"type": "string", "nullable": true},
           "dimensionFilterJson": {"type": "string", "nullable": true},
-          "comparator": {"type": "string", "nullable": true},
+          "comparator": {"type": "string", "nullable": true, "description": "One of Above, above, Below, below"},
           "warnEnabled": {"type": "boolean", "nullable": true},
-          "warnThreshold": {"type": "integer", "nullable": true},
+          "warnThreshold": {"type": "integer", "nullable": true, "description": "Needed in the same request when warnEnabled switches the level from off to on; 0 is a threshold"},
           "critEnabled": {"type": "boolean", "nullable": true},
-          "critThreshold": {"type": "integer", "nullable": true},
-          "cooldownSeconds": {"type": "integer", "nullable": true},
+          "critThreshold": {"type": "integer", "nullable": true, "description": "Needed in the same request when critEnabled switches the level from off to on; 0 is a threshold"},
+          "cooldownSeconds": {"type": "integer", "nullable": true, "minimum": 1, "maximum": 86400},
           "channelsJson": {"type": "string", "nullable": true},
           "groupId": {"type": "string", "format": "uuid", "nullable": true}
         }

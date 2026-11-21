@@ -6573,10 +6573,28 @@ fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError>
     Ok(())
 }
 
+/// Every body check of an alert-rule UPDATE, in one place so the two storage paths can not
+/// drift: the dimension filter (VEZHA-109), then [`validate_alert_rule_input`] (VEZHA-107).
+/// Called only after the 404 and 403 gates, so a caller who may not touch the rule is never told
+/// what is wrong with the body. `stored_*_enabled` are the flags of the stored rule.
+fn validate_alert_rule_update(
+    payload: &UpdateAlertRuleRequest,
+    stored_warn_enabled: bool,
+    stored_crit_enabled: bool,
+) -> Result<(), ApiError> {
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
+    validate_alert_rule_input(&AlertRuleInput::for_update(
+        payload,
+        stored_warn_enabled,
+        stored_crit_enabled,
+    ))
+}
+
 /// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
 /// update route alike. A filter that does not parse used to be stored and then matched every
-/// label set. The message is a fixed reason and never echoes the filter. Runs before any lookup, so
-/// the in-memory and the database stores answer alike.
+/// label set. The message is a fixed reason and never echoes the filter. On create it runs
+/// before any lookup, so the in-memory and the database stores answer alike; on update it runs
+/// after the 404 / 403 gates with the rest of the body checks (VEZHA-107 TL).
 fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
     match filter.map(alert_eval::validate_dimension_filter) {
         Some(Err(reason)) => Err(ApiError::bad_request(
@@ -6769,7 +6787,6 @@ async fn update_alert_rule(
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
-    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6788,11 +6805,11 @@ async fn update_alert_rule(
         }
         // After the access check, on the request merged with the stored flags; nothing is
         // written before it passes (VEZHA-107).
-        validate_alert_rule_input(&AlertRuleInput::for_update(
+        validate_alert_rule_update(
             &payload,
             existing_rule.warn_enabled,
             existing_rule.crit_enabled,
-        ))?;
+        )?;
 
         let mut set_clauses = Vec::new();
         let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
@@ -6889,12 +6906,11 @@ async fn update_alert_rule(
     if rule.user_id != auth.user_id && !auth.is_admin {
         return Err(ApiError::forbidden(0x00050008, "alert rule update denied"));
     }
-    // Same check as the database path, before the first field is applied (VEZHA-107).
-    validate_alert_rule_input(&AlertRuleInput::for_update(
-        &payload,
-        rule.warn_enabled,
-        rule.crit_enabled,
-    ))?;
+    // Same checks as the database path, before the first field is applied (VEZHA-107).
+    validate_alert_rule_update(&payload, rule.warn_enabled, rule.crit_enabled)?;
+    // A group id that is no uuid is refused here too, not after the fields above it were
+    // applied (the database path parses it before it writes).
+    let group_id = payload.group_id.as_deref().map(parse_uuid).transpose()?;
 
     if let Some(v) = payload.metric_key {
         rule.metric_key = v;
@@ -6923,8 +6939,8 @@ async fn update_alert_rule(
     if let Some(v) = payload.channels_json {
         rule.channels_json = Some(v);
     }
-    if let Some(ref v) = payload.group_id {
-        rule.group_id = Some(parse_uuid(v)?);
+    if let Some(gid) = group_id {
+        rule.group_id = Some(gid);
     }
 
     Ok(Json(alert_rule_to_response(rule)))

@@ -1269,6 +1269,145 @@ async fn odd_json_is_refused_without_a_write_and_null_means_not_sent(w: &World) 
     );
 }
 
+/// TL of VEZHA-107: EVERY body check of a PUT (the dimension filter of VEZHA-109 as well as the
+/// comparator, cooldown and threshold checks) runs after the 404 and the 403. An unknown rule
+/// and a rule the caller may not touch answer 404 / 403 for a malformed filter exactly as they
+/// do for a valid body; only an owner or a platform admin is told about the filter. (Before the
+/// TL review the filter check ran first, so an outsider could tell a bad filter from a good one
+/// while a bad comparator got 403.)
+async fn the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership(w: &World) {
+    let outsider = w
+        .app
+        .stub
+        .mint(&TokenSpec::user("outsider@validation.test"));
+    let padmin = w
+        .app
+        .stub
+        .mint(&TokenSpec::user("padmin@validation.test").admin());
+    let id = w.create_ok(&body(|_| {})).await;
+    let path = format!("/api/clusters/{}/alert-rules/{id}", w.cluster);
+    let missing = format!(
+        "/api/clusters/{}/alert-rules/aaaaaaaa-1111-4000-8000-0000000000ff",
+        w.cluster
+    );
+    let before = w.rule(&id).await;
+    let bad_filter = json!({"dimensionFilterJson": "mount=/", "warnThreshold": 55});
+    let bad_both = json!({"dimensionFilterJson": "mount=/", "comparator": MARKER});
+    let good = json!({"warnThreshold": 55});
+
+    let unknown = send_as(w, Some(&w.token), "PUT", &missing, &bad_filter).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+    let unknown_valid = send_as(w, Some(&w.token), "PUT", &missing, &good).await;
+    assert_eq!(unknown.json(), unknown_valid.json(), "same 404 either way");
+
+    let stranger = send_as(w, Some(&outsider), "PUT", &path, &bad_filter).await;
+    assert_eq!(
+        stranger.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        stranger.text()
+    );
+    let stranger_valid = send_as(w, Some(&outsider), "PUT", &path, &good).await;
+    assert_eq!(
+        stranger.json(),
+        stranger_valid.json(),
+        "an outsider hears the same 403 for a bad and for a good filter"
+    );
+    let stranger_both = send_as(w, Some(&outsider), "PUT", &path, &bad_both).await;
+    assert_eq!(stranger_both.status, StatusCode::FORBIDDEN);
+    assert!(!stranger_both.text().contains("filter"));
+
+    for (who, token) in [("owner", &w.token), ("platform admin", &padmin)] {
+        let refused = send_as(w, Some(token), "PUT", &path, &bad_filter).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{who}: {}",
+            refused.text()
+        );
+        assert_eq!(
+            code_text(&refused).as_deref(),
+            Some("0X0005001F"),
+            "{who}: {}",
+            refused.text()
+        );
+        // the filter is the first problem found, as on create
+        let both = send_as(w, Some(token), "PUT", &path, &bad_both).await;
+        assert_eq!(code_text(&both).as_deref(), Some("0X0005001F"), "{who}");
+        assert!(!both.text().contains("marker-7f3a"), "{}", both.text());
+    }
+    assert_eq!(
+        w.rule(&id).await,
+        before,
+        "no refused request changed the rule"
+    );
+    let applied = send_as(w, Some(&w.token), "PUT", &path, &good).await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.text());
+    assert_eq!(w.rule(&id).await["warnThreshold"], 55);
+}
+
+/// TL of VEZHA-107: a `groupId` that is no uuid is a 400 that applies NONE of the other fields of
+/// the request, on both stores (the in-memory store used to apply the fields above `groupId`
+/// before it noticed).
+async fn a_bad_group_id_applies_none_of_the_other_fields(w: &World) {
+    let id = w.create_ok(&body(|_| {})).await;
+    let before = w.rule(&id).await;
+    let refused = w
+        .update(
+            &id,
+            &json!({
+                "metricKey": "mem.used",
+                "comparator": "Below",
+                "warnThreshold": 55,
+                "cooldownSeconds": 900,
+                "channelsJson": "[]",
+                "groupId": "not-a-uuid",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        refused.text()
+    );
+    assert_eq!(code_text(&refused).as_deref(), Some("0X00FF0006"));
+    assert_eq!(
+        w.rule(&id).await,
+        before,
+        "the fields before groupId were not applied"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership() {
+    the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership(
+        &World::new(TestApp::in_memory().await).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn in_memory_a_bad_group_id_applies_none_of_the_other_fields() {
+    a_bad_group_id_applies_none_of_the_other_fields(&World::new(TestApp::in_memory().await).await)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership() {
+    the_dimension_filter_check_of_an_update_runs_after_existence_and_ownership(
+        &database_world().await,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn database_a_bad_group_id_applies_none_of_the_other_fields() {
+    a_bad_group_id_applies_none_of_the_other_fields(&database_world().await).await;
+}
+
 #[tokio::test]
 async fn in_memory_create_checks_run_after_authentication_and_before_every_lookup() {
     create_checks_run_after_authentication_and_before_every_lookup(

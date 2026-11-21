@@ -793,7 +793,8 @@ fn memory_cases() -> Vec<Case> {
         case("create_alert_rule_in_memory_unknown_cluster", "POST", RULES)
             .bearer_of(user)
             .json(RULE_BODY),
-        // VEZHA-109: the filter is checked before any lookup, so the answer is 400 even here
+        // VEZHA-109: on create the filter is checked before any lookup, so the answer is 400 even
+        // here; on update it runs after the 404 / 403 gates (VEZHA-107 TL): see the update case below
         case(
             "create_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
             "POST",
@@ -811,7 +812,7 @@ fn memory_cases() -> Vec<Case> {
             .bearer_of(user)
             .json(UPDATE_RULE_BODY),
         case(
-            "update_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
+            "update_alert_rule_in_memory_malformed_dimension_filter_unknown_rule_is_not_found",
             "PUT",
             RULE,
         )
@@ -2410,9 +2411,10 @@ fn write_matrices() -> Vec<Matrix> {
                 "SELECT count(*) FROM alert_rules WHERE warn_threshold = 65",
             )],
         ),
-        // VEZHA-109 QA: the filter check comes after the token and before every lookup, so a
-        // caller without a token, a blocked or a deleted user is refused as before, and everyone
-        // else (an outsider of the cluster included) is told only that the filter is malformed
+        // VEZHA-109 QA: on create the filter check comes after the token and before every lookup,
+        // so a caller without a token, a blocked or a deleted user is refused as before, and
+        // everyone else (an outsider of the cluster included) is told only that the filter is
+        // malformed
         write_matrix(
             "post_alert_rule_with_a_malformed_filter",
             "POST",
@@ -2420,6 +2422,8 @@ fn write_matrices() -> Vec<Matrix> {
             Some(MALFORMED_FILTER_RULE_BODY),
             &[P_RULES, P_MALFORMED_FILTER_RULES],
         ),
+        // VEZHA-107 TL: on update the filter check runs after the 404 and 403 gates with the other
+        // body checks, so only the owner and a platform admin of the rule are told about it
         write_matrix(
             "put_alert_rule_with_a_malformed_filter",
             "PUT",
