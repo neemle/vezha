@@ -7250,6 +7250,117 @@ async fn nats_relay() {
     record("nats_relay", &world.norm().text(&text));
 }
 
+/// VEZHA-240 through the real service: the stream task of the ingress tells the browser node, over
+/// NATS, when the stream that runs a relayed session ends or is replaced. A browser node (a second
+/// NATS client) starts sessions on the agent's stream; the end of the stream publishes
+/// `vezha.tunnel-out.<session>.closed.<server>` with an empty body; a newer stream's replacement
+/// closes only the sessions of the stream it replaced.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_ingress_tells_the_browser_node_when_the_stream_of_a_relayed_session_ends() {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client),
+            redis: None,
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let closed_of = |session: &str| {
+        nats.published_on(&format!("vezha.tunnel-out.{session}.closed."))
+            .into_iter()
+            .map(|p| (p.subject, p.payload))
+            .collect::<Vec<_>>()
+    };
+    // a browser node starts a terminal session `session` on the stream of `agent`
+    async fn start(
+        business: &async_nats::Client,
+        server: Uuid,
+        agent: &FakeAgent,
+        session: &'static str,
+    ) {
+        let mark = agent.mark();
+        business
+            .publish(
+                format!("vezha.tunnel.{server}.to-agent.{session}.start-terminal"),
+                Vec::new().into(),
+            )
+            .await
+            .expect("publish");
+        agent
+            .wait_for("the start of the session", mark, STEP, |r| match r {
+                Received::Command {
+                    command_type: 8,
+                    params,
+                    ..
+                } if params.get("session_id").map(String::as_str) == Some(session) => Some(()),
+                _ => None,
+            })
+            .await;
+    }
+
+    // the end of a stream
+    let first = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let generation = wait_generation_after(&hub, server, 0).await;
+    start(&business, server, &first, "ends-with-stream").await;
+    assert!(closed_of("ends-with-stream").is_empty(), "live: not closed");
+    drop(first);
+    wait_offline(&hub, server).await;
+    within("the closed message", STEP, async {
+        while closed_of("ends-with-stream").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        closed_of("ends-with-stream"),
+        vec![(
+            format!("vezha.tunnel-out.ends-with-stream.closed.{server}"),
+            Vec::new()
+        )]
+    );
+
+    // the replacement of a stream: the old stream's session is closed, the new one's is not
+    let old = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    let generation = wait_generation_after(&hub, server, generation).await;
+    start(&business, server, &old, "old-stream").await;
+    let newer = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_generation_after(&hub, server, generation).await;
+    within("the closed message of the replaced stream", STEP, async {
+        while closed_of("old-stream").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    start(&business, server, &newer, "new-stream").await;
+    wait_stream_ended("the replaced stream to end", &old).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert_eq!(closed_of("old-stream").len(), 1, "told once");
+    assert!(
+        closed_of("new-stream").is_empty(),
+        "the end of the old stream closed a session of the new one"
+    );
+    drop(newer);
+    within("the closed message of the new stream", STEP, async {
+        while closed_of("new-stream").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 /// A TCP forwarder in front of the ingress that can be told to swallow every
 /// byte (a network that silently stops delivering): the peers never see a reset.
 struct Blackhole {

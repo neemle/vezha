@@ -179,7 +179,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "code reading (run_terminal_nats_with_audit, run_tunnel_via_nats, run_nats_tunnel_sub)",
-        "SEVERITY LOW-MEDIUM. A tunnel relayed over NATS (the browser on one node, the agent's stream on another) is NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
+        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-240: the node that holds the agent's stream publishes an empty `vezha.tunnel-out.<session>.closed.<server id>` for each relayed session it recorded when that stream ends or is replaced, and both relay loops end on it with a normal close frame; proof: `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends` and its neighbours; what stays open: the message is best effort, so a lost one leaves the 209 s behaviour described below, and an older browser node forwards it as one empty frame and keeps that behaviour). The defect as found: a tunnel relayed over NATS (the browser on one node, the agent's stream on another) was NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
     ),
     (
         "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
@@ -3606,6 +3606,17 @@ async fn open_nats_tunnel(
     template: &str,
     start_kind: &str,
 ) -> (WsClient, String, super::nats_stub::Published) {
+    open_nats_tunnel_excluding(built, template, start_kind, &[]).await
+}
+
+/// [`open_nats_tunnel`] for a test that opens more than one tunnel of the same kind: the start
+/// messages of the sessions in `known` (opened before) are not taken for this one's.
+async fn open_nats_tunnel_excluding(
+    built: &Built,
+    template: &str,
+    start_kind: &str,
+    known: &[&str],
+) -> (WsClient, String, super::nats_stub::Published) {
     let nats = built.nats.as_ref().expect("the NATS stub");
     let addr = built.socket().await.addr();
     let outcome = ws_connect(addr, &resolve(built, template), &auth(built, Who::Owner)).await;
@@ -3619,7 +3630,10 @@ async fn open_nats_tunnel(
             if let Some(p) = nats
                 .published_on(&prefix)
                 .into_iter()
-                .find(|p| p.subject.ends_with(&format!(".{start_kind}")))
+                .find(|p| {
+                    p.subject.ends_with(&format!(".{start_kind}"))
+                        && !known.iter().any(|s| p.subject.contains(*s))
+                })
             {
                 return p;
             }
@@ -3856,6 +3870,226 @@ async fn a_frame_an_agent_names_for_another_agents_session_never_reaches_that_ag
         );
         ws.send_close(1000, "bye").await;
     }
+}
+
+/// How long the browser socket of a relayed tunnel may take to close once the agent's stream on the
+/// other node ended (VEZHA-240). Before the fix it stayed open for about 209 s (the silence
+/// watchdog), so any short bound tells the two apart; the happy path takes a few milliseconds.
+const STREAM_END_CLOSE_BOUND: Duration = Duration::from_secs(3);
+
+/// Waits for the close frame of a relayed tunnel's socket within [`STREAM_END_CLOSE_BOUND`]: the
+/// code and the reason. Anything else (a data frame, the end of the stream, a timeout) panics.
+async fn expect_agent_gone_close(ws: &mut WsClient, what: &str) -> (u16, String) {
+    let deadline = tokio::time::Instant::now() + STREAM_END_CLOSE_BOUND;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match ws.next_event(left).await {
+            Some(WsEvent::Close(Some(frame))) => return frame,
+            Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => continue,
+            Some(other) => panic!("{what}: expected the close frame, got {other:?}"),
+            None => panic!(
+                "{what}: the socket was still open {STREAM_END_CLOSE_BOUND:?} after the agent's stream ended"
+            ),
+        }
+    }
+}
+
+/// VEZHA-240, the reproduction and the fix, both nodes for real: the browser node is the app under
+/// test (agent not in its hub, NATS on a stub), the ingress node is a second hub with the agent's
+/// stream. When the agent's stream ends the tunnel's socket must close at once with a normal close
+/// frame. Before the fix nothing told the browser node (the ingress node's sweep never saw the
+/// relayed session) and the socket stayed open and dead, 209 s measured with a real NATS server.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+
+    // the terminal loop and the loop of the other tunnels (VNC) are two pieces of code
+    for (path, start_kind, start_command, vnc) in [
+        (TERMINAL_PATH, "start-terminal", 8, false),
+        (VNC, "start-vnc", 3, true),
+    ] {
+        let ingress = IngressNode::start(nats.url()).await;
+        let mut agent = ingress.connect_agent(server).await;
+        let tunnel_relay = format!("vezha.tunnel.{server}.>");
+        within("the ingress relay of the agent", STEP, async {
+            while !nats.subscriptions().contains(&tunnel_relay) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        agent.wait_command(start_command).await;
+        ingress.frame(&agent, &session, vnc, b"alive").await;
+        assert_eq!(
+            expect_binary(&mut ws, "a frame of the live stream").await,
+            b"alive".to_vec()
+        );
+
+        ingress.end_agent(&agent).await;
+        let (code, reason) = expect_agent_gone_close(&mut ws, start_kind).await;
+        assert_eq!(code, 1000, "{start_kind}: a normal close");
+        assert!(!reason.is_empty(), "{start_kind}: the close frame names a reason");
+    }
+}
+
+/// VEZHA-240: a replaced stream closes the tunnels of the OLD stream only. The agent opens a newer
+/// stream (the same server id): the browser socket of a session started on the old one closes at
+/// once, and a tunnel opened on the new stream stays open and keeps relaying.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replaced_stream_closes_the_old_relayed_tunnel_and_not_the_new_one() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let ingress = IngressNode::start(nats.url()).await;
+    let mut old = ingress.connect_agent(server).await;
+    let tunnel_relay = format!("vezha.tunnel.{server}.>");
+    within("the ingress relay of the agent", STEP, async {
+        while !nats.subscriptions().contains(&tunnel_relay) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (mut old_ws, old_session, _) =
+        open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    old.wait_command(8).await;
+
+    let mut newer = ingress.replace_agent(&old).await;
+    expect_agent_gone_close(&mut old_ws, "the tunnel of the replaced stream").await;
+
+    // a tunnel started after the replacement belongs to the new stream
+    let (mut ws, session, _) = open_nats_tunnel_excluding(
+        &built,
+        TERMINAL_PATH,
+        "start-terminal",
+        &[old_session.as_str()],
+    )
+    .await;
+    newer.wait_command(8).await;
+    // the late end of the OLD stream (its cleanup runs after the replacement) closes nothing new
+    ingress.end_agent(&old).await;
+    ingress
+        .frame(&newer, &session, false, b"from the new stream")
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "a frame of the new stream").await,
+        b"from the new stream".to_vec()
+    );
+    assert!(
+        ping_barrier(&mut ws).await.is_empty(),
+        "the new stream's tunnel is open and quiet"
+    );
+    ws.send_close(1000, "bye").await;
+}
+
+/// VEZHA-240: only the owner closes. A `closed` message naming another server, naming no owner or
+/// malformed does not close a relayed tunnel (a forged one is refused by the owner gate, an
+/// owner-less one is ignored even though an owner-less FRAME is still relayed), and the loops go on
+/// (the genuine frame that follows reaches the browser first); the genuine one then closes it with a
+/// normal close frame and its reason, in both loops. The message is hand-published (injected) on
+/// the NATS stub, as anything that can publish on an unauthenticated NATS can (VEZHA-210).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn only_a_closed_message_of_the_sessions_owner_closes_a_relayed_tunnel() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let other = uuid::Uuid::new_v4();
+
+    for (path, start_kind, kind) in [
+        (TERMINAL_PATH, "start-terminal", "terminal"),
+        (VNC, "start-vnc", "vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let subject = |tail: &str| format!("vezha.tunnel-out.{session}.{tail}");
+        // a live, idle tunnel is open
+        assert!(ping_barrier(&mut ws).await.is_empty());
+        nats.inject(&subject(&format!("closed.{other}")), b"");
+        nats.inject(&subject("closed"), b"");
+        nats.inject(&subject(&format!("closed.{server}.extra")), b"");
+        nats.inject(&subject("closed.not-a-server-id"), b"");
+        nats.inject(&subject(&format!("{kind}.{server}")), b"genuine frame");
+        assert_eq!(
+            expect_binary(&mut ws, "the first frame the browser gets").await,
+            b"genuine frame".to_vec(),
+            "{kind}: a closed message that is not the owner's reached the browser or closed it"
+        );
+        assert!(ping_barrier(&mut ws).await.is_empty(), "{kind}: still open");
+
+        // the owner's closed message is never forwarded as a frame: the socket gets the close frame
+        nats.inject(&subject(&format!("closed.{server}")), b"");
+        let (code, reason) = expect_agent_gone_close(&mut ws, kind).await;
+        assert_eq!(code, 1000);
+        assert!(!reason.is_empty());
+    }
+}
+
+/// VEZHA-240: a live stream's tunnel is not touched by the end of ANOTHER agent's stream on the
+/// same ingress node (the `closed` message names the session of the stream that ended), and it
+/// keeps relaying; the tunnel of the stream that ended closes.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_live_relayed_tunnel_stays_open_when_another_agents_stream_ends() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let ingress = IngressNode::start(nats.url()).await;
+    let mut live = ingress.connect_agent(server).await;
+    let leaving = ingress.connect_agent(Uuid::new_v4()).await;
+    let tunnel_relay = format!("vezha.tunnel.{server}.>");
+    within("the ingress relay of the live agent", STEP, async {
+        while !nats.subscriptions().contains(&tunnel_relay) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (mut ws, session, _) = open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    live.wait_command(8).await;
+
+    ingress.end_agent(&leaving).await;
+    ingress.frame(&live, &session, false, b"heartbeat").await;
+    assert_eq!(
+        expect_binary(&mut ws, "a frame after the other agent's end").await,
+        b"heartbeat".to_vec()
+    );
+    assert!(ping_barrier(&mut ws).await.is_empty());
+    assert!(
+        nats.published_on("vezha.tunnel-out.")
+            .iter()
+            .all(|p| !p.subject.contains(".closed.")),
+        "nothing was closed: the leaving agent had no relayed session"
+    );
+    ws.send_close(1000, "bye").await;
 }
 
 // ---- the token in the query string ------------------------------------------

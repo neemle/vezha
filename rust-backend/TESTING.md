@@ -1198,6 +1198,45 @@ contains a certificate, a key, the test identity secret or a port.
     documented for operators in `stack/DEPLOY.md` ("Tunnel ownership over NATS"; commented lines in `stack.env` /
     `stack.yml`, production unchanged). A real multi-node run with a real NATS server was not made: the QA run used
     an in-process NATS stub with the real client.
+- **The end of an agent's stream, told to the browser node** (VEZHA-240; `src/grpc_modes/tunnel_closed_tests.rs`,
+  plain tier, the NATS stub; `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends`,
+  `a_replaced_stream_closes_the_old_relayed_tunnel_and_not_the_new_one`,
+  `only_a_closed_message_of_the_sessions_owner_closes_a_relayed_tunnel` and
+  `a_live_relayed_tunnel_stays_open_when_another_agents_stream_ends` in `http_characterization_streaming_tests.rs`,
+  and `the_ingress_tells_the_browser_node_when_the_stream_of_a_relayed_session_ends` in `grpc_ingress_tests.rs`,
+  database tier). Before, a tunnel relayed over NATS (the browser socket on one node, the agent's stream on another)
+  stayed open and dead after the agent's stream ended: the ingress node's sweep (VEZHA-199) only knows tunnels whose
+  socket is in ITS hub, and the browser node reads nothing from the subject but payload frames, so its relay gave up
+  only after the silence watchdog had re-subscribed six times (209 s measured with a real NATS server). Now the
+  sweep that forgets a stream's recorded NATS sessions (stream end or replacement; `close_tunnels_where`) also
+  publishes one EMPTY message per removed session on `vezha.tunnel-out.<session>.closed.<server id>`
+  (`AgentHub::publish_closed`: best effort, after every hub lock is released, at most the 512 sessions of the cap
+  and within a 2 s bound; the stream task passes the NATS client through `register_relaying` /
+  `deregister_relaying`, the plain `register` / `deregister_if_current` publish nothing). A REPLACED stream
+  closes only sessions of OLDER generations; the end of an already replaced stream closes nothing of the newer one.
+  Both relay loops of `main.rs` ask `AgentHub::classify_tunnel_out`: only a message that `admit_tunnel_out` accepted
+  (so it names the session's server) AND whose kind is `closed` ends the relay, with a normal close frame (1000, a
+  short reason) and the same cleanup as a stop (the stop message goes out as it does when the user closes the
+  socket); it is never forwarded as a payload. A `closed` from another owner is refused by the owner gate like any
+  frame (counted, logged); a `closed` that names NO owner is ALWAYS ignored, with `VEZHA_TUNNEL_OUT_REQUIRE_OWNER`
+  off or on (an owner-less frame is still relayed for a rolling upgrade, but closing is destructive and an older
+  node never publishes `closed`). Sessions of the hub path (browser socket on the same node) are unaffected: they
+  end through their channel as before and nothing is published for them; idle LIVE terminals stay open (the end of
+  another agent's stream or the passing of time closes nothing; the agent's own heartbeats keep the silence watchdog
+  quiet).
+  - **Rolling upgrade:** a NEW ingress node with an OLD browser node: the old node subscribes to
+    `vezha.tunnel-out.<session>.>`, receives the `closed` message with the data frames and forwards its (empty) body
+    to the browser as ONE empty binary frame, which a terminal, VNC or exec client takes as nothing (the plain test
+    `a_browser_node_of_the_previous_version_gets_one_empty_frame` checks the body of what a subscription of the old
+    shape receives; that a real xterm / noVNC client takes an empty frame as a no-op was not driven), and after that the
+    tunnel behaves as before (the silence watchdog gives up after about 209 s). A new browser node with an old ingress
+    node never receives `closed`. No migration, no configuration, no change of any subject the old nodes use.
+  - **Not covered, still possible:** the message is best effort. A publish that fails (NATS down at that moment, the
+    client buffer full for 2 s), a node that dies without running the stream task's cleanup, or a browser node that
+    is disconnected from NATS when it is published leaves the old behaviour (the silence watchdog). A `closed` that
+    arrives before a late data frame of the same session is not reordered with it; a data frame after it reaches a
+    relay that has already left its loop and is dropped. Authentication of NATS is still VEZHA-210: anything that can
+    publish can name the owner and close a session of that server (the owner gate is the one of the data frames).
 - **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
   silent for an hour stays registered; behind a TCP forwarder that swallows every
   byte (`Blackhole`) the server drops the agent only after the h2 keep-alive

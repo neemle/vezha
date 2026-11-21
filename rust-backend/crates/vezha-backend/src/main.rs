@@ -16733,10 +16733,16 @@ async fn run_terminal_nats_with_audit(
                     Some(msg) => {
                         // VEZHA-174: only a frame the agent this session was opened for
                         // sent; a refused one does not count as traffic for the watchdog
-                        if !hub.admit_tunnel_out(
+                        match hub.classify_tunnel_out(
                             msg.subject.as_str(), &session_id, server_id, msg.payload.len(),
                         ) {
-                            continue;
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: the node that held the agent's stream says it ended
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
@@ -17027,6 +17033,28 @@ async fn tell_stalled_browser(socket: &mut WebSocket) {
     .await;
 }
 
+/// The close code the browser of a NATS-relayed tunnel is told when the node that held the agent's
+/// stream says the stream ended (VEZHA-240): RFC 6455 1000, a normal close (the session is over;
+/// nothing went wrong on the browser's side).
+const AGENT_GONE_CLOSE_CODE: u16 = 1000;
+/// The reason of that close frame.
+const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
+
+/// Tells the browser of a NATS-relayed tunnel that the agent's stream ended, with a normal close
+/// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
+/// cleanup as for a stop and drops the socket).
+async fn tell_browser_agent_gone(socket: &mut WebSocket) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: AGENT_GONE_CLOSE_CODE,
+        reason: AGENT_GONE_CLOSE_REASON.into(),
+    };
+    let _ = tokio::time::timeout(
+        STALLED_TUNNEL_CLOSE_WAIT,
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
+}
+
 async fn handle_ws_to_local(
     hub: &grpc_modes::AgentHub,
     server_id: Uuid,
@@ -17159,10 +17187,16 @@ async fn relay_nats_loop(
                 match msg {
                     Some(msg) => {
                         // VEZHA-174: see run_terminal_nats_with_audit
-                        if !hub.admit_tunnel_out(
+                        match hub.classify_tunnel_out(
                             msg.subject.as_str(), session_id, server_id, msg.payload.len(),
                         ) {
-                            continue;
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: see run_terminal_nats_with_audit
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
