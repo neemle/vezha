@@ -2753,6 +2753,15 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // connection.
         {
             let db = self.state.db().await?;
+            // the owner gate (VEZHA-163): a token issued while the owner was in good standing
+            // (it lives 30 minutes) mints nothing once the owner is out. The caller is told what
+            // it is told for any token that cannot be used (the token is spent either way), never
+            // the owner's state; a failing lookup fails closed.
+            if !server_owner_may_run_agents(&db, server_id).await? {
+                return Err(Status::unauthenticated(
+                    "[0x000C0004] Invalid bootstrap token",
+                ));
+            }
             ensure_server_exists(&db, server_id).await?;
         }
 
@@ -3610,6 +3619,10 @@ struct ServerPolicy {
     effective_ip: String,
     pinned_ip: String,
     enabled_collectors: Vec<String>,
+    /// The standing of the server's owner, read by the same statement (VEZHA-163: the 30 s
+    /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
+    /// query per stream).
+    owner: crate::owner_standing::OwnerStanding,
 }
 
 async fn resolve_server_policy(
@@ -3620,18 +3633,23 @@ async fn resolve_server_policy(
 ) -> Result<ServerPolicy, Status> {
     let row = db
         .query_opt(
-            "SELECT s.cluster_id, s.platform_paused, \
-                    COALESCE(s.pinned_ip, '') AS pinned_ip, \
-                    s.ingest_mode, c.owner_id, \
-                    c.enabled_collectors_json \
-             FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id \
-             WHERE s.id = $1",
+            &format!(
+                "SELECT s.cluster_id, s.platform_paused, \
+                        COALESCE(s.pinned_ip, '') AS pinned_ip, \
+                        s.ingest_mode, c.owner_id, \
+                        c.enabled_collectors_json, {} \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN app_users u ON u.id = c.owner_id \
+                 WHERE s.id = $1",
+                crate::owner_standing::COLUMNS
+            ),
             &[&server_id],
         )
         .await
         .map_err(db_status)?
         .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
+    let owner = crate::owner_standing::standing_of(&row);
 
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
@@ -3687,6 +3705,7 @@ async fn resolve_server_policy(
         effective_ip,
         pinned_ip,
         enabled_collectors,
+        owner,
     })
 }
 
@@ -3858,23 +3877,7 @@ async fn run_policy_loop(
                 continue;
             }
         };
-        // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
-        // paused since the hello ends this stream at its next refresh (the agent reconnects and
-        // its hello is refused until the owner is restored). Only a read that says the owner is
-        // out ends it; a lookup that fails keeps the stream, as a failing refresh always did (a
-        // blip of the database must not drop every connected agent: a NEW stream, which needs the
-        // answer, fails closed in the hello).
-        match server_owner_may_run_agents(&db, server_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                owner_out.cancel();
-                break;
-            }
-            Err(e) => {
-                warn!(%server_id, ?e, "policy loop: owner lookup failed; the stream stays");
-                continue;
-            }
-        }
+        // (the policy statement also reads the owner's standing: no second query per stream)
         let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
             Ok(p) => p,
             Err(e) => {
@@ -3882,6 +3885,16 @@ async fn run_policy_loop(
                 continue;
             }
         };
+        // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
+        // paused since the hello ends this stream at its next refresh (the agent reconnects and
+        // its hello is refused until the owner is restored). Only a read that says the owner is
+        // out ends it; a refresh that fails (above) keeps the stream, as it always did (a blip
+        // of the database must not drop every connected agent: a NEW stream, which needs the
+        // answer, fails closed in the hello). Nothing is sent or cached for an owner who is out.
+        if !owner_gate(Some(policy.owner), "server", server_id) {
+            owner_out.cancel();
+            break;
+        }
 
         // Cache license days for live-view injection
         let days = compute_license_days(&db, server_id).await;

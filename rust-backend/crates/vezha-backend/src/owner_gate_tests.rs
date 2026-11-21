@@ -796,6 +796,427 @@ async fn a_refresh_that_cannot_read_the_owner_keeps_the_stream_until_it_can() {
 }
 
 // ---------------------------------------------------------------------------
+// MintCert (QA of VEZHA-163: the same hole, a token issued before the owner went out)
+// ---------------------------------------------------------------------------
+
+/// What a caller can see of a refusal, all of it: code, message, the binary details and every
+/// metadata entry (a trailer that differed would be a side channel the text comparison misses).
+fn wire(status: &tonic::Status) -> String {
+    let mut metadata: Vec<String> = status
+        .metadata()
+        .clone()
+        .into_headers()
+        .iter()
+        .map(|(name, value)| format!("{}={:?}", name.as_str(), value))
+        .collect();
+    metadata.sort();
+    format!(
+        "{:?}|{}|{:?}|{}",
+        status.code(),
+        status.message(),
+        status.details(),
+        metadata.join(";")
+    )
+}
+
+/// The refusal of a bootstrap token that cannot be used, as the unknown-token tests pin it.
+const MINT_REFUSAL: &str = "Unauthenticated [0x000C0004] Invalid bootstrap token";
+
+const OWNER_OUT_SQL: [(&str, &str); 3] = [
+    (
+        "blocked",
+        "UPDATE app_users SET blocked_at = NOW() WHERE id = '{owner}'",
+    ),
+    (
+        "deleted",
+        "UPDATE app_users SET deleted_at = NOW() WHERE id = '{owner}'",
+    ),
+    (
+        "paused",
+        "UPDATE app_users SET platform_paused = TRUE WHERE id = '{owner}'",
+    ),
+];
+
+impl World {
+    async fn identity_secret(&self, server: Uuid) -> Option<Vec<u8>> {
+        self.admin
+            .query_one("SELECT identity_secret FROM servers WHERE id = $1", &[&server])
+            .await
+            .expect("read the identity secret")
+            .get(0)
+    }
+
+    /// A bootstrap token the REAL way: a reconnect with a fresh code (the owner must be in good
+    /// standing at that moment, which is the point of the tests that use it).
+    async fn token_via_reconnect(
+        &self,
+        client: &crate::fake_agent::EnrollmentClient,
+        case: &Case,
+    ) -> String {
+        self.exec(&format!(
+            "DELETE FROM server_reconnect_otps WHERE server_id = '{}';
+             INSERT INTO server_reconnect_otps (server_id, otp, expires_at) VALUES ('{}', '{RECONNECT_CODE}', NOW() + interval '10 minutes');",
+            case.server, case.server
+        ))
+        .await;
+        client
+            .reconnect_with_otp(reconnect_request(case.server, RECONNECT_CODE))
+            .await
+            .expect("reconnect while the owner is in good standing")
+            .bootstrap_token
+    }
+}
+
+fn mint_request(token: &str) -> grpc::MintCertRequest {
+    grpc::MintCertRequest {
+        bootstrap_token: token.to_string(),
+    }
+}
+
+/// A token issued while the owner was fine (it lives 30 minutes) mints nothing once the owner is
+/// blocked, deleted or paused: the answer is the one of any token that cannot be used (nothing
+/// tells the owner's state), the certificate is not signed, the server's identity secret is not
+/// rotated, the token is spent; the owner is restored and a NEW token mints again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_issued_before_the_owner_went_out_mints_nothing_and_a_restored_owner_mints_again() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    // the answer for a token that never existed, for comparison
+    let unknown = client
+        .mint_cert(mint_request(&format!(
+            "{}:{}",
+            Uuid::new_v4(),
+            Uuid::new_v4().simple()
+        )))
+        .await
+        .expect_err("an unknown token");
+    assert_eq!(status_text(&unknown), MINT_REFUSAL);
+    for (label, sql) in OWNER_OUT_SQL {
+        let standing = match label {
+            "blocked" => Standing::Blocked,
+            "deleted" => Standing::Deleted,
+            _ => Standing::Paused,
+        };
+        let case = world.case(standing);
+        world.restore(case).await;
+        let token = world.token_via_reconnect(&client, case).await;
+        assert_eq!(world.identity_secret(case.server).await, None, "{label}");
+        world
+            .exec(&sql.replace("{owner}", &case.owner.to_string()))
+            .await;
+        let refused = client
+            .mint_cert(mint_request(&token))
+            .await
+            .expect_err(&format!("{label}: the owner is out: no certificate"));
+        assert_eq!(status_text(&refused), MINT_REFUSAL, "{label}");
+        assert_eq!(
+            wire(&refused),
+            wire(&unknown),
+            "{label}: byte for byte the answer of an unknown token"
+        );
+        assert_eq!(
+            world.identity_secret(case.server).await,
+            None,
+            "{label}: the identity secret was not set or rotated"
+        );
+        // the token is spent (as for a deleted server), also after the owner is restored
+        world.restore(case).await;
+        let again = client
+            .mint_cert(mint_request(&token))
+            .await
+            .expect_err("the spent token");
+        assert_eq!(status_text(&again), MINT_REFUSAL, "{label}");
+        // restored: a token of the reconnect (the agent's operator runs it again) mints
+        let fresh = world.token_via_reconnect(&client, case).await;
+        let minted = client
+            .mint_cert(mint_request(&fresh))
+            .await
+            .unwrap_or_else(|status| panic!("{label}: restored: {status:?}"));
+        assert_eq!(minted.identity_secret_hex.len(), 64, "{label}");
+        assert_eq!(
+            world.identity_secret(case.server).await.map(|s| s.len()),
+            Some(32),
+            "{label}"
+        );
+    }
+}
+
+/// The control: the active owner's token mints, as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_token_of_an_active_owner_still_mints() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let active = world.case(Standing::Active);
+    let token = world.token_via_reconnect(&client, active).await;
+    client
+        .mint_cert(mint_request(&token))
+        .await
+        .expect("an active owner's token mints");
+}
+
+/// With the owner unreadable the mint fails closed with the database failure (never a
+/// certificate), nothing is rotated, and the token is spent; when the database is back a new
+/// token mints.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_mint_fails_closed_when_the_owner_cannot_be_read() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let active = world.case(Standing::Active);
+    let token = world.token_via_reconnect(&client, active).await;
+    world
+        .exec("ALTER TABLE app_users RENAME COLUMN platform_paused TO platform_paused_gone")
+        .await;
+    let failed = client
+        .mint_cert(mint_request(&token))
+        .await
+        .expect_err("fails closed");
+    assert_eq!(status_text(&failed), DB_FAILURE);
+    assert_eq!(world.identity_secret(active.server).await, None);
+    world
+        .exec("ALTER TABLE app_users RENAME COLUMN platform_paused_gone TO platform_paused")
+        .await;
+    let fresh = world.token_via_reconnect(&client, active).await;
+    client
+        .mint_cert(mint_request(&fresh))
+        .await
+        .expect("the database is back: a new token mints");
+}
+
+// ---------------------------------------------------------------------------
+// QA black box: wire identity, no leak between the owner states, the race
+// ---------------------------------------------------------------------------
+
+/// Every refusal of an owner who is out is, BYTE FOR BYTE (code, message, details, metadata), the
+/// answer of a wrong code: a joiner or a reconnecting agent cannot tell a blocked, deleted,
+/// paused or unknown owner from a mistyped code. The hello's refusal is the same bytes for all
+/// four states (nothing tells them apart), and differs from nothing the caller could not
+/// already see.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_refusals_do_not_tell_the_owner_states_apart_byte_for_byte() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let active = world.case(Standing::Active);
+    let wrong_join = wire(
+        &client
+            .join_with_otp(join_request(active.cluster, "000000"))
+            .await
+            .expect_err("wrong"),
+    );
+    let wrong_reconnect = wire(
+        &client
+            .reconnect_with_otp(reconnect_request(active.server, "000000"))
+            .await
+            .expect_err("wrong"),
+    );
+    for standing in REFUSED {
+        let case = world.case(standing);
+        let join = client
+            .join_with_otp(join_request(case.cluster, JOIN_CODE))
+            .await
+            .expect_err("refused");
+        assert_eq!(wire(&join), wrong_join, "{standing:?}: join");
+        // and the right code of the owner who is out is no different from a wrong one
+        let wrong_here = client
+            .join_with_otp(join_request(case.cluster, "000000"))
+            .await
+            .expect_err("wrong");
+        assert_eq!(wire(&wrong_here), wrong_join, "{standing:?}: wrong code");
+        let reconnect = client
+            .reconnect_with_otp(reconnect_request(case.server, RECONNECT_CODE))
+            .await
+            .expect_err("refused");
+        assert_eq!(wire(&reconnect), wrong_reconnect, "{standing:?}: reconnect");
+    }
+    // the hello: the same encoded Welcome for the four states
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut encoded = Vec::new();
+    for standing in REFUSED {
+        let welcome = welcome_of(&ingress, world.case(standing).server).await;
+        encoded.push((standing, prost::Message::encode_to_vec(&welcome)));
+    }
+    for (standing, bytes) in &encoded {
+        assert_eq!(
+            bytes, &encoded[0].1,
+            "{standing:?}: the hello's refusal is the same bytes for every owner state"
+        );
+    }
+}
+
+/// The owner changes state WHILE joins are in flight (the race between the owner check and the
+/// redeem). A join is judged at one moment: whatever the interleaving, every join either made its
+/// server, its licence, its assignment and consumed its code, or touched NOTHING (code intact, no
+/// attempt taken); nothing is half done, nothing is made twice; and once the owner is out for
+/// good no join succeeds.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn joins_racing_an_owner_who_is_blocked_and_unblocked_are_all_or_nothing() {
+    const CLUSTERS: usize = 40;
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let owner = world.case(Standing::Active).owner;
+    let mut clusters = Vec::new();
+    for n in 0..CLUSTERS {
+        let cluster = Uuid::new_v4();
+        world
+            .exec(&format!(
+                "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{cluster}', '{owner}', 'race{n}', 300);
+                 INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ('{cluster}', '{JOIN_CODE}', NOW() + interval '10 minutes');"
+            ))
+            .await;
+        clusters.push(cluster);
+    }
+    let joins: Vec<_> = clusters
+        .iter()
+        .map(|cluster| {
+            let client = client.clone();
+            let cluster = *cluster;
+            tokio::spawn(async move {
+                // spread over the toggling
+                tokio::time::sleep(Duration::from_millis(
+                    (cluster.as_u128() % 40) as u64,
+                ))
+                .await;
+                client.join_with_otp(join_request(cluster, JOIN_CODE)).await
+            })
+        })
+        .collect();
+    // the owner flips in and out while the joins run
+    for flip in 0..16 {
+        let sql = if flip % 2 == 0 {
+            format!("UPDATE app_users SET blocked_at = NOW() WHERE id = '{owner}'")
+        } else {
+            format!("UPDATE app_users SET blocked_at = NULL WHERE id = '{owner}'")
+        };
+        world.exec(&sql).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let mut results = Vec::new();
+    for join in joins {
+        results.push(within("a racing join", STEP, join).await.expect("joined"));
+    }
+    let (mut made, mut refused) = (0, 0);
+    for (cluster, result) in clusters.iter().zip(&results) {
+        let row = world
+            .admin
+            .query_one(
+                "SELECT
+                   (SELECT count(*) FROM servers WHERE cluster_id = $1),
+                   (SELECT count(*) FROM server_license_assignments sla JOIN servers s ON s.id = sla.server_id WHERE s.cluster_id = $1),
+                   (SELECT count(*) FROM cluster_join_otps WHERE cluster_id = $1),
+                   COALESCE((SELECT attempts FROM cluster_join_otps WHERE cluster_id = $1), 0)",
+                &[cluster],
+            )
+            .await
+            .expect("the cluster's rows");
+        let (servers, assignments, codes, attempts) = (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, i32>(3),
+        );
+        match result {
+            Ok(joined) => {
+                made += 1;
+                assert_eq!(
+                    (servers, assignments, codes),
+                    (1, 1, 0),
+                    "a join that answered made its server and licence once and used its code: {joined:?}"
+                );
+            }
+            Err(status) => {
+                refused += 1;
+                assert_eq!(status_text(status), JOIN_REFUSAL);
+                assert_eq!(
+                    (servers, assignments, codes, attempts),
+                    (0, 0, 1, 0),
+                    "a refused join touched nothing"
+                );
+            }
+        }
+    }
+    eprintln!("race: {made} joins made, {refused} refused (of {CLUSTERS})");
+    // the owner is out for good: no join succeeds any more
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = '{owner}'"
+        ))
+        .await;
+    for cluster in &clusters {
+        let late = client
+            .join_with_otp(join_request(*cluster, JOIN_CODE))
+            .await;
+        if let Ok(joined) = &late {
+            // only the clusters whose join already succeeded had their code used: a second join
+            // of a used code is a wrong code anyway, never a success
+            panic!("a join succeeded after the owner was blocked for good: {joined:?}");
+        }
+    }
+}
+
+/// QA quantification of the per-peer limit (VEZHA-165 / VEZHA-230) for an owner who is out. The
+/// refusal of the gate counts against the peer like a wrong code: with the DEFAULT limits (20
+/// failures in a 600 s window) the 21st join of one address is throttled, and the throttle does
+/// not end with the owner's block: after the owner is restored the RIGHT code is refused until
+/// the window that began at the peer's first failure has run out (at most 600 s), then works.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_peer_that_retried_a_blocked_owners_join_is_throttled_until_its_window_ends() {
+    let world = World::create().await;
+    let guard = Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0));
+    let enrollment = Enrollment::start_with_guard(&world.app.state, guard.clone()).await;
+    let client = enrollment.client().await;
+    let blocked = world.case(Standing::Blocked);
+    let limit = EnrolmentLimits::default().peer_failure_limit;
+    assert_eq!((limit, EnrolmentLimits::default().peer_window_seconds), (20, 600));
+    for _ in 0..limit {
+        client
+            .join_with_otp(join_request(blocked.cluster, JOIN_CODE))
+            .await
+            .expect_err("refused while the owner is out");
+    }
+    world.restore(blocked).await;
+    // the owner is fine, the code is right, the peer is throttled (the answer of a wrong code)
+    let throttled = client
+        .join_with_otp(join_request(blocked.cluster, JOIN_CODE))
+        .await
+        .expect_err("the peer used up its failures");
+    assert_eq!(status_text(&throttled), JOIN_REFUSAL);
+    assert!(
+        world
+            .code_exists("cluster_join_otps", "cluster_id", blocked.cluster)
+            .await,
+        "the throttled call did not touch the code"
+    );
+    // just before the window ends: still throttled; after it: the join works
+    guard.advance_clock(Duration::from_secs(590));
+    client
+        .join_with_otp(join_request(blocked.cluster, JOIN_CODE))
+        .await
+        .expect_err("still inside the 600 s window");
+    guard.advance_clock(Duration::from_secs(20));
+    // (the guard's clock is ahead of the database's: keep the code alive for the new instant)
+    world
+        .exec(&format!(
+            "UPDATE cluster_join_otps SET expires_at = NOW() + interval '2 hours' WHERE cluster_id = '{}'",
+            blocked.cluster
+        ))
+        .await;
+    client
+        .join_with_otp(join_request(blocked.cluster, JOIN_CODE))
+        .await
+        .expect("the window ran out: the restored owner's join works");
+}
+
+// ---------------------------------------------------------------------------
 // plain tier: the rule and where it is called
 // ---------------------------------------------------------------------------
 
@@ -903,9 +1324,27 @@ fn the_gate_is_one_early_call_in_each_entry_point() {
         "async fn run_policy_loop(",
         "pub(crate) async fn compute_license_days(",
     );
-    assert_eq!(refresh.matches("server_owner_may_run_agents(").count(), 1);
+    // the refresh does not ask a second question: the policy statement reads the owner's standing
+    // (merged by QA of VEZHA-163: one query less per live stream every 30 s) and the one gate
+    // classifies it, before anything of the refresh is sent or cached
+    assert_eq!(refresh.matches("server_owner_may_run_agents(").count(), 0);
+    assert_eq!(refresh.matches("owner_gate(Some(policy.owner)").count(), 1);
     assert!(
-        at(refresh, "server_owner_may_run_agents(") < at(refresh, "resolve_server_policy("),
-        "the refresh gate is before the policy is resolved"
+        at(refresh, "resolve_server_policy(") < at(refresh, "owner_gate(Some(policy.owner)"),
+        "the refresh reads the owner with the policy"
+    );
+    assert!(
+        at(refresh, "owner_gate(Some(policy.owner)") < at(refresh, "compute_license_days(")
+            && at(refresh, "owner_gate(Some(policy.owner)") < at(refresh, "tx.send(Ok(msg))"),
+        "the gate is before anything is cached or sent for an owner who is out"
+    );
+    // MintCert: after the token is spent, before the server is looked at or a certificate signed
+    let mint = slice("async fn mint_cert(", "struct AgentControlGrpcService");
+    assert_eq!(mint.matches("server_owner_may_run_agents(").count(), 1);
+    assert!(
+        at(mint, "consume_bootstrap_token(") < at(mint, "server_owner_may_run_agents(")
+            && at(mint, "server_owner_may_run_agents(") < at(mint, "ensure_server_exists(")
+            && at(mint, "server_owner_may_run_agents(") < at(mint, "mint_agent_cert("),
+        "the mint gate is before the certificate is signed and the identity secret rotated"
     );
 }

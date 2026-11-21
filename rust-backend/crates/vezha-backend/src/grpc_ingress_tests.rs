@@ -2115,8 +2115,9 @@ async fn enrollment_mint_matrix() {
         refused.join(" / ")
     ));
 
-    // owner blocked AFTER the join: MintCert does not look at the owner (JoinWithOtp now refuses a
-    // blocked owner, VEZHA-163, so the token is issued while the owner is still in good standing)
+    // owner blocked AFTER the join: MintCert refuses it as it refuses any token that cannot be
+    // used (VEZHA-163 QA; JoinWithOtp refuses a blocked owner, so the token is issued while the
+    // owner is still in good standing and the owner is blocked before it is used)
     world.seed_join_otp("c_blocked", "565656", FUTURE).await;
     world
         .exec(&format!(

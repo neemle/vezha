@@ -87,22 +87,28 @@ pub(crate) struct OwnerStanding {
     pub(crate) is_admin: bool,
 }
 
-/// The columns every lookup returns; `owner_row_id` is NULL when the join found no `app_users`
-/// row.
-const COLUMNS: &str =
-    "u.id AS owner_row_id, u.blocked_at, u.deleted_at, u.platform_paused, u.is_admin";
+/// The columns every lookup returns, all prefixed `owner_` so that a caller that joins `app_users`
+/// into a statement of its own (the policy refresh, whose `servers` row has its own
+/// `platform_paused`) cannot collide with them; `owner_row_id` is NULL when the join found no
+/// `app_users` row. The alias of the table is `u`.
+pub(crate) const COLUMNS: &str = "u.id AS owner_row_id, u.blocked_at AS owner_blocked_at, \
+     u.deleted_at AS owner_deleted_at, u.platform_paused AS owner_platform_paused, \
+     u.is_admin AS owner_is_admin";
 
-fn standing_of(row: &Row) -> OwnerStanding {
+/// The standing a row of a statement that selects [`COLUMNS`] describes.
+pub(crate) fn standing_of(row: &Row) -> OwnerStanding {
     let present: Option<Uuid> = row.get("owner_row_id");
     OwnerStanding {
         state: OwnerState::classify(
             present.is_some(),
-            row.get("deleted_at"),
-            row.get("blocked_at"),
-            row.get::<_, Option<bool>>("platform_paused")
+            row.get("owner_deleted_at"),
+            row.get("owner_blocked_at"),
+            row.get::<_, Option<bool>>("owner_platform_paused")
                 .unwrap_or(false),
         ),
-        is_admin: row.get::<_, Option<bool>>("is_admin").unwrap_or(false),
+        is_admin: row
+            .get::<_, Option<bool>>("owner_is_admin")
+            .unwrap_or(false),
     }
 }
 
