@@ -93,6 +93,11 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// A working policy of the orchestrator of VEZHA-241 (the owner may change the value); tests
 /// lower it per hub (`AgentHub::set_tunnel_send_timeout`).
 pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// The text of the hub error for a command whose waiter was dropped AFTER the command was sent
+/// (`AgentHub::await_result`). The backend maps it, like `Send to agent failed` (the command
+/// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
+/// two apart by this text, so both sides use the constant.
+pub(crate) const COMMAND_WAITER_DROPPED: &str = "Command waiter dropped";
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -2066,7 +2071,7 @@ impl AgentHub {
         self.command_waiters.write().await.remove(command_id);
         match res {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(_)) => Err("Command waiter dropped".to_string()),
+            Ok(Err(_)) => Err(COMMAND_WAITER_DROPPED.to_string()),
             Err(_) => Err("Command timed out".to_string()),
         }
     }

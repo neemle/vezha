@@ -11,6 +11,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { DecimalPipe } from '@angular/common';
+import { Subscription } from 'rxjs';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -25,8 +26,15 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { EmptyStateComponent } from '../../shared/components';
 import { LocalDatetimePipe } from '../../shared/pipes';
+import { ClusterService } from '../../core/api/cluster.service';
 import { ServerService } from '../../core/api/server.service';
 import { Server } from '../../core/models/server.model';
+import {
+  MyRole,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+  SERVER_MANAGER_ROLES,
+} from '../../core/utils/server-roles';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
 import {
   IntegrityDiffReport,
@@ -110,6 +118,7 @@ export class IntegrityComponent implements OnInit, OnDestroy {
   private readonly modal = inject(NzModalService);
   private readonly message = inject(NzMessageService);
   private readonly translate = inject(TranslateService);
+  private readonly clusterService = inject(ClusterService);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -130,11 +139,38 @@ export class IntegrityComponent implements OnInit, OnDestroy {
     () => this.server()?.effectiveLicenseLevel === 'Total',
   );
 
+  /** The caller's role in this cluster (`my-role`): null while it loads and when it cannot be
+   *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-211). The
+   *  backend stays the authority; these only keep a Manager from clicking into a 403. The
+   *  lookup does not model a legacy access-grant holder (the backend ranks one as Owner), who
+   *  therefore sees no write controls. */
+  private readonly myRole = signal<MyRole | null>(null);
+
+  /** Create a watch, snapshot now, start a diff: Owner, Admin or Manager
+   *  (`verify_server_forensics_write_access`, 0x000B000B). */
+  readonly canManage = computed(() => roleAllows(this.myRole(), SERVER_MANAGER_ROLES));
+  /** Update or delete a watch, reset a baseline: Owner or Admin (`verify_server_integrity_admin_access`,
+   *  0x000B000E): these can blind the monitoring. */
+  readonly canAdminister = computed(() => roleAllows(this.myRole(), SERVER_ADMIN_ROLES));
+
+  private roleSub: Subscription | null = null;
+
   ngOnInit(): void {
+    this.loadMyRole();
     this.bootstrap();
   }
 
+  private loadMyRole(): void {
+    this.roleSub?.unsubscribe();
+    this.myRole.set(null);
+    this.roleSub = this.clusterService.getMyRole(this.clusterId()).subscribe({
+      next: (me) => this.myRole.set(me),
+      error: () => this.myRole.set(null),
+    });
+  }
+
   ngOnDestroy(): void {
+    this.roleSub?.unsubscribe();
     for (const u of Object.values(this.ui())) {
       if (u.pollTimer !== null) clearInterval(u.pollTimer);
     }
