@@ -98,6 +98,8 @@ mod oidc_stub;
 mod pg_test_harness;
 mod proto;
 #[cfg(test)]
+mod raw_h2;
+#[cfg(test)]
 mod redis_stub;
 #[cfg(test)]
 mod route_inventory_tests;

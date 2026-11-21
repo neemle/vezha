@@ -2872,12 +2872,12 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         // (agent outbound mpsc 2048, backend tunnel 2048).
         let (tx, rx) = mpsc::channel(2048);
         // The hello is waited for at most `hello_timeout` (VEZHA-170): a stream that says
-        // nothing is ended with a status instead of being held for ever.
-        let first = match tokio::time::timeout(
-            ingress.limits().hello_timeout,
-            read_first_message(&mut inbound),
-        )
-        .await
+        // nothing is ended with a status instead of being held for ever. The deadline is ONE
+        // instant for the whole of the handshake (the whole first message, however slowly its
+        // bytes come, and the admission below), so a client that dribbles the hello byte by byte
+        // or a database that does not answer cannot hold the slot for longer.
+        let deadline = tokio::time::Instant::now() + ingress.limits().hello_timeout;
+        let first = match tokio::time::timeout_at(deadline, read_first_message(&mut inbound)).await
         {
             Ok(first) => first?,
             Err(_) => {
@@ -2892,7 +2892,11 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         };
         let hello = extract_hello(first_message)?;
         let geo_ip = effective_ip_for_geo(&hello, peer_ip, forwarded_ip);
-        let (server_id, admitted) = {
+        // The admission (a pooled connection and the queries behind the hello) is under the same
+        // deadline: a database that does not answer ends the stream with the deadline status
+        // instead of holding an unauthenticated slot. Dropping the admission mid-way changes
+        // nothing in this process (it only reads and best-effort updates `servers.last_seen_at`).
+        let admission = async {
             let db = self.state.db().await?;
             resolve_admission(
                 &db,
@@ -2901,7 +2905,16 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
             )
-            .await?
+            .await
+        };
+        let (server_id, admitted) = match tokio::time::timeout_at(deadline, admission).await {
+            Ok(admission) => admission?,
+            Err(_) => {
+                ingress.note_hello_timeout(peer_key.as_deref());
+                return Err(Status::deadline_exceeded(
+                    "[0x000C0013] hello not admitted in time",
+                ));
+            }
         };
         if let Some(sid) = server_id {
             // Admitted: the stream now counts against the peer's total, not its unauthenticated

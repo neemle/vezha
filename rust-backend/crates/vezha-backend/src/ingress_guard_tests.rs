@@ -480,3 +480,68 @@ fn behind_a_trusted_proxy_a_call_without_the_entry_has_no_per_peer_limit() {
         "fewer entries than hops"
     );
 }
+
+#[tokio::test]
+async fn a_task_that_is_aborted_or_panics_while_holding_a_permit_gives_the_slot_back() {
+    // the registered stream's task owns the permit: the runtime aborts it at shutdown, an agent
+    // task may panic (VEZHA-170 QA)
+    let guard = guard(10, 10);
+    let mut admitted = guard.admit(key("p")).expect("admit");
+    admitted.authenticate(false).expect("admitted");
+    let waiting = guard.admit(key("p")).expect("admit");
+    let aborted = tokio::spawn(async move {
+        let _admitted = admitted;
+        std::future::pending::<()>().await;
+    });
+    let lingering = tokio::spawn(async move {
+        let _waiting = waiting;
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(guard.stats().open_streams, 2);
+    aborted.abort();
+    lingering.abort();
+    assert!(aborted.await.expect_err("aborted").is_cancelled());
+    assert!(lingering.await.expect_err("aborted").is_cancelled());
+    idle(&guard);
+    let permit = guard.admit(key("p")).expect("admit");
+    let panicked = tokio::spawn(async move {
+        let _permit = permit;
+        panic!("the stream task panics");
+    });
+    assert!(panicked.await.expect_err("panicked").is_panic());
+    idle(&guard);
+    drop(
+        guard
+            .admit(key("p"))
+            .expect("the table is usable after a panic"),
+    );
+    idle(&guard);
+}
+
+#[test]
+fn a_thousand_peers_and_cycles_leave_an_empty_table() {
+    // the table holds an entry only while a peer has a stream: 1000 peers that come and go, in
+    // every order and by every exit, do not grow it (VEZHA-170 QA: the memory of the table)
+    let guard = guard(4, 4);
+    let mut held = Vec::new();
+    for peer in 0..1000usize {
+        let mut permit = guard
+            .admit(Some(format!("198.51.100.{}-{peer}", peer % 7)))
+            .expect("admit");
+        match peer % 3 {
+            0 => drop(permit),
+            1 => {
+                permit.authenticate(false).expect("admitted");
+                held.push(permit);
+            }
+            _ => held.push(permit),
+        }
+    }
+    assert_eq!(guard.tracked_peers(), held.len());
+    // dropped in reverse order
+    while let Some(permit) = held.pop() {
+        drop(permit);
+    }
+    idle(&guard);
+}

@@ -212,6 +212,19 @@ impl Ingress {
             .business_db
             .clone()
             .expect("the ingress server needs the business database");
+        Self::start_on_pool(state, pool, options, limits, trusted_proxy_count).await
+    }
+
+    /// [`Ingress::start_guarded`] on a business pool of the test's own (VEZHA-170 QA: a pool
+    /// that connects through a `db_fault_harness::FaultyPostgres::forwarding` endpoint, so the
+    /// admission of a hello meets a database that does not answer).
+    pub(crate) async fn start_on_pool(
+        state: &AppState,
+        pool: crate::PgPool,
+        options: IngressOptions,
+        limits: crate::grpc_modes::IngressLimits,
+        trusted_proxy_count: usize,
+    ) -> Ingress {
         let guard = Arc::new(crate::grpc_modes::IngressGuard::new(
             limits,
             trusted_proxy_count,
