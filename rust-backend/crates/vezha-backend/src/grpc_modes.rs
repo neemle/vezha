@@ -92,6 +92,30 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// A working policy of the orchestrator of VEZHA-241 (the owner may change the value); tests
 /// lower it per hub (`AgentHub::set_tunnel_send_timeout`).
 pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// How long a message for a STUCK agent (an HTTP command, a keystroke or a VNC event, a config or
+/// policy push) waits for room in the agent's full outbound channel before the call fails and the
+/// registration of that stream is dropped (VEZHA-200). The channel holds 2048 messages and the
+/// agent's h2 stream drains it as the agent reads, so room appears as soon as the agent reads a
+/// message: a slow agent that is READING keeps its stream however long a flood lasts, and only an
+/// agent that has not taken one message for this long (it answers the h2 pings, which the
+/// transport does on its own, and has stopped reading its stream) is cut off.
+///
+/// GENEROUS ON PURPOSE (a working policy of the VEZHA-200 developer, the owner may change it):
+/// the wait is for ONE free slot, not for the backlog, so a healthy agent never comes near it;
+/// 30 s is three times the agent's own h2 keep-alive timeout (10 s), the same as the wait for a
+/// command's result (`await_result`), and six times the bound of a tunnel consumer
+/// ([`TUNNEL_SEND_TIMEOUT`]; that one waits on a browser, this one on the agent itself, and a
+/// wrongly evicted agent costs its sessions and a reconnect). A caller of a stuck agent is held
+/// for at most this, once: the first caller to time out drops the registration, and every later
+/// caller finds nobody registered and fails at once. Tests lower it per hub
+/// (`AgentHub::set_agent_send_timeout`).
+pub(crate) const AGENT_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// The error of a send that found the agent's channel full for the whole [`AGENT_SEND_TIMEOUT`].
+/// It says "not connected" on purpose: the callers map that text to the existing 502 "agent
+/// unreachable" answer (`execute_agent_command_local`: `0x000D0012`; the other callers answer 502
+/// with the message), because that is what the server is now: dropped from the hub.
+pub(crate) const AGENT_STUCK_ERROR: &str =
+    "Agent not connected: it stopped reading its stream and the stream was dropped";
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -107,6 +131,12 @@ struct Registration {
     tx: AgentTx,
     /// Cancelled when a newer stream evicts this one (see [`StreamRegistration::cancel`]).
     cancel: tokio_util::sync::CancellationToken,
+    /// How many sends have been let into the channel after they had to WAIT for room (VEZHA-200):
+    /// a slot only frees when the agent's stream takes a message, so a send that waited and got
+    /// in is proof that the agent is reading. A send that times out looks at it
+    /// ([`AgentHub::send_bounded`]): the channel has "stayed full for the whole bound" only when
+    /// no send got in during it.
+    progress: Arc<AtomicU64>,
 }
 
 /// One browser tunnel (a terminal, VNC or docker-exec session) as the hub keeps it (VEZHA-199).
@@ -368,9 +398,16 @@ pub struct AgentHub {
     /// The bound of the wait for room in a tunnel's channel, in milliseconds (VEZHA-241):
     /// [`TUNNEL_SEND_TIMEOUT`], lowered by tests only.
     tunnel_send_timeout_ms: AtomicU64,
+    /// The bound of the wait for room in an AGENT's channel, in milliseconds (VEZHA-200):
+    /// [`AGENT_SEND_TIMEOUT`], lowered by tests only.
+    agent_send_timeout_ms: AtomicU64,
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
+    /// TEST ONLY (VEZHA-200): when set, the stream task of an agent panics while it handles the
+    /// next telemetry sample (the stream-task panic that must still run the cleanup).
+    #[cfg(test)]
+    panic_on_telemetry: AtomicBool,
     /// TEST ONLY (VEZHA-175): when set, every `store_telemetry` that passed its generation check
     /// parks here until the test notifies it (see [`AgentHub::gate_stores`]).
     #[cfg(test)]
@@ -408,8 +445,13 @@ impl AgentHub {
             tunnel_send_timeout_ms: AtomicU64::new(
                 u64::try_from(TUNNEL_SEND_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
+            agent_send_timeout_ms: AtomicU64::new(
+                u64::try_from(AGENT_SEND_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
+            #[cfg(test)]
+            panic_on_telemetry: AtomicBool::new(false),
             #[cfg(test)]
             store_gate: Mutex::new(None),
         })
@@ -587,8 +629,12 @@ impl AgentHub {
 
         // Send via direct gRPC connection (ingress mode)
         // (the sender is cloned out of the lock first: see `sender_of`)
-        if let Some(tx) = self.sender_of(server_id).await {
-            let _ = tx.send(Ok(config_update)).await;
+        // (the wait for room is bounded: a stuck agent loses its registration, VEZHA-200; the
+        // error is the caller's to ignore, as it always was: the agent gets the next push)
+        if let Some((generation, tx)) = self.sender_of(server_id).await {
+            let _ = self
+                .send_bounded(server_id, generation, &tx, Ok(config_update))
+                .await;
         } else {
             // No direct connection — relay via NATS (business-api mode)
             let nats_guard = self.nats_for_config.read().await;
@@ -703,6 +749,7 @@ impl AgentHub {
                     generation,
                     tx,
                     cancel: cancel.clone(),
+                    progress: Arc::new(AtomicU64::new(0)),
                 },
             );
             (generation, replaced)
@@ -867,6 +914,18 @@ impl AgentHub {
         server_id: Uuid,
         generation: StreamGeneration,
     ) -> bool {
+        let removed = self.end_registration(server_id, generation).await;
+        #[cfg(test)]
+        self.stream_cleanups.fetch_add(1, Ordering::SeqCst);
+        removed
+    }
+
+    /// The whole of [`AgentHub::deregister_if_current`] except the test counter of finished
+    /// stream cleanups: the stream's own cleanup and the drop of a stuck stream by a caller
+    /// (VEZHA-200, [`AgentHub::evict_stuck_stream`]) both end a registration this way, and either
+    /// may run first or twice (generation-checked, so a second run changes nothing the first did
+    /// not already change: the sweeps find nothing, the refused streams were settled).
+    async fn end_registration(&self, server_id: Uuid, generation: StreamGeneration) -> bool {
         let removed = {
             let mut conns = self.connections.write().await;
             if conns
@@ -926,8 +985,6 @@ impl AgentHub {
                 "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
             );
         }
-        #[cfg(test)]
-        self.stream_cleanups.fetch_add(1, Ordering::SeqCst);
         removed
     }
 
@@ -1208,11 +1265,15 @@ impl AgentHub {
             params,
         });
         // the `connections` lock is not held here (see `sender_of`)
-        tx.send(Ok(grpc::ServerToAgent {
-            payload: Some(payload),
-        }))
+        self.send_bounded(
+            tunnel.server_id,
+            generation,
+            &tx,
+            Ok(grpc::ServerToAgent {
+                payload: Some(payload),
+            }),
+        )
         .await
-        .map_err(|_| "Send to agent failed".to_string())
     }
 
     pub async fn send_terminal_data(
@@ -1350,31 +1411,167 @@ impl AgentHub {
         server_id: Uuid,
         payload: grpc::server_to_agent::Payload,
     ) -> Result<(), String> {
-        let tx = self
+        let (generation, tx) = self
             .sender_of(server_id)
             .await
             .ok_or_else(|| "Agent not connected".to_string())?;
         let msg = grpc::ServerToAgent {
             payload: Some(payload),
         };
-        // the `connections` lock is not held here: a full channel makes this wait
-        tx.send(Ok(msg))
-            .await
-            .map_err(|_| "Send to agent failed".to_string())
+        // the `connections` lock is not held here: a full channel makes this wait, for at most
+        // the bound of `send_bounded`
+        self.send_bounded(server_id, generation, &tx, Ok(msg)).await
     }
 
-    /// The outbound sender of the stream `server_id` is registered with, cloned out so that
-    /// the `connections` lock is released before anything is sent. A send waits when the
-    /// agent's channel is full (an agent that stopped reading its stream); holding the read
-    /// lock across that wait made the first writer (any `register`, from any agent) wait
-    /// behind it and every later reader (`is_online`, every other send) behind that writer,
-    /// so one stuck agent froze the hub for all servers.
-    async fn sender_of(&self, server_id: Uuid) -> Option<AgentTx> {
+    /// The ONE way a message goes into an agent's outbound channel from a caller that is not the
+    /// agent's own stream (VEZHA-200): `try_send`, which is all the healthy case costs (no timer);
+    /// when the channel is full, a wait for ONE free slot of at most
+    /// [`AgentHub::agent_send_timeout`] ([`AGENT_SEND_TIMEOUT`] by default). A slot that frees
+    /// inside the bound means the agent is reading (however slowly): the message goes in and the
+    /// stream stays. Past it the agent has not taken a message for the whole bound (it answers
+    /// the h2 pings and has stopped reading its stream): the call fails with
+    /// [`AGENT_STUCK_ERROR`] and THAT stream's registration is dropped
+    /// ([`AgentHub::evict_stuck_stream`]), so that every later caller fails at once instead of
+    /// waiting a bound each. A channel whose receiver is gone fails as it always did
+    /// (`Send to agent failed`). `send_timeout` is cancel safe: a caller that is dropped while
+    /// it waits sends nothing and evicts nothing.
+    ///
+    /// The bound is the channel's, not the caller's: callers queue for slots in order, so with
+    /// several waiting the last one waits for as many slots as there are callers ahead of it.
+    /// When a wait times out and another caller's send got in during it
+    /// ([`Registration::progress`]) the agent IS reading, only slower than this caller's place in
+    /// the queue allows: the wait starts again instead of the stream being dropped. It ends for
+    /// good when the message gets in, or when a whole bound passes in which no send got in.
+    ///
+    /// No hub lock is held while waiting (the sender was cloned out under the `connections` read
+    /// lock and that lock released: see [`AgentHub::sender_of`]), and the eviction takes
+    /// `connections` and the locks after it in the hub's lock order.
+    async fn send_bounded(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        tx: &AgentTx,
+        message: Result<grpc::ServerToAgent, Status>,
+    ) -> Result<(), String> {
+        let mut message = match tx.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("Send to agent failed".to_string());
+            }
+            Err(mpsc::error::TrySendError::Full(message)) => message,
+        };
+        // the channel is full: the rare path, which may take the read lock for a moment (nothing
+        // else is held). `None`: the registration is not this stream's any more (replaced or
+        // ended): the wait is bounded all the same, and there is nothing to drop at its end.
+        let progress = self
+            .connections
+            .read()
+            .await
+            .get(&server_id)
+            .filter(|current| current.generation == generation)
+            .map(|current| current.progress.clone());
+        loop {
+            let seen = progress.as_ref().map(|count| count.load(Ordering::SeqCst));
+            match tx.send_timeout(message, self.agent_send_timeout()).await {
+                Ok(()) => {
+                    if let Some(count) = &progress {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Ok(());
+                }
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                    return Err("Send to agent failed".to_string());
+                }
+                Err(mpsc::error::SendTimeoutError::Timeout(returned)) => {
+                    let moved = progress
+                        .as_ref()
+                        .is_some_and(|count| Some(count.load(Ordering::SeqCst)) != seen);
+                    if moved {
+                        message = returned;
+                        continue;
+                    }
+                    self.evict_stuck_stream(server_id, generation).await;
+                    return Err(AGENT_STUCK_ERROR.to_string());
+                }
+            }
+        }
+    }
+
+    /// The bound of the wait for room in an agent's channel (see [`AGENT_SEND_TIMEOUT`]).
+    pub(crate) fn agent_send_timeout(&self) -> StdDuration {
+        StdDuration::from_millis(self.agent_send_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// TEST ONLY (VEZHA-200): the bound of the wait for room in an agent's channel for this hub.
+    #[cfg(test)]
+    pub(crate) fn set_agent_send_timeout(&self, bound: StdDuration) {
+        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+        self.agent_send_timeout_ms.store(millis, Ordering::Relaxed);
+    }
+
+    /// TEST ONLY (VEZHA-200): how many messages more the channel of the stream `server_id` is
+    /// registered with takes before it is full (`None`: nobody is registered).
+    #[cfg(test)]
+    pub(crate) async fn agent_channel_room(&self, server_id: Uuid) -> Option<usize> {
         self.connections
             .read()
             .await
             .get(&server_id)
-            .map(|registration| registration.tx.clone())
+            .map(|registration| registration.tx.capacity())
+    }
+
+    /// TEST ONLY (VEZHA-200): the stream task of the agent panics while it handles its next
+    /// telemetry sample.
+    #[cfg(test)]
+    pub(crate) fn panic_on_next_telemetry(&self) {
+        self.panic_on_telemetry.store(true, Ordering::SeqCst);
+    }
+
+    /// Drops the registration of the stream `generation` of `server_id` because a send to it
+    /// found its channel full for the whole bound (VEZHA-200): the stream's read loop is
+    /// cancelled (the stream task then ends and runs its cleanup, as for an evicted stream), and
+    /// the registration, its sample and its tunnels go NOW, by the same generation-checked
+    /// removal as the stream's own cleanup ([`AgentHub::end_registration`]), so the server shows
+    /// offline and the callers that come next fail without waiting. No notice is queued for the
+    /// stream (its channel is full, that is the point). Idempotent by generation: many callers
+    /// time out together, and the stream's own cleanup runs after this; whoever is second finds
+    /// another generation or nothing and changes nothing. A stream that has been replaced or has
+    /// ended meanwhile is left alone: only the CURRENT registration is the stuck one.
+    ///
+    /// What the agent does next is its own: the real agent notices when its h2 stream ends (the
+    /// stream task ending drops the request half and every sender of the response) or when it
+    /// reads again, and reconnects after its fixed 5 s as a first registration.
+    async fn evict_stuck_stream(&self, server_id: Uuid, generation: StreamGeneration) {
+        let cancel = self
+            .connections
+            .read()
+            .await
+            .get(&server_id)
+            .filter(|current| current.generation == generation)
+            .map(|current| current.cancel.clone());
+        let Some(cancel) = cancel else { return };
+        warn!(
+            %server_id, generation,
+            timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed),
+            "agent stream dropped: a send to it found its channel full for the whole bound (the \
+             agent answers the transport's pings and has stopped reading its stream)",
+        );
+        cancel.cancel();
+        self.end_registration(server_id, generation).await;
+    }
+
+    /// The outbound sender of the stream `server_id` is registered with, and its generation,
+    /// cloned out so that the `connections` lock is released before anything is sent. A send
+    /// waits when the agent's channel is full (an agent that stopped reading its stream); holding
+    /// the read lock across that wait made the first writer (any `register`, from any agent) wait
+    /// behind it and every later reader (`is_online`, every other send) behind that writer,
+    /// so one stuck agent froze the hub for all servers.
+    async fn sender_of(&self, server_id: Uuid) -> Option<(StreamGeneration, AgentTx)> {
+        self.connections
+            .read()
+            .await
+            .get(&server_id)
+            .map(|registration| (registration.generation, registration.tx.clone()))
     }
 
     async fn await_result(
@@ -1597,6 +1794,65 @@ impl AgentHub {
                 tx,
                 vec![Ok(stop_message(stop_cmd, &stalled.session_id))],
             );
+        }
+    }
+}
+
+/// The cleanup of one agent stream, guaranteed to run (VEZHA-200). The task that owns a stream's
+/// whole life makes one right after its registration; the normal end calls [`StreamCleanup::run`]
+/// and the guard is spent. If the task is instead unwound (a panic in the read loop or in a
+/// handler of a message) or dropped before it got there, `Drop` hands the same cleanup to a new
+/// task on the runtime, so the registration (and sample, tunnels, refused streams) of the stream
+/// does not outlive it: the server would otherwise show online, with a sender whose receiver is
+/// gone, until the agent registered again.
+///
+/// Idempotent by generation like the cleanup itself ([`AgentHub::deregister_if_current`]): it runs
+/// at most once per guard, and a registration that a newer stream or a stuck-agent drop
+/// ([`AgentHub::evict_stuck_stream`]) already ended is not touched twice in any way that matters.
+pub(crate) struct StreamCleanup {
+    hub: Option<Arc<AgentHub>>,
+    server_id: Uuid,
+    generation: StreamGeneration,
+}
+
+impl StreamCleanup {
+    pub(crate) fn new(hub: Arc<AgentHub>, server_id: Uuid, generation: StreamGeneration) -> Self {
+        Self {
+            hub: Some(hub),
+            server_id,
+            generation,
+        }
+    }
+
+    /// The normal end of the stream: the cleanup, awaited; the guard is spent.
+    pub(crate) async fn run(mut self) -> bool {
+        match self.hub.take() {
+            Some(hub) => {
+                hub.deregister_if_current(self.server_id, self.generation)
+                    .await
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for StreamCleanup {
+    fn drop(&mut self) {
+        let Some(hub) = self.hub.take() else { return };
+        let (server_id, generation) = (self.server_id, self.generation);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                warn!(
+                    %server_id, generation,
+                    "agent stream task ended without its cleanup (a panic, or the task was \
+                     dropped): the drop guard runs it",
+                );
+                runtime.spawn(async move {
+                    hub.deregister_if_current(server_id, generation).await;
+                });
+            }
+            // no runtime left (the process is shutting down): nothing outlives it
+            Err(_) => {}
         }
     }
 }
@@ -2152,7 +2408,11 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             tokio::spawn(async move {
                 let registration = hub.register(sid, tx.clone()).await;
                 let generation = registration.generation;
-                // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
+                // From here the registration is cleaned up even when this task panics or is
+                // dropped (VEZHA-200); the normal end below runs it explicitly.
+                let cleanup = StreamCleanup::new(hub.clone(), sid, generation);
+                // ends this stream's read loop when a newer stream evicts it (VEZHA-175) or when
+                // a send to it found its channel full for the whole bound (VEZHA-200)
                 let evicted = registration.cancel;
                 // Ensure a long-lived NATS relay exists for this server
                 // (survives agent reconnects)
@@ -2164,11 +2424,14 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let policy_hub = hub.clone();
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
+                // the policy loop ends with this task even when it unwinds (VEZHA-200)
+                let _policy_stop = cancel.clone().drop_guard();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
                         &policy_db,
                         &policy_hub,
                         sid,
+                        generation,
                         geo_ip,
                         geo.as_deref(),
                         &policy_tx,
@@ -2195,7 +2458,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // agent has already reconnected (a newer stream replaced this one
                 // in the hub, and evicted it: its loop above ended because of that) the
                 // newer registration stays (VEZHA-153, VEZHA-175).
-                hub.deregister_if_current(sid, generation).await;
+                cleanup.run().await;
             });
             // answer only once the agent is registered (as before: the welcome and the first
             // commands then find a routable server)
@@ -2450,6 +2713,11 @@ async fn handle_agent_message(
     let Some(payload) = msg.payload else { return };
     match payload {
         grpc::agent_to_server::Payload::Telemetry(mut sample) => {
+            // TEST ONLY (VEZHA-200): the planted panic of the stream task
+            #[cfg(test)]
+            if hub.panic_on_telemetry.load(Ordering::SeqCst) {
+                panic!("planted panic in the agent stream task (VEZHA-200 test)");
+            }
             // Inject cached license metric into the telemetry
             if let Some(days) = hub.get_license_days(server_id).await {
                 sample.metrics.push(grpc::MetricPoint {
@@ -3042,6 +3310,7 @@ async fn run_policy_loop(
     pool: &crate::PgPool,
     hub: &AgentHub,
     server_id: Uuid,
+    generation: StreamGeneration,
     peer_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     tx: &AgentTx,
@@ -3088,16 +3357,27 @@ async fn run_policy_loop(
         let msg = grpc::ServerToAgent {
             payload: Some(grpc::server_to_agent::Payload::PolicyUpdate(update)),
         };
-        // (VEZHA-175: an evicted stream's channel may be full, an agent that stopped reading; the
-        // stream's end cancels this loop and must not wait for room that never comes)
-        tokio::select! {
-            sent = tx.send(Ok(msg)) => {
-                if sent.is_err() {
-                    break;
-                }
-            }
-            _ = cancel.cancelled() => break,
+        if !send_policy_update(hub, server_id, generation, tx, &cancel, msg).await {
+            break;
         }
+    }
+}
+
+/// The policy push of the policy loop to its own stream: `true` while the loop should go on.
+/// (VEZHA-175: an evicted stream's channel may be full, an agent that stopped reading; the
+/// stream's end cancels the loop and must not wait for room that never comes. VEZHA-200: the
+/// wait is bounded as every other send to an agent, and its bound drops the stream.)
+pub(crate) async fn send_policy_update(
+    hub: &AgentHub,
+    server_id: Uuid,
+    generation: StreamGeneration,
+    tx: &AgentTx,
+    cancel: &tokio_util::sync::CancellationToken,
+    msg: grpc::ServerToAgent,
+) -> bool {
+    tokio::select! {
+        sent = hub.send_bounded(server_id, generation, tx, Ok(msg)) => sent.is_ok(),
+        _ = cancel.cancelled() => false,
     }
 }
 

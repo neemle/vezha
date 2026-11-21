@@ -33,6 +33,8 @@ use uuid::Uuid;
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_hub_tests;
+#[cfg(test)]
+mod agent_send_tests;
 mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;

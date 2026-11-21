@@ -5282,6 +5282,139 @@ async fn a_call_cancelled_while_its_registration_is_being_made_leaves_no_registr
     assert_eq!(notices_of(&again), 0);
 }
 
+/// Fills the outbound channel of `server`'s stream: the agent has stopped reading (the real h2
+/// window of its stream is shut), so the hub's sends pile up until the channel has no room. Every
+/// send here finds room (the loop stops at the moment there is none), so none of them waits.
+async fn fill_the_channel_of_a_stuck_agent(hub: &Hub, server: Uuid) {
+    within("the channel of the stuck agent to fill up", STEP, async {
+        while hub.agent_channel_room(server).await.is_some_and(|room| room > 0) {
+            hub.send_terminal_data(server, "flood", vec![0u8; 1024], 1)
+                .await
+                .expect("a send into a channel with room");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_that_stops_reading_fails_its_caller_at_the_bound_and_loses_its_stream() {
+    // VEZHA-200 on a REAL h2 stream: the agent holds its connection (the transport answers its
+    // pings) but does not read, the window of its stream closes, the 2048-message channel of the
+    // backend fills up, and the next send waits for room. At the bound the caller fails with the
+    // "not connected" error, the registration is dropped, the stream task ends and runs its
+    // cleanup; the agent that reads again finds the end of its stream and can register again.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    hub.set_agent_send_timeout(Duration::from_millis(400));
+    let server = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let cleanups = hub.stream_cleanups();
+    agent.stop_reading();
+    fill_the_channel_of_a_stuck_agent(&hub, server).await;
+    assert!(hub.is_online(server).await, "a full channel alone drops nothing");
+
+    // the caller waits for room and fails when no message was taken for the whole bound
+    let error = hub
+        .send_terminal_data(server, "flood", vec![1], 1)
+        .await
+        .expect_err("a send to a stuck agent must fail");
+    assert_eq!(error, crate::grpc_modes::AGENT_STUCK_ERROR);
+    assert!(!hub.is_online(server).await, "the stuck stream is still registered");
+    // the later callers fail at once
+    let again = hub
+        .fire_command(server, 9, std::collections::HashMap::new())
+        .await
+        .expect_err("nobody is registered");
+    assert!(again.contains("not connected"), "{again}");
+    // the stream task of the dropped stream ends and runs its own cleanup
+    within("the stream task of the stuck agent to clean up", STEP, async {
+        while hub.stream_cleanups() < cleanups + 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(hub.connected_count().await, 0);
+
+    // the agent reads again: what was queued, then the end of its stream
+    agent.start_reading();
+    wait_stream_ended("the stuck agent to find the end of its stream", &agent).await;
+    // and it registers again as a first registration, routed as usual
+    let again = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    assert!(
+        hub.send_command(server, 9, std::collections::HashMap::new())
+            .await
+            .is_ok()
+    );
+    drop(again);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_slow_agent_that_reads_again_inside_the_bound_keeps_its_stream() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    // generous: this bound is never meant to fire in this test
+    hub.set_agent_send_timeout(Duration::from_secs(60));
+    let server = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let cleanups = hub.stream_cleanups();
+    agent.stop_reading();
+    fill_the_channel_of_a_stuck_agent(&hub, server).await;
+    // a caller waits for room; the agent reads again (the event the wait ends on)
+    let waiting = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.send_terminal_data(server, "late", vec![9], 1).await })
+    };
+    tokio::task::yield_now().await;
+    agent.start_reading();
+    let sent = within("the waiting send to get in once the agent reads", STEP, waiting)
+        .await
+        .expect("the send task");
+    assert_eq!(sent, Ok(()));
+    assert!(hub.is_online(server).await, "a reading agent was dropped");
+    assert!(!agent.stream_ended());
+    assert_eq!(hub.stream_cleanups(), cleanups);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_panic_in_the_stream_task_still_deregisters_the_agent() {
+    // VEZHA-200: the task that owns a stream's whole life panics while it handles a message; the
+    // drop guard still runs the cleanup, so the server is not left online with a dead channel,
+    // and the agent (whose stream ends with the task) registers again.
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let cleanups = hub.stream_cleanups();
+    hub.panic_on_next_telemetry();
+    agent.send_telemetry(sample_telemetry(server)).await;
+    within("the cleanup of the panicked stream task", STEP, async {
+        while hub.stream_cleanups() < cleanups + 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(!hub.is_online(server).await, "the registration leaked");
+    assert_eq!(hub.connected_count().await, 0);
+    assert!(hub.latest_telemetry(server).await.is_none());
+    wait_stream_ended("the agent to find its stream ended", &agent).await;
+    // it registers again (the planted panic fires only on the next sample of a stream, and the
+    // new stream sends none)
+    let again = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    assert_eq!(hub.connected_count().await, 1);
+    drop(again);
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_to_redis_or_nats() {

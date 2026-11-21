@@ -697,6 +697,11 @@ pub(crate) struct FakeAgent {
     log: Log,
     wake: tokio::sync::watch::Receiver<usize>,
     task: JoinHandle<()>,
+    /// Whether the agent reads its stream (VEZHA-200): while it is `false` the agent does not
+    /// poll the response stream at all, so its h2 window closes and the backend's outbound
+    /// channel fills up, exactly as for an agent whose process stopped reading but still answers
+    /// the transport's pings.
+    reading: tokio::sync::watch::Sender<bool>,
 }
 
 /// The hello a fake agent says: no identity proof (what a legacy agent sends).
@@ -812,8 +817,21 @@ impl FakeAgent {
         let (wake_tx, wake) = tokio::sync::watch::channel(0usize);
         let task_log = log.clone();
         let reply_tx = to_server.clone();
+        let (reading, mut reading_rx) = tokio::sync::watch::channel(true);
         let task = tokio::spawn(async move {
-            while let Ok(Some(message)) = inbound.message().await {
+            loop {
+                // parked while the agent does not read (`stop_reading`): the stream is not polled
+                while !*reading_rx.borrow_and_update() {
+                    if reading_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                // `message` is cancel safe: a `stop_reading` during the wait parks the loop above
+                let message = tokio::select! {
+                    message = inbound.message() => message,
+                    _ = reading_rx.changed() => continue,
+                };
+                let Ok(Some(message)) = message else { break };
                 let Some(payload) = message.payload else {
                     continue;
                 };
@@ -877,7 +895,20 @@ impl FakeAgent {
             log,
             wake,
             task,
+            reading,
         }
+    }
+
+    /// From now on the agent does not read its stream (VEZHA-200); it still holds the
+    /// connection, so the transport answers pings and the backend's channel to it fills up.
+    pub(crate) fn stop_reading(&self) {
+        self.reading.send_replace(false);
+    }
+
+    /// The agent reads its stream again (and finds what queued up, then the end of the stream if
+    /// the backend ended it meanwhile).
+    pub(crate) fn start_reading(&self) {
+        self.reading.send_replace(true);
     }
 
     /// Everything the hub has sent so far (after the welcome).

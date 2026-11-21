@@ -3643,6 +3643,54 @@ async fn a_command_to_an_agent_that_cannot_be_reached_is_a_502_not_connected() {
     );
 }
 
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_command_to_an_agent_that_stopped_reading_is_a_502_not_connected_at_the_bound() {
+    // VEZHA-200: the agent holds its connection but does not read (a real h2 stream whose window
+    // is shut), so the hub's channel to it fills up. The route used to wait for ever; now it
+    // answers at the bound with the existing 502 `0x000D0012` ("not connected"), the stream is
+    // dropped from the hub, and the next call takes the plain no-agent 502 `0x000D0011`.
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    hub.set_agent_send_timeout(Duration::from_millis(400));
+    let agent = built.agent.as_ref().unwrap();
+    wait_hub_routes_to(&hub, server, agent).await;
+    agent.stop_reading();
+    within("the channel of the stuck agent to fill up", STEP, async {
+        while hub
+            .agent_channel_room(server)
+            .await
+            .is_some_and(|room| room > 0)
+        {
+            hub.send_terminal_data(server, "flood", vec![0u8; 1024], 1)
+                .await
+                .expect("a send into a channel with room");
+        }
+    })
+    .await;
+    assert!(hub.is_online(server).await);
+
+    let response = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{}", response.text());
+    assert_eq!(
+        super::characterization::code_of(&response).as_deref(),
+        Some("0x000D0012")
+    );
+    assert!(
+        response.text().contains("Agent not connected"),
+        "{}",
+        response.text()
+    );
+    assert!(!hub.is_online(server).await, "the stuck stream is still registered");
+    let next = call(&built, Some(Who::Owner), "POST", SERVICE_RESTART, None).await;
+    assert_eq!(next.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        super::characterization::code_of(&next).as_deref(),
+        Some("0x000D0011")
+    );
+}
+
 // ---- QA round: hub registration, audit parser, windows and delays ------------
 
 /// Waits until the hub routes to `agent`: the registration happens just after the
