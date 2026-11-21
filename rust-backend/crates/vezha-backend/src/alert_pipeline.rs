@@ -45,9 +45,14 @@ pub(crate) async fn create_metric_tables(db: &TestDb) {
         .expect("create metric_samples");
 }
 
-/// Polls `condition` every 20 ms for up to ten seconds.
+/// The deadline of the two polls below, in rounds of 20 ms: a minute. It only bounds a wait for
+/// an event that never comes (a failure); an event that does come ends the wait at once, however
+/// slow the host is (VEZHA-228: ten seconds were not enough for the evaluator under load).
+const POLL_ROUNDS: usize = 3000;
+
+/// Polls `condition` every 20 ms for up to a minute ([`POLL_ROUNDS`]).
 pub(crate) async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..POLL_ROUNDS {
         if condition() {
             return;
         }
@@ -62,7 +67,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..500 {
+    for _ in 0..POLL_ROUNDS {
         if condition().await {
             return;
         }
