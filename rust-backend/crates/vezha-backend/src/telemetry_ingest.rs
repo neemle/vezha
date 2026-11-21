@@ -93,12 +93,6 @@ pub(crate) struct FilterReport {
     pub reserved: u64,
 }
 
-impl FilterReport {
-    pub(crate) fn dropped(&self) -> u64 {
-        self.non_finite + self.reserved
-    }
-}
-
 /// Removes, in place and keeping the order of the rest, every metric with a non-finite value and
 /// every metric with a reserved name. A metric that is both counts as reserved.
 pub(crate) fn filter_metrics(metrics: &mut Vec<grpc::MetricPoint>) -> FilterReport {

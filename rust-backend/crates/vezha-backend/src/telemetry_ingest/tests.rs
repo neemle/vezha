@@ -66,7 +66,7 @@ fn finite_extremes_are_not_non_finite() {
     ];
     let report = filter_metrics(&mut metrics);
     assert_eq!(metrics.len(), 6);
-    assert_eq!(report.dropped(), 0);
+    assert_eq!(report, FilterReport::default());
 }
 
 #[test]
@@ -246,10 +246,10 @@ fn at(base: Instant, ms: u64) -> Instant {
 fn the_documented_constants() {
     assert_eq!(RATE_PER_SECOND, 5, "sustained samples per second");
     assert_eq!(BURST, 30, "burst");
-    assert!(
-        RATE_PER_SECOND >= 1 && BURST >= RATE_PER_SECOND,
-        "the real agent sends 1 sample a second: it must fit with room"
-    );
+    const {
+        // the real agent sends 1 sample a second: it must fit with room
+        assert!(RATE_PER_SECOND >= 1 && BURST >= RATE_PER_SECOND);
+    }
     assert_eq!(LOG_WINDOW, Duration::from_secs(10));
 }
 
