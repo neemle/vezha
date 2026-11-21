@@ -2781,10 +2781,86 @@ where
     info!(%bind_addr, "enrollment mode started");
 
     tonic::transport::Server::builder()
-        .add_service(grpc::enrollment_server::EnrollmentServer::new(service))
+        .add_service(ScrubDecodeStatus(
+            grpc::enrollment_server::EnrollmentServer::new(service),
+        ))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("enrollment gRPC server terminated with error")
+}
+
+/// The one text an unauthenticated caller of a unary Enrollment method is told when its request
+/// cannot be read (VEZHA-176 QA).
+const UNREADABLE_REQUEST_TEXT: &str = "[0x000C0017] request could not be read";
+
+/// tonic decodes the request of a unary method BEFORE the handler runs, and answers a request it
+/// cannot decode with its own status: `failed to decode Protobuf message: JoinWithOtpRequest.otp:
+/// invalid string value ...` (the message type, the field, the decoder's words) or `decoded
+/// message length too large: found N bytes, the limit is: 4194304 bytes`. The Enrollment methods
+/// are called before any identity exists, so that text is the same class of leak as the first
+/// message of the agent stream ([`read_first_message`]): it says nothing to an agent and
+/// describes the build. This layer keeps the gRPC code of such an answer and replaces its text
+/// with [`UNREADABLE_REQUEST_TEXT`]. A refusal our own handlers make is never touched: none of
+/// their texts starts with tonic's words.
+fn scrub_decode_status<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers_mut();
+    let is_decode_failure = match (
+        headers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        headers.get("grpc-message").and_then(|v| v.to_str().ok()),
+    ) {
+        (Some("13"), Some(message)) => message
+            .replace("%20", " ")
+            .starts_with("failed to decode Protobuf message"),
+        (Some("11"), Some(message)) => message
+            .replace("%20", " ")
+            .contains("decoded message length too large"),
+        _ => false,
+    };
+    if is_decode_failure {
+        warn!("enrolment: a request could not be read (undecodable or over the size limit)");
+        // (spaces percent-encoded, as `grpc-message` carries them)
+        if let Ok(text) =
+            axum::http::HeaderValue::from_str(&UNREADABLE_REQUEST_TEXT.replace(' ', "%20"))
+        {
+            headers.insert("grpc-message", text);
+        }
+    }
+    response
+}
+
+/// The Enrollment service with [`scrub_decode_status`] applied to every response (a thin wrapper
+/// built on tonic's own re-exports: no new dependency).
+#[derive(Clone)]
+struct ScrubDecodeStatus<S>(S);
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for ScrubDecodeStatus<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for ScrubDecodeStatus<S>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+        >,
+    S::Future: Send + 'static,
+    S::Error: 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut tonic::codegen::Context<'_>,
+    ) -> tonic::codegen::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let future = self.0.call(request);
+        Box::pin(async move { future.await.map(scrub_decode_status) })
+    }
 }
 
 pub async fn run_ingress_server<F>(
@@ -3282,10 +3358,17 @@ fn extract_hello(message: grpc::AgentToServer) -> Result<grpc::Hello, Status> {
 async fn read_first_message(
     inbound: &mut tonic::Streaming<grpc::AgentToServer>,
 ) -> Result<Option<grpc::AgentToServer>, Status> {
-    inbound
-        .message()
-        .await
-        .map_err(|e| Status::internal(format!("[0x000C0007] failed to read first message: {e}")))
+    inbound.message().await.map_err(|cause| {
+        // The peer is not authenticated yet. What it gets is one fixed text (VEZHA-176): the
+        // tonic status of a decode failure carries the decoder's own words, the size it found and
+        // the limit, which say nothing to an agent and a lot about the build. The server log gets
+        // the gRPC code of the failure only: the decoder's text holds values the peer chose.
+        warn!(
+            grpc_code = ?cause.code(),
+            "agent stream: the first message could not be read (undecodable, over the size limit or cut off)"
+        );
+        Status::internal("[0x000C0007] failed to read first message")
+    })
 }
 
 /// Derive the effective IP for geo-blocking: prefer the agent's
@@ -3347,9 +3430,6 @@ async fn resolve_admission(
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
     };
-    if !server_exists(db, server_id).await? {
-        return Ok((None, rejected_welcome("Server not found")));
-    }
 
     // TASK-039-A residual — verify the agent's HMAC over the Hello
     // payload. If the server has a secret recorded (it ran
@@ -3357,9 +3437,19 @@ async fn resolve_admission(
     // mandatory. Otherwise (legacy agent, no secret stored yet),
     // we accept the Hello unverified for backward compat — the
     // agent will get a secret on its next cert renewal.
-    if !verify_hello_identity(db, server_id, hello).await? {
-        warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
-        return Ok((None, rejected_welcome("Identity proof required")));
+    //
+    // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
+    // not), and every way of failing it is one answer: the peer is not told whether the id
+    // exists or which part of the proof was wrong. The real cause is logged, with the id only.
+    if let HelloIdentity::Refused(cause) = verify_hello_identity(db, server_id, hello).await? {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            cause,
+        );
+        return Ok((None, identity_refusal()));
     }
     // the owner gate (VEZHA-163): before anything is written for this hello
     if !server_owner_may_run_agents(db, server_id).await? {
@@ -4503,9 +4593,13 @@ fn cluster_disabled_welcome() -> grpc::Welcome {
 }
 
 fn rejected_welcome(message: &str) -> grpc::Welcome {
+    rejected_welcome_with(grpc::RejectionReason::ServerNotFound, message)
+}
+
+fn rejected_welcome_with(reason: grpc::RejectionReason, message: &str) -> grpc::Welcome {
     grpc::Welcome {
         admission: 2,
-        rejection_reason: 2,
+        rejection_reason: reason as i32,
         rejection_message: message.to_string(),
         ingest_mode: 0,
         ignore_reasons: Vec::new(),
@@ -4864,19 +4958,24 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 /// TASK-039-A residual — verify the Hello's HMAC against the
 /// server's stored identity secret.
 ///
-/// Returns `Ok(true)` to accept the Hello, `Ok(false)` to reject:
-///   * No secret stored yet → legacy agent, accept (transitional).
-///   * Secret stored, no HMAC fields on the Hello → reject.
-///   * Secret stored, HMAC mismatches → reject.
-///   * Secret stored, timestamp outside ±120 s of now → reject.
-///   * All present and matching → accept.
+///   * No such server → refused (cause `UnknownServer`), after the SAME single query and the
+///     SAME proof computation as a server that exists (VEZHA-176, see [`check_identity_proof`]).
+///   * Server without a secret → [`HelloIdentity::Legacy`], accepted (transitional; no proof is
+///     looked at).
+///   * Secret stored, no HMAC fields on the Hello → refused.
+///   * Secret stored, HMAC mismatches → refused.
+///   * Secret stored, timestamp outside ±120 s of now → refused.
+///   * All present and matching → [`HelloIdentity::Proven`].
+///
+/// The caller answers every refusal with [`identity_refusal`], whatever the cause: the cause is
+/// for the server log only.
 ///
 /// Bubbles `Err(Status)` only on DB-access failures.
-async fn verify_hello_identity(
+pub(crate) async fn verify_hello_identity(
     db: &Client,
     server_id: Uuid,
     hello: &grpc::Hello,
-) -> Result<bool, Status> {
+) -> Result<HelloIdentity, Status> {
     let row = db
         .query_opt(
             "SELECT identity_secret FROM servers WHERE id = $1",
@@ -4884,46 +4983,235 @@ async fn verify_hello_identity(
         )
         .await
         .map_err(db_status)?;
-    let secret: Option<Vec<u8>> = row.and_then(|r| r.get("identity_secret"));
-    let Some(secret) = secret else {
-        // Legacy path — no secret yet; accept until the agent mints
-        // its next cert. Phase 2 will flip this to "reject if older
-        // than the rollout grace window".
-        return Ok(true);
+    let (key, known): (Vec<u8>, bool) = match row {
+        // no such server: the proof is checked against a fixed key, so that this branch does the
+        // work of the others (a proof that fails whatever it says)
+        None => (UNKNOWN_SERVER_PROOF_KEY.to_vec(), false),
+        Some(row) => match row.get::<_, Option<Vec<u8>>>("identity_secret") {
+            Some(secret) => (secret, true),
+            None => {
+                // Legacy path — no secret yet; accept until the agent mints
+                // its next cert. Phase 2 will flip this to "reject if older
+                // than the rollout grace window".
+                return Ok(HelloIdentity::Legacy);
+            }
+        },
     };
-
-    if hello.identity_hmac_hex.is_empty()
-        || hello.identity_nonce_hex.is_empty()
-        || hello.identity_timestamp == 0
-    {
-        return Ok(false);
+    match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
+        Ok(()) => Ok(HelloIdentity::Proven),
+        Err(cause) => Ok(HelloIdentity::Refused(cause)),
     }
+}
 
-    // Replay window: ±120 s. Agent and backend should be NTP-synced;
-    // 2 minutes is generous for clock skew without giving attackers
-    // a useful window for capture-and-replay.
-    let now_unix = datetime::unix_now();
-    if (now_unix - hello.identity_timestamp).abs() > 120 {
-        return Ok(false);
+/// Logs the real cause of a refused hello, with the server id and nothing the peer chose.
+///
+/// A hello for an id that is NOT a server is the one refusal an unauthenticated peer can repeat
+/// without knowing anything (a stranger needs no id, no secret, no certificate), and it is a line
+/// this ticket added: the refusals of a real server keep one line each, as before, because the
+/// operator reads from them which agent has the wrong secret or clock. So the line of an unknown
+/// id is bounded like the other warnings an outsider can provoke (the [`crate::WarnThrottle`] of
+/// VEZHA-213, as in [`owner_gate`]): one line per window for the whole process, counting what it
+/// held back.
+fn log_identity_refusal(
+    unknown_server_throttle: &crate::WarnThrottle,
+    now: std::time::Instant,
+    window: StdDuration,
+    server_id: Uuid,
+    cause: IdentityCause,
+) {
+    let held_back = if cause == IdentityCause::UnknownServer {
+        match unknown_server_throttle.admit(now, window) {
+            Some(held_back) => held_back,
+            None => return,
+        }
+    } else {
+        0
+    };
+    warn!(
+        %server_id,
+        cause = cause.as_log(),
+        similar_refusals_held_back = held_back,
+        "rejecting Hello: identity not proven"
+    );
+}
+
+/// Bounds the log line of a hello for an id that is not a server: one per window, for the whole
+/// process.
+static UNKNOWN_SERVER_HELLO_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+#[cfg(not(test))]
+const UNKNOWN_SERVER_HELLO_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// No window in a test process: the tests of the suites share one process and one log, and the
+/// ones that read the line of their own hello must not depend on which test spoke first. The
+/// throttle itself is tested through [`log_identity_refusal`] with its own throttle and window.
+#[cfg(test)]
+const UNKNOWN_SERVER_HELLO_WARN_WINDOW: StdDuration = StdDuration::ZERO;
+
+/// The key the proof of a hello for an id that is not a server is computed against (VEZHA-176).
+/// Fixed, not secret: it only has to make that branch spend the time of the others.
+pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-proof-key-1";
+
+/// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
+/// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
+/// window for capture-and-replay (the nonce is not remembered: a hello replayed inside the window
+/// is admitted, pinned by `handshake_identity_matrix`).
+const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
+
+/// What the identity check of a hello came to.
+pub(crate) enum HelloIdentity {
+    /// The server has a secret and the hello proved it.
+    Proven,
+    /// The server has no secret (a legacy agent): admitted without a proof.
+    Legacy,
+    /// Not proven; the cause is for the log, never for the peer.
+    Refused(IdentityCause),
+}
+
+/// Why a hello did not prove an identity. NEVER put on the wire: [`identity_refusal`] is the one
+/// answer for all of them (VEZHA-176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityCause {
+    UnknownServer,
+    ProofMissing,
+    TimestampOutsideWindow,
+    ProofNotHex,
+    ProofMismatch,
+}
+
+impl IdentityCause {
+    /// A fixed word for the server log (no value of the peer).
+    fn as_log(self) -> &'static str {
+        match self {
+            Self::UnknownServer => "unknown server",
+            Self::ProofMissing => "proof fields missing",
+            Self::TimestampOutsideWindow => "timestamp outside the window",
+            Self::ProofNotHex => "proof is not hex",
+            Self::ProofMismatch => "proof does not match",
+        }
     }
+}
+
+/// The proof check of a hello against `key`, with NO early exit: the timestamp, the encoding of the
+/// proof and the HMAC are all computed whatever the first of them says, and the comparison is
+/// `constant_time_eq`. A server that does not exist is checked against a fixed dummy key
+/// (`known == false`) and fails after the same work as a wrong proof, so the time of the answer
+/// does not tell the cases apart (VEZHA-176; no sleeps). The cause reported is the first that
+/// applies, in the order of the checks: unknown, missing fields, timestamp, encoding, mismatch.
+fn check_identity_proof(
+    key: &[u8],
+    known: bool,
+    server_id: Uuid,
+    hello: &grpc::Hello,
+    now_unix: i64,
+) -> Result<(), IdentityCause> {
+    let fields_present = !hello.identity_hmac_hex.is_empty()
+        && !hello.identity_nonce_hex.is_empty()
+        && hello.identity_timestamp != 0;
+    let in_window = now_unix.abs_diff(hello.identity_timestamp) <= IDENTITY_PROOF_WINDOW_SECS;
 
     let payload = format!(
         "identity_v1|{server_id}|{}|{}|{}",
         hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
     );
+    let expected = identity_mac(key, payload.as_bytes());
+    let provided = hex::decode(&hello.identity_hmac_hex);
+    // the comparison is made on EVERY branch (an empty slice stands in for a proof that is not
+    // hex, for a key the HMAC refused), and its result is combined with `&`, not `&&`: nothing
+    // short-circuits it away (the structural guard of `hello_refusal_tests` counts the calls)
+    let equal = identity_compare(
+        expected.as_deref().unwrap_or_default(),
+        provided.as_deref().unwrap_or_default(),
+    );
+    let matches = equal & expected.is_some() & provided.is_ok();
 
-    use hmac::{Hmac, Mac};
-    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(&secret) {
-        Ok(m) => m,
-        Err(_) => return Ok(false),
-    };
-    mac.update(payload.as_bytes());
-
-    let Ok(provided) = hex::decode(&hello.identity_hmac_hex) else {
-        return Ok(false);
-    };
-    Ok(mac.verify_slice(&provided).is_ok())
+    if !known {
+        Err(IdentityCause::UnknownServer)
+    } else if !fields_present {
+        Err(IdentityCause::ProofMissing)
+    } else if !in_window {
+        Err(IdentityCause::TimestampOutsideWindow)
+    } else if provided.is_err() {
+        Err(IdentityCause::ProofNotHex)
+    } else if !matches {
+        Err(IdentityCause::ProofMismatch)
+    } else {
+        Ok(())
+    }
 }
+
+/// The HMAC of the proof's payload under `key` (None only for a key the HMAC refuses, which
+/// HMAC-SHA256 does not do for any length). The ONE place the proof's MAC is computed: every
+/// branch of [`check_identity_proof`] calls it exactly once.
+fn identity_mac(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    proof_work::record_mac(key);
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).ok()?;
+    mac.update(payload);
+    Some(mac.finalize().into_bytes().to_vec())
+}
+
+/// The ONE comparison of a computed proof with the one the peer sent (constant time in the
+/// content); every branch of [`check_identity_proof`] calls it exactly once.
+fn identity_compare(expected: &[u8], provided: &[u8]) -> bool {
+    #[cfg(test)]
+    proof_work::record_compare();
+    crate::constant_time_eq(expected, provided)
+}
+
+/// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
+/// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
+/// assert that every refusal branch did the work and used a key, instead of reading the source.
+#[cfg(test)]
+pub(crate) mod proof_work {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct ProofWork {
+        pub(crate) macs: u32,
+        pub(crate) compares: u32,
+        pub(crate) last_key: Vec<u8>,
+    }
+
+    thread_local! {
+        static WORK: RefCell<ProofWork> = RefCell::new(ProofWork::default());
+    }
+
+    pub(super) fn record_mac(key: &[u8]) {
+        WORK.with(|w| {
+            let mut w = w.borrow_mut();
+            w.macs += 1;
+            w.last_key = key.to_vec();
+        });
+    }
+
+    pub(super) fn record_compare() {
+        WORK.with(|w| w.borrow_mut().compares += 1);
+    }
+
+    /// The work done on this thread since the last call (and resets it).
+    pub(crate) fn take() -> ProofWork {
+        WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    }
+}
+
+/// The ONE answer to a hello whose identity was not proven (VEZHA-176): an unknown server id, a
+/// server with a secret and a missing, stale, future, malformed or wrong proof. Same reason, same
+/// text, byte for byte, so that an unauthenticated peer learns nothing about which server ids
+/// exist or what part of the proof was wrong; the cause is in the server log with the server id.
+///
+/// The reason is `INVALID_CERT`, the one of the four existing reasons that does not say "no such
+/// server" (`SERVER_NOT_FOUND`, what every refusal used to say, told the peer exactly that) and
+/// that is true of every case: the hello's proof is what failed. The real agent does not branch on
+/// the reason (`agent/src/grpc/stream.rs` logs `{reason:?} - {message}` and retries), so what
+/// makes the answer actionable for an agent whose secret is stale is the TEXT: it names the
+/// server id, the identity secret and the clock, and the way out (re-enrol).
+fn identity_refusal() -> grpc::Welcome {
+    rejected_welcome_with(grpc::RejectionReason::InvalidCert, IDENTITY_REFUSAL_TEXT)
+}
+
+/// The text of [`identity_refusal`]. A server-side code (`0x000C0016`) ties the line the agent
+/// logs to the operator's side.
+const IDENTITY_REFUSAL_TEXT: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
 
 fn parse_uuid(value: &str, field_name: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(value)
@@ -5206,3 +5494,6 @@ mod tunnel_out_ownership_tests;
 
 #[cfg(test)]
 pub(crate) mod tunnel_out_qa_tests;
+
+#[cfg(test)]
+mod hello_refusal_tests;
