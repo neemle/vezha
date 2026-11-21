@@ -3709,7 +3709,7 @@ fn first_unknown_level_warning(owner_id: Uuid) -> bool {
 pub(crate) struct LicenceOfServer {
     /// The database's today (the date the licence was judged by); `None` when the server has no
     /// assignment at all.
-    pub(crate) today: Option<Day>,
+    pub(crate) judged_on: Option<Day>,
     pub(crate) licence: Option<EffectiveLicence>,
     /// The nearest last day among the licences that count (see `nearest_expiry`).
     pub(crate) nearest_end: Option<Day>,
@@ -3722,8 +3722,8 @@ impl LicenceOfServer {
     /// licence-days metrics: as before VEZHA-162 the nearest end counts, not the winner's, but
     /// only licences that licence the server today are counted).
     pub(crate) fn days_for_metric(&self) -> f64 {
-        match (self.today, self.nearest_end) {
-            (Some(today), Some(end)) => datetime::days_between(end, today) as f64,
+        match (self.judged_on, self.nearest_end) {
+            (Some(db_date), Some(end)) => datetime::days_between(end, db_date) as f64,
             _ => -1.0,
         }
     }
@@ -3747,7 +3747,7 @@ pub(crate) async fn load_licence_of_server(
         .await?;
     let Some(first) = rows.first() else {
         return Ok(LicenceOfServer {
-            today: None,
+            judged_on: None,
             nearest_end: None,
             licence: None,
             unknown_levels: 0,
@@ -3768,7 +3768,7 @@ pub(crate) async fn load_licence_of_server(
         })
         .collect();
     Ok(LicenceOfServer {
-        today: Some(db_date),
+        judged_on: Some(db_date),
         licence: resolve_effective_licence(&assignments, db_date),
         nearest_end: nearest_expiry(&assignments, db_date),
         unknown_levels: unknown_level_count(&assignments, db_date),
