@@ -16,8 +16,6 @@
     {"name": "Incidents", "description": "Incident listing and details"},
     {"name": "Notifications", "description": "Notification channel management"},
     {"name": "Audit", "description": "Audit log access"},
-    {"name": "Integrity", "description": "Directory-integrity watches, snapshots and diffs (Total plan)"},
-    {"name": "Forensics", "description": "Web access-log forensic reports (Total plan)"},
     {"name": "Platform Admin", "description": "Platform governance endpoints"},
     {"name": "Licenses", "description": "License lifecycle management (admin)"},
     {"name": "Prometheus", "description": "Prometheus data endpoints"},
@@ -1155,7 +1153,7 @@
       "post": {
         "summary": "Create a directory-integrity watch",
         "description": "Total plan. Needs the Manager, Admin or Owner role in the cluster (403 0x000B000B for a lower role, 403 0x00030022 for a caller with no access to the server; the role is decided before the licence, 403 0x000D0032, and before anything is sent to the agent). Forwards the agent's reply as it is; an agent refusal travels inside it as {\"ok\": false, \"error\": ...}. A call the agent accepted leaves an IntegrityWatchCreate audit row; a call whose outcome is unknown (504 or an unparsable reply) leaves the same row with \"outcome\": \"unknown\".",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"}
@@ -1174,7 +1172,7 @@
       "put": {
         "summary": "Update a directory-integrity watch",
         "description": "Total plan. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower, with its own text: an update whose excludes are ** watches nothing, so it can blind the monitoring). Same order, audit rows (IntegrityWatchUpdate) and reply as the create.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1192,7 +1190,7 @@
       "delete": {
         "summary": "Delete a directory-integrity watch with its snapshots",
         "description": "Total plan. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower). Audit row IntegrityWatchDelete; none when the agent answers that the watch did not exist.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1211,7 +1209,7 @@
       "post": {
         "summary": "Reset the baseline of a directory-integrity watch",
         "description": "Total plan. Wipes every snapshot taken so far and builds a new baseline. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower). Audit row IntegrityBaselineReset.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1230,7 +1228,7 @@
       "post": {
         "summary": "Run a snapshot of a directory-integrity watch now",
         "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row IntegritySnapshotRun; none when the agent answers {\"started\": false, \"busy\": true}.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1249,7 +1247,7 @@
       "post": {
         "summary": "Start a diff of two snapshots of a directory-integrity watch",
         "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Replies with the report id to poll (the status and chunk routes need the Manager role too: 0x000B000D). Audit row IntegrityDiffStart.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1269,7 +1267,7 @@
       "delete": {
         "summary": "Delete a finished diff report on the agent",
         "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row IntegrityDiffDelete.",
-        "tags": ["Integrity"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
@@ -1289,7 +1287,7 @@
       "post": {
         "summary": "Start a web access-log forensic report",
         "description": "Total plan. A log scan of up to 30 days on the host. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Replies with the report id to poll. Audit row ForensicReportStart.",
-        "tags": ["Forensics"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"}
@@ -1307,7 +1305,7 @@
       "delete": {
         "summary": "Delete a finished forensic report on the agent",
         "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row ForensicReportDelete.",
-        "tags": ["Forensics"],
+        "tags": ["Servers"],
         "parameters": [
           {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
