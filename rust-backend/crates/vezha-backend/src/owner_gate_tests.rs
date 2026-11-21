@@ -840,12 +840,10 @@ fn the_classification_is_deleted_then_blocked_then_paused_and_only_active_may_ru
 #[test]
 fn both_sides_use_the_one_predicate_and_neither_has_its_own_copy() {
     // (`deleted_at` also marks soft-deleted LICENCES in grpc_modes.rs: only the user mark is pinned)
-    for mark in ["blocked_at"] {
-        assert!(
-            !GRPC_MODES_SOURCE.contains(mark),
-            "grpc_modes.rs must not read `{mark}` itself: ask owner_standing"
-        );
-    }
+    assert!(
+        !GRPC_MODES_SOURCE.contains("blocked_at"),
+        "grpc_modes.rs must not read `blocked_at` itself: ask owner_standing"
+    );
     assert!(MAIN_SOURCE.contains("owner_standing::read_user(client, user_id)"));
     assert!(
         !MAIN_SOURCE.contains("SELECT blocked_at, deleted_at, is_admin FROM app_users"),

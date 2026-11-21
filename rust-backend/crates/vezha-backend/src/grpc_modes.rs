@@ -3833,6 +3833,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_policy_loop(
     pool: &crate::PgPool,
     hub: &AgentHub,
