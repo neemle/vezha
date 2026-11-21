@@ -17746,12 +17746,16 @@ fn is_access_refusal(err: &ApiError) -> bool {
 /// in a row, VEZHA-214).
 const SESSION_TICK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
-/// One tick, bounded: the account status, then the gate of `recheck`. See `WS_REAUTH_INTERVAL`.
+/// One tick, bounded: the account status, then the gate of `recheck`; the verdict only. See
+/// `WS_REAUTH_INTERVAL`. The watchdog itself uses `session_tick_outcome_within` (it also needs to
+/// know whether the tick was answered, VEZHA-214), so this form exists for the tests.
+#[cfg(test)]
 async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck) -> SessionVerdict {
     session_tick_within(state, user_id, recheck, SESSION_TICK_TIMEOUT).await
 }
 
-/// `session_tick` with the bound as a parameter (the tests use a short one).
+/// `session_tick` with the bound as a parameter (the tests use a short one). What follows
+/// describes the tick of `session_tick_outcome_within`, which does the work.
 ///
 /// A database that drops packets (no RST: a firewall, a dead route, a failed-over node) does
 /// not fail a statement, it never answers it, and the single connection of the pool is shared:
@@ -17767,6 +17771,7 @@ async fn session_tick(state: &AppState, user_id: Uuid, recheck: &SessionRecheck)
 /// the pool is told (`PgPool::mark_stalled`) and the next `get()`, the next tick's first step,
 /// replaces the connection instead of reusing it. The first tick after the database is
 /// reachable again therefore asks on a fresh connection, and a revoked session is closed there.
+#[cfg(test)]
 async fn session_tick_within(
     state: &AppState,
     user_id: Uuid,

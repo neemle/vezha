@@ -55,7 +55,7 @@ async fn condemned_pool(fake: &FaultyPostgres, clock: &ManualClock) -> PgPool {
         .await
         .unwrap()
         .with_reconnect_settings(BOUND, WINDOW, clock.as_clock());
-    pool.get().await.ok().expect("a healthy pool");
+    assert!(pool.get().await.is_ok(), "a healthy pool");
     assert!(pool.mark_stalled(pool.generation()));
     pool
 }
