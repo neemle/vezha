@@ -1521,6 +1521,19 @@
         }
       }
     },
+    "/api/platform-admin/vacuum-metrics": {
+      "post": {
+        "summary": "Start VACUUM FULL of the metrics table in the background (admin only; one run at a time)",
+        "tags": ["Platform Admin"],
+        "responses": {
+          "202": {"description": "A run was started; its outcome is logged and counted, not returned. The run is bounded (10 minutes) and holds an exclusive lock on the metrics table while it works"},
+          "403": {"description": "Not a platform admin (code 0x00080038)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "A run is already in flight; nothing was started (code 0x0008003C)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "The last run ended less than 30 minutes ago; nothing was started (code 0x0008003D)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "500": {"description": "No metrics database is configured (code 0x00080029)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
     "/api/prometheus/user/{user_id}": {
       "get": {
         "summary": "Get Prometheus metrics for a user's servers",
