@@ -1,0 +1,67 @@
+import { HttpErrorResponse } from '@angular/common/http';
+
+/**
+ * VEZHA-217: the cluster roles the BACKEND lets through each server gate, so a screen shows
+ * only the actions the caller may perform. The server stays the authority (a refusal is a
+ * 403 with its own text); this only stops the UI from offering what it will refuse. One home
+ * for the lists and the grant-holder rule, shared by the server list (VEZHA-227) and the
+ * container list.
+ *
+ * Backend gates (rust-backend/crates/vezha-backend/src/main.rs, `cluster_role_rank`):
+ * - Owner and Admin (rank <= 2): `verify_server_admin_access` (terminal, VNC, docker exec,
+ *   0x000B0009) and `verify_server_container_logs_access` (container logs, 0x000B000C).
+ * - Owner, Admin and Manager (rank <= 3): `verify_server_manager_access` (start / stop /
+ *   restart a service or container and prune images, 0x000B000A).
+ * A platform admin passes every one of them.
+ */
+export const SERVER_ADMIN_ROLES: readonly string[] = ['Owner', 'Admin'];
+export const SERVER_MANAGER_ROLES: readonly string[] = ['Owner', 'Admin', 'Manager'];
+
+/** Cluster roles that may mint a join / reconnect OTP: Admin and above on the ladder
+ *  Owner > Admin > Manager > Viewer. Mirrors `OTP_MINT_MIN_ROLE = "Admin"` (VEZHA-197); a
+ *  product decision to let Managers mint is a change of that constant AND this list. A
+ *  separate list from `SERVER_ADMIN_ROLES` on purpose: the backend has several Admin gates
+ *  (a hard-coded Admin for pause / upgrade / delete, `OTP_MINT_MIN_ROLE` for the OTP routes,
+ *  `verify_server_admin_access` for remote control) that can move independently. */
+export const OTP_MINT_ROLES: readonly string[] = ['Owner', 'Admin'];
+
+/** Cluster roles that may open the Terminal and Remote Desktop tunnels (VEZHA-227). Mirrors
+ *  `verify_server_admin_access` (code 0x000B0009, "Admin or Owner role required for
+ *  remote-control sessions") behind `ws_terminal` and `ws_vnc`. A list of its own because it
+ *  is its own backend gate (see `OTP_MINT_ROLES`). Processes and Live View are NOT in this
+ *  family: their route (`live-telemetry`) only needs membership. */
+export const REMOTE_CONTROL_ROLES: readonly string[] = ['Owner', 'Admin'];
+
+/** The answer of `GET /api/clusters/{id}/my-role`. */
+export interface MyRole {
+  role: string | null;
+  isPlatformAdmin: boolean;
+}
+
+/**
+ * Whether `my-role` failed the way only a legacy access-grant holder fails. `my-role` answers
+ * 403 to a caller who is neither owner, member nor platform admin; a screen that already
+ * loaded the server (or the cluster's server list) before asking can only have such a caller
+ * if they hold a legacy access grant, whom every backend gate ranks as Owner
+ * (`get_caller_cluster_role_db`, TASK-039-J). Any other failure (500, 404, network) is not
+ * this: it offers nothing gated. Only call it once the screen's own data loaded.
+ */
+export function isGrantHolderAnswer(err: unknown): boolean {
+  return err instanceof HttpErrorResponse && err.status === 403;
+}
+
+/**
+ * Whether `me` passes a server gate whose lowest roles are `allowed`: a platform admin and a
+ * listed role do; a confirmed legacy grant holder (`grantHolder`, see `isGrantHolderAnswer`)
+ * does as Owner would. No answer and not a grant holder: no.
+ */
+export function roleAllows(
+  me: MyRole | null,
+  allowed: readonly string[],
+  grantHolder = false,
+): boolean {
+  if (me && (me.isPlatformAdmin || (me.role !== null && allowed.includes(me.role)))) {
+    return true;
+  }
+  return grantHolder && allowed.includes('Owner');
+}

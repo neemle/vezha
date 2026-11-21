@@ -27,11 +27,13 @@
           {{ connected() ? ('containers.live' | translate) : ('containers.connecting' | translate) }}
         </nz-tag>
         <nz-tag nzColor="blue">{{ containers().length }} {{ 'containers.containerCount' | translate }}</nz-tag>
-        <button nz-button nzType="default"
-                [nzLoading]="pruneLoading()"
-                (click)="onPruneImages()">
-          <span nz-icon nzType="delete"></span> {{ 'containers.pruneImages' | translate }}
-        </button>
+        @if (canControl()) {
+          <button nz-button nzType="default"
+                  [nzLoading]="pruneLoading()"
+                  (click)="onPruneImages()">
+            <span nz-icon nzType="delete"></span> {{ 'containers.pruneImages' | translate }}
+          </button>
+        }
       </div>
     </div>
 
@@ -106,22 +108,26 @@
                   </td>
                   <td>
                     <div class="action-buttons">
-                      @if (c.state !== 'running') {
-                        <button nz-button nzSize="small" nzType="primary"
-                                [nzLoading]="actionLoading() === c.containerId + ':start'"
-                                (click)="onStart(c)">{{ 'containers.start' | translate }}</button>
+                      @if (canControl()) {
+                        @if (c.state !== 'running') {
+                          <button nz-button nzSize="small" nzType="primary"
+                                  [nzLoading]="actionLoading() === c.containerId + ':start'"
+                                  (click)="onStart(c)">{{ 'containers.start' | translate }}</button>
+                        }
+                        @if (c.state === 'running') {
+                          <button nz-button nzSize="small" nzDanger
+                                  [nzLoading]="actionLoading() === c.containerId + ':stop'"
+                                  (click)="onStop(c)">{{ 'containers.stop' | translate }}</button>
+                        }
+                        <button nz-button nzSize="small"
+                                [nzLoading]="actionLoading() === c.containerId + ':restart'"
+                                (click)="onRestart(c)">{{ 'containers.restart' | translate }}</button>
                       }
-                      @if (c.state === 'running') {
-                        <button nz-button nzSize="small" nzDanger
-                                [nzLoading]="actionLoading() === c.containerId + ':stop'"
-                                (click)="onStop(c)">{{ 'containers.stop' | translate }}</button>
+                      @if (canReadLogs()) {
+                        <button nz-button nzSize="small"
+                                (click)="onViewLogs(c)">{{ 'containers.logs' | translate }}</button>
                       }
-                      <button nz-button nzSize="small"
-                              [nzLoading]="actionLoading() === c.containerId + ':restart'"
-                              (click)="onRestart(c)">{{ 'containers.restart' | translate }}</button>
-                      <button nz-button nzSize="small"
-                              (click)="onViewLogs(c)">{{ 'containers.logs' | translate }}</button>
-                      @if (c.state === 'running') {
+                      @if (c.state === 'running' && canExec()) {
                         <button nz-button nzSize="small" nzType="primary"
                                 (click)="onExec(c)">{{ 'containers.exec' | translate }}</button>
                       }

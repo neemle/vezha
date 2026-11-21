@@ -753,6 +753,66 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Audit rows of the sensitive allowed container actions (VEZHA-217, policy of VEZHA-142).** Until
+  now only the terminal (`TerminalOpen` / `TerminalCommand` / `TerminalClose`) and the nine integrity and
+  forensic writes (VEZHA-104) wrote an audit row. Now one metadata-only row, through `audit_server_write`
+  (Server resource, the server's own cluster, client IP), is written by: a container log read
+  (`ContainerLogsRead`: `{"container_id": <capped at 128 characters>, "tail": <number>}`, NEVER the log
+  content), a container control (`ContainerStart` / `ContainerStop` / `ContainerRestart`:
+  `{"container_id"}`) and an image prune (`DockerImagesPrune`: `{}`), each only AFTER the agent answered
+  with `success: true`; and by a VNC or docker exec session (`VncOpen` / `VncClose`: `{}`; `DockerExecOpen` /
+  `DockerExecClose`: `{"container_id"}`), written around the session and only when an agent can be reached
+  (the local hub, or a NATS client to relay: otherwise the socket closes at once and no session ran). A
+  refused caller (the gate returns first), an agent that failed (`success: false`, a 502, a 504) and an offline agent
+  write nothing, and a failing audit insert is only logged, so the call itself is never failed by it.
+  NOT audited, deliberately: the forensic and integrity READ routes (VEZHA-216; the VEZHA-142 policy
+  asks for the actions that change or open a host, and the one scope note on the tracker lists service and
+  container control, prune, logs, VNC and docker exec; a read audit for those is a policy question for the
+  owner, not decided here) and SERVICE control (start / stop / restart of a service: same family as the
+  container control, outside this ticket's list, still open). The session rows do not wait for the agent
+  to confirm the start (it is a stream, not a reply): a start refused by the agent still leaves an open and
+  a close row. Dedicated tests (suite 5): `container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content`
+  (the fake agent `AgentScript::Secret` answers with a log line carrying a password and a token, which
+  appear in no column of any audit row), `container_control_and_prune_leave_one_metadata_only_audit_row_each`,
+  `container_actions_write_no_audit_row_for_a_denied_caller_or_an_agent_that_failed`,
+  `a_failing_audit_write_never_fails_the_container_log_read_control_or_prune` (a trigger on `audit_log` that
+  raises on every insert), `vnc_and_docker_exec_sessions_leave_an_open_and_a_close_row_without_what_is_typed`
+  and the plain `the_container_id_of_an_audit_row_is_capped_at_128_characters`. Snapshots: the allowed
+  container cases of suite 5 now read `audit_log rows 3 -> 4` (own database each, they change it), the VNC and
+  docker exec cases probe the open row only (the close row follows the stop and would race the probe).
+  Swagger: the container, terminal and VNC routes are documented at their real path
+  (`/api/clusters/{cluster_id}/servers/{server_id}/...`) with the 403 of their gate (`0x000B000A`,
+  `0x000B000C`, `0x000B0009`); the spec is pinned by the digest snapshot `health_auth/swagger_spec`
+  (re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1`, the only snapshot of it that changed) and the plain test
+  `swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes` ties paths, codes and
+  texts to `main.rs`. `0x000B000B` and `0x000B000D` are not documented: the integrity and forensic routes are
+  not in the spec at all.
+  **The audit log gate stays as it is (part 4 of the ticket, decision: not moved onto `verify_server_role`).**
+  `get_audit_by_cluster` is a CLUSTER route (`/api/clusters/{cluster_id}/audit`): it loads the cluster
+  itself (404 `0x00070001`), checks access with `has_cluster_access_db` (403 `0x00070002`) and the rank with
+  `get_caller_cluster_role_db` (403 `0x00070005`), and its in-memory branch answers with its own codes
+  (`0x00070003` / `0x00070004` / `0x00070006`). `verify_server_role` takes a SERVER id (membership of the
+  server's cluster, 404 for an unknown server, `0x00030022` for an outsider): there is no server in the
+  path, and moving the gate would change the code, the text and the status of every denial of the audit
+  route (an unknown cluster, an outsider), which the suite 2 snapshots pin. There is no cluster-level
+  helper to move it onto; one would be new code and a behaviour decision, not a refactor.
+  **QA of VEZHA-217 (judgements and extra tests).** The address of every new row is the one
+  `client_ip::stamp_client_ip` resolved (VEZHA-209: the TCP peer, or the entry the trusted proxy appended),
+  never a client-written `X-Forwarded-For` entry (the note that the audit IP is client-controlled is stale:
+  `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`). SERVICE
+  control is deliberately NOT given a row: the agent has no service-control arm (VEZHA-198), so an allowed
+  attempt does nothing on the host and a row would claim an action that never happened; add the row together
+  with the arm. A session whose start the agent refuses leaves an open and a close row: that pair is an
+  honest record of the attempt (who tried to open a VNC or exec session, and when) and costs one pair per
+  attempt; it is kept. One row per log read, control or prune and two per tunnel session is unbounded for an
+  Admin (the audit retention is VEZHA-206); a refused caller never writes (`a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries`).
+  The open row of a VNC or exec session is awaited before the session starts (the terminal does the same),
+  so a slow audit insert delays the start by its duration. Other QA tests: an offline agent writes no row
+  (`vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row`), a failing audit table does not stop a
+  session (`a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending`),
+  the 128-character id is recorded whole (`the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row`)
+  and the audit ROUTE shows only the allowed actions with metadata and never the log secret
+  (`the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret`).
 - **Integrity and forensic READ routes (VEZHA-216).** The seven read routes (forensic report status
   and chunk: agent commands 21 and 22; watch list and get: 34 and 24; snapshot list: 28; diff status
   and chunk: 30 and 31) need the Manager role or higher (`verify_server_forensics_read_access`, through
