@@ -352,6 +352,274 @@ mod tests {
         }
     }
 
+    // ---- QA (VEZHA-232): the real `join_with_otp` / `reconnect_with_otp` against a hand-made
+    // gRPC server (HTTP/2 over a plain TCP socket; the agent's tonic is client-only, so there is
+    // no tonic server to reuse and no dependency is added). It proves the log wiring on the real
+    // failure path, the pass-through of the error, and that a success logs nothing.
+
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuf {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Captures this thread's log lines until the guard drops (the tests run on the current-thread
+    /// runtime, so the client's work is on this thread too).
+    fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+        let buf = LogBuf(Default::default());
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (tracing::subscriber::set_default(subscriber), buf)
+    }
+
+    fn hpack_literal(out: &mut Vec<u8>, name: &str, value: &str) {
+        assert!(name.len() < 127 && value.len() < 127);
+        out.push(0x00); // literal header, not indexed, new name, no Huffman
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.push(value.len() as u8);
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let n = payload.len() as u32;
+        let mut f = vec![(n >> 16) as u8, (n >> 8) as u8, n as u8, kind, flags];
+        f.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    #[derive(Clone)]
+    enum Reply {
+        /// a gRPC error: status number (5 = NotFound ...) and message
+        Refuse(u8, &'static str),
+        /// a gRPC success carrying this protobuf message
+        Ok(Vec<u8>),
+    }
+
+    fn h2_reply(reply: &Reply, stream: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        match reply {
+            Reply::Refuse(status, message) => {
+                let mut block = vec![0x88]; // :status 200 (static table)
+                hpack_literal(&mut block, "content-type", "application/grpc");
+                hpack_literal(&mut block, "grpc-status", &status.to_string());
+                hpack_literal(&mut block, "grpc-message", message);
+                out.extend(h2_frame(1, 0x4 | 0x1, stream, &block));
+            }
+            Reply::Ok(body) => {
+                let mut block = vec![0x88];
+                hpack_literal(&mut block, "content-type", "application/grpc");
+                out.extend(h2_frame(1, 0x4, stream, &block));
+                let mut data = vec![0u8];
+                data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                data.extend_from_slice(body);
+                out.extend(h2_frame(0, 0, stream, &data));
+                let mut trailers = Vec::new();
+                hpack_literal(&mut trailers, "grpc-status", "0");
+                out.extend(h2_frame(1, 0x4 | 0x1, stream, &trailers));
+            }
+        }
+        out
+    }
+
+    /// Serves the one `reply` to every request on a plain-HTTP/2 socket; returns its `http://` URL.
+    async fn fake_enrollment_server(reply: Reply) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if sock.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.write_all(&h2_frame(4, 0, 0, &[])).await; // our (empty) SETTINGS
+                    loop {
+                        let mut h = [0u8; 9];
+                        if sock.read_exact(&mut h).await.is_err() {
+                            return;
+                        }
+                        let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
+                        let (kind, flags) = (h[3], h[4]);
+                        let stream = u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]);
+                        let mut payload = vec![0u8; len];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        if kind == 4 && flags & 1 == 0 {
+                            let _ = sock.write_all(&h2_frame(4, 1, 0, &[])).await;
+                            // ack
+                        }
+                        // the request is complete at the frame that ends the stream
+                        if (kind == 0 || kind == 1) && flags & 1 != 0 && stream != 0 {
+                            let _ = sock.write_all(&h2_reply(&reply, stream)).await;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    fn status_of<'a>(e: &'a (dyn std::error::Error + 'static)) -> &'a tonic::Status {
+        e.downcast_ref::<tonic::Status>()
+            .unwrap_or_else(|| panic!("not a tonic::Status: {e}"))
+    }
+
+    async fn call_join(url: &str) -> Result<JoinWithOtpResponse, Box<dyn std::error::Error>> {
+        let cfg = AgentConfig::new_for_join(url);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            join_with_otp(&cfg, "11111111-1111-1111-1111-111111111111", "123456"),
+        )
+        .await
+        .expect("join_with_otp hung")
+    }
+
+    async fn call_reconnect(
+        url: &str,
+    ) -> Result<ReconnectWithOtpResponse, Box<dyn std::error::Error>> {
+        let cfg = AgentConfig::new_for_join(url);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reconnect_with_otp(&cfg, "22222222-2222-2222-2222-222222222222", "123456"),
+        )
+        .await
+        .expect("reconnect_with_otp hung")
+    }
+
+    #[tokio::test]
+    async fn real_join_refusal_logs_the_hint_and_returns_the_status_unchanged() {
+        let url =
+            fake_enrollment_server(Reply::Refuse(5, "[0x000C0002] Invalid or expired OTP")).await;
+        let (_guard, buf) = capture_logs();
+        let err = call_join(&url).await.unwrap_err();
+        let status = status_of(err.as_ref());
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "[0x000C0002] Invalid or expired OTP");
+        let log = buf.text();
+        assert!(log.contains("JoinWithOtp RPC failed: code="), "{log}");
+        assert!(
+            log.contains("message=[0x000C0002] Invalid or expired OTP"),
+            "{log}"
+        );
+        assert_eq!(log.matches(HINT).count(), 1, "{log}");
+        assert!(log.contains(&format!("{HINT} [0x000C0002]")), "{log}");
+        assert!(!log.contains("ReconnectWithOtp"), "{log}");
+        println!(
+            "--- join refusal, the agent's log ---\n{log}-------------------------------------"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_reconnect_refusal_logs_the_hint_and_returns_the_status_unchanged() {
+        let url =
+            fake_enrollment_server(Reply::Refuse(5, "[0x000C0003] Invalid or expired OTP")).await;
+        let (_guard, buf) = capture_logs();
+        let err = call_reconnect(&url).await.unwrap_err();
+        let status = status_of(err.as_ref());
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(status.message(), "[0x000C0003] Invalid or expired OTP");
+        let log = buf.text();
+        assert!(log.contains("ReconnectWithOtp RPC failed: code="), "{log}");
+        assert_eq!(log.matches(HINT).count(), 1, "{log}");
+        assert!(log.contains(&format!("{HINT} [0x000C0003]")), "{log}");
+        assert!(!log.contains("JoinWithOtp"), "{log}");
+        println!("--- reconnect refusal, the agent's log ---\n{log}-------------------------------------");
+    }
+
+    /// Every other failure of the two RPCs (the server family `0x000C....`) is logged as before and
+    /// gets no "ask an Admin" line: it would mislead (a database outage, a deleted server, a
+    /// malformed id are not cured by a new code). The error still reaches the caller unchanged.
+    #[tokio::test]
+    async fn real_other_failures_get_no_hint_in_join_and_reconnect() {
+        let others: [(u8, &'static str, tonic::Code); 5] = [
+            (
+                14,
+                "[0x000C0001] database unavailable",
+                tonic::Code::Unavailable,
+            ),
+            (
+                13,
+                "[0x000C000D] database operation failed",
+                tonic::Code::Internal,
+            ),
+            (5, "[0x000C000A] Cluster not found", tonic::Code::NotFound),
+            (5, "[0x000C000B] Server not found", tonic::Code::NotFound),
+            (
+                3,
+                "[0x000C000C] invalid cluster_id",
+                tonic::Code::InvalidArgument,
+            ),
+        ];
+        for (number, message, code) in others {
+            let url = fake_enrollment_server(Reply::Refuse(number, message)).await;
+            let (_guard, buf) = capture_logs();
+            let join = call_join(&url).await.unwrap_err();
+            let reconnect = call_reconnect(&url).await.unwrap_err();
+            for err in [&join, &reconnect] {
+                let status = status_of(err.as_ref());
+                assert_eq!((status.code(), status.message()), (code, message));
+            }
+            let log = buf.text();
+            assert!(log.contains("JoinWithOtp RPC failed"), "{log}");
+            assert!(log.contains("ReconnectWithOtp RPC failed"), "{log}");
+            assert!(log.contains(&format!("message={message}")), "{log}");
+            assert!(!log.contains("ask an Admin"), "{message}: {log}");
+            assert!(!log.contains("Invalid or expired code"), "{message}: {log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn real_success_is_unchanged_and_logs_no_failure() {
+        let join_body = JoinWithOtpResponse {
+            server_id: "srv-1".into(),
+            bootstrap_token: "tok-1".into(),
+            pinned_ip: String::new(),
+            cluster_name: "prod".into(),
+        };
+        let url =
+            fake_enrollment_server(Reply::Ok(prost::Message::encode_to_vec(&join_body))).await;
+        let (_guard, buf) = capture_logs();
+        let got = call_join(&url).await.expect("join must succeed");
+        assert_eq!(got, join_body);
+
+        let reconnect_body = ReconnectWithOtpResponse {
+            bootstrap_token: "tok-2".into(),
+        };
+        let url =
+            fake_enrollment_server(Reply::Ok(prost::Message::encode_to_vec(&reconnect_body))).await;
+        let got = call_reconnect(&url).await.expect("reconnect must succeed");
+        assert_eq!(got, reconnect_body);
+
+        let log = buf.text();
+        assert!(!log.contains("RPC failed"), "{log}");
+        assert!(!log.contains("ask an Admin"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
+    }
+
     #[test]
     fn custom_ca_unset_missing_and_present() {
         assert!(read_custom_ca("").is_none());
