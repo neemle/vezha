@@ -8436,11 +8436,9 @@ async fn qa_with_the_proxy_count_set_the_attacker_is_limited_and_the_agents_are_
             let mut refused = 0;
             for (call, over) in attacker.iter_mut().zip(over.iter_mut()) {
                 // a call that has ended is not polled again
-                if !*over {
-                    if let Some(status) = ended(call).await {
-                        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-                        *over = true;
-                    }
+                if !*over && let Some(status) = ended(call).await {
+                    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+                    *over = true;
                 }
                 refused += usize::from(*over);
             }
