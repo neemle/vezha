@@ -28,7 +28,15 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
+import { getApiErrorMessage } from '../../core/utils/type-guards';
+import {
+  MyRole,
+  roleAllows,
+  SERVER_ADMIN_ROLES,
+  SERVER_MANAGER_ROLES,
+} from '../../core/utils/server-roles';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
 
@@ -60,6 +68,7 @@ interface ContainerGroup {
 })
 export class ContainerListComponent implements OnInit, OnDestroy {
   private readonly serverService = inject(ServerService);
+  private readonly clusterService = inject(ClusterService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
   private readonly router = inject(Router);
@@ -80,6 +89,14 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   readonly searchTerm = signal('');
   readonly actionLoading = signal<string | null>(null);
   readonly pruneLoading = signal(false);
+
+  /** VEZHA-217: the caller's role in the server's cluster; null until known (or if it failed). */
+  private readonly myRole = signal<MyRole | null>(null);
+  /** Start / stop / restart and prune images: the backend's Manager gate (0x000B000A). */
+  readonly canControl = computed(() => roleAllows(this.myRole(), SERVER_MANAGER_ROLES));
+  /** Logs (0x000B000C) and exec (0x000B0009): the backend's Admin gate. */
+  readonly canReadLogs = computed(() => roleAllows(this.myRole(), SERVER_ADMIN_ROLES));
+  readonly canExec = computed(() => roleAllows(this.myRole(), SERVER_ADMIN_ROLES));
 
   readonly logsVisible = signal(false);
   readonly logsLoading = signal(false);
@@ -221,9 +238,13 @@ export class ContainerListComponent implements OnInit, OnDestroy {
                 this.message.error(result.error || 'Prune failed');
               }
             },
-            error: () => {
+            error: (err: unknown) => {
               this.pruneLoading.set(false);
-              this.message.error('Prune failed');
+              this.message.error(
+                err instanceof HttpErrorResponse
+                  ? getApiErrorMessage(err.error, 'Prune failed')
+                  : 'Prune failed',
+              );
             },
           });
       },
@@ -249,8 +270,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
         error: (err: unknown) => {
           this.actionLoading.set(null);
           if (err instanceof HttpErrorResponse) {
-            const body = err.error as { error?: string } | null;
-            this.message.error(body?.error || `Container ${action} failed`);
+            this.message.error(getApiErrorMessage(err.error, `Container ${action} failed`));
           } else {
             this.message.error(`Container ${action} failed`);
           }
@@ -268,9 +288,14 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           this.logsLoading.set(false);
           this.logsContent.set(result.output || result.error || 'No logs available');
         },
-        error: () => {
+        error: (err: unknown) => {
           this.logsLoading.set(false);
-          this.logsContent.set('Failed to load logs');
+          // The server's own text (e.g. the 403 of the Admin gate), not a blanket failure.
+          this.logsContent.set(
+            err instanceof HttpErrorResponse
+              ? getApiErrorMessage(err.error, 'Failed to load logs')
+              : 'Failed to load logs',
+          );
         },
       });
   }
@@ -295,6 +320,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
         next: (server) => {
           this.server.set(server);
           this.loading.set(false);
+          this.loadMyRole(server.clusterId);
           this.connectSSE();
         },
         error: (err: unknown) => {
@@ -305,6 +331,20 @@ export class ContainerListComponent implements OnInit, OnDestroy {
             this.errorMessage.set('Failed to load server.');
           }
         },
+      });
+  }
+
+  /**
+   * VEZHA-217: which actions to offer. No answer (an error) offers none of the gated ones; the
+   * server decides in any case.
+   */
+  private loadMyRole(clusterId: string): void {
+    this.clusterService
+      .getMyRole(clusterId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (me) => this.myRole.set(me),
+        error: () => this.myRole.set(null),
       });
   }
 
