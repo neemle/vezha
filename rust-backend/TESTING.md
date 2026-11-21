@@ -3028,6 +3028,157 @@ QA of VEZHA-132 added and decided the following (tests in `alert_eval/tests/qa13
 The pure resolution is `parse_channel_selection` and `resolve_recipient_channels` (unit-tested with
 no database); the database tier tests fire real incidents and read what reached the NATS stub.
 
+### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
+
+A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The
+evaluator keeps ONE breach per rule and message (`triggers` is keyed by rule id), so when several
+label sets of one rule breach in the same message the choice between them decides the incident's
+level, its value (`avg_value` in the metadata, the event text and the NATS message) and its
+dimension (`dim_hash`, so also the cooldown key). VEZHA-47 pinned that the LAST breaching label
+set won, which reported a critical value as a warning whenever a warning label set came later;
+reversing the order of the metrics reversed the answer. The rule is now an explicit maximum
+(`is_worse_breach`, applied by `keep_worst_breach`), independent of the iteration order:
+
+1. the higher severity (critical over warning), whatever the distances;
+2. at equal severity, the larger breach distance: how far the average is past the threshold of
+   the level it reached (`|avg - threshold|`, for `Above` and `Below` alike);
+3. at an exact tie, the smaller dimension hash (`compute_dim_hash`, a string comparison), so the
+   same label set is reported in every order.
+
+A breach is replaced only by a strictly worse one. Single-label-set behaviour, the cooldown (per
+rule and dimension, VEZHA-110) and the auto-resolve are unchanged; a group incident takes the
+worst severity of its rules' triggers, so it now sees the worst label set of a rule too.
+
+Tests: `src/alert_eval/tests/worst112.rs` (plain: the fold in every order of up to three label
+sets, severity before distance, `Below`, the exact tie, the single breach, the fold per rule;
+database tier: the same through `evaluate` with the incident row, metadata, event and NATS
+message checked, and a group). The VEZHA-47 pin
+`a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last` was re-recorded
+from Warning at 85 to Critical at 99 (the only value that pinned last-wins). Its entry in
+`PINNED_QUESTIONABLE` of `http_characterization_alerts_tests.rs` was rewritten to say FIXED (QA).
+
+QA of VEZHA-112 (`src/alert_eval/tests/qa112.rs`), what the fold does at its edges and over
+several evaluations:
+
+- `Severity` has two levels (`Warn`, `Crit`); there is no info or unknown level to rank.
+- The breach distance is only ever compared at equal severity, and `triggers` holds the breaches
+  of ONE rule, so both distances are past the same threshold of the same metric: percent and
+  bytes never meet. Thresholds are `i32` and exact in `f64`; negative thresholds and values order
+  the same way (`Above` and `Below` alike).
+- A NaN average is no breach (`evaluate_threshold` answers `None`), so NaN never reaches the
+  fold; an infinite average is a breach of infinite distance (it wins, two of them tie on the
+  hash). The order uses `f64::total_cmp`, so it is total and antisymmetric even for a NaN
+  distance that could only come from a future caller. Telemetry ingest already drops a metric
+  whose value is not finite (`filter_metrics` in `telemetry_ingest`), so an
+  infinite average can only come from a window sum that overflows `f64`.
+- Two label sets that tie on severity, distance and dimension hash (the same label set twice in
+  a message, or a `compute_dim_hash` collision, VEZHA-115) are one to the fold: the first one
+  held stays.
+- OWNER NOTE, behaviour consequences of the worst-wins rule, not defects and not redesigned here:
+  1. The cooldown is per rule and label set (VEZHA-110) and the reported label set is the worst
+     one, so when the worst label set ALTERNATES between evaluations each of them opens its own
+     incident (the first is still open) and then stays silent for its own cooldown: the incidents
+     are bounded by the number of label sets per cooldown, not one per evaluation, so the
+     alternation does not flap. A later different worst label set does open a new incident.
+  2. One incident per rule and message means a breaching label set that is never the worst gets
+     no incident while a worse one keeps being the worst, even after the worse one's incident is
+     inside its cooldown: a warning next to a critical label set is not reported until the
+     critical one stops breaching (before VEZHA-112 the LATER label set was reported and the
+     critical one was the hidden one). Reporting every breaching label set, or the next worst
+     one while the worst is in its cooldown, would be a change to how `evaluate` fires incidents
+     (one per label set) and is a product decision.
+  3. A group incident carries no value and no dimension: it takes the worst severity of its
+     rules' worst breaches, so a group whose rule has a critical and a later warning label set
+     is now Critical (was Warning). Its metadata is only the group id, it publishes no
+     `vezha.incident.started`, and its notification names the severity.
+  4. Auto-resolve (VEZHA-113) only asks whether the rule has ANY breach in the message, so it is
+     unchanged: with the worst label set quiet and another still breaching, the incident of the
+     first stays open.
+- Single-label-set evaluations were compared between the tip and this branch with the same
+  inputs (incident rows, events, NATS messages, snapshots, the resolve path, a group): identical
+  (a temporary differential test, not kept).
+
+### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
+
+VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts
+are cheap, so N accounts were N x 30 mails a day from the platform's own SMTP identity (reproduced on the tip: three
+accounts, one client address, one victim domain, 90 of 90 `send-otp` mails delivered). How accounts come to exist and
+what mails the platform sends (read from `main.rs`, `notify.rs` and `stack/vezha-realm.json`, read-only):
+
+| Path | What it does | Gate today |
+| --- | --- | --- |
+| Keycloak self-registration (the realm file has `registrationAllowed: true`) | the visitor registers at Keycloak, signs in, and `oidc_exchange` -> `ensure_oidc_user_for_access_token` creates the `app_users` row at the first sign-in | Keycloak only. The realm file sets no `verifyEmail`, no captcha, no brute-force or registration rate limit and no `smtpServer`: an account needs no confirmed mailbox. OWNER-SIDE (realm file, not changed here) |
+| `POST /api/auth/register` | creates the Keycloak user through the admin API, then signs in | off unless `ALLOW_SELF_SERVE_REGISTRATION` is truthy (403 `0x00010012`); 1 request per 5 s per client address (`enforce_auth_rate_limit`, the `client_ip` policy); no mail verification, no captcha |
+| cluster invitation (`POST .../members`) | writes a `cluster_invitations` row for an address that has no account yet; sends NO mail; the invited person registers by one of the paths above | needs a cluster Admin |
+
+| Mail sender | Recipient | Trigger | Bound |
+| --- | --- | --- | --- |
+| `send_channel_otp` (`POST /api/notifications/channels/{id}/send-otp`) | any address a signed-in member typed into one of its Email channels (a THIRD PARTY's address) | the member | the VEZHA-201 caps (per user 30 a day `0x0006001C`, per address 3 an hour and 10 a day `0x00060019`, unverified channels per user 10 `0x0006001A`, lifetime failures per channel `0x0006001B`, the 2-minute resend guard `0x0006000F`) and the three limits below |
+| the notification worker (`notify.rs`, `send_email_within`) | the VERIFIED Email channels of a rule's creator (an address that passed the code above) | an incident | the 8-in-flight bound and the 20 s delivery bound (VEZHA-134); no rate limit |
+| Keycloak's own mails (verify e-mail, reset password) | the account's address | the visitor | none configured in the realm file (no `smtpServer`), so Keycloak sends none; if the owner sets one, it is ANOTHER sender with its own limits |
+
+The only path where an attacker chooses the recipient is `send-otp`, so the limits are on it. Three additive limits
+(`src/verification_mail_guard.rs`, module comment), checked after the existing cooldown and lock checks, before the code is
+stored and before anything is sent, cheapest first: per source, per recipient domain, global. A request one of them refuses
+takes nothing from the others and nothing from the per-user allowance (taken after them); what they took is given back when
+the per-user or the per-address cap then refuses the request. Each refusal is a 429 with a fixed text (no digit, no
+address, no count) and `Retry-After: 3600`; the 429 codes are in `swagger.json` (`0x0006001D`..`0x0006001F`) and the swagger
+consistency tests.
+
+| Limit | Default | Setting (0 = off) | Where counted | Code |
+| --- | --- | --- | --- | --- |
+| per client address: requests an hour (fixed window from the first request) | 20 | `VERIFICATION_MAIL_PER_IP_PER_HOUR` | memory, per process, at most 10,000 entries | `0x0006001D` |
+| per recipient domain: mails a day (fixed window from the first mail; `googlemail.com` is `gmail.com`, a sub-domain is another domain) | 50 | `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` | memory, per process, at most 10,000 entries | `0x0006001E` |
+| global: verification mails the platform sends in a UTC day | 2000 | `VERIFICATION_MAIL_DAILY_CEILING` | database, one counter row per UTC day (`email_verification_daily_total`, the rows of the last week), one statement checks and counts, so every replica agrees | `0x0006001F` |
+
+The settings are read at start like `TRUSTED_PROXY_COUNT`: unset or blank is the default, a whole number from 0 to 1,000,000
+is taken, anything else stops the start. The client address is `ClientIpPolicy::limit_key` (the rule of the enrolment-code
+limit, VEZHA-230, and the ingress stream limits, VEZHA-170): the TCP peer, or the `TRUSTED_PROXY_COUNT`th entry of
+`X-Forwarded-For` counted from the right, an IPv6 caller as its /64; a header value the caller wrote is never a key. A caller
+that cannot be told apart (`TRUSTED_PROXY_COUNT` 0 behind a proxy, or the proxy's entry missing) has NO per-source limit and
+that is logged once per ten minutes; the domain, user and global limits still apply. One warning per window of a limit when
+it trips (the limit, the user id and, for the domain, the domain; never an address or a count); the process counters
+(`refused` per limit, `indistinct`) are in the guard and the log line, not in `/metrics`. The clock of every decision is
+`VerificationMailGuard::now` (a test moves it with `advance_clock_for_test`).
+
+Tests: `verification_mail_guard_tests.rs` (no database: the settings and a typo stopping the start, the windows, the bounded
+tables, the source key for every proxy count and a forged header, the domain key, the 429s and `Retry-After`, the day start,
+the warn-once rule, the swagger codes) and, in `http_characterization_alerts_tests.rs` (database tier): the three-accounts
+case, the forged-header and IPv6 source cases, the ceiling and its UTC midnight rollover, twenty parallel sends against a
+ceiling of fifteen, the victim-domain case, the give-back when the address or the user cap refuses, a normal user, all limits
+off, the schema script and the week of rows. Planted failures that these catch (run once, not kept): no ceiling, the source
+keyed by the first (forgeable) `X-Forwarded-For` entry, an unbounded table.
+
+Not covered, and owner-side: the in-memory limits are per process (R replicas give an attacker R times the source and domain
+budgets; the ceiling and the per-user and per-address caps are shared); the windows are fixed, not sliding (a burst of up to
+twice the limit across a window edge); a large public provider's domain (`gmail.com`) is ONE domain for the whole platform,
+so 50 a day is the platform's total for it at the default (raise the setting where many members use one); the per-domain
+key does not fold sub-domains, Unicode or punycode spellings (the ceiling and the per-user cap bound those); accounts
+themselves are still free to create: the real fix is at registration (Keycloak: verify the e-mail before the account may sign
+in, a captcha and registration rate limits, or turn self-registration off where it is not needed, and the SMTP provider's own
+sending limits); one account can still hold the whole ceiling for a day (a denial of verification mail to everybody else until
+00:00 UTC; the per-source budget and the per-user cap bound how fast), which is the price of a ceiling.
+
+QA of VEZHA-235 (read this before relying on the per-source budget). (1) OWNER ACTION, the per-source budget is INERT in
+the production stack as it is checked in: `stack/stack.env` has `VEZHA_TRUSTED_PROXY_COUNT` commented out and the
+`TRUSTED_PROXY_COUNT` line of the business-api service in `stack/stack.yml` is commented out, so behind Traefik every
+request carries `X-Forwarded-For` while the count is 0; `ClientIpPolicy::limit_key` then says the caller cannot be told
+apart and the budget is skipped (one warning per ten minutes names it, and the business-api start logs one information line,
+`VerificationMailLimits::startup_note`, when the budget is on and the count is 0). The same holds for a deployment that really is
+direct: a caller that adds an `X-Forwarded-For` header of its own is not limited per source (the rule of the enrolment limit,
+VEZHA-230, taken over on purpose). Until the owner sets `VEZHA_TRUSTED_PROXY_COUNT=1` (one proxy, Traefik) in both places the
+protection in production is the per-domain budget, the per-user cap and the global ceiling. (2) Fixed in the QA: an entry
+that a refused request took and gave back stayed in the table at zero, so a caller whose requests were all refused later
+(its per-user cap used up, the address cap, the ceiling) could fill a table of 10,000 keys at no cost and evict a victim
+domain's window; an emptied window is now dropped (`WindowTable::give_back`), and only requests that are let through add
+entries. What is left, bounded: with the ceiling off, a caller can still evict the oldest windows with 10,000 mails really
+sent (the per-user cap of 30 a day per account and the other limits bound the rate; with the default ceiling of 2000 a day
+it cannot fill the table in a day). (3) Pinned decisions: a mail the SMTP server refuses or that times out KEEPS its slot in
+the ceiling, the source and the domain budget (an attempt counts, like the VEZHA-201 caps); when the database cannot answer
+the ceiling's statement the request is REFUSED with the ordinary `0x00FF0002` and what the in-memory limits took is given
+back (fail closed, no hang). (4) Not folded, owner note: an internationalised domain written in Unicode and in punycode are
+two keys of the domain budget, as is a sub-domain of a victim domain; the ceiling and the user cap bound those.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):
