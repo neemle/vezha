@@ -7,7 +7,8 @@ import { signal } from '@angular/core';
 /**
  * Lines of scrollback each xterm instance retains, set explicitly (xterm's own
  * default is 1000). The buffer now survives reconnects, so it must stay
- * bounded: 5000 lines of a wide terminal is a few MB, and the oldest lines are
+ * bounded: xterm keeps about 12 bytes per cell, so 5000 lines of a 200-column
+ * terminal is roughly 12 MB per open terminal, and the oldest lines are
  * dropped first.
  */
 export const TERMINAL_SCROLLBACK_LINES = 5000;
