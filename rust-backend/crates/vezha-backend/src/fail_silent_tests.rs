@@ -157,6 +157,18 @@ async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
         "every one of the four lines was counted ({before} -> {})",
         failures()
     );
+    // the counter is process-wide (other tests move it); the log of THIS test (a current-thread
+    // runtime: the writer task logs on this thread) holds exactly one ERROR line per row
+    let logged = log
+        .text()
+        .lines()
+        .filter(|line| {
+            line.contains("ERROR")
+                && line.contains("TerminalCommand")
+                && line.contains("audit row NOT written")
+        })
+        .count();
+    assert_eq!(logged, 4, "one logged failure per row: {}", log.text());
     assert!(audit.cmd_buf.is_empty(), "the terminal's buffer is its own");
     audit.feed(b"ls");
     assert_eq!(audit.cmd_buf.trim(), "ls", "the session keeps taking lines");
