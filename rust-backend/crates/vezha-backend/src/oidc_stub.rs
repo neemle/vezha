@@ -47,9 +47,10 @@
 //!    table is returned by `ensure_oidc_user_db` with the legacy
 //!    `is_platform_admin` flag before any claim sync, so on that first
 //!    request the claim has not taken over yet. (writes DB)
-//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at FROM
+//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at, is_admin FROM
 //!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
-//!    **403 0x00010017**. (reads: DB only; NO claim is involved. With no
+//!    **403 0x00010017**. (reads: DB only; NO claim is involved; the stored `is_admin`
+//!    it also returns is only used by the session watchdog, VEZHA-219. With no
 //!    business DB - the in-memory mode - nothing is checked and it passes.
 //!    When the pool cannot get a connection or the query fails the request is
 //!    REFUSED: **503 0x00010028**, for every user (VEZHA-96; it used to pass,
