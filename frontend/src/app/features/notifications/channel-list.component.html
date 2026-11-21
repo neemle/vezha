@@ -146,6 +146,15 @@
                           [disabled]="verifyingOtp()"
                           (click)="verifyOtp(channel.id)">{{ 'notifications.verify' | translate }}</button>
                 </div>
+                @if (codeWasRejected(channel.id)) {
+                  <!-- 400 0x00060014 is "wrong OR expired" (the backend does not say which): an
+                       expired code is cleared by a new one, so the box offers it (VEZHA-202 QA). -->
+                  <button nz-button nzType="link" nzSize="small" class="resend-link"
+                          [disabled]="sendingOtp()"
+                          (click)="sendOtp(channel)">
+                    {{ 'notifications.sendNewCode' | translate }}
+                  </button>
+                }
               } @else {
                 <button nz-button nzType="dashed" nzSize="small"
                         [disabled]="sendingOtp()"

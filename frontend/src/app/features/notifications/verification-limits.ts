@@ -47,6 +47,15 @@ export const CODE_USED_UP_CODE = '0x00060018';
  */
 export const RESEND_GUARD_CODE = '0x0006000F';
 
+/**
+ * 400 `0x00060014` on verify-otp: "invalid or expired verification code". The backend answers a
+ * wrong code, an expired one (over 10 minutes) and a missing one the same way on purpose, so the
+ * page cannot tell them apart. A NEW code helps in the expired and missing cases and harms nobody
+ * in the wrong one, so after this answer the code box gets a "send a new code" link (without it an
+ * expired code left the box open and no way to a new code until the page was reloaded).
+ */
+export const WRONG_CODE_CODE = '0x00060014';
+
 export const VERIFICATION_LIMITS: Readonly<Record<string, VerificationLimit>> = {
   // per destination address (3 mails an hour, 10 a day), sent on send-otp
   '0x00060019': { messageKey: 'notifications.limit.address', locksChannel: false },

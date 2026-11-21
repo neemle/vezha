@@ -29,6 +29,7 @@ import {
 import {
   CODE_USED_UP_CODE,
   RESEND_GUARD_CODE,
+  WRONG_CODE_CODE,
   VERIFICATION_LIMITS,
   VERIFICATION_LOCK_MS,
   VerificationLimit,
@@ -85,6 +86,13 @@ export class ChannelListComponent implements OnInit, OnDestroy {
    * send button is shown again, which does the same thing).
    */
   readonly codeUsedUpChannelIds = signal<ReadonlySet<string>>(new Set());
+  /**
+   * Channels whose last typed code got the 400 `0x00060014` ("invalid or expired"; the page cannot
+   * tell the two apart, see `WRONG_CODE_CODE`). The code box stays open and shows a "send a new
+   * code" link, because an expired code is cleared by a new one. Dropped when a code is sent, a
+   * lockout closes the box, or the channel is verified.
+   */
+  readonly codeRejectedChannelIds = signal<ReadonlySet<string>>(new Set());
 
   private linkPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -221,6 +229,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
           this.verifyingOtp.set(false);
           this.verifyingChannelId = '';
           this.otpCode = '';
+          this.clearRejected(channelId);
           this.message.success('Channel verified');
           this.loadChannels();
         },
@@ -237,6 +246,9 @@ export class ChannelListComponent implements OnInit, OnDestroy {
             if (usedUp) {
               // The code can not be compared any more, but a new one can be asked for.
               this.markCodeUsedUp(channelId);
+            } else if (err.status === 400 && getApiErrorCode(err.error) === WRONG_CODE_CODE) {
+              // Wrong or expired: keep the box, add the way to a new code.
+              this.codeRejectedChannelIds.update((ids) => new Set(ids).add(channelId));
             }
             this.message.error(
               this.verificationLimitText(err, limit) ??
@@ -263,7 +275,21 @@ export class ChannelListComponent implements OnInit, OnDestroy {
     return err.status === 429 && getApiErrorCode(err.error) === CODE_USED_UP_CODE;
   }
 
+  /** True while the code box of this channel shows the "send a new code" link (0x00060014 seen). */
+  codeWasRejected(channelId: string): boolean {
+    return this.codeRejectedChannelIds().has(channelId);
+  }
+
+  private clearRejected(channelId: string): void {
+    this.codeRejectedChannelIds.update((ids) => {
+      const next = new Set(ids);
+      next.delete(channelId);
+      return next;
+    });
+  }
+
   private markCodeUsedUp(channelId: string): void {
+    this.clearRejected(channelId);
     this.codeUsedUpChannelIds.update((ids) => new Set(ids).add(channelId));
     if (this.verifyingChannelId === channelId) {
       this.verifyingChannelId = '';
@@ -273,6 +299,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
 
   /** A send succeeded: forget the 24 h lock and the used-up code of this channel. */
   private unlockChannel(channelId: string): void {
+    this.clearRejected(channelId);
     this.lockedChannelIds.update((ids) => {
       const next = new Map(ids);
       next.delete(channelId);
@@ -300,6 +327,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
     this.lockedChannelIds.update((ids) =>
       new Map(ids).set(channelId, Date.now() + VERIFICATION_LOCK_MS),
     );
+    this.clearRejected(channelId);
     // The lock supersedes a used-up code: no code, new or old, helps while it runs.
     this.codeUsedUpChannelIds.update((ids) => {
       const next = new Set(ids);

@@ -181,12 +181,132 @@ describe('ChannelListComponent resend after a lockout (VEZHA-202)', () => {
       },
     );
 
-    it('a wrong code (400 0x00060014) leaves the code box open and offers no resend', () => {
+    it('a wrong code (400 0x00060014) leaves the code box open; the used-up button is not shown', () => {
       failVerify('0x00060014', 400);
 
       expect(resendButtons().length).toBe(0);
       expect(el().querySelectorAll('.otp-input').length).toBe(1);
       expect(lastError()).toBe(BACKEND_TEXT);
+    });
+  });
+
+  // QA decision (VEZHA-202): the backend answers a wrong, an expired (over 10 minutes) and a
+  // missing code with the same 400 0x00060014, so the page cannot tell them apart. A new code
+  // helps in two of the three and harms nobody in the third, so the open code box gets a
+  // "send a new code" link after that answer (before, an expired code left the box open with no
+  // way to a new code until the page was reloaded).
+  describe('after a wrong or expired code (400 0x00060014) the code box offers a new code', () => {
+    const WRONG = '0x00060014';
+    const links = () => el().querySelectorAll<HTMLButtonElement>('.resend-link');
+
+    it('shows ONE link beside the open code box, once, with a single toast', () => {
+      failVerify(WRONG, 400);
+
+      expect(links().length).toBe(1);
+      expect(links()[0].textContent).toContain(en.notifications.sendNewCode);
+      expect(el().querySelectorAll('.otp-input').length).toBe(1);
+      expect(resendButtons().length).toBe(0);
+      expect(component.codeWasRejected('ch-email')).toBe(true);
+      expect(component.codeWasRejected('ch-email-2')).toBe(false);
+      expect(message.error).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not shown before any code was rejected', () => {
+      component.verifyingChannelId = 'ch-email';
+      fixture.changeDetectorRef.markForCheck();
+      fixture.detectChanges();
+
+      expect(el().querySelectorAll('.otp-input').length).toBe(1);
+      expect(links().length).toBe(0);
+    });
+
+    it('a click sends a new code for that channel; on success the link is gone and the box is fresh', () => {
+      failVerify(WRONG, 400);
+      service['sendVerifyOtp'].mockReturnValue(of({ message: 'sent' }));
+
+      links()[0].click();
+      fixture.changeDetectorRef.markForCheck();
+      fixture.detectChanges();
+
+      expect(service['sendVerifyOtp']).toHaveBeenCalledTimes(1);
+      expect(service['sendVerifyOtp']).toHaveBeenCalledWith('ch-email');
+      expect(links().length).toBe(0);
+      expect(el().querySelectorAll('.otp-input').length).toBe(1);
+      expect(component.otpCode).toBe('');
+      expect(message.success).toHaveBeenCalledTimes(1);
+    });
+
+    it('in flight the link is disabled and a second send is not made', () => {
+      failVerify(WRONG, 400);
+      const pending = new Subject<{ message: string }>();
+      service['sendVerifyOtp'].mockReturnValue(pending);
+
+      links()[0].click();
+      fixture.detectChanges();
+      expect(links()[0].disabled).toBe(true);
+      component.sendOtp(emailChannel);
+
+      expect(service['sendVerifyOtp']).toHaveBeenCalledTimes(1);
+    });
+
+    it('a resend refused as "wait" keeps the link and says to wait', () => {
+      failVerify(WRONG, 400);
+      service['sendVerifyOtp'].mockReturnValue(throwError(() => apiError(RESEND_GUARD, 400)));
+
+      links()[0].click();
+      fixture.detectChanges();
+
+      expect(lastError()).toBe(en.notifications.limit.resendWait);
+      expect(links().length).toBe(1);
+      expect(el().querySelectorAll('.otp-input').length).toBe(1);
+    });
+
+    it('only the exact 400 0x00060014 adds the link: other codes and other statuses do not', () => {
+      failVerify('0x00FF0006', 400);
+      expect(links().length).toBe(0);
+      failVerify(WRONG, 500);
+      expect(links().length).toBe(0);
+      failVerify(WRONG, 429);
+      expect(links().length).toBe(0);
+    });
+
+    it('a used-up code replaces the link by the used-up note and button', () => {
+      failVerify(WRONG, 400);
+      expect(links().length).toBe(1);
+
+      failVerify(USED_UP);
+
+      expect(links().length).toBe(0);
+      expect(resendButtons().length).toBe(1);
+      expect(component.codeWasRejected('ch-email')).toBe(false);
+    });
+
+    it('the 24 h lock removes the link and shows no button at all', () => {
+      failVerify(WRONG, 400);
+
+      failVerify(LOCKED);
+
+      expect(links().length).toBe(0);
+      expect(resendButtons().length).toBe(0);
+      expect(el().querySelectorAll('.verify-locked').length).toBe(1);
+      expect(component.codeWasRejected('ch-email')).toBe(false);
+    });
+
+    it('verifying the channel drops the mark', () => {
+      failVerify(WRONG, 400);
+      service['verifyChannelOtp'].mockReturnValue(of({ ...emailChannel, verified: true }));
+      component.otpCode = '123456';
+      component.verifyOtp('ch-email');
+
+      expect(component.codeWasRejected('ch-email')).toBe(false);
+    });
+
+    it('the link is a real button with a text label (not icon-only) in uk too', () => {
+      TestBed.inject(TranslateService).use('uk');
+      failVerify(WRONG, 400);
+
+      expect(links()[0].tagName).toBe('BUTTON');
+      expect(links()[0].textContent?.trim()).toContain(uk.notifications.sendNewCode);
     });
   });
 
