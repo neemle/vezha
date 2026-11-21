@@ -702,7 +702,7 @@ an agent that is really connected to the hub.
   `the_unified_otps_row_of_a_join_or_reconnect_mint_is_logged_when_it_fails_and_never_swallowed` and
   `every_insert_into_otps_in_production_code_has_its_result_handled` (source pins), `the_error_chain_of_a_warning_names_every_cause_in_order` (the helper). Not rate limited: a mint is
   an authenticated Admin or Owner call, one warning per call (as the neighbouring housekeeping warning of the
-  channel delete); the start-up hydration still ignores a failed read of `otps` (`if let Ok`), out of scope.
+  channel delete); the start-up hydration still ignores a failed read of `otps` (`if let Ok`), out of scope. Also out of scope and found by the QA with a real CHECK constraint on `cluster_join_otps`: a failed LEGACY statement (the real mint, answered 500) goes through `db_error`, which logs the driver error with `{:?}`, and the Debug form carries the DETAIL (`Failing row contains (<cluster>, <code>, ...)`); no constraint of that kind exists today (the failures that happen, a lost connection or a vanished cluster, carry no code), but `db_error` is shared by hundreds of statements and a fix belongs in its own item.
 
   **Open owner decision (part 1, NOT done, no code or migration ships for it).** A join or reconnect code that a
   Viewer or Manager minted before the VEZHA-197 deploy stays valid for up to 10 minutes after it was minted (the
