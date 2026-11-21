@@ -6176,8 +6176,11 @@ async fn generate_join_otp(
             .await
             .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
         // Write to unified otps table (enrolment reads only the legacy table; the count is
-        // reset here too so the two rows never disagree)
-        let _ = client
+        // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
+        // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
+        // enrolment reads, is stored), but it is no longer swallowed: the warning names the
+        // cluster and the database's error, never the code.
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('cluster_join', $1, $2, $3) \
@@ -6185,7 +6188,10 @@ async fn generate_join_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&cluster_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(%e, %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
+        }
 
         let mut store = state.store.write().await;
         store.otps.insert(
@@ -6293,8 +6299,8 @@ async fn generate_reconnect_otp(
             )
             .await
             .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
-        // Write to unified otps table (see the join route)
-        let _ = client
+        // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('server_reconnect', $1, $2, $3) \
@@ -6302,7 +6308,10 @@ async fn generate_reconnect_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&server_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(%e, %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
+        }
 
         let mut store = state.store.write().await;
         store.otps.insert(
