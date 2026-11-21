@@ -249,3 +249,28 @@ impl Drop for VncManager {
         }
     }
 }
+
+#[cfg(test)]
+impl VncManager {
+    async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod repro_tests {
+    use super::*;
+
+    /// VEZHA-222 reproduction against the unfixed tip: a session whose stop never
+    /// arrives is never reaped. Expected (after the fix): gone. Actual: stays, wake-lock held.
+    #[tokio::test]
+    async fn orphaned_session_is_reaped() {
+        let (tx, _rx) = mpsc::channel::<AgentToServer>(64);
+        let mgr = VncManager::new(tx);
+        mgr.start_session("orphan", 50, 10).await;
+        assert_eq!(crate::wake_lock::test_held::held(), 1);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(mgr.session_count().await, 0, "orphaned VNC session still registered");
+        assert_eq!(crate::wake_lock::test_held::held(), 0, "wake-lock still held");
+    }
+}

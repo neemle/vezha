@@ -155,6 +155,8 @@ pub struct Guard {
 impl Guard {
     pub fn new() -> Self {
         imp::acquire();
+        #[cfg(test)]
+        test_held::HELD.with(|h| h.set(h.get() + 1));
         Self { _private: () }
     }
 }
@@ -162,5 +164,24 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         imp::release();
+        #[cfg(test)]
+        test_held::HELD.with(|h| h.set(h.get().saturating_sub(1)));
+    }
+}
+
+/// Test-only observation of the guards alive on the current thread. The real
+/// wake-lock is a Windows-only OS call and a no-op on Linux, so the agent tests
+/// (which run on Linux) count the guards instead. Thread-local: every
+/// `#[tokio::test]` runs on its own thread, so parallel tests do not see each
+/// other's guards.
+#[cfg(test)]
+pub(crate) mod test_held {
+    use std::cell::Cell;
+    thread_local! {
+        pub(super) static HELD: Cell<usize> = const { Cell::new(0) };
+    }
+    /// Number of live `Guard`s created on this thread.
+    pub(crate) fn held() -> usize {
+        HELD.with(|h| h.get())
     }
 }
