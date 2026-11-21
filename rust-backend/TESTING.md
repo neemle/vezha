@@ -751,6 +751,31 @@ drop the result; since VEZHA-83 (`vacuum_gate.rs`, the tests in `vacuum_gate_tes
   running values are in every log line). The counters are not in the `/metrics` scrape (that
   would change the recorded snapshot of that route); exposing them is an owner decision.
 - The state is process memory: two backend replicas could run two vacuums at once.
+- **The run's connection is the pool's connection string, the pool's way**: the same
+  `connect_postgres_within` (same `NoTls`, same normalisation, so the same `sslmode` behaviour) with
+  the pool's own `conn_str`, so whatever reaches the pool reaches the run. A connect failure is
+  logged with the driver's text (`failed to connect to metrics-vacuum database: ...`), which carries
+  neither the connection string nor the password (tested for refused, unresolvable and both
+  spellings of the string); the connection string is not logged anywhere on this path. The session
+  settings are `SET` on that connection only (before the statement, outside a transaction); a test
+  shows the shared pool's `statement_timeout` / `lock_timeout` unchanged during and after a run and
+  the run's backend closed when it ends.
+- **A cooling metrics pool (VEZHA-214) does not change the answer**: the route never asks the pool,
+  so with the pool in its hold-off the answer is still the 202 it always was; the run makes ONE
+  connect attempt of its own (10 s bound), logs its failure, and starts the interval like any other
+  ended run, so a loop of calls during an outage costs one attempt per 30 minutes, not one per call.
+  Without a metrics database the route is still the 500 `0x00080029` and the gate is not touched.
+
+Owner notes (not implemented here): a run that ends by a failure holds the retry back for the whole
+interval (30 minutes), including a failure that held no lock at all (the connect failed during an
+outage): the interval protects the table from back-to-back
+exclusive-lock waits, and a failed run may have queued such a request for up to the 30 s lock wait,
+so it is counted the same as a completed run; the price is that an administrator must wait out the
+interval after a transient connect failure (restart of the backend clears it). Whether a failure
+before the statement started should be exempt is the owner's decision. The tokio backstop drops the
+connection but a server only notices a closed client between statements: only `statement_timeout`
+cancels the statement on the server (the backstop frees the permit, not the database), and a
+cancel from outside (`pg_cancel_backend`, SQLSTATE 57014) is counted as a timeout too.
 
 Owner note (not implemented here): the real fix is a maintenance strategy that does not lock the
 table: a plain `VACUUM` (no rewrite, no exclusive lock), `pg_repack`, or the TimescaleDB compression

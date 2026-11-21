@@ -408,3 +408,232 @@ fn a_success_is_logged_with_the_elapsed_time() {
     assert!(text.contains("completed=1"), "{text}");
     assert_eq!(counts(&gate).completed, 1);
 }
+
+// ---------------------------------------------------------------------------
+// QA (VEZHA-83): the atomicity of the decision, the runtime going away, the window between the
+// claim and the task
+// ---------------------------------------------------------------------------
+
+/// A gate with the test limits that has just finished one run, and its clock.
+fn gate_after_one_run() -> (Arc<VacuumGate>, ManualClock) {
+    let (gate, clock) = gate(test_limits());
+    let mut first = gate.try_begin().expect("first run");
+    first.finish(Outcome::Completed);
+    drop(first);
+    (gate, clock)
+}
+
+/// Two calls at the very edge of the interval: the interval check and the in-flight check are
+/// ONE decision under one lock, so exactly one is admitted and the other is told a run is in
+/// flight (not "too soon": by then the edge has passed).
+#[test]
+fn two_calls_at_the_exact_edge_of_the_interval_admit_exactly_one() {
+    for _ in 0..300 {
+        let (gate, clock) = gate_after_one_run();
+        clock.advance(MIN_INTERVAL);
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (gate, barrier) = (gate.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.try_begin()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let refusals: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(results.len() - refusals.len(), 1, "exactly one permit");
+        assert_eq!(refusals, vec![&Refusal::AlreadyRunning]);
+    }
+}
+
+/// One millisecond short of the edge, with a third thread moving the clock across the edge while
+/// two calls decide: whichever way they interleave, at most one permit is ever handed out.
+#[test]
+fn the_clock_crossing_the_edge_during_two_calls_never_admits_both() {
+    for _ in 0..300 {
+        let (gate, clock) = gate_after_one_run();
+        clock.advance(MIN_INTERVAL - Duration::from_millis(1));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (gate, barrier) = (gate.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.try_begin().ok()
+                })
+            })
+            .collect();
+        let mover = {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                clock.advance(Duration::from_millis(1));
+            })
+        };
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        mover.join().unwrap();
+        let admitted = results.iter().filter(|r| r.is_some()).count();
+        assert!(admitted <= 1, "two permits at once");
+    }
+}
+
+/// Permits taken and given back by many threads with no interval at all: at no moment are two
+/// live. The release (which opens the gate) and a new claim race each other all the time here.
+#[test]
+fn claims_racing_releases_never_overlap() {
+    let limits = VacuumLimits {
+        min_interval: Duration::ZERO,
+        ..test_limits()
+    };
+    let (gate, _clock) = gate(limits);
+    let live = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (gate, live, total) = (gate.clone(), live.clone(), total.clone());
+            std::thread::spawn(move || {
+                for _ in 0..400 {
+                    if let Ok(mut permit) = gate.try_begin() {
+                        let before = live.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(before, 0, "a second permit while one is live");
+                        total.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        live.fetch_sub(1, Ordering::SeqCst);
+                        permit.finish(Outcome::Completed);
+                        drop(permit);
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let admitted = total.load(Ordering::SeqCst);
+    assert!(admitted > 0);
+    assert_eq!(counts(&gate).started as usize, admitted);
+    assert_eq!(counts(&gate).completed as usize, admitted);
+}
+
+/// Sets a flag when it is dropped: a stand-in for the connection a run owns.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The runtime goes away while the task has never been polled (admitted, spawned, then the
+/// runtime shut down): the task and the permit it owns are dropped with it, so the gate is not
+/// "running" for the rest of the process, the run is counted as an abort and the work it would
+/// have done is dropped (its connection is closed).
+#[test]
+fn a_task_that_never_started_gives_the_gate_back_when_the_runtime_shuts_down() {
+    let (gate, clock) = gate(test_limits());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let work_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    {
+        // spawned from outside `block_on` on a current-thread runtime: nothing ever polls it
+        let _entered = runtime.enter();
+        let (flag, started) = (work_dropped.clone(), started.clone());
+        gate.spawn(move |_| {
+            let owned = DropFlag(flag);
+            async move {
+                let _owned = owned;
+                started.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<(), RunError>>().await
+            }
+        })
+        .expect("admitted");
+    }
+    assert_eq!(
+        gate.try_begin().err(),
+        Some(Refusal::AlreadyRunning),
+        "held while the runtime lives"
+    );
+    assert!(!work_dropped.load(Ordering::SeqCst));
+    drop(runtime);
+    assert_eq!(started.load(Ordering::SeqCst), 0, "it never ran");
+    assert!(work_dropped.load(Ordering::SeqCst), "its work was dropped");
+    let seen = counts(&gate);
+    assert_eq!((seen.started, seen.aborted, seen.completed), (1, 1, 0));
+    assert_eq!(gate.try_begin().err(), Some(Refusal::TooSoon), "released");
+    clock.advance(MIN_INTERVAL);
+    reopen(&gate, "after the runtime shut down");
+}
+
+/// The same for a run that is in flight (waiting on its database) when the runtime shuts down.
+#[test]
+fn a_run_in_flight_gives_the_gate_back_when_the_runtime_shuts_down() {
+    let (gate, clock) = gate(test_limits());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let work_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    {
+        let (gate, flag, started) = (gate.clone(), work_dropped.clone(), started.clone());
+        runtime.block_on(async move {
+            gate.spawn({
+                let started = started.clone();
+                move |_| {
+                    let owned = DropFlag(flag);
+                    async move {
+                        let _owned = owned;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<Result<(), RunError>>().await
+                    }
+                }
+            })
+            .expect("admitted");
+            until("the run to start", || started.load(Ordering::SeqCst) == 1).await;
+        });
+    }
+    assert_eq!(gate.try_begin().err(), Some(Refusal::AlreadyRunning));
+    drop(runtime);
+    assert!(work_dropped.load(Ordering::SeqCst));
+    let seen = counts(&gate);
+    assert_eq!((seen.started, seen.aborted), (1, 1));
+    clock.advance(MIN_INTERVAL);
+    reopen(&gate, "after the runtime shut down");
+}
+
+/// There is no window between the claim and the task owning it: whatever fails after the permit
+/// is taken and before the task holds it (building the work panics, there is no runtime to spawn
+/// on) drops the permit during the unwind, and the gate is not wedged.
+#[test]
+fn a_failure_between_the_claim_and_the_task_does_not_wedge_the_gate() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (gate, clock) = gate(test_limits());
+
+    // building the work panics, after the permit was taken
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        gate.spawn(|_| -> std::future::Ready<Result<(), RunError>> {
+            panic!("planted panic while building the work")
+        })
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(counts(&gate).aborted, 1);
+    assert_eq!(gate.try_begin().err(), Some(Refusal::TooSoon), "released");
+    clock.advance(MIN_INTERVAL);
+
+    // spawning panics (no runtime on this thread): the permit is in the future that was never
+    // handed over
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        gate.spawn(|_| async { Ok::<(), RunError>(()) })
+    }));
+    assert!(outcome.is_err(), "tokio::spawn needs a runtime");
+    assert_eq!(counts(&gate).aborted, 2);
+    clock.advance(MIN_INTERVAL);
+    reopen(&gate, "after a failed spawn");
+}

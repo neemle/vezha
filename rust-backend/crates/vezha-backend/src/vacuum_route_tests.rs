@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 
+use super::db_fault_harness::FaultyPostgres;
 use super::enrolment_otp_tests::capture_warnings;
 use super::http_harness::{HttpResponse, TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::TokenSpec;
@@ -334,6 +335,7 @@ async fn db_a_run_over_its_bound_is_cancelled_and_counted_as_a_timeout() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_the_wait_for_the_lock_is_bounded_separately() {
+    capture_warnings();
     let limits = VacuumLimits {
         lock_wait_limit: Duration::from_secs(1),
         ..test_limits()
@@ -341,8 +343,28 @@ async fn db_the_wait_for_the_lock_is_bounded_separately() {
     let rig = rig(limits).await;
     let holder = rig.hold_the_table().await;
 
+    let began = std::time::Instant::now();
     assert_eq!(rig.call().await.status, StatusCode::ACCEPTED);
     rig.until("the lock timeout", |c| c.failed == 1).await;
+    // the database's own lock timeout (SQLSTATE 55P03), well inside the 60 s run limit
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        began.elapsed()
+    );
+    let mut seen_cause = false;
+    for _ in 0..1000 {
+        seen_cause = capture_warnings().text().lines().any(|l| {
+            l.contains("metrics VACUUM FULL failed")
+                && l.contains("lock timeout")
+                && l.contains("SQLSTATE 55P03")
+        });
+        if seen_cause {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(seen_cause, "the failure line names the lock timeout");
     holder
         .batch_execute("COMMIT")
         .await
@@ -351,5 +373,269 @@ async fn db_the_wait_for_the_lock_is_bounded_separately() {
         rig.gate.counts().timed_out,
         0,
         "a lock timeout is not the statement timeout"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// QA (VEZHA-83)
+// ---------------------------------------------------------------------------
+
+/// The answer a caller who is not an admin gets does not depend on what the gate is doing: with a
+/// run in flight and right after one, anonymous is the same 401 and a plain user the same 403 as
+/// with an idle gate (same bytes, no `Retry-After`), and the gate never counted them. An admin
+/// who reaches a deployment without a metrics database gets the 500 of before, not the gate's
+/// state.
+#[tokio::test]
+async fn a_caller_who_is_not_an_admin_never_learns_what_the_gate_is_doing() {
+    let mut app = TestApp::in_memory().await;
+    let clock = ManualClock::new();
+    let gate = VacuumGate::new(test_limits(), clock.clock());
+    with_gate(&mut app, &gate);
+    let user = app.stub.mint(&TokenSpec::user("plain@vezha.test"));
+    let admin = admin_token(&app);
+
+    async fn answers(
+        app: &TestApp,
+        user: &str,
+    ) -> Vec<(StatusCode, axum::body::Bytes, Option<String>)> {
+        let mut out = Vec::new();
+        for token in [None, Some(user)] {
+            let response = post(app, token).await;
+            assert!(
+                response.headers.get("retry-after").is_none(),
+                "no hint about the gate"
+            );
+            let content_type = response
+                .headers
+                .get("content-type")
+                .map(|v| v.to_str().unwrap().to_string());
+            out.push((response.status, response.body.clone(), content_type));
+        }
+        out
+    }
+
+    let idle = answers(&app, &user).await;
+    assert_eq!(idle[0].0, StatusCode::UNAUTHORIZED);
+    assert_eq!(idle[1].0, StatusCode::FORBIDDEN);
+
+    let permit = gate.try_begin().expect("a run in flight");
+    assert_eq!(answers(&app, &user).await, idle, "while a run is in flight");
+    let refused = post(&app, Some(&admin)).await;
+    assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(refused.json()["code"], ERR_NO_METRICS_DB);
+
+    drop(permit);
+    assert_eq!(answers(&app, &user).await, idle, "right after a run");
+    let refused = post(&app, Some(&admin)).await;
+    assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(refused.json()["code"], ERR_NO_METRICS_DB);
+
+    let seen = gate.counts();
+    assert_eq!(
+        (seen.started, seen.refused_running, seen.refused_too_soon),
+        (1, 0, 0),
+        "nobody but the probe reached the gate"
+    );
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("addr").port()
+}
+
+/// A connect that fails (refused, unresolvable, in both spellings of the connection string)
+/// ends the run as a logged failure whose text names the cause and carries neither the password
+/// nor the connection string.
+#[tokio::test]
+async fn a_failed_connect_is_logged_without_the_password_or_the_connection_string() {
+    capture_warnings();
+    let tag = Uuid::new_v4().simple().to_string();
+    let secret = format!("Pw{tag}");
+    let user = format!("vacuser{tag}");
+    let port = closed_port();
+    let urls = [
+        format!("postgres://{user}:{secret}@127.0.0.1:{port}/metrics"),
+        format!("Host=127.0.0.1;Port={port};Database=metrics;Username={user};Password={secret}"),
+        format!("postgres://{user}:{secret}@unresolvable-{tag}.invalid:5432/metrics"),
+    ];
+    for url in urls {
+        let gate = VacuumGate::new(test_limits(), ManualClock::new().clock());
+        let work_url = url.clone();
+        gate.spawn(move |limits| vacuum_full_metric_samples(work_url, limits))
+            .expect("admitted");
+        for _ in 0..4000 {
+            if gate.counts().failed == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.counts().failed, 1, "the connect failed: {url}");
+
+        let cause = match vacuum_full_metric_samples(url.clone(), test_limits()).await {
+            Err(vacuum_gate::RunError::Failed(cause)) => cause,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        assert!(cause.contains("metrics-vacuum"), "the label: {cause}");
+        for secret_part in [secret.as_str(), url.as_str()] {
+            assert!(
+                !cause.contains(secret_part),
+                "leaked {secret_part}: {cause}"
+            );
+        }
+    }
+    // the process-wide capture holds every warning of every test: the password is in none
+    let log = capture_warnings().text();
+    assert!(log.contains("metrics VACUUM FULL failed"), "{log}");
+    assert!(!log.contains(&secret), "the password reached the log");
+}
+
+/// The metrics pool is cooling down after a failed reconnect (VEZHA-214): the call is answered as
+/// it always was (202, the route never asked the pool), and the gate does take the run, which
+/// makes ONE connect attempt of its own, fails, logs it without the credentials and starts the
+/// interval; the pool is not asked and makes no attempt. A second call is the gate's 429 and
+/// spawns no further attempt.
+#[tokio::test]
+async fn a_cooling_metrics_pool_is_answered_as_before_and_the_failed_run_is_one_attempt() {
+    capture_warnings();
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let tag = Uuid::new_v4().simple().to_string();
+    let secret = format!("Pw{tag}");
+    let url = format!("postgres://vacuser:{secret}@{}/fake", fake.addr());
+    let pool_clock = ManualClock::new();
+    let pool = PgPool::new(&url, "vacuum-cooling")
+        .await
+        .expect("the fake accepts the pool")
+        .with_reconnect_settings(
+            Duration::from_millis(500),
+            Duration::from_secs(3600),
+            pool_clock.clock(),
+        );
+    fake.cut();
+    for _ in 0..500 {
+        if pool.client.read().await.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pool.get().await.is_err(), "the reconnect is refused");
+    assert!(pool.get().await.is_err(), "and now the pool holds off");
+    let attempts = fake.accepted();
+
+    let mut app = TestApp::in_memory().await;
+    let gate = VacuumGate::new(test_limits(), ManualClock::new().clock());
+    let mut state = (*app.state).clone();
+    state.metrics_vacuum = gate.clone();
+    state.metrics_db = Some(pool);
+    app.router = build_router(Arc::new(state), false);
+    let token = admin_token(&app);
+
+    assert_eq!(post(&app, Some(&token)).await.status, StatusCode::ACCEPTED);
+    for _ in 0..4000 {
+        if gate.counts().failed == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(gate.counts().failed, 1, "the run's own connect failed");
+    assert_eq!(
+        fake.accepted(),
+        attempts + 1,
+        "one attempt of the run's own"
+    );
+
+    let second = post(&app, Some(&token)).await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second.json()["code"], ERR_TOO_SOON);
+    assert_eq!(fake.accepted(), attempts + 1, "the refusal made no attempt");
+    assert!(
+        !capture_warnings().text().contains(&secret),
+        "the password reached the log"
+    );
+}
+
+/// The run has a connection of its own, with its own session settings, and the shared metrics
+/// connection keeps its own: while the run waits on the table it is another backend than the
+/// pool's, the pool's `statement_timeout` / `lock_timeout` are what they were before, they are
+/// still those after the run, and the run's connection is gone when it ends.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_run_has_a_connection_of_its_own_and_its_settings_do_not_reach_the_shared_pool() {
+    let rig = rig(test_limits()).await;
+    let pool = rig.app.state.metrics_db.as_ref().expect("metrics pool");
+    async fn session(pool: &PgPool) -> (i32, String, String) {
+        let conn = pool.get().await.expect("a connection");
+        let row = conn
+            .query_one(
+                "SELECT pg_backend_pid(), current_setting('statement_timeout'), \
+                        current_setting('lock_timeout')",
+                &[],
+            )
+            .await
+            .expect("session");
+        (row.get(0), row.get(1), row.get(2))
+    }
+    let (pool_pid, statement_before, lock_before) = session(pool).await;
+    assert_eq!(
+        (statement_before.as_str(), lock_before.as_str()),
+        ("0", "0"),
+        "the stand-in's defaults differ from what the run sets (60 s / 30 s)"
+    );
+
+    let admin = connect_postgres(&rig.url, "vacuum-admin")
+        .await
+        .expect("connect");
+    let holder = rig.hold_the_table().await;
+    assert_eq!(rig.call().await.status, StatusCode::ACCEPTED);
+
+    let mut run_pid = None;
+    for _ in 0..2000 {
+        let rows = admin
+            .query(
+                "SELECT pid, wait_event_type FROM pg_stat_activity \
+                 WHERE query LIKE 'VACUUM FULL metric_samples%' AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("pg_stat_activity");
+        if let Some(row) = rows.first()
+            && row.get::<_, Option<String>>(1).as_deref() == Some("Lock")
+        {
+            run_pid = Some(row.get::<_, i32>(0));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let run_pid = run_pid.expect("the run waiting for the table");
+    assert_ne!(run_pid, pool_pid, "the run is not on the shared connection");
+    assert_eq!(
+        session(pool).await,
+        (pool_pid, statement_before.clone(), lock_before.clone()),
+        "the shared connection while the run waits"
+    );
+
+    holder.batch_execute("COMMIT").await.expect("let go");
+    rig.until("the run to complete", |c| c.completed == 1).await;
+    let mut gone = false;
+    for _ in 0..2000 {
+        let still = admin
+            .query_one(
+                "SELECT count(*)::int FROM pg_stat_activity WHERE pid = $1",
+                &[&run_pid],
+            )
+            .await
+            .expect("pg_stat_activity")
+            .get::<_, i32>(0);
+        if still == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(gone, "the run's connection is closed when the run ends");
+    assert_eq!(
+        session(pool).await,
+        (pool_pid, statement_before, lock_before),
+        "the shared connection after the run"
     );
 }
