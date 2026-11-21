@@ -566,6 +566,19 @@ describe('ServerListComponent', () => {
         fixture.detectChanges();
         expect(component.canMintOtp()).toBe(false);
       });
+
+      it('a 403 of my-role for the new cluster needs the NEW cluster list as proof of access', async () => {
+        // the list of cluster-1 loaded (proof for cluster-1 only); cluster-2's list is still pending
+        clusterServiceSpy.getMyRole.mockReturnValue(forbidden());
+        serverServiceSpy.getByCluster.mockImplementation((id: string) =>
+          id === 'cluster-1' ? of(mockServers) : new Subject<Server[]>());
+        await render();
+        expect(component.canMintOtp()).toBe(true);
+        componentRef.setInput('id', 'cluster-2');
+        fixture.detectChanges();
+        expect(component.canMintOtp()).toBe(false);
+        expect(component.canAdminServers()).toBe(false);
+      });
     });
 
     it('releases its requests when the component is destroyed', async () => {
