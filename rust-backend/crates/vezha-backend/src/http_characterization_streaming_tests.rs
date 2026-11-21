@@ -9682,3 +9682,320 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
         .expect("the request task");
     assert!(status.contains(" 200 "), "{status}");
 }
+
+// ---- VEZHA-217 QA: what the audit rows of the container actions must not do ----------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one() {
+    use super::http_harness::TestRequest;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // The harness runs with ONE trusted proxy: the rightmost `X-Forwarded-For` entry is the one
+    // the proxy appended, everything left of it is client-written and must never be recorded.
+    let forged = "6.6.6.6, 10.77.1.1";
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::ClusterAdmin, built.fixture.as_ref()));
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let request = TestRequest::new(method, &resolve(&built, path))
+            .client_ip(forged)
+            .bearer(&token);
+        let response = built.app.fetch(request).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+    }
+    // The two session kinds, with the same forged header on the handshake.
+    let addr = built.socket().await.addr();
+    for (path, start) in [(VNC, 3), (CONTAINER_EXEC, 16)] {
+        let mut headers = auth(&built, Who::ClusterAdmin);
+        headers.retain(|(name, _)| name != "x-forwarded-for");
+        headers.push(("x-forwarded-for".to_string(), forged.to_string()));
+        let agent = built.agent.as_ref().expect("a fake agent");
+        let mark = agent.mark();
+        let WsOutcome::Open(mut ws, _) = ws_connect(addr, &resolve(&built, path), &headers).await
+        else {
+            panic!("{path}: handshake refused");
+        };
+        agent.session_of(start, mark).await;
+        ws.send_close(1000, "bye").await;
+    }
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('VncClose', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    // 3 calls + 4 session rows: all under the proxy's entry, all by the cluster admin.
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "7");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE ip = '10.77.1.1' \
+             AND actor_id = '{admin_user_id}' AND actor_type = 'User'"
+        )
+        .await,
+        "7",
+        "every row carries the trusted address and the caller"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE COALESCE(ip, '') LIKE '%6.6.6.6%'"
+        )
+        .await,
+        "0"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let seeded = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let addr = built.socket().await.addr();
+    let template = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec";
+    // Every refused kind of caller, repeatedly, on every audited route (HTTP and both tunnels):
+    // the gate answers first, so the audit table never sees them.
+    for _round in 0..5 {
+        for (who, _) in LOGS_DENIED {
+            let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} logs");
+        }
+        for (who, _) in CONTROL_DENIED {
+            for path in [CONTAINER_RESTART, PRUNE] {
+                let response = call(&built, Some(who), "POST", path, None).await;
+                assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} {path}");
+            }
+        }
+        for who in [
+            Who::Viewer,
+            Who::Manager,
+            Who::Outsider,
+            Who::Blocked,
+            Who::Deleted,
+        ] {
+            for path in [VNC, template] {
+                let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, who)).await;
+                assert!(
+                    matches!(outcome, WsOutcome::Refused(_)),
+                    "{who:?} {path}: the upgrade must be refused"
+                );
+            }
+        }
+        // no token at all
+        for path in [VNC, template] {
+            let outcome = ws_connect(addr, &resolve(&built, path), &[]).await;
+            assert!(matches!(outcome, WsOutcome::Refused(_)), "anonymous {path}");
+        }
+        // An Admin who does not upgrade (a plain GET), or names a bad container id: refused
+        // before any session exists.
+        for path in [VNC, template] {
+            let response =
+                http_request(addr, "GET", &resolve(&built, path), &auth(&built, Who::Owner), b"").await;
+            assert!(
+                response.status.is_client_error(),
+                "{path}: a plain GET is not a session: {}",
+                response.status
+            );
+        }
+        let bad = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged/exec";
+        let outcome = ws_connect(addr, &resolve(&built, bad), &auth(&built, Who::Owner)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "bad container id");
+    }
+    // give a (wrongly) late close row time to appear, then count
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log").await, seeded, "the fixture rows only");
+    // the same object does write for an allowed caller (the zero is not a dead probe)
+    let response = call(&built, Some(Who::Owner), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
+    let seeded = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let addr = built.socket().await.addr();
+    for path in [
+        VNC,
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec",
+    ] {
+        match ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Owner)).await {
+            WsOutcome::Open(mut ws, _) => {
+                let end = ws.expect_end("the socket of an offline agent to end", STEP).await;
+                assert!(
+                    matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+                    "{path}: {end:?}"
+                );
+            }
+            WsOutcome::Refused(_) => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log").await, seeded, "the fixture rows only");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    plant_failing_audit_table(&built).await;
+    for (path, start, stop) in [(VNC, 3, 4), (CONTAINER_EXEC, 16, 17)] {
+        let (mut ws, session) = open_tunnel(&built, Who::Owner, path, start).await;
+        let mark = built.agent.as_ref().unwrap().mark();
+        ws.send_binary(b"ping-through-a-broken-audit-table").await;
+        let _ = agent_got(&built, "the bytes of the browser", mark, |r| match r {
+            Received::TerminalData { data, .. } | Received::VncData { data, .. }
+                if data.starts_with(b"ping-through") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        let stop_mark = built.agent.as_ref().unwrap().mark();
+        ws.send_close(1000, "bye").await;
+        assert_one_local_stop(&built, stop_mark, stop, &session).await;
+    }
+    repair_audit_table(&built).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let longest = "a".repeat(128);
+    let path = format!(
+        "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/{longest}/logs?tail=3"
+    );
+    let response = call(&built, Some(Who::Owner), "GET", &path, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        audit_metadata(&built, "ContainerLogsRead").await,
+        vec![serde_json::json!({ "container_id": longest, "tail": 3 })]
+    );
+    let too_long = format!(
+        "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/{}/logs",
+        "a".repeat(129)
+    );
+    let response = call(&built, Some(Who::Owner), "GET", &too_long, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret() {
+    // The whole path a customer sees: callers of every role act through the real router and
+    // sockets against a connected agent whose log line carries a secret, then an Admin reads the
+    // audit log through its route.
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let addr = built.socket().await.addr();
+    // Viewer: refused everywhere.
+    assert_eq!(
+        call(&built, Some(Who::Viewer), "GET", CONTAINER_LOGS, None).await.status,
+        StatusCode::FORBIDDEN
+    );
+    for path in [CONTAINER_RESTART, PRUNE] {
+        assert_eq!(
+            call(&built, Some(Who::Viewer), "POST", path, None).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // Manager: control and prune yes, logs and tunnels no.
+    assert_eq!(
+        call(&built, Some(Who::Manager), "GET", CONTAINER_LOGS, None).await.status,
+        StatusCode::FORBIDDEN
+    );
+    for path in [CONTAINER_RESTART, PRUNE] {
+        assert_eq!(
+            call(&built, Some(Who::Manager), "POST", path, None).await.status,
+            StatusCode::OK
+        );
+    }
+    for path in [VNC, CONTAINER_EXEC] {
+        let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Manager)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{path}");
+    }
+    // Cluster admin: logs (the secret IS returned to him), then a VNC and an exec session.
+    let logs = call(&built, Some(Who::ClusterAdmin), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(logs.status, StatusCode::OK);
+    assert!(logs.text().contains("CANARY217"), "the allowed reader gets the log");
+    let (mut vnc, _) = open_tunnel(&built, Who::ClusterAdmin, VNC, 3).await;
+    vnc.send_close(1000, "bye").await;
+    let (mut exec, _) = open_tunnel(&built, Who::ClusterAdmin, CONTAINER_EXEC, 16).await;
+    exec.send_binary(b"cat /secrets/CANARY217\n").await;
+    exec.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('VncClose', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    // The audit route, as the Owner.
+    let audit = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit?page_size=200",
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, StatusCode::OK, "{}", audit.text());
+    let text = audit.text();
+    eprintln!("AUDIT ROUTE OUTPUT (VEZHA-217 QA): {text}");
+    for canary in ["hunter2", "CANARY217", "sk_live", "password=", "secrets"] {
+        assert!(!text.contains(canary), "{canary} is in the audit route output");
+    }
+    let body = audit.json();
+    let items = body["items"].as_array().expect("items");
+    let mut got: Vec<(String, String)> = items
+        .iter()
+        .filter(|row| {
+            let action = row["action"].as_str().unwrap_or("");
+            action.starts_with("Container")
+                || action.starts_with("Docker")
+                || action.starts_with("Vnc")
+        })
+        .map(|row| {
+            (
+                row["action"].as_str().unwrap().to_string(),
+                row["metadata"].to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String)> = [
+        ("ContainerLogsRead", r#"{"container_id":"c0ffee0123","tail":1000}"#),
+        ("ContainerRestart", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerExecClose", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerExecOpen", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerImagesPrune", "{}"),
+        ("VncClose", "{}"),
+        ("VncOpen", "{}"),
+    ]
+    .iter()
+    .map(|(a, m)| (a.to_string(), m.to_string()))
+    .collect();
+    assert_eq!(got, want, "exactly the allowed actions, metadata only");
+    // A Manager and a Viewer cannot read the audit log at all.
+    for who in [Who::Viewer, Who::Manager] {
+        let denied = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{who:?}");
+    }
+}
