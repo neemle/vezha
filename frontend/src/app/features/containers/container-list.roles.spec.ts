@@ -165,4 +165,55 @@ describe('ContainerListComponent role gating (VEZHA-217)', () => {
     expect(buttons()).toEqual([]);
     expect((fixture.nativeElement as HTMLElement).textContent).toContain('accessRevoked.title');
   });
+
+  // ---- VEZHA-217 QA ----
+
+  it('a legacy access-grant holder (my-role answers 403, the server loaded) is offered every action, as the backend ranks it Owner', async () => {
+    await openAs(throwError(() => new HttpErrorResponse({
+      status: 403,
+      error: { code: '0x00020036', error: 'cluster access denied' },
+    })));
+    for (const label of ALL) expect(has(label), label).toBe(true);
+  });
+
+  it('only a 403 of my-role means a grant holder: a 404, a 502 or a network error offers nothing gated', async () => {
+    for (const failure of [
+      new HttpErrorResponse({ status: 404 }),
+      new HttpErrorResponse({ status: 502 }),
+      new HttpErrorResponse({ status: 0 }),
+    ]) {
+      TestBed.resetTestingModule();
+      await openAs(throwError(() => failure));
+      for (const label of ALL) expect(has(label), `${failure.status} ${label}`).toBe(false);
+    }
+  });
+
+  it('shows the server text of a 403 on the prune, not the blanket "Prune failed"', async () => {
+    await openAs(of({ role: 'Manager', isPlatformAdmin: false }));
+    const text = 'Manager, Admin or Owner role required to control services and docker on a server';
+    serverService.pruneDockerImages.mockReturnValue(
+      throwError(() => new HttpErrorResponse({ status: 403, error: { code: '0x000B000A', error: text } })),
+    );
+    const modal = TestBed.inject(NzModalService) as unknown as { confirm: ReturnType<typeof vi.fn> };
+    fixture.componentInstance.onPruneImages();
+    // the confirm dialog hands its OK handler over: run it
+    const options = modal.confirm.mock.calls[0][0] as { nzOnOk: () => void };
+    options.nzOnOk();
+    expect(messages.error).toHaveBeenCalledWith(text);
+    expect(messages.error).not.toHaveBeenCalledWith('Prune failed');
+  });
+
+  it('shows the Start button only on a stopped container and Stop and Exec only on a running one, for an allowed role', async () => {
+    await openAs(of({ role: 'Owner', isPlatformAdmin: false }));
+    const rows = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tr'));
+    const running = rows.find((r) => (r.textContent ?? '').includes('name-run1'))!;
+    const stopped = rows.find((r) => (r.textContent ?? '').includes('name-off1'))!;
+    const labels = (row: Element) =>
+      Array.from(row.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
+    expect(labels(running).some((l) => l.includes('containers.stop'))).toBe(true);
+    expect(labels(running).some((l) => l.includes('containers.start'))).toBe(false);
+    expect(labels(running).some((l) => l.includes('containers.exec'))).toBe(true);
+    expect(labels(stopped).some((l) => l.includes('containers.start'))).toBe(true);
+    expect(labels(stopped).some((l) => l.includes('containers.exec'))).toBe(false);
+  });
 });

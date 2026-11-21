@@ -344,7 +344,17 @@ export class ContainerListComponent implements OnInit, OnDestroy {
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (me) => this.myRole.set(me),
-        error: () => this.myRole.set(null),
+        error: (err: unknown) =>
+          // `my-role` answers 403 only to a caller who is neither owner, member nor platform
+          // admin. This is reached only after the server itself loaded, so that caller can only
+          // be a legacy access-grant holder, whom every backend gate ranks as Owner
+          // (`get_caller_cluster_role_db`); VEZHA-227's server list does the same. Any other
+          // failure offers nothing gated (the server decides anyway).
+          this.myRole.set(
+            err instanceof HttpErrorResponse && err.status === 403
+              ? { role: 'Owner', isPlatformAdmin: false }
+              : null,
+          ),
       });
   }
 
