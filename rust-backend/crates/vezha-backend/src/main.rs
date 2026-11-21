@@ -14112,11 +14112,32 @@ fn generate_numeric_otp() -> String {
     format!("{value:06}")
 }
 
+/// The bound on connecting to the SMTP relay (VEZHA-134). lettre's async transport applies its
+/// `timeout` to the TCP connect only (a relay that accepts and then says nothing is not bounded
+/// by it), so the dialogue itself is bounded by the caller: the notification worker wraps every
+/// delivery in `notify::DeliveryLimits::delivery`.
+#[cfg(not(test))]
+const SMTP_CONNECT_TIMEOUT: StdDuration = notify::NOTIFY_SMTP_CONNECT_TIMEOUT;
+/// The same bound in a test process, long enough never to fire by itself (the reason of
+/// `OIDC_HTTP_TIMEOUT`); the bound is tested through `send_email_within` with its own limit.
+#[cfg(test)]
+const SMTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
 async fn send_email(
     config: &SmtpConfig,
     to: &str,
     subject: &str,
     body: &str,
+) -> Result<(), ApiError> {
+    send_email_within(config, to, subject, body, SMTP_CONNECT_TIMEOUT).await
+}
+
+async fn send_email_within(
+    config: &SmtpConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    connect_timeout: StdDuration,
 ) -> Result<(), ApiError> {
     use lettre::message::header::ContentType;
     use lettre::transport::smtp::authentication::Credentials;
@@ -14143,7 +14164,11 @@ async fn send_email(
     let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(mail_stub::checked_host(
         &config.host,
     )?);
-    let mailer = relay.port(config.port).credentials(creds).build();
+    let mailer = relay
+        .port(config.port)
+        .credentials(creds)
+        .timeout(Some(connect_timeout))
+        .build();
     // The log names the recipient's DOMAIN only: the address is a third party's personal data
     // (any member can make the platform mail any address) and does not belong in log storage.
     let recipient = mail_log_recipient(to);
