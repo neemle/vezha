@@ -2887,7 +2887,8 @@ QA of VEZHA-235 (read this before relying on the per-source budget). (1) OWNER A
 the production stack as it is checked in: `stack/stack.env` has `VEZHA_TRUSTED_PROXY_COUNT` commented out and the
 `TRUSTED_PROXY_COUNT` line of the business-api service in `stack/stack.yml` is commented out, so behind Traefik every
 request carries `X-Forwarded-For` while the count is 0; `ClientIpPolicy::limit_key` then says the caller cannot be told
-apart and the budget is skipped (one warning per ten minutes names it). The same holds for a deployment that really is
+apart and the budget is skipped (one warning per ten minutes names it, and the business-api start logs one information line,
+`VerificationMailLimits::startup_note`, when the budget is on and the count is 0). The same holds for a deployment that really is
 direct: a caller that adds an `X-Forwarded-For` header of its own is not limited per source (the rule of the enrolment limit,
 VEZHA-230, taken over on purpose). Until the owner sets `VEZHA_TRUSTED_PROXY_COUNT=1` (one proxy, Traefik) in both places the
 protection in production is the per-domain budget, the per-user cap and the global ceiling. (2) Fixed in the QA: an entry

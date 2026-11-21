@@ -3593,6 +3593,9 @@ async fn run_business_api() -> Result<()> {
     if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
         warn!("{advice}");
     }
+    if let Some(note) = state.verification_mail.limits().startup_note(trusted_proxy_count) {
+        info!("{note}");
+    }
 
     let app = build_router(state, expose_swagger);
 

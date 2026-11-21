@@ -137,6 +137,22 @@ impl VerificationMailLimits {
     }
 }
 
+impl VerificationMailLimits {
+    /// What to log (once, at start, as information) when the per-source budget is configured but
+    /// `TRUSTED_PROXY_COUNT` is 0: behind a reverse proxy every request carries `X-Forwarded-For`,
+    /// the callers cannot be told apart and the per-source budget skips them (see `source_key`),
+    /// so an operator should see that it is inactive there. No secret, no address; whether a proxy
+    /// is in front cannot be known here, so this is a note and not a warning.
+    pub(crate) fn startup_note(&self, trusted_proxy_count: usize) -> Option<&'static str> {
+        (self.per_ip_per_hour > 0 && trusted_proxy_count == 0).then_some(
+            "VERIFICATION_MAIL_PER_IP_PER_HOUR is configured but TRUSTED_PROXY_COUNT is 0: behind a \
+             reverse proxy the per-source verification-mail budget is INACTIVE (callers cannot be \
+             told apart); the per-domain, per-user and global daily limits still apply. Set \
+             TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)",
+        )
+    }
+}
+
 /// Which limit refused a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {

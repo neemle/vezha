@@ -81,6 +81,31 @@ fn a_limit_setting_is_bounds_checked() {
     }
 }
 
+/// The start-up note (VEZHA-235 TL): given only when the per-source budget is on and no proxy
+/// hop is configured; it names the settings and carries no digit of a limit and no address.
+#[test]
+fn the_startup_note_says_the_source_budget_is_inactive_without_a_proxy_count() {
+    let note = limits(2000, 20, 50)
+        .startup_note(0)
+        .expect("budget on, count 0: the operator is told");
+    assert!(
+        note.contains("VERIFICATION_MAIL_PER_IP_PER_HOUR") && note.contains("TRUSTED_PROXY_COUNT"),
+        "{note}"
+    );
+    assert!(!note.contains("20") && !note.contains('@'), "{note}");
+    assert_eq!(
+        limits(2000, 20, 50).startup_note(1),
+        None,
+        "a proxy count is set: the budget is active"
+    );
+    assert_eq!(
+        limits(2000, 0, 50).startup_note(0),
+        None,
+        "the per-source budget is off: nothing to say"
+    );
+    assert_eq!(VerificationMailLimits::default().startup_note(0), Some(note));
+}
+
 fn config_with(pairs: &[(&'static str, &'static str)]) -> anyhow::Result<AppConfig> {
     let mut all: Vec<(&'static str, &'static str)> = vec![
         ("OIDC_ISSUER_URL", "http://idp.test/realms/vz/"),
