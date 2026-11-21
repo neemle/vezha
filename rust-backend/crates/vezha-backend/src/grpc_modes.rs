@@ -2711,6 +2711,37 @@ const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
 #[cfg(test)]
 const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
+/// The body of [`GrpcRuntimeState::within_db_bound`], on any pool and with any bound: the 30 s
+/// policy refresh of a live agent stream uses it too (VEZHA-173 TL: a tick whose statements are
+/// swallowed ends at the bound, the stream goes on). Out of time the step's future is dropped,
+/// the connection it last used is condemned and the answer is the fixed `Internal` text.
+async fn within_db_bound_on<T>(
+    pool: &crate::PgPool,
+    limit: StdDuration,
+    step: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
+    match tokio::time::timeout(limit, bounded).await {
+        Ok(answer) => answer,
+        Err(_elapsed) => {
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            if asked != 0 && pool.mark_stalled(asked) {
+                error!(
+                    bound = ?limit,
+                    "grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced"
+                );
+            } else {
+                debug!(
+                    bound = ?limit,
+                    "grpc: bounded database step out of time (connection already condemned or none handed out)"
+                );
+            }
+            Err(Status::internal("[0x000C0001] database unavailable"))
+        }
+    }
+}
+
 #[derive(Clone)]
 struct BootstrapSession {
     server_id: Uuid,
@@ -2761,26 +2792,7 @@ impl GrpcRuntimeState {
         &self,
         step: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
-        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
-        match tokio::time::timeout(self.db_call_limit, bounded).await {
-            Ok(answer) => answer,
-            Err(_elapsed) => {
-                let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
-                if asked != 0 && self.business_db.mark_stalled(asked) {
-                    error!(
-                        bound = ?self.db_call_limit,
-                        "grpc: the database did not answer an enrolment statement within its bound; the connection is replaced"
-                    );
-                } else {
-                    debug!(
-                        bound = ?self.db_call_limit,
-                        "grpc: enrolment database step out of time (connection already condemned or none handed out)"
-                    );
-                }
-                Err(Status::internal("[0x000C0001] database unavailable"))
-            }
-        }
+        within_db_bound_on(&self.business_db, self.db_call_limit, step).await
     }
 
     /// This runtime with the given ingress protection (`MODE=ingress` builds it from the
@@ -3387,6 +3399,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         if let Some(sid) = server_id {
             let hub = self.state.agent_hub.clone();
             let db_pool = self.state.business_db.clone();
+            let db_call_limit = self.state.db_call_limit;
             let geo = self.state.geoip_reader.clone();
             let redis = self.state.redis_conn.clone();
             let nats = self.state.nats_client.clone();
@@ -3412,6 +3425,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let policy_tx = tx.clone();
                 let policy_db = db_pool.clone();
                 let policy_hub = hub.clone();
+                let policy_db_limit = db_call_limit;
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let cancel_clone = cancel.clone();
                 let policy_task = tokio::spawn(async move {
@@ -3424,6 +3438,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         &policy_tx,
                         cancel_clone,
                         owner_out,
+                        policy_db_limit,
                     )
                     .await;
                 });
@@ -4641,6 +4656,7 @@ async fn run_policy_loop(
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
     owner_out: tokio_util::sync::CancellationToken,
+    db_call_limit: StdDuration,
 ) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
@@ -4649,20 +4665,31 @@ async fn run_policy_loop(
             _ = interval.tick() => {}
             _ = cancel.cancelled() => break,
         }
-        let db = match pool.get().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(%server_id, ?e, "policy loop: db unavailable");
-                continue;
+        // The database steps of a tick are bounded (`within_db_bound_on`, VEZHA-173 TL): a
+        // database that swallows every statement left this loop, and with it the stream's
+        // cleanup (`policy_task.await`: the agent stayed registered after it had left), waiting
+        // for ever. Out of time the TICK ends (the connection is condemned, the fixed `Internal`
+        // is logged once per connection by the helper), the stream and the loop go on.
+        let stepped = within_db_bound_on(pool, db_call_limit, async {
+            let db = match pool.get().await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(%server_id, ?e, "policy loop: db unavailable");
+                    return Err(Status::internal("[0x000C0001] database unavailable"));
+                }
+            };
+            // (the policy statement also reads the owner's standing: no second query per stream)
+            match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
+                Ok(p) => Ok((db, p)),
+                Err(e) => {
+                    warn!(%server_id, ?e, "policy refresh failed");
+                    Err(e)
+                }
             }
-        };
-        // (the policy statement also reads the owner's standing: no second query per stream)
-        let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(%server_id, ?e, "policy refresh failed");
-                continue;
-            }
+        })
+        .await;
+        let Ok((db, policy)) = stepped else {
+            continue;
         };
         // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
         // paused since the hello ends this stream at its next refresh (the agent reconnects and
@@ -4676,7 +4703,14 @@ async fn run_policy_loop(
         }
 
         // Cache license days for live-view injection
-        let days = compute_license_days(&db, server_id).await;
+        // (bounded too; out of time the tick ends before anything is cached or sent)
+        let Ok(days) = within_db_bound_on(pool, db_call_limit, async {
+            Ok(compute_license_days(&db, server_id).await)
+        })
+        .await
+        else {
+            continue;
+        };
         hub.set_license_days(server_id, days).await;
 
         // Update cluster-level enabled collectors and push config if changed
@@ -5731,3 +5765,6 @@ mod agent_frames_tests;
 
 #[cfg(test)]
 mod hello_refusal_tests;
+
+#[cfg(test)]
+mod policy_loop_bound_tests;
