@@ -945,6 +945,23 @@ an agent that is really connected to the hub.
   cap stays pinned by `..._of_a_very_old_sparse_history_is_bounded`. Not proven separately: the
   `pool.get()` branch (the pool has no connection BETWEEN two chunks) shares the one error arm with the
   failed query and needs a fault endpoint for the metrics pool, which the harness does not have.
+  **QA round (VEZHA-150).** (1) The wire: `..._wire_bytes_of_a_failed_chunk_end_with_exactly_one_error_event`
+  reads the BODY as bytes (not as parsed events) for a failure at the first, second and third of three
+  chunks: the bytes of the healthy chunks before it, then exactly `event: error\ndata: {...}\n\n`, no `id:`,
+  no `retry:` (a `retry:` would change the browser's reconnect delay), nothing after it; and
+  `..._wire_bytes_of_a_healthy_history_are_unchanged` pins the body of a healthy stream (no history, one
+  chunk, three chunks with an empty one, 26 chunks) byte for byte: it was first run against the integration
+  tip WITHOUT this ticket's change and passed there with the same expected text, so the healthy stream is
+  byte-identical to before. Planted: a `retry:` on the error event and a `done` after it each fail the
+  failed-chunk test (the second also the dev test of the last chunk). (2) The browser, checked in a real
+  browser (the Browser pane, a stub server writing the same bytes): an `event: error` block reaches
+  `EventSource.onerror` as a `MessageEvent` carrying the data, with the source still open (readyState 1), so
+  the history view's `onerror` (which calls `close()`) stops it and the server saw ONE request in 7 s; a stream
+  that merely ends WITHOUT closing the source is reconnected by the browser (3 requests in 7 s), which is why
+  the component's `close()` in `onerror` and on `done` matters: both exist, so a failed history is neither
+  replayed nor looped (no frontend change, no frontend test run). Still not proven by a test: the `pool.get()`
+  failure between two chunks (the pool is one shared connection, so it fails only when that connection died
+  AND the reconnect fails, and the gate of the harness holds a chunk query, not the gap between two).
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control

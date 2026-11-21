@@ -4880,6 +4880,180 @@ async fn sse_historical_stream_ends_with_the_error_event_when_the_metrics_databa
     );
 }
 
+// ---- the bytes of the historical stream on the wire (VEZHA-150 QA) --------------------
+//
+// The tests above read the stream as events (lines between blank lines). These read it as BYTES
+// of the body, the way a browser's EventSource does, so that an extra field (`id:`, `retry:`), a
+// second terminating event, a changed key order or a changed separator cannot pass. The healthy
+// streams must be byte for byte what the integration tip sent before VEZHA-150 (the expected
+// text of the healthy tests was recorded from a build of that tip).
+
+/// Gives server-b (streamed by a platform admin; no samples in the fixture) one raw sample per
+/// `(timestamp, value)` and the 1-minute buckets the aggregate would hold for them.
+async fn seed_b01_history(built: &Built, samples: &[(&str, f64)]) {
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let values = samples
+        .iter()
+        .map(|(at, value)| format!("('{server}', 'cpu.total', {value}, '{at}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-wire")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES {values};
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT date_trunc('minute', recorded_at), server_id, metric_key,
+                        avg(metric_value), min(metric_value), max(metric_value), count(*)
+                 FROM metric_samples WHERE server_id = '{server}'
+                 GROUP BY date_trunc('minute', recorded_at), server_id, metric_key;"
+        ))
+        .await
+        .expect("seed the history of server-b");
+}
+
+/// The whole body of the historical stream of server-b as the server wrote it, and the response
+/// head's content type.
+async fn wire_of_b01_history(built: &Built) -> String {
+    let template = format!("{HISTORY_OF_B01}?intervalMinutes=1");
+    let response = open_sse(built, Who::Admin, &template)
+        .await
+        .read_body()
+        .await;
+    assert_eq!(
+        response
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    String::from_utf8(response.body.to_vec()).expect("an event stream is UTF-8")
+}
+
+/// The data event of chunk `index` of `total`, as the server writes it.
+fn wire_chunk(index: usize, total: usize, metrics: &str, done: bool) -> String {
+    format!(
+        "data: {{\"chunk\":{index},\"totalChunks\":{total},\"metrics\":[{metrics}],\"done\":{done}}}\n\n"
+    )
+}
+
+fn wire_bucket(at: &str, value: f64) -> String {
+    format!(
+        "{{\"bucket\":\"{at}\",\"metricKey\":\"cpu.total\",\"avg\":{value:?},\"min\":{value:?},\"max\":{value:?}}}"
+    )
+}
+
+/// A healthy history is written exactly as before VEZHA-150: no history, one chunk, three
+/// chunks with an empty one between, and 26 chunks (24 of them empty): the data events and
+/// the `done` event and nothing else, no `event:`, `id:` or `retry:` line.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_wire_bytes_of_a_healthy_history_are_unchanged() {
+    // no samples at all: only `done`, 0 of 0
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        wire_chunk(0, 0, "", true)
+    );
+
+    // one sample: one chunk, then `done` (1 of 1)
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(&built, &[("2026-03-10 10:07:30+00", 7.0)]).await;
+    let one = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        format!(
+            "{}{}",
+            wire_chunk(0, 1, &one, false),
+            wire_chunk(1, 1, "", true)
+        )
+    );
+
+    // three chunks, the middle one without data
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(
+        &built,
+        &[
+            ("2026-03-10 10:07:30+00", 7.0),
+            ("2026-03-10 12:30:00+00", 9.0),
+        ],
+    )
+    .await;
+    let first = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    let last = wire_bucket("2026-03-10T12:30:00+00:00", 9.0);
+    assert_eq!(
+        wire_of_b01_history(&built).await,
+        format!(
+            "{}{}{}{}",
+            wire_chunk(0, 3, &first, false),
+            wire_chunk(1, 3, "", false),
+            wire_chunk(2, 3, &last, false),
+            wire_chunk(3, 3, "", true)
+        )
+    );
+
+    // many chunks: a day and an hour apart
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    seed_b01_history(
+        &built,
+        &[
+            ("2026-03-10 10:07:30+00", 7.0),
+            ("2026-03-11 11:07:30+00", 8.0),
+        ],
+    )
+    .await;
+    let newest = wire_bucket("2026-03-11T11:07:00+00:00", 8.0);
+    let mut expected = wire_chunk(0, 26, &first, false);
+    for index in 1..25 {
+        expected.push_str(&wire_chunk(index, 26, "", false));
+    }
+    expected.push_str(&wire_chunk(25, 26, &newest, false));
+    expected.push_str(&wire_chunk(26, 26, "", true));
+    assert_eq!(wire_of_b01_history(&built).await, expected);
+}
+
+/// The failure is written as exactly one event, `event: error` then its `data:` line then the
+/// blank line, with no `id:` and no `retry:` (a `retry:` would change the reconnect delay of
+/// the browser) and NOTHING after it, whichever chunk failed: the chunks before it are the
+/// bytes of a healthy stream.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_wire_bytes_of_a_failed_chunk_end_with_exactly_one_error_event() {
+    let error_event = "event: error\ndata: {\"code\":\"0x000E0005\",\"error\":\"failed to read historical metrics\"}\n\n";
+    let first = wire_bucket("2026-03-10T10:07:00+00:00", 7.0);
+    let last = wire_bucket("2026-03-10T12:30:00+00:00", 9.0);
+    for fail_at in [1, 2, 3] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+        seed_b01_history(
+            &built,
+            &[
+                ("2026-03-10 10:07:30+00", 7.0),
+                ("2026-03-10 12:30:00+00", 9.0),
+            ],
+        )
+        .await;
+        plant_a_failing_chunk(&built, fail_at).await;
+        let before_the_failure = [
+            wire_chunk(0, 3, &first, false),
+            wire_chunk(1, 3, "", false),
+            wire_chunk(2, 3, &last, false),
+        ][..usize::try_from(fail_at - 1).unwrap()]
+            .concat();
+        assert_eq!(
+            wire_of_b01_history(&built).await,
+            format!("{before_the_failure}{error_event}"),
+            "chunk query {fail_at} failed"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn sse_historical_stream_sends_a_keep_alive_comment_while_a_chunk_query_is_slow() {
