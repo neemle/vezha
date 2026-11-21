@@ -2017,14 +2017,33 @@ accident). Now:
   closed: its output was not being read") for one second and drops it. A browser that really stopped reading
   has a full socket and sees the end of the connection when it reads again; one that was cut off while still
   reading gets the frame.
-  *D5, a metric.* Not added: `/metrics` is four gauges pinned by four snapshots and read by scrapers; a counter
-  of stalled closes belongs to a decision about that surface. The `warn` ("tunnel closed: its consumer did not
-  read for the whole bound while its channel was full", one per tunnel) is the record.
+  *D5, a metric.* Not added to `/metrics`: it is four gauges pinned by four snapshots and read by scrapers; a
+  counter there belongs to a decision about that surface. The record is the `warn` ("tunnel closed: its consumer
+  did not read for the whole bound while its channel was full", one per tunnel, the session id and the server id,
+  never a byte of the payload) and, since VEZHA-171, a process counter of the hub (`stalled_closed` among the
+  `TunnelRelayCounters`, one per tunnel actually removed; the running total is the `total` field of that line,
+  the same convention as the refusals of VEZHA-174; `tunnel_relay_stats()` reads it in tests).
   `a_stalled_tunnel_consumer_freezes_only_its_own_agent` stays as the proof that a stall SHORTER than the bound
   still holds its agent (telemetry and a command result), and now also that nothing is cut off before it. The
   real-socket tests of the policy are `tunnel_relay_tests.rs` (the real relay behind the real listener over
   loopback TCP, no database: steady readers at 30, 50 and 100 frames/s, a browser that reads nothing, three
   stalled tunnels of one agent, the close frame, and the source pins).
+  *The NATS publish of the agent loop (VEZHA-171 QA).* The loop also awaits `nats.publish` for the telemetry it
+  accepts and for the frames of a NATS-relayed session; the client's queue holds 2048 commands, so a connection
+  that is down or wedged for long would hold EVERY agent's loop (the client is shared), not one tunnel's. Each
+  of those publishes is bounded by `NATS_PUBLISH_BOUND` (2 s, `AgentHub::publish_to_nats_bounded`): the message is
+  dropped (counted in `nats_publish_dropped`, one warn with the running total) and the NATS publishes of the loops
+  pause for 4 bounds (dropped and counted, no wait), so a wedged NATS costs a loop one bound in five, not one
+  bound per message. The telemetry is stored whatever NATS does; a frame of a NATS-relayed session that was
+  dropped is lost to that browser (core NATS is at-most-once anyway). Tests: `grpc_modes/tunnel_closed_tests/
+  publish_bound.rs` (the wedged client of the VEZHA-240 QA: four commands of room, the fifth publish waits) and
+  `a_wedged_nats_connection_does_not_hold_the_agents_inbound_loop` (database tier, the real ingress). The
+  browser-node side (`run_terminal_nats_with_audit`, `socket.send`) blocks only that session's task: the NATS
+  client drops the messages of a subscription whose queue is full (a slow consumer) and never waits for it.
+  A companion tunnel is judged by a lower bar than the one that waited: it needs ONE frame queued and none taken
+  in the whole bound, not a full channel, so a healthy terminal whose browser stalls for the whole bound while a
+  sibling stalls too is closed with it (`a_healthy_bursty_tunnel_beside_a_stalled_one_...` pins the healthy case:
+  a reader that takes frames inside the bound is kept).
 - **What closes what:** the end of stream G closes exactly the tunnels recorded with G (the three kinds,
   as many as there are, whether or not G still owned the registration), after the bytes already queued.
   Tunnels of a newer generation are untouched, so are tunnels of other servers. A tunnel opened while no

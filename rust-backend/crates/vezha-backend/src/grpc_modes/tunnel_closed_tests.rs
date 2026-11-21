@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 /// The cases of the QA of VEZHA-240 (a child module: it uses this module's rig).
 mod qa;
 
+/// The bound of the NATS publishes of the agent loop (VEZHA-171 QA).
+mod publish_bound;
+
 /// How soon the `closed` messages must be on NATS after a stream's end.
 const SHORT_BOUND: Duration = Duration::from_secs(3);
 
