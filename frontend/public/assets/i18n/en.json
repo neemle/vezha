@@ -285,6 +285,7 @@
     "verified": "Verified",
     "unverified": "Unverified",
     "sendVerification": "Send Verification Code",
+    "sendNewCode": "Send a new code",
     "enterCode": "Enter code",
     "verify": "Verify",
     "alias": "Alias",
@@ -298,6 +299,9 @@
       "unverified": "You have too many unverified email channels. Verify or delete some before adding another.",
       "locked": "Verification is locked for this channel after too many failed attempts. No code can be sent or entered for now.",
       "lockedNote": "Verification is locked for this channel after too many failed attempts.",
+      "attempts": "Too many wrong attempts for this code. Request a new verification code.",
+      "attemptsNote": "Too many wrong attempts for this code. Send a new code to try again.",
+      "resendWait": "A verification code was sent a moment ago. Wait about 2 minutes, then request a new one.",
       "daily": "You have reached the daily limit of verification codes. Wait before requesting another.",
       "retryAfter": "Try again after {{time}}."
     }
