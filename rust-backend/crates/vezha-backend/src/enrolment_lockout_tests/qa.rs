@@ -613,21 +613,27 @@ async fn qa_the_refusals_of_a_code_fall_in_one_timing_class() {
         groups.push((name, ids));
     }
     groups.push(("missing", (0..N + 20).map(|_| Uuid::new_v4()).collect()));
-    let mut medians = Vec::new();
-    for (name, ids) in &groups {
-        let mut samples = Vec::new();
-        for (n, id) in ids.iter().enumerate() {
+    // Round robin, one request of each group in turn: load that comes and goes on the host (this
+    // test runs beside others, 8 at a time) then shifts every group alike; measuring the groups
+    // one after the other made the ratio depend on WHEN the neighbours were busy (TL of VEZHA-230).
+    let mut samples: Vec<Vec<Duration>> = groups.iter().map(|_| Vec::new()).collect();
+    for n in 0..N + 20 {
+        for (g, (_, ids)) in groups.iter().enumerate() {
             let started = Instant::now();
             client
-                .join_with_otp(join_request(*id, "000001"))
+                .join_with_otp(join_request(ids[n], "000001"))
                 .await
                 .expect_err("a refusal");
             if n >= 20 {
-                samples.push(started.elapsed());
+                samples[g].push(started.elapsed());
             }
         }
-        medians.push((*name, fast_end(samples)));
     }
+    let medians: Vec<(&str, Duration)> = groups
+        .iter()
+        .zip(samples)
+        .map(|((name, _), samples)| (*name, fast_end(samples)))
+        .collect();
     eprintln!("qa timing (10th percentile of 100): {medians:?}");
     // The three refusals that find no row to count (a locked code, an expired code, an id with no
     // code) are one class. A wrong guess of an open code is slower (it writes the counted attempt:
