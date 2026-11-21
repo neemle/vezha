@@ -136,7 +136,9 @@ impl ClientIpPolicy {
     ///   (a limit that turns one locked code into every enrolment refused), so the limit is
     ///   skipped (the per-code cooldown still applies) and, rate limited, logged: the fix is to
     ///   set the count. The cost: on a deployment that really is direct, a caller that adds an
-    ///   `X-Forwarded-For` header of its own is not limited per peer either.
+    ///   `X-Forwarded-For` header of its own is not limited per peer either, or
+    /// * `TRUSTED_PROXY_COUNT` is N >= 1 and the Nth entry from the right of `X-Forwarded-For`
+    ///   cannot be found (QA: the TCP peer is then the proxy, never a client; no fallback to it).
     pub(crate) fn failure_limit_key(
         &self,
         headers: &HeaderMap,
@@ -152,6 +154,23 @@ impl ClientIpPolicy {
                 warn!(occurrence, "{INDISTINCT_PEER_WARNING}");
             }
             return None;
+        }
+        if self.trusted_proxy_count >= 1 {
+            // A trusted proxy stands in front: the client is the entry it wrote, nothing else.
+            // When that entry cannot be found (no header, fewer entries than the count, not an
+            // address: a count higher than the real number of hops, or a call that did not pass
+            // the proxy) the TCP peer is the PROXY, the same for every caller, and keying on it
+            // would make one bucket for everybody (VEZHA-230 QA). Skip the limit, say so.
+            let key = forwarded_for_hop(headers, self.trusted_proxy_count)
+                .map(|ip| throttle_key(&ip.to_string()));
+            if key.is_none() && self.indistinct_peer_gate.due(now) {
+                let occurrence = self
+                    .indistinct_peer_warnings_logged
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                warn!(occurrence, "{UNRESOLVED_PEER_WARNING}");
+            }
+            return key;
         }
         self.resolve(headers, peer)
             .map(|ip| throttle_key(&ip.to_string()))
@@ -244,6 +263,16 @@ pub(crate) const INDISTINCT_PEER_WARNING: &str = "an enrolment request carries X
     its address, so the per-peer limit on wrong enrolment codes is NOT applied (only the per-code \
     cooldown protects the codes): set TRUSTED_PROXY_COUNT on the enrollment service to the number \
     of proxy hops (stack/DEPLOY.md). Logged at most once every 10 minutes";
+
+/// The text of the warning that the per-peer failure limit is skipped because
+/// `TRUSTED_PROXY_COUNT` is set but the client entry of `X-Forwarded-For` could not be found.
+/// Never carries the caller's text.
+pub(crate) const UNRESOLVED_PEER_WARNING: &str = "an enrolment request has no usable client entry \
+    in X-Forwarded-For for TRUSTED_PROXY_COUNT (missing header, fewer entries than the count, or \
+    not an address): the TCP peer is the proxy and is shared by every caller, so the per-peer limit \
+    on wrong enrolment codes is NOT applied to this request (only the per-code cooldown protects \
+    the codes). Check that TRUSTED_PROXY_COUNT equals the number of proxy hops (stack/DEPLOY.md). \
+    Logged at most once every 10 minutes";
 
 /// The text logged at start when PRODUCTION is set and `TRUSTED_PROXY_COUNT` is 0.
 pub(crate) const PRODUCTION_WITHOUT_PROXY_COUNT_WARNING: &str = "PRODUCTION is set and \

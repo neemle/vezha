@@ -356,12 +356,12 @@ fn behind_one_trusted_proxy_the_peer_is_the_entry_the_proxy_wrote_never_the_prox
         .as_deref(),
         Some("203.0.113.5")
     );
-    // a request that the proxy did not touch (no header) falls back to the TCP peer
+    // a request that the proxy did not touch (no header) has no client entry: the TCP peer is
+    // the proxy, shared by everybody, so there is no key (VEZHA-230 QA; it used to fall back to
+    // the proxy's address, one bucket for every caller)
     assert_eq!(
-        policy
-            .failure_limit_key(&HeaderMap::new(), proxy, now)
-            .as_deref(),
-        Some("10.0.0.2")
+        policy.failure_limit_key(&HeaderMap::new(), proxy, now),
+        None
     );
 }
 
@@ -1356,3 +1356,6 @@ async fn when_the_peers_cannot_be_told_apart_the_peer_limit_is_skipped_and_the_c
         "the direct peer was stopped after its third failure"
     );
 }
+
+// Independent QA of the ticket: edge values, eviction, rolling update, oracles, floods.
+mod qa;
