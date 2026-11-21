@@ -1,0 +1,238 @@
+//! Who is calling: the client address of an HTTP request (VEZHA-209).
+//!
+//! The address is recorded in the audit log (`audit_log.ip`: the terminal open rows, the
+//! integrity and forensic writes, the incident acknowledgement) and is the key of the
+//! per-address login, register and refresh throttle. It used to be the FIRST entry of
+//! `X-Forwarded-For`, else `X-Real-IP`, as sent: the left end of that header is what the
+//! CLIENT wrote, so a caller could put anything there (8000 characters were stored in
+//! `audit_log.ip`), forge the audited address, and rotate the value to get a fresh throttle
+//! bucket on every request.
+//!
+//! The rule now:
+//!
+//! * `TRUSTED_PROXY_COUNT` (default 0) is the number of reverse proxies between the internet
+//!   and this process, each of which appends the address it received the request from to
+//!   `X-Forwarded-For`.
+//! * With 0 the headers are never read: the address is the TCP peer.
+//! * With N >= 1 the address is the Nth entry from the RIGHT of `X-Forwarded-For`: every
+//!   entry to its left was written by something that is not ours. When the header has fewer
+//!   than N entries, or that entry is not an address, the peer is used.
+//! * Every candidate is parsed as an [`IpAddr`] (a port and the brackets of an IPv6 literal
+//!   are accepted and dropped; an IPv4-mapped IPv6 address becomes the IPv4 address) and is
+//!   stored in its canonical text form (at most 45 characters). Nothing else is ever stored:
+//!   when no address can be had the audit column is NULL and the throttle does not apply.
+//! * `X-Real-IP` is not read at all: a client can send it as easily as the other.
+//!
+//! The decision is made ONCE per request by [`stamp_client_ip`], a layer on the whole router
+//! that knows the peer (`ConnectInfo`, which the server setup provides) and the count. It
+//! strips any `x-vezha-client-ip` header the caller sent and, when an address was resolved,
+//! sets that internal header to it; [`extract_client_ip`] reads only that header, so the
+//! handlers keep their signatures and cannot be handed a forged value.
+//!
+//! The count is a trust statement about the DEPLOYMENT: with N >= 1 the peer is assumed to
+//! be a proxy that appended the entry, so the backend port must be reachable only through
+//! that proxy (the production stack publishes no port of the services, see `stack/DEPLOY.md`).
+//! With the count left at 0 behind a proxy every client has the proxy's address: one
+//! throttle bucket for all of them and the proxy in every audit row. That is why a header
+//! that arrives while the count is 0 is logged (rate limited): it means the setting is
+//! probably missing.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::middleware::Next;
+use axum::response::Response;
+use tracing::warn;
+
+/// Most proxy hops the setting accepts; also how many entries of `X-Forwarded-For` are ever
+/// looked at (counted from the right).
+pub(crate) const MAX_TRUSTED_PROXY_COUNT: usize = 16;
+
+/// Longest entry of `X-Forwarded-For` that can be an address: an IPv6 literal in brackets
+/// with a port is 47 characters. Anything longer is not one and is not parsed.
+const MAX_ENTRY_LEN: usize = 64;
+
+/// The internal header that carries the resolved address from [`stamp_client_ip`] to
+/// [`extract_client_ip`]. Callers cannot set it: the layer removes theirs.
+pub(crate) const RESOLVED_HEADER: &str = "x-vezha-client-ip";
+
+/// The proxy header; its entries are read from the right.
+const FORWARDED_FOR: &str = "x-forwarded-for";
+
+/// At most one warning per this long about a header that is ignored.
+const IGNORED_HEADER_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The trust decision of one running process: how many proxies stand in front of it, and the
+/// memory of the last warning that the setting looks missing.
+pub(crate) struct ClientIpPolicy {
+    trusted_proxy_count: usize,
+    last_ignored_header_warning: Mutex<Option<Instant>>,
+    warnings_logged: AtomicUsize,
+}
+
+impl ClientIpPolicy {
+    pub(crate) fn new(trusted_proxy_count: usize) -> Self {
+        Self {
+            trusted_proxy_count,
+            last_ignored_header_warning: Mutex::new(None),
+            warnings_logged: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn trusted_proxy_count(&self) -> usize {
+        self.trusted_proxy_count
+    }
+
+    /// The address of the caller of a request that arrived from `peer` with `headers`
+    /// (see the module comment for the rule).
+    pub(crate) fn resolve(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+        let peer = peer.map(|ip| ip.to_canonical());
+        if self.trusted_proxy_count == 0 {
+            return peer;
+        }
+        forwarded_for_hop(headers, self.trusted_proxy_count).or(peer)
+    }
+
+    /// Is a warning due now that a forwarded header was seen while no proxy is trusted?
+    /// True at most once per [`IGNORED_HEADER_WARN_INTERVAL`] (and for the first one at once).
+    pub(crate) fn warning_due(&self, now: Instant) -> bool {
+        let mut last = match self.last_ignored_header_warning.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match *last {
+            Some(at) if now.saturating_duration_since(at) < IGNORED_HEADER_WARN_INTERVAL => false,
+            _ => {
+                *last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Logs (rate limited) that a forwarded header is being ignored because the count is 0.
+    fn warn_if_header_ignored(&self, headers: &HeaderMap, now: Instant) {
+        if self.trusted_proxy_count != 0 || !headers.contains_key(FORWARDED_FOR) {
+            return;
+        }
+        if self.warning_due(now) {
+            let occurrence = self.warnings_logged.fetch_add(1, Ordering::Relaxed) + 1;
+            warn!(occurrence, "{IGNORED_HEADER_WARNING}");
+        }
+    }
+
+    /// How many times the ignored-header warning was logged by this policy.
+    #[cfg(test)]
+    pub(crate) fn warnings_logged(&self) -> usize {
+        self.warnings_logged.load(Ordering::Relaxed)
+    }
+}
+
+/// The text of the warning that a forwarded header is ignored. Never carries the caller's text.
+pub(crate) const IGNORED_HEADER_WARNING: &str = "a request carries X-Forwarded-For but \
+    TRUSTED_PROXY_COUNT is 0, so the header is ignored and the TCP peer is the client address; \
+    behind a reverse proxy every client then shares the proxy's address in the audit log and in \
+    the login rate limit: set TRUSTED_PROXY_COUNT to the number of proxy hops \
+    (stack/DEPLOY.md). Logged at most once every 10 minutes";
+
+/// The value of `TRUSTED_PROXY_COUNT`: unset or blank is 0; otherwise a whole number from 0 to
+/// [`MAX_TRUSTED_PROXY_COUNT`]. Anything else is an error: a typo that silently became 0 (or a
+/// huge hop count) would change who is trusted without anyone noticing.
+pub(crate) fn parse_trusted_proxy_count(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(0);
+    };
+    match raw.parse::<usize>() {
+        Ok(count) if count <= MAX_TRUSTED_PROXY_COUNT => Ok(count),
+        _ => Err(format!(
+            "TRUSTED_PROXY_COUNT must be a whole number from 0 to {MAX_TRUSTED_PROXY_COUNT} (the number of \
+             reverse proxies in front of the backend), got {raw:?}"
+        )),
+    }
+}
+
+/// An address as a proxy writes it: `192.0.2.1`, `192.0.2.1:443`, `2001:db8::1`,
+/// `[2001:db8::1]`, `[2001:db8::1]:443`, `::ffff:192.0.2.1` (the last as the IPv4 address).
+/// Nothing else is an address: not a name, not a zone, not a list.
+pub(crate) fn parse_address(token: &str) -> Option<IpAddr> {
+    // The cap comes first: nothing longer than any address (padding included) is looked at.
+    if token.len() > MAX_ENTRY_LEN {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = token.parse::<IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    if let Ok(socket) = token.parse::<SocketAddr>() {
+        return Some(socket.ip().to_canonical());
+    }
+    let inner = token.strip_prefix('[')?.strip_suffix(']')?;
+    inner
+        .parse::<std::net::Ipv6Addr>()
+        .ok()
+        .map(|ip| IpAddr::V6(ip).to_canonical())
+}
+
+/// The `from_right`th entry (1 = the last) of `X-Forwarded-For`, counted across all the
+/// header lines of the request, parsed as an address. `None` when the header has fewer
+/// entries or that entry is not an address. Only the last `from_right` entries are ever
+/// touched, so the cost is bounded whatever the caller sent.
+fn forwarded_for_hop(headers: &HeaderMap, from_right: usize) -> Option<IpAddr> {
+    if from_right == 0 || from_right > MAX_TRUSTED_PROXY_COUNT {
+        return None;
+    }
+    let mut seen = 0;
+    for line in headers.get_all(FORWARDED_FOR).iter().rev() {
+        // The line is split on its BYTES, not through `to_str`: a byte outside plain ASCII
+        // anywhere in the line (the caller may write one in an entry LEFT of the proxy's own)
+        // makes `to_str` fail for the whole line, which would throw away the entry the proxy
+        // appended and hand the request the proxy's own address (VEZHA-209 QA). Only the
+        // entry that is counted has to be text.
+        for entry in line.as_bytes().rsplit(|byte| *byte == b',') {
+            seen += 1;
+            if seen == from_right {
+                if entry.len() > MAX_ENTRY_LEN {
+                    return None;
+                }
+                return std::str::from_utf8(entry).ok().and_then(parse_address);
+            }
+        }
+    }
+    None
+}
+
+/// The address the layer resolved for this request, as the canonical text stored in the audit
+/// log and used as the throttle key; `None` when there is none (or the header was tampered
+/// with after the layer, which only a bug could do).
+pub(crate) fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(RESOLVED_HEADER)?.to_str().ok()?;
+    let ip = value.parse::<IpAddr>().ok()?;
+    Some(ip.to_canonical().to_string())
+}
+
+/// The layer that decides the client address once per request (see the module comment).
+pub(crate) async fn stamp_client_ip(
+    State(policy): State<Arc<ClientIpPolicy>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let name = HeaderName::from_static(RESOLVED_HEADER);
+    request.headers_mut().remove(&name);
+    policy.warn_if_header_ignored(request.headers(), Instant::now());
+    if let Some(ip) = policy.resolve(request.headers(), peer)
+        && let Ok(value) = HeaderValue::from_str(&ip.to_string())
+    {
+        request.headers_mut().insert(name, value);
+    }
+    next.run(request).await
+}
