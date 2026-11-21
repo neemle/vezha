@@ -482,7 +482,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
-| `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name; VEZHA-176's `0x000C0007`, to be removed when that ticket lands), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
+| `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
 | `src/cluster_fixture.rs` | the database world of suite 2 (9 users, clusters A/B/C, servers, licences, OTPs, incidents, invitations, audit rows) and the metrics stand-in |
 | `snapshots/<suite>/<case>.snap`, `matrix_<name>.snap` | the recorded responses and role matrices |
 
@@ -1756,11 +1756,10 @@ server task of a gRPC call is outside the test's span, so the log is checked on 
 `db_status` called directly, and the wire answer through the servers. A source scan of the
 production part of `grpc_modes.rs` fails on any use of a `Status` constructor whose text is
 not one plain string literal (also a concatenation, `.map_err(Status::internal)`,
-`Status::from_error(e)`, a call the scan cannot read); it allows two calls exactly as they are
-written: `parse_uuid` (the NAME of a request field, a constant) and the `0x000C0007` "failed to
-read first message" answer, which interpolates the decode error of the first message and is
-VEZHA-176's (the hello path), not changed here: delete that entry from `ALLOWED_DYNAMIC` when
-VEZHA-176 lands. The same rule, with no allowance, is applied to every other production module
+`Status::from_error(e)`, a call the scan cannot read); it allows one call exactly as it is
+written: `parse_uuid` (the NAME of a request field, a constant). (It allowed a second one, the
+`0x000C0007` "failed to read first message" answer that interpolated the decode error of the first
+message, until VEZHA-176 made it one fixed text: see "Hello refusals" below.) The same rule, with no allowance, is applied to every other production module
 that `main.rs` declares (QA of VEZHA-182: `Status` is built nowhere else today). The CA
 initialisation site (`[0x000C0010]`) is tested on a live connection whose statements fail;
 the persist-secret (`0x000C0012`) and the cert-minting (`0x000C0011`) sites need a database that
@@ -1773,7 +1772,7 @@ error naming a request field, say) is added to `ALLOWED_DYNAMIC` as the exact ca
 that says what can reach the text and why that is safe, and the count asserted next to it is raised
 in the same commit; the scan ignores whitespace, so `cargo fmt` never invalidates an entry, and any
 other change of the text does. An entry whose call no longer exists fails the test (the allowance
-does not outlive its code: VEZHA-176 deletes the `0x000C0007` entry that way). The rule is strict
+does not outlive its code: VEZHA-176 deleted the `0x000C0007` entry that way). The rule is strict
 on purpose: the cost of an entry is one reviewed line, the cost of a missed leak is an internal
 error in front of an unauthenticated caller; a narrower scan (only `{e}`-like names) would miss
 `{payload:?}`, a value bound to another name, and `to_string()` before the `format!`.
@@ -1912,6 +1911,117 @@ frames can still arrive after a block. (4) A fielded agent whose owner is out re
 join, reconnect, hello, mint and the live stream, nothing consumed or created on refusal, restored owner, fail
 closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
 `enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
+
+### Hello refusals: one fixed text, one uniform answer (VEZHA-176)
+
+Two things an unauthenticated peer used to be told by the AgentControl handshake.
+
+1. A first message that cannot be decoded (not protobuf, truncated, over the 4 MiB limit, the wrong
+   type) was answered `[0x000C0007] failed to read first message: <Debug of the tonic status>`: the
+   decoder's words, the size it found, the limit, `details: []`, `metadata: MetadataMap {..}`. It is
+   now `[0x000C0007] failed to read first message` (gRPC `Internal`, no details), whatever the
+   shape. The cause goes to the server log (`WARN`, "the first message could not be read", field
+   `grpc_code`) and nothing the peer sent: the decoder's own text holds values the peer chose, so
+   only the gRPC code is logged. The scan of `db_outage_tests.rs` no longer has an entry for it.
+2. A hello that does not prove an identity used to be refused with `SERVER_NOT_FOUND` and one of
+   two texts (`Server not found` for an unknown id, `Identity proof required` for a server with a
+   secret and a missing, stale or wrong proof), so "does this id exist, and is it enrolled?" was
+   answerable. Now an unknown id, a missing proof, a stale or future timestamp, a proof that is
+   not hex and a wrong HMAC are ONE Welcome, byte for byte: `REJECTED`, reason `INVALID_CERT`,
+   text `[0x000C0016] identity verification failed (check the server id, the identity secret and
+   the clock, or re-enrol the agent)`. The reason: of the four reasons the proto has it is the
+   only one that does not say "no such server" and it is true of every case (the proof failed);
+   the real agent (`agent/src/grpc/stream.rs`) does not branch on the reason, it logs
+   `{reason:?} - {message}` and its reconnect loop retries, so what makes the answer actionable for
+   an agent with a stale secret is the text (server id, secret, clock, re-enrol). The cause is
+   logged (`WARN`, "rejecting Hello: identity not proven", fields `server_id` and `cause`, a fixed
+   word); never a value of the hello. Still as before: `Invalid server_id` (not a UUID: nothing
+   about existence), and the refusals AFTER a successful identity check (owner, licence, policy)
+   are Welcome fields and Statuses that this change does not touch. A server WITHOUT a secret
+   (legacy) is still admitted without a proof (TASK-039-A, pinned by `handshake_identity_matrix`
+   and listed in `PINNED_QUESTIONABLE`): it is not a refusal, so there is no answer to make
+   uniform, and a peer can still tell an admitted legacy id from the rest.
+
+Timing: the id lookup and the secret lookup are now ONE query (`verify_hello_identity`; the former
+`server_exists` query for every hello is gone, which was the larger difference between an unknown
+id and a known one), and `check_identity_proof` computes the HMAC and compares with
+`constant_time_eq` on EVERY branch with no early exit; an unknown id is checked against a fixed
+dummy key (`UNKNOWN_SERVER_PROOF_KEY`), then refused whatever the result. No sleeps. The cause
+reported is chosen after the work, in a fixed order. `now - timestamp` became `abs_diff` (a
+timestamp of `i64::MIN` made the old subtraction overflow: a panic in a debug build).
+
+Tests: `src/grpc_modes/hello_refusal_tests.rs` (plain tier: the decode shapes over the real ingress
+server, the log without peer bytes, the causes, the uniform Welcome, a source scan that no branch
+returns early, a COUNT of the proof work per branch, and a timing smoke test);
+`every_identity_refusal_is_the_same_welcome_on_the_wire` and
+`the_real_cause_of_an_identity_refusal_is_logged_with_the_server_id_only` in `grpc_ingress_tests.rs`
+(DB tier). Re-recorded snapshots: `handshake_identity_matrix`, `handshake_matrix`,
+`handshake_first_message_matrix`, and the header text of `handshake_licence_matrix`.
+
+QA additions (VEZHA-176 QA):
+
+* The structural guard counts instead of reading: `identity_mac` and `identity_compare` are the one
+  place the proof's MAC is computed and compared, and a test seam (`grpc_modes::proof_work`, per
+  thread, compiled only in tests) counts the calls and remembers the key.
+  `every_branch_of_the_identity_check_computes_one_mac_and_makes_one_comparison` asserts, for 16
+  branches (good proof,
+  wrong, stale, future, `i64::MIN`/`MAX`, no fields, not hex, empty, truncated, huge fields, and
+  the unknown-id variants), exactly one MAC under the caller's key and one comparison. The planted
+  "HMAC skipped for an unknown id" used to pass the source scan (the call was still in the function);
+  it now fails this test with `macs: 0`.
+  `the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_server` (DB tier) does
+  the same for `verify_hello_identity` against the real
+  database: the dummy key for an id that is not a server, the stored secret for a server with one,
+  nothing for a server without one.
+* The timing smoke test keeps taking rounds (at least 15, at most 400) until the fastest round of
+  every case sits inside its band, so load only delays it and a branch that really does less work
+  (0.2x to 0.5x) never gets inside. 20 runs under 8 busy loops: all green, 15 rounds each.
+* `the_whole_wire_envelope_of_every_identity_refusal_is_the_same_and_as_fast` (DB tier): headers,
+  Welcome bytes, the end of the stream and the trailers are the same for 10 refusals including
+  hellos with 3.5 MiB of fields and a timestamp at `i64::MAX`; the median latency of an unknown id,
+  a wrong proof, a stale proof and a hello without proof are within 0.95x to 1.0x on the real wire.
+* `a_server_id_that_is_not_a_uuid_gets_one_answer_and_never_reaches_the_log` (DB tier): NUL,
+  non-ASCII, an ANSI escape with a forged log line, a megabyte: one answer, none of it in the log.
+* `a_mid_stream_read_failure_is_one_clean_log_line` (DB tier): the `?err` of `run_agent_loop` is
+  tonic's `Debug` of the status; its text is the decoder's words with the message type and numbers,
+  escaped by `Debug`, never a string the peer chose: one line, no control character.
+* `an_unreadable_enrolment_request_gets_one_fixed_text_and_nothing_of_the_decoder` (plain tier):
+  tonic decodes the request of a UNARY Enrollment method before the handler and answered with its
+  own words (`failed to decode Protobuf message: JoinWithOtpRequest.otp: invalid string value`, `decoded
+  message length too large: found N bytes, the limit is: 4194304 bytes`). A layer on the enrolment
+  server (`scrub_decode_status`) keeps the gRPC code and sets `[0x000C0017] request could not be
+  read`; our handlers' own texts are untouched
+  (`the_decode_text_layer_leaves_the_texts_of_the_handlers_alone`, DB tier).
+
+What an unauthenticated peer can still learn (not changed here): a hello for an id that is NOT a
+UUID gets `Invalid server_id` (the format only); a hello for a server WITHOUT an identity secret is
+ADMITTED (TASK-039-A, VEZHA-158), a hello for any other id (unknown, or a server with a secret and
+no valid proof) is the uniform refusal. So the one oracle left is "this id is an existing server
+with no secret", which is also what lets that id be taken over; it does not tell an unknown id from
+an enrolled server any more. The other spellings of a UUID the parser accepts (simple, braced, URN,
+upper case) reach the same server and give the same answer.
+
+TL review (VEZHA-176 TL, merged onto the tip with VEZHA-163 and VEZHA-170):
+
+* The refusal is the answer for EVERY identity failure and sits BEFORE the owner gate of VEZHA-163
+  in `resolve_admission` (identity proof, then `server_owner_may_run_agents`, then the writes), so a
+  blocked owner is told `CLUSTER_DISABLED` only after a proven (or legacy) identity and an unproven
+  hello never reaches the gate. The owner-state refusals of join and reconnect are answers of the
+  handlers (wrong-code text) and are not touched by the decode layer, which only rewrites a status
+  that starts with tonic's own words. The admission deadline of VEZHA-170 wraps `resolve_admission`
+  from outside: the proof counters of `grpc_modes::proof_work` are per thread and read inside the
+  call, so the deadline does not change them.
+* The one log line a stranger could repeat for free, a hello for an id that is not a server, is
+  bounded by the `WarnThrottle` of VEZHA-213 (`log_identity_refusal`: one line per 60 s for the
+  process, `similar_refusals_held_back` says how many it swallowed). The refusals of a real server
+  keep one line each: the operator reads from them which agent has the wrong secret or clock, and
+  they existed before this ticket. In a test process the window is zero (the suites share one log);
+  `the_log_line_of_an_unknown_id_is_throttled_and_the_lines_of_real_servers_are_not` tests the
+  throttle with its own throttle and window.
+* The oracle that remains, a server WITHOUT an identity secret is admitted by its id alone, is
+  VEZHA-158 and is recorded here only. Error codes `0x000C0007` (reused, one call site),
+  `0x000C0016` and `0x000C0017` are unique on the merged tree (`0x000C0013` to `0x000C0015` belong
+  to VEZHA-170).
 
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
