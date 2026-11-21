@@ -4707,6 +4707,19 @@ const HISTORY_OF_B01: &str =
 /// maximum and count of that minute's samples), streams its history with `interval` minutes and
 /// returns every data event, the `done` event last.
 async fn history_of_b01(samples: &[(&str, f64)], interval: i32) -> Vec<serde_json::Value> {
+    histories_of_b01(samples, &[(interval, None)])
+        .await
+        .remove(0)
+}
+
+/// `history_of_b01` for several runs on ONE app and one seeded history: each run is an
+/// `intervalMinutes` and, when given, the time zone the METRICS database sessions get from
+/// then on (the database's own setting is changed and the app's one metrics connection is cut
+/// so that it reconnects under it; VEZHA-154 QA).
+async fn histories_of_b01(
+    samples: &[(&str, f64)],
+    runs: &[(i32, Option<&str>)],
+) -> Vec<Vec<serde_json::Value>> {
     let dirs = TestDirs::create();
     let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
     let server = built.fixture.as_ref().unwrap().id("other_server_id");
@@ -4730,19 +4743,57 @@ async fn history_of_b01(samples: &[(&str, f64)], interval: i32) -> Vec<serde_jso
         ))
         .await
         .expect("seed the history of server-b");
-    let template = format!("{HISTORY_OF_B01}?intervalMinutes={interval}");
-    let mut stream = open_sse(&built, Who::Admin, &template).await;
-    let events = data_events(&stream.read_to_end(STEP, 50).await);
-    assert!(stream.ended());
-    let last = events.last().expect("at least the done event");
-    assert_eq!(last["done"], true, "{events:?}");
-    assert_eq!(last["metrics"], serde_json::json!([]), "{events:?}");
-    // the chunks are numbered from 0 and `done` is the one past the last of them
-    for (index, event) in events.iter().enumerate() {
-        assert_eq!(event["chunk"], index, "{events:?}");
-        assert_eq!(event["totalChunks"], events.len() - 1, "{events:?}");
+    let mut histories = Vec::new();
+    for (interval, zone) in runs {
+        if let Some(zone) = zone {
+            client
+                .batch_execute(&format!(
+                    "ALTER DATABASE {} SET timezone = '{zone}';",
+                    metrics.name()
+                ))
+                .await
+                .expect("set the time zone of the metrics database");
+            // the app's metrics connection predates the setting: cut it, wait until it is gone
+            // (the pool opens a new one, under the new zone, at the next statement)
+            client
+                .batch_execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND pid <> pg_backend_pid();",
+                )
+                .await
+                .expect("cut the app's metrics connection");
+            for _ in 0..100 {
+                let left: i64 = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                        &[],
+                    )
+                    .await
+                    .expect("count the sessions")
+                    .get(0);
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let template = format!("{HISTORY_OF_B01}?intervalMinutes={interval}");
+        let mut stream = open_sse(&built, Who::Admin, &template).await;
+        let events = data_events(&stream.read_to_end(STEP, 50).await);
+        assert!(stream.ended());
+        let last = events.last().expect("at least the done event");
+        assert_eq!(last["done"], true, "{events:?}");
+        assert_eq!(last["metrics"], serde_json::json!([]), "{events:?}");
+        // the chunks are numbered from 0 and `done` is the one past the last of them
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["chunk"], index, "{events:?}");
+            assert_eq!(event["totalChunks"], events.len() - 1, "{events:?}");
+        }
+        histories.push(events);
     }
-    events
+    histories
 }
 
 /// One bucket of a chunk as the API sends it.
@@ -4785,6 +4836,38 @@ fn the_history_chunks_are_contiguous_hourly_and_cover_the_range_exactly() {
     // an empty or inverted range plans nothing
     assert!(super::plan_history_chunks(at(5), at(5)).is_empty());
     assert!(super::plan_history_chunks(at(5), at(4)).is_empty());
+}
+
+/// A history older than the bound is planned from its NEWEST end, in whole hours: exactly the
+/// bound's number of chunks, contiguous, the last one ending at the end of the range, the first
+/// one starting a whole number of hours after the start (so on a bucket start). A range of
+/// exactly the bound, and a part hour over it, are the edges (VEZHA-154 QA).
+#[test]
+fn the_history_chunks_are_bounded_and_keep_the_newest_hours() {
+    let max = super::HISTORY_MAX_CHUNKS;
+    let at = |minutes: i64| super::datetime::from_unix(1_773_000_000 + minutes * 60, 0).unwrap();
+    // exactly the bound: nothing cut
+    let chunks = super::plan_history_chunks(at(0), at(max * 60));
+    assert_eq!(chunks.len() as i64, max);
+    assert_eq!(chunks.first().unwrap().0, at(0));
+    // one minute over the bound: the oldest hour is cut whole, the one minute stays in a short last chunk
+    let chunks = super::plan_history_chunks(at(0), at(max * 60 + 1));
+    assert_eq!(chunks.len() as i64, max);
+    assert_eq!(chunks.first().unwrap().0, at(60));
+    assert_eq!(chunks.last().unwrap(), &(at(max * 60), at(max * 60 + 1)));
+    // 400 days with a part hour: the bound, the newest end kept, contiguous
+    let end = 400 * 24 * 60 + 25;
+    let chunks = super::plan_history_chunks(at(0), at(end));
+    assert_eq!(chunks.len() as i64, max);
+    assert_eq!(chunks.last().unwrap().1, at(end));
+    assert_eq!(chunks.last().unwrap().0, at(end - 25));
+    assert_eq!(
+        super::datetime::seconds_between(chunks.first().unwrap().0, at(0)) % 3600,
+        0
+    );
+    for pair in chunks.windows(2) {
+        assert_eq!(pair[0].1, pair[1].0, "a gap or an overlap");
+    }
 }
 
 /// A first sample 30 s into a minute: its own minute is in the history (acceptance 1).
@@ -4965,6 +5048,180 @@ async fn sse_historical_stream_never_splits_a_coarse_bucket_across_chunks() {
         events[1]["metrics"],
         serde_json::json!([bucket_at("2026-03-10T11:30:00+00:00", 2.5, 2.0, 3.0)]),
         "{events:?}"
+    );
+}
+
+/// The buckets, and the chunk grid they are cut by, do not depend on the time zone of the
+/// database session. `date_trunc('hour', x)` follows the session zone: with a zone that moves by
+/// 30 minutes inside the history (Australia/Lord_Howe, end of daylight time 2026-04-04 15:00
+/// UTC) the zone's hours drift off the grid of fixed 3600 s chunks and a 60-minute coarse bucket
+/// was cut between two chunks and sent twice. A half-hour zone without a change (Kolkata) and a
+/// repeated hour (New York, 2026-11-01 06:00 UTC) are held to the same result as UTC: each hour
+/// stamped at the UTC hour, once, with every sample counted (VEZHA-154 QA).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_buckets_do_not_depend_on_the_database_time_zone() {
+    let cases: [(&str, [(&str, f64); 7]); 3] = [
+        (
+            "Australia/Lord_Howe",
+            [
+                ("2026-04-04 13:10:00+00", 1.0),
+                ("2026-04-04 14:20:00+00", 2.0),
+                ("2026-04-04 14:50:00+00", 4.0),
+                ("2026-04-04 15:10:00+00", 8.0),
+                ("2026-04-04 15:40:00+00", 16.0),
+                ("2026-04-04 16:20:00+00", 32.0),
+                ("2026-04-04 16:50:00+00", 64.0),
+            ],
+        ),
+        (
+            "America/New_York",
+            [
+                ("2026-11-01 04:10:00+00", 1.0),
+                ("2026-11-01 05:20:00+00", 2.0),
+                ("2026-11-01 05:50:00+00", 4.0),
+                ("2026-11-01 06:10:00+00", 8.0),
+                ("2026-11-01 06:40:00+00", 16.0),
+                ("2026-11-01 07:20:00+00", 32.0),
+                ("2026-11-01 07:50:00+00", 64.0),
+            ],
+        ),
+        (
+            "Asia/Kolkata",
+            [
+                ("2026-03-10 10:10:00+00", 1.0),
+                ("2026-03-10 11:20:00+00", 2.0),
+                ("2026-03-10 11:50:00+00", 4.0),
+                ("2026-03-10 12:10:00+00", 8.0),
+                ("2026-03-10 12:40:00+00", 16.0),
+                ("2026-03-10 13:20:00+00", 32.0),
+                ("2026-03-10 13:50:00+00", 64.0),
+            ],
+        ),
+    ];
+    for (zone, samples) in cases {
+        let mut runs = histories_of_b01(&samples, &[(60, None), (60, Some(zone))]).await;
+        let in_zone = runs.pop().unwrap();
+        let in_utc = runs.pop().unwrap();
+        assert_eq!(in_zone, in_utc, "{zone}");
+        // the UTC history itself: four UTC hours, one bucket each, none of them split, and the
+        // seven samples (1 | 2 4 | 8 16 | 32 64) counted once
+        let day = &samples[0].0[..10];
+        let first_hour: u32 = samples[0].0[11..13].parse().unwrap();
+        let stamp = |k: u32| format!("{day}T{:02}:00:00+00:00", first_hour + k);
+        let expected = serde_json::json!([
+            bucket_at(&stamp(0), 1.0, 1.0, 1.0),
+            bucket_at(&stamp(1), 3.0, 2.0, 4.0),
+            bucket_at(&stamp(2), 12.0, 8.0, 16.0),
+            bucket_at(&stamp(3), 48.0, 32.0, 64.0),
+        ]);
+        let streamed: Vec<serde_json::Value> = in_utc
+            .iter()
+            .flat_map(|event| event["metrics"].as_array().unwrap().iter().cloned())
+            .collect();
+        assert_eq!(serde_json::json!(streamed), expected, "{zone}: {in_utc:?}");
+    }
+}
+
+/// `intervalMinutes` outside 1..=60 is clamped (0 and negative to 1, above 60 to 60) and an odd
+/// value (7) is the grid of 7-minute buckets that restarts every hour: the history of a
+/// mid-minute first sample is the same through every clamped value as through its bound.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_clamps_the_interval_and_keeps_every_bucket_once() {
+    let samples = [
+        ("2026-03-10 10:07:30+00", 1.0),
+        ("2026-03-10 10:09:10+00", 2.0),
+        ("2026-03-10 10:41:00+00", 3.0),
+    ];
+    let intervals = [1, 0, -3, i32::MIN, 60, 61, 1000, i32::MAX, 7];
+    let runs: Vec<(i32, Option<&str>)> = intervals.iter().map(|i| (*i, None)).collect();
+    let histories = histories_of_b01(&samples, &runs).await;
+    let by = |interval: i32| &histories[intervals.iter().position(|i| *i == interval).unwrap()];
+    let one = by(1);
+    assert_eq!(
+        one[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:07:00+00:00", 1.0, 1.0, 1.0),
+            bucket_at("2026-03-10T10:09:00+00:00", 2.0, 2.0, 2.0),
+            bucket_at("2026-03-10T10:41:00+00:00", 3.0, 3.0, 3.0),
+        ]),
+        "{one:?}"
+    );
+    for odd in [0, -3, i32::MIN] {
+        assert_eq!(by(odd), one, "interval {odd}");
+    }
+    let hour = by(60);
+    assert_eq!(
+        hour[0]["metrics"],
+        serde_json::json!([bucket_at("2026-03-10T10:00:00+00:00", 2.0, 1.0, 3.0)]),
+        "{hour:?}"
+    );
+    for odd in [61, 1000, i32::MAX] {
+        assert_eq!(by(odd), hour, "interval {odd}");
+    }
+    let seven = by(7);
+    assert_eq!(seven.len(), 2, "{seven:?}");
+    assert_eq!(
+        seven[0]["metrics"],
+        serde_json::json!([
+            bucket_at("2026-03-10T10:07:00+00:00", 1.5, 1.0, 2.0),
+            bucket_at("2026-03-10T10:35:00+00:00", 3.0, 3.0, 3.0),
+        ]),
+        "{seven:?}"
+    );
+}
+
+/// The number of chunks of one stream is bounded: a server with a sample 150 days back and one
+/// now (a database whose retention was lifted; production keeps 7 days of raw samples and
+/// 90 of 1-minute buckets) streams the newest 100 days of hours, 2400 chunks, not 3600, and the
+/// sample of now is in the last of them (VEZHA-154 QA: it was one chunk per hour of the history,
+/// 9600 of them, 9599 empty, for 20 s, for a sample 400 days back).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_historical_stream_of_a_very_old_sparse_history_is_bounded() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::Metrics, &dirs).await;
+    let server = built.fixture.as_ref().unwrap().id("other_server_id");
+    let metrics = built.app.metrics_db.as_ref().expect("a metrics stand-in");
+    let client = connect_postgres(metrics.url(), "history-b01-sparse")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO metric_samples (server_id, metric_key, metric_value, recorded_at) VALUES
+                 ('{server}', 'cpu.total', 1, date_trunc('minute', now()) - interval '150 days' + interval '30 seconds'),
+                 ('{server}', 'cpu.total', 2, now());
+             INSERT INTO metric_samples_1m (bucket, server_id, metric_key, avg_val, min_val, max_val, sample_count)
+                 SELECT date_trunc('minute', recorded_at), server_id, metric_key,
+                        metric_value, metric_value, metric_value, 1
+                 FROM metric_samples WHERE server_id = '{server}';"
+        ))
+        .await
+        .expect("seed the sparse history");
+    let mut stream = open_sse(
+        &built,
+        Who::Admin,
+        &format!("{HISTORY_OF_B01}?intervalMinutes=60"),
+    )
+    .await;
+    let events = data_events(&stream.read_to_end(STEP, 5000).await);
+    assert!(stream.ended());
+    assert_eq!(events.len(), 2401, "2400 chunks and done");
+    assert_eq!(events[0]["totalChunks"], 2400);
+    let last_chunk = &events[2399];
+    assert_eq!(last_chunk["done"], false);
+    assert_eq!(
+        last_chunk["metrics"].as_array().unwrap().len(),
+        1,
+        "{last_chunk:?}"
+    );
+    assert_eq!(last_chunk["metrics"][0]["avg"], 2.0);
+    // the sample 150 days back is older than the newest 100 days: not streamed
+    assert!(
+        events[..2399]
+            .iter()
+            .all(|event| event["metrics"] == serde_json::json!([]))
     );
 }
 

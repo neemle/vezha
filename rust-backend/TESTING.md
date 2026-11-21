@@ -767,6 +767,20 @@ an agent that is really connected to the hub.
   alone. Snapshots re-recorded (one line each): `historical_stream_first_sample_mid_minute_keeps_that_minutes_bucket`
   (the 7.0 bucket at :00 is now there) and `historical_stream_server_with_one_sample_streams_that_one_point`
   (db-01 now has its one 1-minute bucket in the stand-in and the single chunk carries it).
+  QA of VEZHA-154 added: the buckets and the chunk grid are taken in UTC whatever the time zone of
+  the database session is (`sse_historical_stream_buckets_do_not_depend_on_the_database_time_zone`
+  sets the zone of the metrics database to Australia/Lord_Howe, whose 30-minute change of daylight time
+  cut a 60-minute bucket between two chunks and sent it twice, to America/New_York and to Asia/Kolkata,
+  and requires the UTC result); an interval outside 1..=60 is clamped and 7 is a 7-minute grid
+  (`..._clamps_the_interval_and_keeps_every_bucket_once`); one stream plans at most 100 days of hourly
+  chunks, from the newest end (`HISTORY_MAX_CHUNKS`; `..._of_a_very_old_sparse_history_is_bounded` and the
+  plain `the_history_chunks_are_bounded_and_keep_the_newest_hours`; before it a sample 400 days back
+  streamed 9600 chunks, 9599 of them empty, for about 20 s). The stand-in is plain Postgres: the
+  production aggregate stamps a bucket with `time_bucket('1 minute', recorded_at)`, which on a
+  timestamptz is the same UTC minute `date_trunc('minute')` gives, but TimescaleDB itself (real-time
+  union of the aggregate with the raw table, refresh lag, compression) is not exercised (VEZHA-31).
+  The raw-sample min/max routes (`metrics-range`, the admin disk usage) only report instants and
+  feed no bucket query; `metrics-range` is not called by the frontend.
 - **Container logs (VEZHA-141).** `GET .../docker/containers/{id}/logs` needs the Admin or
   Owner role (`verify_server_container_logs_access`, 403 `0x000B000C`; the ladder of the terminal,
   VNC and docker exec gate `0x000B0009`, with its own text because that one names remote-control
