@@ -211,18 +211,133 @@ fn the_severity_is_shown_as_warning_or_critical() {
 }
 
 #[test]
-fn the_incident_metadata_json_has_four_fields_in_a_fixed_order() {
+fn the_incident_metadata_json_has_five_fields_in_a_fixed_order() {
+    // VEZHA-110 added `dim_hash` (the dimension is part of the cooldown key) as the fifth
     let json = serde_json::to_string(&IncidentMetadata {
         rule_id: "r".to_string(),
         metric_key: "cpu.total".to_string(),
         avg_value: 97.25,
         threshold: 95,
+        dim_hash: "default".to_string(),
     })
     .unwrap();
     assert_eq!(
         json,
-        r#"{"rule_id":"r","metric_key":"cpu.total","avg_value":97.25,"threshold":95}"#
+        r#"{"rule_id":"r","metric_key":"cpu.total","avg_value":97.25,"threshold":95,"dim_hash":"default"}"#
     );
+}
+
+#[test]
+fn a_group_incident_stores_only_its_group_id() {
+    // no rule_id (auto-resolve joins on it) and no metric_key (the snapshot lookup reads it)
+    let json = serde_json::to_string(&GroupIncidentMetadata {
+        group_id: "g".to_string(),
+    })
+    .unwrap();
+    assert_eq!(json, r#"{"group_id":"g"}"#);
+}
+
+/// The cooldown key table of VEZHA-110: which stored incident holds which key. Before the
+/// change every row of the table with a MetricAlert incident of the server was `true`.
+#[test]
+fn an_incident_holds_the_cooldown_of_its_own_rule_and_dimension_and_of_nothing_else() {
+    let rule = Uuid::new_v4();
+    let other_rule = Uuid::new_v4();
+    let group = Uuid::new_v4();
+    let other_group = Uuid::new_v4();
+    let stored = |rule: Uuid, dim: Option<&str>| {
+        let dim = dim
+            .map(|d| format!(r#","dim_hash":"{d}""#))
+            .unwrap_or_default();
+        format!(r#"{{"rule_id":"{rule}","metric_key":"m","avg_value":1.0,"threshold":1{dim}}}"#)
+    };
+    let group_meta = |g: Uuid| format!(r#"{{"group_id":"{g}"}}"#);
+    let rule_key = |rule_id: Uuid, dim_hash| CooldownKey::Rule { rule_id, dim_hash };
+    let group_key = |group_id: Uuid| CooldownKey::Group { group_id };
+
+    #[allow(clippy::type_complexity)]
+    let table: Vec<(&str, Option<String>, CooldownKey<'_>, bool)> = vec![
+        (
+            "same rule, same dimension",
+            Some(stored(rule, Some("d1"))),
+            rule_key(rule, "d1"),
+            true,
+        ),
+        (
+            "same rule, other dimension",
+            Some(stored(rule, Some("d1"))),
+            rule_key(rule, "d2"),
+            false,
+        ),
+        (
+            "other rule, same dimension",
+            Some(stored(other_rule, Some("d1"))),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "same rule, no dimension recorded (stored before VEZHA-110)",
+            Some(stored(rule, None)),
+            rule_key(rule, "d1"),
+            true,
+        ),
+        (
+            "other rule, no dimension recorded",
+            Some(stored(other_rule, None)),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "default dimension, same rule",
+            Some(stored(rule, Some("default"))),
+            rule_key(rule, "default"),
+            true,
+        ),
+        ("no metadata", None, rule_key(rule, "d1"), false),
+        (
+            "metadata that is not JSON",
+            Some("not json".to_string()),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "a group incident does not hold a rule",
+            Some(group_meta(group)),
+            rule_key(rule, "d1"),
+            false,
+        ),
+        (
+            "same group",
+            Some(group_meta(group)),
+            group_key(group),
+            true,
+        ),
+        (
+            "other group",
+            Some(group_meta(other_group)),
+            group_key(group),
+            false,
+        ),
+        (
+            "a rule incident does not hold a group",
+            Some(stored(rule, Some("d1"))),
+            group_key(group),
+            false,
+        ),
+        (
+            "a group incident stored before VEZHA-110 (no metadata) holds no group",
+            None,
+            group_key(group),
+            false,
+        ),
+    ];
+    for (case, metadata, key, holds) in table {
+        assert_eq!(
+            incident_holds_cooldown(metadata.as_deref(), &key),
+            holds,
+            "{case}"
+        );
+    }
 }
 
 fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -711,6 +826,7 @@ fn trigger(rule: &AlertRule, severity: Severity, avg_value: f64) -> RuleTrigger 
         rule: rule.clone(),
         severity,
         avg_value,
+        dim_hash: "default".to_string(),
     }
 }
 
@@ -743,6 +859,7 @@ async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messa
         w.id("cluster_id"),
         Severity::Crit,
         97.25,
+        "default",
     )
     .await;
 
@@ -777,7 +894,7 @@ async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messa
         metadata,
         serde_json::json!({
             "rule_id": rule.id.to_string(), "metric_key": "cpu.total",
-            "avg_value": 97.25, "threshold": 95
+            "avg_value": 97.25, "threshold": 95, "dim_hash": "default"
         })
     );
 
@@ -882,6 +999,7 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
         w.id("cluster_id"),
         Severity::Warn,
         82.0,
+        "default",
     )
     .await;
     let row = w
@@ -906,15 +1024,49 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
     );
 }
 
+/// One firing of `rule` on `server` for the dimension `dim` (a warning at 90).
+async fn fire(w: &World, rule: &AlertRule, server: Uuid, dim: &str) {
+    fire_incident(
+        &w.biz,
+        &w.met,
+        &w.client,
+        rule,
+        server,
+        w.id("cluster_id"),
+        Severity::Warn,
+        90.0,
+        dim,
+    )
+    .await;
+}
+
+async fn fire_both(w: &World, a: &AlertRule, b: &AlertRule, server: Uuid) {
+    fire(w, a, server, "default").await;
+    fire(w, b, server, "default").await;
+}
+
+/// How many incidents of the (rule, dimension) are stored.
+async fn incidents_of(w: &World, rule: &AlertRule, dim: &str) -> i64 {
+    w.biz
+        .query_one(
+            "SELECT count(*) FROM incidents
+             WHERE metadata_json::JSONB ->> 'rule_id' = $1 AND metadata_json::JSONB ->> 'dim_hash' = $2",
+            &[&rule.id.to_string(), &dim],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown() {
-    // PINNED: the cooldown guard looks for ANY MetricAlert incident of the
-    // (cluster, server) started inside the window; it is not per rule, and the
-    // window is the cooldown of the rule that is about to fire (at least 60 s).
+async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_cooldown() {
+    // VEZHA-110 (this was PINNED as a defect: the guard looked for ANY MetricAlert incident of
+    // the (cluster, server), so the memory rule below was silenced by the CPU incident). Now the
+    // guard is per (server, rule, dimension); the window is still the cooldown of the rule that
+    // is about to fire (at least 60 s).
     let w = world().await;
     let web = w.id("server_id");
-    let cluster = w.id("cluster_id");
     let cpu = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
@@ -922,60 +1074,34 @@ async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_coo
         .rule("mem.used_pct", "Above", Some(80), None, 300, None)
         .await;
 
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &mem,
-        web,
-        cluster,
-        Severity::Crit,
-        99.0,
-    )
-    .await;
+    fire(&w, &cpu, web, "default").await;
+    fire(&w, &mem, web, "default").await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        1,
-        "the memory rule was silenced"
+        2,
+        "the memory rule is not hidden by the CPU incident"
     );
-    assert_eq!(w.published("vezha.incident.started").await.len(), 1);
+    assert_eq!(w.published("vezha.incident.started").await.len(), 2);
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 1);
+    assert_eq!(incidents_of(&w, &mem, "default").await, 1);
 
-    // the same rule, 299 s later: still inside its 300 s window
+    // both rules again, 299 s later: each is inside its own 300 s window, nothing new
     let count = w
         .inside_the_edge(
             std::time::Duration::from_millis(900),
             "UPDATE incidents SET started_at = NOW() - interval '299 seconds'",
-            || {
-                fire_incident(
-                    &w.biz,
-                    &w.met,
-                    &w.client,
-                    &cpu,
-                    web,
-                    cluster,
-                    Severity::Warn,
-                    90.0,
-                )
-            },
+            || fire_both(&w, &cpu, &mem, web),
             "SELECT count(*) FROM incidents",
-            1,
-            "DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at, id LIMIT 1)",
+            2,
+            "DELETE FROM incidents WHERE id NOT IN (SELECT id FROM incidents ORDER BY started_at, id LIMIT 2)",
         )
         .await;
-    assert_eq!(count, 1);
+    assert_eq!(
+        count, 2,
+        "the same rule inside its cooldown does not re-fire"
+    );
 
-    // 301 s later: outside it
+    // 301 s later: outside both, each fires again
     w.biz
         .execute(
             "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
@@ -983,32 +1109,303 @@ async fn one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_coo
         )
         .await
         .unwrap();
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        web,
-        cluster,
-        Severity::Warn,
-        90.0,
-    )
-    .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    fire_both(&w, &cpu, &mem, web).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        4,
+        "after its cooldown a rule fires again"
+    );
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 2);
+    assert_eq!(incidents_of(&w, &mem, "default").await, 2);
 
     // another server is not affected
-    fire_incident(
-        &w.biz,
-        &w.met,
-        &w.client,
-        &cpu,
-        w.id("db_server_id"),
-        cluster,
-        Severity::Warn,
-        90.0,
+    fire(&w, &cpu, w.id("db_server_id"), "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 5);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn each_rule_is_held_back_for_the_window_of_its_own_cooldown() {
+    // VEZHA-110: 200 s after both incidents the 300 s rule is still silent and the 120 s rule
+    // fires again (the other rule's incident neither extends nor shortens a window).
+    let w = world().await;
+    let web = w.id("server_id");
+    let slow = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let quick = w
+        .rule("mem.used_pct", "Above", Some(80), None, 120, None)
+        .await;
+    fire_both(&w, &slow, &quick, web).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '200 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    fire_both(&w, &slow, &quick, web).await;
+    assert_eq!(incidents_of(&w, &slow, "default").await, 1, "300 s window");
+    assert_eq!(incidents_of(&w, &quick, "default").await, 2, "120 s window");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_dimensions_of_one_rule_each_have_their_own_cooldown() {
+    // VEZHA-110: the dimension (the hash of the label set) is part of the key.
+    let w = world().await;
+    let web = w.id("server_id");
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let root = compute_dim_hash(&labels(&[("mount", "/")]));
+    let data = compute_dim_hash(&labels(&[("mount", "/data")]));
+
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(incidents_of(&w, &rule, &root).await, 1);
+    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+
+    // each again inside the cooldown: silent
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+
+    // only the dimension past its cooldown fires
+    w.biz
+        .execute(
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'
+             WHERE metadata_json::JSONB ->> 'dim_hash' = $1",
+            &[&root],
+        )
+        .await
+        .unwrap();
+    fire(&w, &rule, web, &root).await;
+    fire(&w, &rule, web, &data).await;
+    assert_eq!(incidents_of(&w, &rule, &root).await, 2);
+    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has_its_own_cooldown()
+{
+    // PINNED (unchanged by VEZHA-110): `triggers` is keyed by rule id, so of the label sets of a
+    // rule that breach in ONE message only the last one fires (see the "last breaching one"
+    // test). Over several messages each label set is its own key: `/data` fires from the first
+    // messages, `/` the first time it is the only breaching one, and neither repeats inside the
+    // cooldown.
+    let w = world().await;
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = std::slice::from_ref(&rule);
+    let both = [
+        ("disk.used_pct", &[("mount", "/")][..], 99.0),
+        ("disk.used_pct", &[("mount", "/data")][..], 99.0),
+    ];
+    for seq in 1..=3u64 {
+        let telemetry = w.telemetry("server_id", seq, &both);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+            .await
+            .unwrap();
+    }
+    let root = compute_dim_hash(&labels(&[("mount", "/")]));
+    let data = compute_dim_hash(&labels(&[("mount", "/data")]));
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    assert_eq!(
+        incidents_of(&w, &rule, &data).await,
+        1,
+        "the last label set"
+    );
+
+    // `/` alone: its own key, so it fires; and then it is silent
+    for seq in 4..=6u64 {
+        let telemetry = w.telemetry("server_id", seq, &both[..1]);
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(incidents_of(&w, &rule, &root).await, 1);
+    assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_incident() {
+    // the whole evaluation (windows, thresholds, firing) with the two rules of the ticket
+    let w = world().await;
+    let cpu = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let disk = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let stub = RedisStub::start().await;
+    let mut redis = redis_connection(&stub).await;
+    let rules = [cpu.clone(), disk.clone()];
+    for seq in 1..=4u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("cpu.total", &[], 95.0),
+                ("disk.used_pct", &[("mount", "/")], 91.0),
+            ],
+        );
+        evaluate(&w.biz, &w.met, &mut redis, &w.client, &telemetry, &rules)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        2,
+        "one incident per rule, none repeated while the cooldown runs"
+    );
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 1);
+    assert_eq!(
+        incidents_of(&w, &disk, &compute_dim_hash(&labels(&[("mount", "/")]))).await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_group() {
+    // VEZHA-110: the key of a group incident is (server, group id); the group id is stored in
+    // the incident's metadata (and nothing else: no rule id, so auto-resolve is as before).
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let mut groups = Vec::new();
+    for name in ["first", "second"] {
+        let id = Uuid::new_v4();
+        w.biz
+            .execute(
+                "INSERT INTO alert_rule_groups (id, user_id, cluster_id, name, cooldown_seconds)
+                 VALUES ($1, $2, $3, $4, 300)",
+                &[&id, &w.id("owner_user_id"), &cluster, &name],
+            )
+            .await
+            .unwrap();
+        groups.push(id);
+    }
+    let in_first = w
+        .rule("cpu.total", "Above", Some(80), None, 300, Some(groups[0]))
+        .await;
+    let in_second = w
+        .rule(
+            "mem.used_pct",
+            "Above",
+            Some(80),
+            None,
+            300,
+            Some(groups[1]),
+        )
+        .await;
+    let alone = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let all = [in_first.clone(), in_second.clone(), alone.clone()];
+    let telemetry = w.telemetry("server_id", 1, &[]);
+    let mut triggers = HashMap::new();
+    triggers.insert(in_first.id, trigger(&in_first, Severity::Warn, 90.0));
+    triggers.insert(in_second.id, trigger(&in_second, Severity::Warn, 90.0));
+
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        2,
+        "the second group is not hidden by the first"
+    );
+    let mut stored: Vec<String> = w
+        .biz
+        .query("SELECT metadata_json FROM incidents", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    stored.sort();
+    let mut expected: Vec<String> = groups
+        .iter()
+        .map(|g| format!(r#"{{"group_id":"{g}"}}"#))
+        .collect();
+    expected.sort();
+    assert_eq!(stored, expected);
+
+    // the same groups again inside their cooldown: silent
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+
+    // a standalone rule on the same server is not held back by the group incidents
+    fire(&w, &alone, web, "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+
+    // and a group is not held back by a standalone incident
+    w.biz
+        .execute(
+            "DELETE FROM incidents WHERE metadata_json LIKE '%group_id%'",
+            &[],
+        )
+        .await
+        .unwrap();
+    evaluate_groups(&w.biz, &w.client, &all, &triggers, &telemetry).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_incident_stored_before_the_dimension_was_recorded_holds_every_dimension_of_its_rule() {
+    // VEZHA-110 upgrade path: an open incident from before this change has no `dim_hash`; it
+    // keeps holding its rule (as the per-server guard did, so no extra alert), and only its rule.
+    let w = world().await;
+    let web = w.id("server_id");
+    let cluster = w.id("cluster_id");
+    let rule = w
+        .rule("disk.used_pct", "Above", Some(80), None, 300, None)
+        .await;
+    let other = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
+                                    started_at, metadata_json)
+             VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false, NOW(), $3)",
+            &[
+                &cluster,
+                &web,
+                &format!(
+                    r#"{{"rule_id":"{}","metric_key":"disk.used_pct","avg_value":90.0,"threshold":80}}"#,
+                    rule.id
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    fire(
+        &w,
+        &rule,
+        web,
+        &compute_dim_hash(&labels(&[("mount", "/")])),
     )
     .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+    fire(
+        &w,
+        &rule,
+        web,
+        &compute_dim_hash(&labels(&[("mount", "/data")])),
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    fire(&w, &other, web, "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 }
 
 #[tokio::test]
@@ -1036,6 +1433,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     assert_eq!(
@@ -1058,6 +1456,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
                     cluster,
                     Severity::Warn,
                     90.0,
+                    "default",
                 )
             },
             "SELECT count(*) FROM incidents WHERE type = 'MetricAlert'",
@@ -1080,6 +1479,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     assert_eq!(
@@ -1149,8 +1549,9 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     assert_eq!(row.get::<_, Uuid>("server_id"), web);
     assert_eq!(
         row.get::<_, Option<String>>("metadata_json"),
-        None,
-        "PINNED: a group incident carries no metadata (no rule id, no metric key)"
+        Some(format!(r#"{{"group_id":"{group}"}}"#)),
+        "PINNED: a group incident carries only its group id (VEZHA-110: the cooldown key); no \
+         rule id, no metric key"
     );
     let event = w
         .biz
@@ -1872,6 +2273,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         cluster,
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     for (age, expected) in [("59.5", 1), ("60.5", 2)] {
@@ -1891,6 +2293,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                         cluster,
                         Severity::Warn,
                         90.0,
+                        "default",
                     )
                 },
                 "SELECT count(*) FROM incidents",
@@ -1910,6 +2313,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                 cluster,
                 Severity::Warn,
                 90.0,
+                "default",
             )
             .await;
             w.count("SELECT count(*) FROM incidents").await
@@ -1985,6 +2389,7 @@ async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixt
         w.id("cluster_id"),
         Severity::Warn,
         90.0,
+        "default",
     )
     .await;
     let copied: Vec<f64> = w
