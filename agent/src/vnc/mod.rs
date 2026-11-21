@@ -15,8 +15,11 @@ mod input;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
+// tokio's Instant is std's in production; the tests pause and advance it
+// (`start_paused`), so the 30-minute bound is exercised without real waiting.
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
@@ -137,7 +140,11 @@ impl VncManager {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(policy.sweep_every);
             loop {
+                // `biased`: a manager that was dropped never gets one more pass
+                // (and so never a `Stopped` after its stream is gone), even when
+                // the tick is due in the same wake-up as the shutdown.
                 tokio::select! {
+                    biased;
                     _ = shutdown.cancelled() => break,
                     _ = ticker.tick() => {}
                 }
@@ -150,9 +157,28 @@ impl VncManager {
     }
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
+        let capture_cancel = self.register_session(session_id, quality, fps).await;
+        let tx = self.tx.clone();
+        let sid = session_id.to_string();
+
+        // Notify started
+        let _ = tx.send(AgentToServer {
+            payload: Some(agent_to_server::Payload::VncData(VncData {
+                session_id: sid.clone(),
+                data: Vec::new(),
+                action: VncAction::Started.into(),
+            })),
+        }).await;
+        self.run_capture(sid, quality, fps, capture_cancel);
+    }
+
+    /// Put a new session in the registry (replacing and tearing down a running
+    /// one with the same id) and return the token that stops its capture loop.
+    /// Starts nothing: the tests build sessions with it that have no capture.
+    async fn register_session(&self, session_id: &str, quality: u8, fps: u32) -> CancellationToken {
         let cancel = CancellationToken::new();
         let capture_cancel = cancel.child_token();
-        self.sessions.write().await.insert(
+        let replaced = self.sessions.write().await.insert(
             session_id.to_string(),
             VncSessionEntry {
                 cancel: cancel.clone(),
@@ -165,18 +191,22 @@ impl VncManager {
                 _wake: crate::wake_lock::Guard::new(),
             },
         );
+        // A start for an id that is already registered replaces the session (the
+        // terminals do the same: the old PTY is dropped and killed). The old one
+        // MUST be torn down: its capture loop and RDP bridge hang off its token,
+        // which nothing else holds, so dropping the entry alone would orphan them
+        // for good (VEZHA-222 QA). No `Stopped` for it: the id lives on in the
+        // new session and the backend would take that for the new one ending.
+        if let Some(old) = replaced {
+            tracing::warn!("VNC session {} started again: replacing the running one", session_id);
+            teardown(old);
+        }
+        capture_cancel
+    }
 
+    /// Spawn the legacy screen-capture loop of a registered session.
+    fn run_capture(&self, sid: String, quality: u8, fps: u32, capture_cancel: CancellationToken) {
         let tx = self.tx.clone();
-        let sid = session_id.to_string();
-
-        // Notify started
-        let _ = tx.send(AgentToServer {
-            payload: Some(agent_to_server::Payload::VncData(VncData {
-                session_id: sid.clone(),
-                data: Vec::new(),
-                action: VncAction::Started.into(),
-            })),
-        }).await;
 
         // As a Windows service (session 0) there is no desktop to scrape;
         // the viewer is expected to open an RDP bridge session with its
@@ -335,12 +365,21 @@ async fn end_session(
     entry: VncSessionEntry,
     how: &str,
 ) {
-    entry.cancel.cancel();
     // Release the wake-lock (the guard is a field of the entry) before the
     // notification below, which can wait on a full outbound channel.
-    drop(entry);
+    teardown(entry);
     tracing::info!("VNC session {}: {}", how, session_id);
+    notify_stopped(tx, session_id).await;
+}
 
+/// The synchronous half of ending a session: stop the capture loop and the RDP
+/// bridge (children of `cancel`) and release the wake-lock (dropping the entry).
+fn teardown(entry: VncSessionEntry) {
+    entry.cancel.cancel();
+    drop(entry);
+}
+
+async fn notify_stopped(tx: &mpsc::Sender<AgentToServer>, session_id: &str) {
     let _ = tx
         .send(AgentToServer {
             payload: Some(agent_to_server::Payload::VncData(VncData {
@@ -373,6 +412,10 @@ async fn reap_idle(
             .filter_map(|id| map.remove(&id).map(|e| (id, e)))
             .collect()
     };
+    // Tear every reaped session down FIRST, then notify: a notification waits on
+    // the outbound channel when it is full, and a session that is already out of
+    // the registry must not keep its capture loop and wake-lock until the
+    // sessions before it have been announced (or forever, with a stalled stream).
     let mut ids = Vec::with_capacity(reaped.len());
     for (id, entry) in reaped {
         tracing::warn!(
@@ -380,8 +423,12 @@ async fn reap_idle(
             evict_after.as_secs(),
             id,
         );
-        end_session(tx, &id, entry, "ended (idle)").await;
+        teardown(entry);
         ids.push(id);
+    }
+    for id in &ids {
+        tracing::info!("VNC session ended (idle): {}", id);
+        notify_stopped(tx, id).await;
     }
     ids
 }

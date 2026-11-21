@@ -1,7 +1,8 @@
 //! Tests of the VNC idle reaper (VEZHA-222). The reaper's clock is injected
-//! (`reap_at`, `touch_at`), so the 30-minute bound is exercised without waiting;
-//! the real reaper task and `handle_input` are exercised in milliseconds with
-//! `IdlePolicy`. The wake-lock is a Windows-only OS call, so the tests observe
+//! (`reap_at`, `touch_at`), and the tests that run the real reaper task use
+//! tokio's paused virtual time (`start_paused`, `Instant` is `tokio::time::Instant`),
+//! so the 30-minute bound is exercised with no real waiting and no timing bound
+//! that a loaded machine could miss. The wake-lock is a Windows-only OS call, so the tests observe
 //! the guards (`wake_lock::test_held`); `#[tokio::test]` is single-threaded and
 //! the counter is per thread, so the tests do not disturb one another.
 
@@ -25,6 +26,12 @@ impl VncManager {
             .await
             .get(id)
             .map(|e| e.capture_cancel.clone())
+    }
+
+    /// The session's own token (the parent of the capture loop's and the RDP
+    /// bridge's tokens).
+    async fn session_token(&self, id: &str) -> Option<CancellationToken> {
+        self.sessions.read().await.get(id).map(|e| e.cancel.clone())
     }
 
     /// One reaper pass with an injected clock.
@@ -53,22 +60,33 @@ fn stopped_count(rx: &mut mpsc::Receiver<AgentToServer>, id: &str) -> usize {
     n
 }
 
-fn fast(evict_ms: u64, sweep_ms: u64) -> IdlePolicy {
-    IdlePolicy {
-        evict_after: Duration::from_millis(evict_ms),
-        sweep_every: Duration::from_millis(sweep_ms),
+/// Drain the channel: (`Started`, `Stopped`) notifications for `id`.
+fn started_stopped(rx: &mut mpsc::Receiver<AgentToServer>, id: &str) -> (usize, usize) {
+    let (mut started, mut stopped) = (0, 0);
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(agent_to_server::Payload::VncData(v)) = msg.payload {
+            if v.session_id == id {
+                if v.action == i32::from(VncAction::Started) {
+                    started += 1;
+                } else if v.action == i32::from(VncAction::Stopped) {
+                    stopped += 1;
+                }
+            }
+        }
     }
+    (started, stopped)
 }
 
-async fn until<F: FnMut() -> bool>(mut cond: F, within: Duration) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if cond() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+/// The action of the next VNC message, waiting (in virtual time) for it.
+async fn recv_action(rx: &mut mpsc::Receiver<AgentToServer>) -> i32 {
+    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("no message arrived")
+        .expect("channel closed");
+    match msg.payload {
+        Some(agent_to_server::Payload::VncData(v)) => v.action,
+        other => panic!("not a VNC message: {other:?}"),
     }
-    cond()
 }
 
 #[test]
@@ -161,41 +179,52 @@ async fn refresh_never_moves_activity_backwards() {
 
 /// Every inbound `Input` message (through the real `handle_input`) refreshes the
 /// session's activity; one for an unknown session is ignored.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inbound_input_refreshes_activity() {
     let (tx, _rx) = channel();
     let mgr = VncManager::new(tx);
     mgr.start_session("s", 50, 10).await;
     let before = mgr.last_activity("s").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(5 * MIN).await;
     mgr.handle_input("s", br#"{"type":"mousemove","x":1,"y":2}"#)
         .await;
     let after = mgr.last_activity("s").await.unwrap();
-    assert!(
-        after > before,
-        "handle_input must refresh the activity stamp"
+    assert_eq!(
+        after,
+        before + 5 * MIN,
+        "handle_input must refresh the activity stamp to now"
     );
 
     mgr.handle_input("ghost", b"{}").await;
     assert_eq!(mgr.session_count().await, 1);
 }
 
-/// The real reaper task, in milliseconds: the orphan is reaped on its own, the
+/// The real reaper task with the PRODUCTION policy (30 min bound, 60 s sweep) on
+/// virtual time: the orphan is reaped on its own between 30 and 31 minutes, the
 /// session that keeps getting input is not, then it is once the input stops.
-#[tokio::test]
+/// (QA: replaces a 300 ms real-time version that could flake on a loaded runner.)
+#[tokio::test(start_paused = true)]
 async fn reaper_task_ends_the_orphan_and_spares_the_active_session() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::with_idle_policy(tx, fast(300, 20));
+    let mgr = VncManager::new(tx);
     mgr.start_session("orphan", 50, 10).await;
     mgr.start_session("active", 50, 10).await;
     assert_eq!(held(), 2);
 
-    // 900 ms of input every 40 ms for "active" only: three times the bound.
-    let until_at = Instant::now() + Duration::from_millis(900);
-    while Instant::now() < until_at {
+    // Input for "active" every 10 minutes; the orphan gets none.
+    for _ in 0..2 {
+        tokio::time::sleep(10 * MIN).await;
         mgr.handle_input("active", b"{}").await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
     }
+    // t = 20 min: inside the bound for both.
+    assert_eq!(mgr.session_count().await, 2);
+    tokio::time::sleep(9 * MIN).await; // t = 29 min
+    assert!(
+        mgr.last_activity("orphan").await.is_some(),
+        "reaped before the bound"
+    );
+    mgr.handle_input("active", b"{}").await;
+    tokio::time::sleep(3 * MIN).await; // t = 32 min: past the bound plus a sweep
     assert!(
         mgr.last_activity("orphan").await.is_none(),
         "the orphan must be reaped by the task"
@@ -208,16 +237,16 @@ async fn reaper_task_ends_the_orphan_and_spares_the_active_session() {
     assert_eq!(stopped_count(&mut rx, "orphan"), 1);
     assert_eq!(stopped_count(&mut rx, "active"), 0);
 
-    // Input stops: the same task reaps it.
-    let mut gone = false;
-    for _ in 0..200 {
-        if mgr.session_count().await == 0 {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // Three more hours of input every 20 minutes: still alive.
+    for _ in 0..9 {
+        tokio::time::sleep(20 * MIN).await;
+        mgr.handle_input("active", b"{}").await;
     }
-    assert!(gone, "the idle session was never reaped");
+    assert_eq!(mgr.session_count().await, 1);
+
+    // Input stops: the same task reaps it within bound + one sweep.
+    tokio::time::sleep(BOUND + 2 * MIN).await;
+    assert_eq!(mgr.session_count().await, 0, "the idle session was never reaped");
     assert_eq!(held(), 0);
     assert_eq!(stopped_count(&mut rx, "active"), 1);
 }
@@ -294,7 +323,7 @@ async fn stop_racing_the_reaper_tears_down_exactly_once() {
 
 /// Stream teardown is unchanged: `stop_all` ends every session and releases every
 /// wake-lock; dropping the manager cancels the tokens and ends the reaper task.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stream_teardown_is_unchanged_and_ends_the_reaper_task() {
     let (tx, _rx) = channel();
     let mgr = VncManager::new(tx);
@@ -317,27 +346,221 @@ async fn stream_teardown_is_unchanged_and_ends_the_reaper_task() {
     let weak = Arc::downgrade(&mgr.sessions);
     drop(mgr);
     assert!(tc.is_cancelled());
+    // The task ends at once (no tick needed); the registry goes with it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        until(|| weak.upgrade().is_none(), Duration::from_secs(2)).await,
+        weak.upgrade().is_none(),
         "the reaper task must end with the manager (it still holds the registry)"
     );
     assert_eq!(held(), 0);
 }
 
 /// The reaper task also ends when the outbound channel is closed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reaper_task_ends_when_the_stream_is_gone() {
     let (tx, rx) = channel();
-    let mgr = VncManager::with_idle_policy(tx, fast(300, 20));
+    let mgr = VncManager::new(tx);
     drop(rx);
     // The manager (and its registry) stays alive; only the task's clone may go.
     let strong_before = Arc::strong_count(&mgr.sessions);
+    tokio::time::sleep(2 * VNC_IDLE_SWEEP_INTERVAL).await;
     assert!(
-        until(
-            || Arc::strong_count(&mgr.sessions) < strong_before,
-            Duration::from_secs(2)
-        )
-        .await,
+        Arc::strong_count(&mgr.sessions) < strong_before,
         "the reaper task must exit once the gRPC stream's channel is closed"
     );
 }
+
+/// Every shape of inbound traffic for a session is liveness: input events of all
+/// kinds, the RDP login, raw RDP bytes, an empty keepalive frame, even garbage.
+/// (`handle_input` is the only agent entry for backend VNC traffic: the stream
+/// loop forwards every `VncData` with action Input to it and nothing else.)
+#[tokio::test(start_paused = true)]
+async fn every_inbound_message_shape_refreshes_activity() {
+    let (tx, _rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.start_session("s", 50, 10).await;
+    let shapes: Vec<(&str, &[u8])> = vec![
+        ("mousemove", br#"{"type":"mousemove","x":1,"y":2}"#),
+        ("mousedown", br#"{"type":"mousedown","button":0}"#),
+        ("mouseup", br#"{"type":"mouseup","button":0}"#),
+        ("wheel", br#"{"type":"wheel","dx":0,"dy":3}"#),
+        ("keydown", br#"{"type":"keydown","key":"a"}"#),
+        ("keyup", br#"{"type":"keyup","key":"a"}"#),
+        ("resize", br#"{"type":"resize","width":800,"height":600}"#),
+        (
+            "rdp login",
+            br#"{"type":"rdp_login","username":"u","password":"p"}"#,
+        ),
+        ("raw rdp bytes", &[0x03, 0x00, 0x00, 0x0b, 0xff, 0x80]),
+        ("empty keepalive frame", b""),
+        ("not json", b"ping"),
+        ("not utf-8", &[0xff, 0xfe, 0x00]),
+    ];
+    for (name, data) in shapes {
+        tokio::time::sleep(MIN).await;
+        let now = Instant::now();
+        mgr.handle_input("s", data).await;
+        assert_eq!(
+            mgr.last_activity("s").await.unwrap(),
+            now,
+            "inbound `{name}` did not refresh the activity stamp"
+        );
+    }
+}
+
+/// A second start for a registered id replaces the session AND tears the old one
+/// down: its capture loop / RDP bridge (children of its token) are cancelled,
+/// the wake-lock is held once, the old session is not announced as stopped (the
+/// id lives on), and the new session is judged by its own start time.
+#[tokio::test(start_paused = true)]
+async fn start_with_a_registered_id_replaces_and_cancels_the_old_session() {
+    let (tx, mut rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.start_session("s", 50, 10).await;
+    let old_capture = mgr.capture_token("s").await.unwrap();
+    let old_root = mgr.session_token("s").await.unwrap();
+    assert_eq!(held(), 1);
+
+    tokio::time::sleep(25 * MIN).await;
+    mgr.start_session("s", 80, 5).await;
+
+    assert!(old_root.is_cancelled(), "the replaced session must be cancelled");
+    assert!(old_capture.is_cancelled(), "its capture loop must be cancelled");
+    let new_capture = mgr.capture_token("s").await.unwrap();
+    let new_root = mgr.session_token("s").await.unwrap();
+    assert!(!new_capture.is_cancelled() && !new_root.is_cancelled());
+    assert_eq!(mgr.session_count().await, 1);
+    assert_eq!(held(), 1, "the replaced session's wake-lock must be released");
+    let (started, stopped) = started_stopped(&mut rx, "s");
+    assert_eq!((started, stopped), (2, 0), "Started per start, no Stopped for the replaced one");
+
+    // The restart counts as activity: 25 minutes of the old session's age must
+    // not carry over (it would be reaped five minutes from now).
+    assert!(mgr.reap_at(Instant::now() + BOUND - MIN, BOUND).await.is_empty());
+    assert_eq!(
+        mgr.reap_at(Instant::now() + BOUND + MIN, BOUND).await,
+        vec!["s".to_string()]
+    );
+    assert!(new_root.is_cancelled());
+    assert_eq!(held(), 0);
+    assert_eq!(started_stopped(&mut rx, "s"), (0, 1));
+}
+
+/// Replacing and then stopping leaves nothing behind: one stop ends the
+/// replacement, a second does nothing.
+#[tokio::test(start_paused = true)]
+async fn stop_after_a_replacing_start_ends_only_the_replacement() {
+    let (tx, mut rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.start_session("s", 50, 10).await;
+    mgr.start_session("s", 50, 10).await;
+    mgr.start_session("s", 50, 10).await;
+    let root = mgr.session_token("s").await.unwrap();
+    assert_eq!((mgr.session_count().await, held()), (1, 1));
+    mgr.stop_session("s").await;
+    mgr.stop_session("s").await;
+    assert!(root.is_cancelled());
+    assert_eq!((mgr.session_count().await, held()), (0, 0));
+    assert_eq!(started_stopped(&mut rx, "s"), (3, 1));
+}
+
+/// The notification can wait on a full outbound channel; the sessions it is
+/// about are torn down BEFORE any wait, all of them: with the channel stalled
+/// the reaped sessions' capture and wake-lock are not held hostage.
+#[tokio::test(start_paused = true)]
+async fn reap_tears_every_session_down_before_it_notifies() {
+    let (tx, _rx) = mpsc::channel::<AgentToServer>(1);
+    // No real sweep during the test: the pass below is driven by hand.
+    let mgr = VncManager::with_idle_policy(
+        tx,
+        IdlePolicy {
+            evict_after: BOUND,
+            sweep_every: 1000 * BOUND,
+        },
+    );
+    for id in ["a", "b", "c"] {
+        mgr.register_session(id, 50, 10).await; // no capture task, no stray messages
+    }
+    let tokens = [
+        mgr.session_token("a").await.unwrap(),
+        mgr.session_token("b").await.unwrap(),
+        mgr.session_token("c").await.unwrap(),
+    ];
+    assert_eq!(held(), 3);
+    // Stall the stream: one message nobody takes fills the channel.
+    mgr.tx.try_send(AgentToServer { payload: None }).unwrap();
+
+    let pass = mgr.reap_at(Instant::now() + 2 * BOUND, BOUND);
+    let waited = tokio::time::timeout(Duration::from_secs(5), pass).await;
+    assert!(waited.is_err(), "the pass must be waiting on the full channel");
+    assert_eq!(mgr.session_count().await, 0);
+    assert_eq!(held(), 0, "wake-locks must not wait for the notifications");
+    assert!(
+        tokens.iter().all(|t| t.is_cancelled()),
+        "every reaped session must be cancelled before the first notification waits"
+    );
+}
+
+/// A reap or a stop with the outbound channel already gone (the stream ended)
+/// still tears the session down and does not panic.
+#[tokio::test(start_paused = true)]
+async fn reap_and_stop_tear_down_even_when_the_stream_is_gone() {
+    let (tx, rx) = channel();
+    let mgr = VncManager::new(tx);
+    mgr.start_session("a", 50, 10).await;
+    mgr.start_session("b", 50, 10).await;
+    let (ta, tb) = (
+        mgr.session_token("a").await.unwrap(),
+        mgr.session_token("b").await.unwrap(),
+    );
+    drop(rx);
+    assert_eq!(mgr.reap_at(Instant::now() + 2 * BOUND, BOUND).await.len(), 2);
+    assert!(ta.is_cancelled() && tb.is_cancelled());
+    assert_eq!((mgr.session_count().await, held()), (0, 0));
+
+    mgr.start_session("c", 50, 10).await;
+    mgr.stop_session("c").await;
+    assert_eq!((mgr.session_count().await, held()), (0, 0));
+}
+
+/// A stalled stream delays the notification but never wedges the reaper: once the
+/// channel drains the task announces the stop and goes on reaping later sessions.
+#[tokio::test(start_paused = true)]
+async fn reaper_task_survives_a_stalled_stream_and_keeps_reaping() {
+    let (tx, mut rx) = mpsc::channel::<AgentToServer>(1);
+    let mgr = VncManager::new(tx);
+    mgr.register_session("a", 50, 10).await;
+    mgr.tx.try_send(AgentToServer { payload: None }).unwrap(); // stall the stream
+    tokio::time::sleep(BOUND + 2 * MIN).await;
+    assert_eq!(mgr.session_count().await, 0, "reaped although the channel is full");
+    assert_eq!(held(), 0);
+
+    // Drain: the filler, then the Stopped the reaper was waiting to send.
+    assert!(rx.recv().await.unwrap().payload.is_none());
+    assert_eq!(recv_action(&mut rx).await, i32::from(VncAction::Stopped));
+
+    mgr.register_session("b", 50, 10).await;
+    tokio::time::sleep(BOUND + 2 * MIN).await;
+    assert_eq!(mgr.session_count().await, 0, "the reaper stopped working");
+    assert_eq!(recv_action(&mut rx).await, i32::from(VncAction::Stopped));
+}
+
+/// A manager that was dropped (its stream is gone) never announces anything
+/// afterwards: its reaper task ends instead of making one more pass.
+#[tokio::test(start_paused = true)]
+async fn dropped_manager_never_announces_after_the_drop() {
+    for round in 0..20 {
+        let (tx, mut rx) = channel();
+        let mgr = VncManager::new(tx);
+        mgr.start_session("s", 50, 10).await;
+        let weak = Arc::downgrade(&mgr.sessions);
+        let _ = started_stopped(&mut rx, "s");
+        drop(mgr);
+        // Far past the bound and many sweeps: a reaper that outlived the manager
+        // would find the idle session in the registry it still holds and send.
+        tokio::time::sleep(BOUND + 5 * MIN).await;
+        assert_eq!(started_stopped(&mut rx, "s"), (0, 0), "round {round}");
+        assert!(weak.upgrade().is_none(), "round {round}: the registry leaked");
+    }
+}
+
