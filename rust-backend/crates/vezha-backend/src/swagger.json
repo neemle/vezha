@@ -944,7 +944,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleRequest"}}}},
         "responses": {
           "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid rule: comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); warnEnabled or critEnabled is true without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); warnEnabled or critEnabled is true without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -956,7 +956,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleRequest"}}}},
         "responses": {
           "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid rule: comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); a level that is switched on (warnEnabled or critEnabled true while it was off) comes without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold). Nothing of a refused request is applied", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); a level that is switched on (warnEnabled or critEnabled true while it was off) comes without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold). Nothing of a refused request is applied", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {
@@ -1184,6 +1184,177 @@
         }
       }
     },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches": {
+      "post": {
+        "summary": "Create a directory-integrity watch",
+        "description": "Total plan. Needs the Manager, Admin or Owner role in the cluster (403 0x000B000B for a lower role, 403 0x00030022 for a caller with no access to the server; the role is decided before the licence, 403 0x000D0032, and before anything is sent to the agent). Forwards the agent's reply as it is; an agent refusal travels inside it as {\"ok\": false, \"error\": ...}. A call the agent accepted leaves an IntegrityWatchCreate audit row; a call whose outcome is unknown (504 or an unparsable reply) leaves the same row with \"outcome\": \"unknown\".",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "Absolute path on the agent host"}, "name": {"type": "string"}, "includes": {"type": "array", "items": {"type": "string"}, "description": "Gitignore-style globs; empty means everything"}, "excludes": {"type": "array", "items": {"type": "string"}}}}}}},
+        "responses": {
+          "200": {"description": "The agent's reply (watchId, baselineBuilding) or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid path or pattern", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}": {
+      "put": {
+        "summary": "Update a directory-integrity watch",
+        "description": "Total plan. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower, with its own text: an update whose excludes are ** watches nothing, so it can blind the monitoring). Same order, audit rows (IntegrityWatchUpdate) and reply as the create.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "Absolute path on the agent host"}, "name": {"type": "string"}, "includes": {"type": "array", "items": {"type": "string"}, "description": "Gitignore-style globs; empty means everything"}, "excludes": {"type": "array", "items": {"type": "string"}}}}}}},
+        "responses": {
+          "200": {"description": "The agent's reply or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid watch id, path or pattern", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Admin or Owner role required (0x000B000E), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      },
+      "delete": {
+        "summary": "Delete a directory-integrity watch with its snapshots",
+        "description": "Total plan. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower). Audit row IntegrityWatchDelete; none when the agent answers that the watch did not exist.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "responses": {
+          "200": {"description": "The agent's reply ({\"ok\": true}, or a note that the watch did not exist) or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid watch id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Admin or Owner role required (0x000B000E), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/reset-baseline": {
+      "post": {
+        "summary": "Reset the baseline of a directory-integrity watch",
+        "description": "Total plan. Wipes every snapshot taken so far and builds a new baseline. Needs the Admin or Owner role (403 0x000B000E for a Manager or lower). Audit row IntegrityBaselineReset.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "responses": {
+          "200": {"description": "The agent's reply (baselineBuilding) or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid watch id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Admin or Owner role required (0x000B000E), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/snapshots/run-now": {
+      "post": {
+        "summary": "Run a snapshot of a directory-integrity watch now",
+        "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row IntegritySnapshotRun; none when the agent answers {\"started\": false, \"busy\": true}.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "responses": {
+          "200": {"description": "The agent's reply ({\"started\": true} or {\"started\": false, \"busy\": true})", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid watch id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff": {
+      "post": {
+        "summary": "Start a diff of two snapshots of a directory-integrity watch",
+        "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Replies with the report id to poll (the status and chunk routes need the Manager role too: 0x000B000D). Audit row IntegrityDiffStart.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["fromTs", "toTs"], "properties": {"fromTs": {"type": "string", "description": "baseline, or a stamp like 20260422T040000Z"}, "toTs": {"type": "string", "description": "baseline, or a stamp like 20260422T040000Z"}}}}}},
+        "responses": {
+          "200": {"description": "The agent's reply ({\"reportId\": ...}) or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid watch id or snapshot timestamp", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}": {
+      "delete": {
+        "summary": "Delete a finished diff report on the agent",
+        "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row IntegrityDiffDelete.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "watch_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}},
+          {"name": "report_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "responses": {
+          "200": {"description": "The agent's reply or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid report id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report": {
+      "post": {
+        "summary": "Start a web access-log forensic report",
+        "description": "Total plan. A log scan of up to 30 days on the host. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Replies with the report id to poll. Audit row ForensicReportStart.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"days": {"type": "integer", "minimum": 1, "maximum": 30, "default": 7}}}}}},
+        "responses": {
+          "200": {"description": "The agent's reply ({\"reportId\": ...}) or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/{report_id}": {
+      "delete": {
+        "summary": "Delete a finished forensic report on the agent",
+        "description": "Total plan. Needs the Manager, Admin or Owner role (403 0x000B000B for a lower role). Audit row ForensicReportDelete.",
+        "tags": ["Servers"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/serverId"},
+          {"name": "report_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]+$"}}
+        ],
+        "responses": {
+          "200": {"description": "The agent's reply or its refusal", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid report id", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Manager, Admin or Owner role required (0x000B000B), no access to this server (0x00030022) or no Total licence (0x000D0032)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "502": {"description": "Agent not connected"},
+          "504": {"description": "Command timed out; the agent may still have run it"}
+        }
+      }
+    },
     "/api/platform-admin/users": {
       "get": {
         "summary": "List all platform users (admin only)",
@@ -1392,97 +1563,111 @@
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers": {
       "get": {
         "summary": "List Docker/Podman containers on a server",
         "description": "Returns the latest container list from the agent's telemetry. Requires Total license.",
         "tags": ["Containers"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
           "200": {"description": "Array of ContainerInfo", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ContainerInfoDto"}}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/{action}": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/{action}": {
       "post": {
         "summary": "Control a container (start/stop/restart)",
+        "description": "Needs the Owner, Admin or Manager role of the server's cluster (a platform admin passes). An allowed call that the agent reports as done writes one metadata-only audit row (ContainerStart, ContainerStop or ContainerRestart with the container id); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "action", "in": "path", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
         ],
         "responses": {
           "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "502": {"description": "Agent not connected"},
           "504": {"description": "Command timed out"}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/logs": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/logs": {
       "get": {
         "summary": "Get container logs",
+        "description": "Needs the Owner or Admin role of the server's cluster (a platform admin passes). An allowed read that the agent answered writes one metadata-only audit row (ContainerLogsRead with the container id and the tail, never the log content); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "tail", "in": "query", "schema": {"type": "string", "default": "1000"}, "description": "Number of log lines to return"}
         ],
         "responses": {
-          "200": {"description": "Command result with logs in output field", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+          "200": {"description": "Command result with logs in output field", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000C: Admin or Owner role required to read container logs on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/containers/{container_id}/exec": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/{container_id}/exec": {
       "get": {
         "summary": "Docker exec terminal session (WebSocket)",
-        "description": "WebSocket endpoint for interactive docker exec. Authenticate via ?token= query parameter.",
+        "description": "WebSocket endpoint for interactive docker exec. Authenticate via ?token= query parameter. Needs the Owner or Admin role of the server's cluster (a platform admin passes). A session that starts writes an open and a close audit row (DockerExecOpen, DockerExecClose with the container id, never what is typed).",
         "tags": ["Containers"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "container_id", "in": "path", "required": true, "schema": {"type": "string"}},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/docker/images/prune": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/docker/images/prune": {
       "post": {
         "summary": "Prune unused Docker images",
+        "description": "Needs the Owner, Admin or Manager role of the server's cluster (a platform admin passes). An allowed call that the agent reports as done writes one audit row (DockerImagesPrune, no parameters); a refused caller or a failed command writes none.",
         "tags": ["Containers"],
-        "parameters": [{"$ref": "#/components/parameters/serverId"}],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/serverId"}],
         "responses": {
-          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}}
+          "200": {"description": "Command result", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CommandResultDto"}}}},
+          "403": {"description": "Code 0x000B000A: Manager, Admin or Owner role required to control services and docker on a server", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/terminal": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/terminal": {
       "get": {
         "summary": "Remote terminal session (WebSocket)",
-        "description": "WebSocket endpoint for interactive terminal. Authenticate via ?token= query parameter. Sends binary terminal data; accepts binary input and JSON resize commands.",
+        "description": "WebSocket endpoint for interactive terminal. Authenticate via ?token= query parameter. Sends binary terminal data; accepts binary input and JSON resize commands. Needs the Owner or Admin role of the server's cluster (a platform admin passes).",
         "tags": ["Terminal"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional terminal data"}
+          "101": {"description": "WebSocket upgrade for bidirectional terminal data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
-    "/api/servers/{server_id}/vnc": {
+    "/api/clusters/{cluster_id}/servers/{server_id}/vnc": {
       "get": {
         "summary": "Remote VNC session (WebSocket)",
-        "description": "WebSocket endpoint for VNC remote desktop. Authenticate via ?token= query parameter. Receives binary JPEG frames; sends JSON mouse/keyboard events.",
+        "description": "WebSocket endpoint for VNC remote desktop. Authenticate via ?token= query parameter. Receives binary JPEG frames; sends JSON mouse/keyboard events. Needs the Owner or Admin role of the server's cluster (a platform admin passes). A session that starts writes an open and a close audit row (VncOpen, VncClose, no metadata).",
         "tags": ["VNC"],
         "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
           {"$ref": "#/components/parameters/serverId"},
           {"name": "token", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "101": {"description": "WebSocket upgrade for bidirectional VNC data"}
+          "101": {"description": "WebSocket upgrade for bidirectional VNC data"},
+          "403": {"description": "Code 0x000B0009: Admin or Owner role required for remote-control sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     }

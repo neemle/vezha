@@ -135,7 +135,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "container_logs_viewer_is_denied / container_logs_manager_is_denied / container_logs_as_cluster_admin / container_logs_as_platform_admin / matrix_get_container_logs / matrix_get_container_logs_without_an_agent",
-        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (it is charset-validated since VEZHA-196, as is `tail`: see the entry below), a log read writes no audit row (VEZHA-142), and the UI offers the logs button to every role (a Viewer or Manager now sees `Failed to load logs`). Proof: snapshots and tests (VEZHA-141)",
+        "SEVERITY LOW (a product question, not a defect of the fix; the defect, SEVERITY MEDIUM, was that a Viewer or Manager could read the logs of ANY container by id, with `tail` defaulting to 1000 lines, while container logs commonly carry credentials and personal data: VEZHA-141). Reading container logs now needs the Admin or Owner role (`verify_server_container_logs_access`, 0x000B000C, the ladder and the 403 shape of the terminal, VNC and docker exec gate 0x000B0009 with its own text; a platform admin passes; an outsider, a blocked and a deleted account are answered as before), decided right after sign-in, before the container id is read and before anything reaches the agent over the local stream or the NATS relay; on a server whose agent is offline a Viewer or Manager gets the 403, not the 502. Admin is the level of the three tunnels that reach the same data. A Manager may stop, restart and prune containers (0x000B000A, pinned above) but cannot read their logs: whether the log read should be Manager-level is undecided. Still open and NOT fixed here: the container id is not checked against the containers the agent reports (it is charset-validated since VEZHA-196, as is `tail`: see the entry below), a log read now writes one metadata-only audit row and the UI offers Logs and Exec only from Admin and Start / Stop / Restart / Prune only from Manager, showing the server text of a 403 (VEZHA-217). Proof: snapshots and tests (VEZHA-141)",
     ),
     (
         "control_service_name_with_shell_metacharacters_is_refused_with_a_400 / control_container_id_with_a_space_and_an_option_is_refused_with_a_400 / container_logs_tail_that_is_not_a_number_is_refused_with_a_400 / container_exec_container_id_with_a_space_and_an_option_is_refused_with_a_400 / the dedicated tests named under Proof",
@@ -143,7 +143,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "control_service_restart_as_owner / control_container_restart_as_owner / prune_images_as_owner / container_logs_default_tail_is_1000 / vnc_as_owner_starts_and_stops_a_session / container_exec_as_owner_starts_and_stops_a_session / tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container",
-        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited among the routes of this suite (TerminalOpen / TerminalCommand / TerminalClose; the integrity and forensic writes of suite 4 have been audited since VEZHA-104, with `audit_server_write`, the helper these routes can use too). Service and container control, image pruning, container log reads, docker exec sessions (an interactive root shell in a container) and VNC sessions write no audit row at all: `audit_log rows 3 -> 3` in every one of those snapshots. Proof: snapshots and test (VEZHA-142)",
+        "SEVERITY MEDIUM-HIGH. Only the TERMINAL is audited among the routes of this suite (TerminalOpen / TerminalCommand / TerminalClose; the integrity and forensic writes of suite 4 have been audited since VEZHA-104, with `audit_server_write`, the helper these routes can use too). FIXED for container control, image pruning, container log reads, docker exec sessions and VNC sessions by VEZHA-217: an allowed call the agent did (control, prune, log read) writes one metadata-only row through `audit_server_write` (ContainerStart / ContainerStop / ContainerRestart / DockerImagesPrune / ContainerLogsRead with the container id and the tail, never the log content; `audit_log rows 3 -> 4` in those snapshots), a session writes an open and a close row (VncOpen / VncClose / DockerExecOpen / DockerExecClose) when an agent can be reached; no row for a denied caller, a failed agent or an offline agent, and a failing audit insert never fails the call. STILL OPEN: SERVICE control (start / stop / restart of a service) writes no audit row, and the rows of a session do not wait for the agent to confirm the start. Proof: snapshots and tests (VEZHA-142, VEZHA-217)",
     ),
     (
         "tunnel_terminal_audit_records_every_typed_line_including_a_secret_and_only_an_admin_can_read_it",
@@ -179,7 +179,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "code reading (run_terminal_nats_with_audit, run_tunnel_via_nats, run_nats_tunnel_sub)",
-        "SEVERITY LOW-MEDIUM. A tunnel relayed over NATS (the browser on one node, the agent's stream on another) is NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
+        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-240: the node that holds the agent's stream publishes an empty `vezha.tunnel-out.<session>.closed.<server id>` for each relayed session it recorded when that stream ends or is replaced, and both relay loops end on it with a normal close frame; proof: `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends` and its neighbours; what stays open: the message is best effort, so a lost one leaves the 209 s behaviour described below, and an older browser node forwards it as one empty frame and keeps that behaviour). The defect as found: a tunnel relayed over NATS (the browser on one node, the agent's stream on another) was NOT closed by the end of the agent's stream. VEZHA-199 closes the tunnels of a stream in the hub of the node that holds the stream (`deregister_if_current`); the relayed tunnel has no entry there (the node forwards bytes with `relay_tunnel_to_nats`), the node of the browser has no subject that says the stream ended, and a signal needs a new subject or message (a wire change, not made). Such a tunnel ends when the user closes it, when the session watchdog ends it (only on a revoked session), or when its relay gives up after 6 re-subscriptions to a silent subject: measured 209 s after the stream ended (VEZHA-199 QA; a LIVE idle agent sends a heartbeat frame about every 6 s, so a live idle terminal is not closed by this), whichever comes first: a user who types in the meantime gets nothing back. No existing message can carry the end: the relay loops of the browser node forward every message on `vezha.tunnel-out.{session}.>` to the socket as a binary frame and read nothing from the subject, so an empty or EOF frame would only reach the user's terminal. Follow-up (VEZHA-199 TL): the node that holds the stream records the relayed sessions it starts (the `start-*` messages of `vezha.tunnel.{server}.to-agent.{session}.start-*`) with the registration's generation and, when that generation ends or is replaced, publishes a message on a new subject of the same family, `vezha.tunnel-out.{session}.closed`; the browser node's relay loops, already subscribed to `vezha.tunnel-out.{session}.>`, end on a message whose subject ends in `.closed` (an older browser node forwards it as one empty frame). Proof: code reading, and the live measurement of the QA (VEZHA-199)",
     ),
     (
         "the_dashboard_counts_terminal_sessions_from_audit_rows_and_never_counts_vnc",
@@ -790,20 +790,20 @@ fn docker_cases() -> Vec<Case> {
         case("control_container_restart_as_owner", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("control_container_start_as_cluster_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/start")
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_stop_as_platform_admin", "POST", "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/stop")
             .bearer_of(Who::Admin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_manager_can_restart_a_container", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("control_container_viewer_is_denied", "POST", CONTAINER_RESTART)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -830,16 +830,16 @@ fn docker_cases() -> Vec<Case> {
         case("container_logs_default_tail_is_1000", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("container_logs_as_cluster_admin", "GET", CONTAINER_LOGS)
             .bearer_of(Who::ClusterAdmin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("container_logs_as_platform_admin", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("container_logs_manager_is_denied", "GET", CONTAINER_LOGS)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
@@ -866,12 +866,12 @@ fn docker_cases() -> Vec<Case> {
         case("prune_images_as_owner", "POST", PRUNE)
             .bearer_of(Who::Owner)
             .env(OBLIGING)
-            .shared_db()
+            .own_db()
             .probes(&[AUDIT_ALL]),
         case("prune_images_manager_can_prune_images", "POST", PRUNE)
             .bearer_of(Who::Manager)
             .env(OBLIGING)
-            .shared_db(),
+            .own_db(),
         case("prune_images_viewer_is_denied", "POST", PRUNE)
             .bearer_of(Who::Viewer)
             .env(OBLIGING)
@@ -895,6 +895,16 @@ const AUDIT_OPEN: (&str, &str) = (
     "SELECT count(*) FROM audit_log WHERE action = 'TerminalOpen'",
 );
 const AUDIT_ALL: (&str, &str) = ("audit_log rows", "SELECT count(*) FROM audit_log");
+/// The OPEN rows of VNC and docker exec sessions (VEZHA-217): written before the session starts, so
+/// they are there when the case sees the stop; the CLOSE rows come after it and would race the probe.
+const AUDIT_VNC_OPEN: (&str, &str) = (
+    "audit rows VncOpen",
+    "SELECT count(*) FROM audit_log WHERE action = 'VncOpen'",
+);
+const AUDIT_EXEC_OPEN: (&str, &str) = (
+    "audit rows DockerExecOpen",
+    "SELECT count(*) FROM audit_log WHERE action = 'DockerExecOpen'",
+);
 
 fn tunnel_cases() -> Vec<Case> {
     vec![
@@ -980,7 +990,7 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .own_db()
             .websocket_until_stop(0, 4)
-            .probes(&[AUDIT_ALL]),
+            .probes(&[AUDIT_VNC_OPEN]),
         case("vnc_as_platform_admin", "GET", VNC)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
@@ -1010,7 +1020,7 @@ fn tunnel_cases() -> Vec<Case> {
             .env(OBLIGING)
             .own_db()
             .websocket_until_stop(0, 17)
-            .probes(&[AUDIT_ALL]),
+            .probes(&[AUDIT_EXEC_OPEN]),
         case("container_exec_as_platform_admin", "GET", CONTAINER_EXEC)
             .bearer_of(Who::Admin)
             .env(OBLIGING)
@@ -3327,8 +3337,15 @@ async fn tunnel_docker_exec_relays_bytes_like_a_terminal_and_names_the_container
     .await;
     assert_eq!(stopped, session);
     assert_one_local_stop(&built, stop_mark, 17, &session).await;
-    // no audit trail: neither the open, nor the typed bytes, nor the close
-    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%' OR action LIKE 'Docker%'").await, "0");
+    // no TERMINAL audit trail (typed bytes included); since VEZHA-217 (policy of VEZHA-142) the
+    // session itself leaves one open and one close row, metadata only (the container id)
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('DockerExecOpen', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    assert_eq!(scalar(&built, "SELECT count(*)::text FROM audit_log WHERE action LIKE 'Terminal%' OR action LIKE 'Exec%'").await, "0");
 }
 
 // ---- VEZHA-241 QA: a browser that stops reading ----------------------------------------------
@@ -3606,6 +3623,17 @@ async fn open_nats_tunnel(
     template: &str,
     start_kind: &str,
 ) -> (WsClient, String, super::nats_stub::Published) {
+    open_nats_tunnel_excluding(built, template, start_kind, &[]).await
+}
+
+/// [`open_nats_tunnel`] for a test that opens more than one tunnel of the same kind: the start
+/// messages of the sessions in `known` (opened before) are not taken for this one's.
+async fn open_nats_tunnel_excluding(
+    built: &Built,
+    template: &str,
+    start_kind: &str,
+    known: &[&str],
+) -> (WsClient, String, super::nats_stub::Published) {
     let nats = built.nats.as_ref().expect("the NATS stub");
     let addr = built.socket().await.addr();
     let outcome = ws_connect(addr, &resolve(built, template), &auth(built, Who::Owner)).await;
@@ -3616,11 +3644,10 @@ async fn open_nats_tunnel(
     let prefix = format!("vezha.tunnel.{server}.to-agent.");
     let start = within("the start message on NATS", STEP, async {
         loop {
-            if let Some(p) = nats
-                .published_on(&prefix)
-                .into_iter()
-                .find(|p| p.subject.ends_with(&format!(".{start_kind}")))
-            {
+            if let Some(p) = nats.published_on(&prefix).into_iter().find(|p| {
+                p.subject.ends_with(&format!(".{start_kind}"))
+                    && !known.iter().any(|s| p.subject.contains(*s))
+            }) {
                 return p;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3855,6 +3882,332 @@ async fn a_frame_an_agent_names_for_another_agents_session_never_reaches_that_ag
             b"second from B".to_vec()
         );
         ws.send_close(1000, "bye").await;
+    }
+}
+
+/// How long the browser socket of a relayed tunnel may take to close once the agent's stream on the
+/// other node ended (VEZHA-240). Before the fix it stayed open for about 209 s (the silence
+/// watchdog), so any short bound tells the two apart; the happy path takes a few milliseconds.
+const STREAM_END_CLOSE_BOUND: Duration = Duration::from_secs(3);
+
+/// Waits for the close frame of a relayed tunnel's socket within [`STREAM_END_CLOSE_BOUND`]: the
+/// code and the reason. Anything else (a data frame, the end of the stream, a timeout) panics.
+async fn expect_agent_gone_close(ws: &mut WsClient, what: &str) -> (u16, String) {
+    let deadline = tokio::time::Instant::now() + STREAM_END_CLOSE_BOUND;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match ws.next_event(left).await {
+            Some(WsEvent::Close(Some(frame))) => return frame,
+            Some(WsEvent::Ping(_) | WsEvent::Pong(_)) => continue,
+            Some(other) => panic!("{what}: expected the close frame, got {other:?}"),
+            None => panic!(
+                "{what}: the socket was still open {STREAM_END_CLOSE_BOUND:?} after the agent's stream ended"
+            ),
+        }
+    }
+}
+
+/// VEZHA-240, the reproduction and the fix, both nodes for real: the browser node is the app under
+/// test (agent not in its hub, NATS on a stub), the ingress node is a second hub with the agent's
+/// stream. When the agent's stream ends the tunnel's socket must close at once with a normal close
+/// frame. Before the fix nothing told the browser node (the ingress node's sweep never saw the
+/// relayed session) and the socket stayed open and dead, 209 s measured with a real NATS server.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+
+    // the terminal loop and the loop of the other tunnels (VNC) are two pieces of code
+    for (path, start_kind, start_command, vnc) in [
+        (TERMINAL_PATH, "start-terminal", 8, false),
+        (VNC, "start-vnc", 3, true),
+    ] {
+        let ingress = IngressNode::start(nats.url()).await;
+        let mut agent = ingress.connect_agent(server).await;
+        let tunnel_relay = format!("vezha.tunnel.{server}.>");
+        within("the ingress relay of the agent", STEP, async {
+            while !nats.subscriptions().contains(&tunnel_relay) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        agent.wait_command(start_command).await;
+        ingress.frame(&agent, &session, vnc, b"alive").await;
+        assert_eq!(
+            expect_binary(&mut ws, "a frame of the live stream").await,
+            b"alive".to_vec()
+        );
+
+        ingress.end_agent(&agent).await;
+        let (code, reason) = expect_agent_gone_close(&mut ws, start_kind).await;
+        assert_eq!(code, 1000, "{start_kind}: a normal close");
+        assert!(
+            !reason.is_empty(),
+            "{start_kind}: the close frame names a reason"
+        );
+    }
+}
+
+/// VEZHA-240: a replaced stream closes the tunnels of the OLD stream only. The agent opens a newer
+/// stream (the same server id): the browser socket of a session started on the old one closes at
+/// once, and a tunnel opened on the new stream stays open and keeps relaying.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replaced_stream_closes_the_old_relayed_tunnel_and_not_the_new_one() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let ingress = IngressNode::start(nats.url()).await;
+    let mut old = ingress.connect_agent(server).await;
+    let tunnel_relay = format!("vezha.tunnel.{server}.>");
+    within("the ingress relay of the agent", STEP, async {
+        while !nats.subscriptions().contains(&tunnel_relay) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (mut old_ws, old_session, _) =
+        open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    old.wait_command(8).await;
+
+    let mut newer = ingress.replace_agent(&old).await;
+    expect_agent_gone_close(&mut old_ws, "the tunnel of the replaced stream").await;
+
+    // a tunnel started after the replacement belongs to the new stream
+    let (mut ws, session, _) = open_nats_tunnel_excluding(
+        &built,
+        TERMINAL_PATH,
+        "start-terminal",
+        &[old_session.as_str()],
+    )
+    .await;
+    newer.wait_command(8).await;
+    // the late end of the OLD stream (its cleanup runs after the replacement) closes nothing new
+    ingress.end_agent(&old).await;
+    ingress
+        .frame(&newer, &session, false, b"from the new stream")
+        .await;
+    assert_eq!(
+        expect_binary(&mut ws, "a frame of the new stream").await,
+        b"from the new stream".to_vec()
+    );
+    assert!(
+        ping_barrier(&mut ws).await.is_empty(),
+        "the new stream's tunnel is open and quiet"
+    );
+    ws.send_close(1000, "bye").await;
+}
+
+/// VEZHA-240: only the owner closes. A `closed` message naming another server, naming no owner or
+/// malformed does not close a relayed tunnel (a forged one is refused by the owner gate, an
+/// owner-less one is ignored even though an owner-less FRAME is still relayed), and the loops go on
+/// (the genuine frame that follows reaches the browser first); the genuine one then closes it with a
+/// normal close frame and its reason, in both loops. The message is hand-published (injected) on
+/// the NATS stub, as anything that can publish on an unauthenticated NATS can (VEZHA-210).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn only_a_closed_message_of_the_sessions_owner_closes_a_relayed_tunnel() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let other = uuid::Uuid::new_v4();
+
+    for (path, start_kind, kind) in [
+        (TERMINAL_PATH, "start-terminal", "terminal"),
+        (VNC, "start-vnc", "vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let subject = |tail: &str| format!("vezha.tunnel-out.{session}.{tail}");
+        // a live, idle tunnel is open
+        assert!(ping_barrier(&mut ws).await.is_empty());
+        nats.inject(&subject(&format!("closed.{other}")), b"");
+        nats.inject(&subject("closed"), b"");
+        nats.inject(&subject(&format!("closed.{server}.extra")), b"");
+        nats.inject(&subject("closed.not-a-server-id"), b"");
+        nats.inject(&subject(&format!("{kind}.{server}")), b"genuine frame");
+        assert_eq!(
+            expect_binary(&mut ws, "the first frame the browser gets").await,
+            b"genuine frame".to_vec(),
+            "{kind}: a closed message that is not the owner's reached the browser or closed it"
+        );
+        assert!(ping_barrier(&mut ws).await.is_empty(), "{kind}: still open");
+
+        // the owner's closed message is never forwarded as a frame: the socket gets the close frame
+        nats.inject(&subject(&format!("closed.{server}")), b"");
+        let (code, reason) = expect_agent_gone_close(&mut ws, kind).await;
+        assert_eq!(code, 1000);
+        assert!(!reason.is_empty());
+    }
+}
+
+/// VEZHA-240: a live stream's tunnel is not touched by the end of ANOTHER agent's stream on the
+/// same ingress node (the `closed` message names the session of the stream that ended), and it
+/// keeps relaying; the tunnel of the stream that ended closes.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_live_relayed_tunnel_stays_open_when_another_agents_stream_ends() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let ingress = IngressNode::start(nats.url()).await;
+    let mut live = ingress.connect_agent(server).await;
+    let leaving = ingress.connect_agent(Uuid::new_v4()).await;
+    let tunnel_relay = format!("vezha.tunnel.{server}.>");
+    within("the ingress relay of the live agent", STEP, async {
+        while !nats.subscriptions().contains(&tunnel_relay) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (mut ws, session, _) = open_nats_tunnel(&built, TERMINAL_PATH, "start-terminal").await;
+    live.wait_command(8).await;
+
+    ingress.end_agent(&leaving).await;
+    ingress.frame(&live, &session, false, b"heartbeat").await;
+    assert_eq!(
+        expect_binary(&mut ws, "a frame after the other agent's end").await,
+        b"heartbeat".to_vec()
+    );
+    assert!(ping_barrier(&mut ws).await.is_empty());
+    assert!(
+        nats.published_on("vezha.tunnel-out.")
+            .iter()
+            .all(|p| !p.subject.contains(".closed.")),
+        "nothing was closed: the leaving agent had no relayed session"
+    );
+    ws.send_close(1000, "bye").await;
+}
+
+/// VEZHA-240 QA: an idle LIVE relayed terminal and VNC tunnel stay open across three agent
+/// heartbeats (zero-length frames, about every 6 s in production) with nothing closing them: the
+/// heartbeat is an empty frame on the data subject, the `closed` message is told apart by its
+/// subject, never by an empty body. Each heartbeat reaches the browser as an empty binary frame
+/// (the SPA terminal skips it, the VNC component returns on it).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_idle_live_relayed_tunnel_stays_open_across_three_heartbeats() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    for (path, start_kind, start_command, vnc) in [
+        (TERMINAL_PATH, "start-terminal", 8, false),
+        (VNC, "start-vnc", 3, true),
+    ] {
+        let ingress = IngressNode::start(nats.url()).await;
+        let mut agent = ingress.connect_agent(server).await;
+        let tunnel_relay = format!("vezha.tunnel.{server}.>");
+        within("the ingress relay of the agent", STEP, async {
+            while !nats.subscriptions().contains(&tunnel_relay) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        agent.wait_command(start_command).await;
+        for beat in 1..=3 {
+            ingress.frame(&agent, &session, vnc, b"").await;
+            assert_eq!(
+                expect_binary(&mut ws, &format!("{start_kind}: heartbeat {beat}")).await,
+                Vec::<u8>::new(),
+                "{start_kind}: a heartbeat is an empty frame"
+            );
+            assert!(
+                ping_barrier(&mut ws).await.is_empty(),
+                "{start_kind}: still open after heartbeat {beat}"
+            );
+        }
+        assert!(
+            nats.published_on(&format!("vezha.tunnel-out.{session}.closed."))
+                .is_empty(),
+            "{start_kind}: nothing told the browser node that the stream ended"
+        );
+        ws.send_close(1000, "bye").await;
+        ingress.end_agent(&agent).await;
+    }
+}
+
+/// VEZHA-240 QA, the consequence of a `closed` message, pinned: the browser node leaves its loop
+/// and runs the cleanup it runs when the user closes the socket, so the stop message for the
+/// session goes to the agent (once, whatever a second `closed` does). For a genuine `closed` the
+/// agent's stream is already gone and the stop reaches nobody. A FORGED `closed` with the owner's
+/// token (anything that can publish on the unauthenticated NATS, VEZHA-210) closes a victim's
+/// tunnel and, through that stop, stops the agent's shell: the same capability as forging the stop
+/// message itself, which the same publisher already has.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn after_a_closed_message_the_browser_node_stops_the_session_once_and_a_second_closed_is_harmless()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    for (path, start_kind, stop_kind) in [
+        (TERMINAL_PATH, "start-terminal", "stop-terminal"),
+        (VNC, "start-vnc", "stop-vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let closed = format!("vezha.tunnel-out.{session}.closed.{server}");
+        let stops = || {
+            nats.published_on(&format!("vezha.tunnel.{server}.to-agent.{session}."))
+                .into_iter()
+                .filter(|p| p.subject.ends_with(&format!(".{stop_kind}")))
+                .count()
+        };
+        assert_eq!(stops(), 0, "{start_kind}: not stopped while it is live");
+        nats.inject(&closed, b"");
+        nats.inject(&closed, b"a second one, with a body");
+        let (code, _) = expect_agent_gone_close(&mut ws, start_kind).await;
+        assert_eq!(code, 1000);
+        within(&format!("the {stop_kind} message"), STEP, async {
+            while stops() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+        assert_eq!(stops(), 1, "{start_kind}: stopped once");
     }
 }
 
@@ -6987,6 +7340,314 @@ async fn container_logs_refuse_a_manager_or_viewer_before_anything_is_published_
     }
 }
 
+// ---- audit rows of the sensitive allowed container actions (VEZHA-217, policy of VEZHA-142) ----
+
+/// The `audit_log` rows of the container actions this ticket audits.
+const CONTAINER_AUDIT_ROWS: &str = "SELECT count(*)::text FROM audit_log WHERE action IN \
+     ('ContainerLogsRead', 'ContainerStart', 'ContainerStop', 'ContainerRestart', 'DockerImagesPrune', \
+      'VncOpen', 'VncClose', 'DockerExecOpen', 'DockerExecClose')";
+
+/// The whole `audit_log` as one text per row (every column, the metadata included).
+const ALL_AUDIT_TEXT: &str =
+    "SELECT COALESCE(string_agg(audit_log::text, ' | '), '') FROM audit_log";
+
+/// Every audit row of `action`, as `metadata` JSON texts, oldest first.
+async fn audit_metadata(built: &Built, action: &str) -> Vec<serde_json::Value> {
+    let text = scalar(
+        built,
+        &format!(
+            "SELECT COALESCE(json_agg(metadata::jsonb ORDER BY created_at, id)::text, '[]') \
+             FROM audit_log WHERE action = '{action}'"
+        ),
+    )
+    .await;
+    serde_json::from_str(&text).expect("the metadata of the rows as JSON")
+}
+
+/// Plants a trigger that makes EVERY insert into `audit_log` fail, as a broken audit table would.
+async fn plant_failing_audit_table(built: &Built) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "audit-fault")
+        .await
+        .expect("connect");
+    client
+        .batch_execute(
+            "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS \
+             $f$ BEGIN RAISE EXCEPTION 'planted audit failure'; END $f$; \
+             CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log \
+             FOR EACH ROW EXECUTE FUNCTION fail_audit();",
+        )
+        .await
+        .expect("plant the failing audit table");
+}
+
+async fn repair_audit_table(built: &Built) {
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "audit-fault")
+        .await
+        .expect("connect");
+    client
+        .batch_execute("DROP TRIGGER fail_audit ON audit_log; DROP FUNCTION fail_audit();")
+        .await
+        .expect("remove the planted trigger");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    // Three allowed callers, an explicit tail and the default: one row per read.
+    let reads = [
+        (Who::ClusterAdmin, "?tail=25", 25),
+        (Who::Owner, "", 1000),
+        (Who::Admin, "?tail=0", 0),
+    ];
+    for (n, (who, query, tail)) in reads.iter().enumerate() {
+        let path = format!("{CONTAINER_LOGS}{query}");
+        let response = call(&built, Some(*who), "GET", &path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        // The caller really got the secret (the log is not hidden from an allowed reader) ...
+        assert_eq!(
+            response.json()["output"],
+            fake_agent::SECRET_LOG_LINE,
+            "{who:?}"
+        );
+        // ... and the row of this read is there, written before the answer.
+        let rows = audit_metadata(&built, "ContainerLogsRead").await;
+        assert_eq!(rows.len(), n + 1, "{who:?}: one row per read");
+        assert_eq!(
+            rows.last().unwrap(),
+            &serde_json::json!({ "container_id": "c0ffee0123", "tail": tail }),
+            "{who:?}: exactly the container id and the tail"
+        );
+    }
+    // The row is the Server shape of every other audit_server_write row, under the cluster
+    // that owns the server.
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action = 'ContainerLogsRead' \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "3"
+    );
+    // The secret of the log line is in NO column of NO audit row (planted failure: put the
+    // output in the metadata and this fails).
+    let everything = scalar(&built, ALL_AUDIT_TEXT).await;
+    for canary in ["hunter2", "CANARY217", "sk_live", "password"] {
+        assert!(
+            !everything.contains(canary),
+            "{canary} reached the audit log: {everything}"
+        );
+    }
+}
+
+#[test]
+fn the_container_id_of_an_audit_row_is_capped_at_128_characters() {
+    // A direct check of the helper: the route validates the id (<= 128), the cap is the second
+    // line of defence for the row.
+    use super::audit_container_id;
+    assert_eq!(audit_container_id(&"a".repeat(300)).len(), 128);
+    assert_eq!(audit_container_id("c0ffee0123"), "c0ffee0123");
+    assert_eq!(audit_container_id(&"é".repeat(200)).chars().count(), 128);
+    assert_eq!(audit_container_id(&"b".repeat(128)), "b".repeat(128));
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_actions_write_no_audit_row_for_a_denied_caller_or_an_agent_that_failed() {
+    // Denied callers: no row for a refused log read, control, prune, or tunnel upgrade.
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    for (who, _) in LOGS_DENIED {
+        let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?}");
+    }
+    let response = call(&built, None, "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    for (who, _) in CONTROL_DENIED {
+        for path in [CONTAINER_RESTART, PRUNE] {
+            let response = call(&built, Some(who), "POST", path, None).await;
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} {path}");
+        }
+    }
+    // A Manager is refused the tunnels at the upgrade (Admin is the minimum).
+    let addr = built.socket().await.addr();
+    for path in [VNC, CONTAINER_EXEC] {
+        let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Manager)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{path}");
+    }
+    // A bad id is a 400 for an Admin and writes nothing either.
+    let bad =
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged/logs";
+    let response = call(&built, Some(Who::Owner), "GET", bad, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+
+    // An agent that answers success=false (a 200 with `success: false`): nothing was done,
+    // nothing is recorded, for the log read, the control and the prune alike.
+    let (failing, _dirs2) = agent_app(AgentScript::Failing).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&failing, Some(Who::Owner), method, path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        assert_eq!(response.json()["success"], false, "{path}");
+    }
+    assert_eq!(scalar(&failing, CONTAINER_AUDIT_ROWS).await, "0");
+    // The same calls against the answering agent DO write (the zero above is not a dead test).
+    let (obliging, _dirs3) = agent_app(AgentScript::Obliging).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&obliging, Some(Who::Owner), method, path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(scalar(&obliging, CONTAINER_AUDIT_ROWS).await, "3");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn container_control_and_prune_leave_one_metadata_only_audit_row_each() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    for (action, row) in [
+        ("start", "ContainerStart"),
+        ("stop", "ContainerStop"),
+        ("restart", "ContainerRestart"),
+    ] {
+        let path = format!(
+            "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/c0ffee0123/{action}"
+        );
+        // The lowest role allowed (Manager) is audited like the others.
+        let response = call(&built, Some(Who::Manager), "POST", &path, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{action}");
+        assert_eq!(
+            audit_metadata(&built, row).await,
+            vec![serde_json::json!({ "container_id": "c0ffee0123" })],
+            "{action}"
+        );
+    }
+    let response = call(&built, Some(Who::Manager), "POST", PRUNE, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        audit_metadata(&built, "DockerImagesPrune").await,
+        vec![serde_json::json!({})]
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE (action LIKE 'Container%' OR action = 'DockerImagesPrune') \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "4"
+    );
+    // An invalid action word is a 400 and writes nothing.
+    let bad = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/explode";
+    let response = call(&built, Some(Who::Manager), "POST", bad, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "4");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_write_never_fails_the_container_log_read_control_or_prune() {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    plant_failing_audit_table(&built).await;
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let response = call(&built, Some(Who::Owner), method, path, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: the audit failure failed the call: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["success"], true, "{path}");
+        assert_eq!(
+            response.json()["output"],
+            fake_agent::SECRET_LOG_LINE,
+            "{path}"
+        );
+    }
+    // The inserts really failed: nothing was recorded while the table was broken.
+    repair_audit_table(&built).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+    // Repaired, the same read writes its row again.
+    let response = call(&built, Some(Who::Owner), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn vnc_and_docker_exec_sessions_leave_an_open_and_a_close_row_without_what_is_typed() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // VNC
+    let (mut vnc, _) = open_tunnel(&built, Who::Owner, VNC, 3).await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'VncOpen'",
+        "1",
+    )
+    .await;
+    vnc.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'VncClose'",
+        "1",
+    )
+    .await;
+    assert_eq!(
+        audit_metadata(&built, "VncOpen").await,
+        vec![serde_json::json!({})]
+    );
+    // Docker exec: the container id is the only metadata; a typed secret never reaches a row.
+    let (mut exec, _) = open_tunnel(&built, Who::Owner, CONTAINER_EXEC, 16).await;
+    exec.send_binary(b"echo hunter2-CANARY217\n").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'DockerExecOpen'",
+        "1",
+    )
+    .await;
+    exec.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'DockerExecClose'",
+        "1",
+    )
+    .await;
+    for action in ["DockerExecOpen", "DockerExecClose"] {
+        assert_eq!(
+            audit_metadata(&built, action).await,
+            vec![serde_json::json!({ "container_id": "c0ffee0123" })],
+            "{action}"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE action IN ('VncOpen', 'VncClose', 'DockerExecOpen', 'DockerExecClose') \
+             AND resource_type = 'Server' AND resource_id = '{server_id}' AND cluster_id = '{cluster_id}'"
+        )
+        .await,
+        "4"
+    );
+    let everything = scalar(&built, ALL_AUDIT_TEXT).await;
+    assert!(!everything.contains("CANARY217"), "{everything}");
+}
+
 /// One WRITE route of the directory-integrity and web-forensic features
 /// (VEZHA-104) with what the agent must receive and what the audit row says.
 struct IntegrityWrite {
@@ -6998,6 +7659,10 @@ struct IntegrityWrite {
     params: &'static str,
     /// The `audit_log.action` of an allowed, successful call and its metadata.
     action: &'static str,
+    /// The routes that can blind the monitoring (watch update and delete, baseline reset) need
+    /// Admin or Owner (`verify_server_integrity_admin_access`, 0x000B000E: VEZHA-211); the other
+    /// six stay at Manager (`verify_server_forensics_write_access`, 0x000B000B).
+    admin_only: bool,
     audit: &'static str,
 }
 
@@ -7013,6 +7678,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 20,
         params: r#"{"days":"14"}"#,
         action: "ForensicReportStart",
+        admin_only: false,
         audit: r#"{"days":14}"#,
     },
     IntegrityWrite {
@@ -7022,6 +7688,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 23,
         params: r#"{"report_id":"report-1"}"#,
         action: "ForensicReportDelete",
+        admin_only: false,
         audit: r#"{"report_id":"report-1"}"#,
     },
     IntegrityWrite {
@@ -7031,6 +7698,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 25,
         params: r#"{"path":"/etc/nginx","name":"nginx","includes":"**/*.conf","excludes":"*.bak"}"#,
         action: "IntegrityWatchCreate",
+        admin_only: false,
         audit: r#"{"path":"/etc/nginx"}"#,
     },
     IntegrityWrite {
@@ -7040,6 +7708,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 25,
         params: r#"{"watch_id":"watch-1","path":"/etc/nginx","name":"nginx","includes":"**/*.conf","excludes":"*.bak"}"#,
         action: "IntegrityWatchUpdate",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1","path":"/etc/nginx"}"#,
     },
     IntegrityWrite {
@@ -7049,6 +7718,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 26,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegrityWatchDelete",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7058,6 +7728,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 27,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegrityBaselineReset",
+        admin_only: true,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7067,6 +7738,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 33,
         params: r#"{"watch_id":"watch-1"}"#,
         action: "IntegritySnapshotRun",
+        admin_only: false,
         audit: r#"{"watch_id":"watch-1"}"#,
     },
     IntegrityWrite {
@@ -7076,6 +7748,7 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 29,
         params: r#"{"watch_id":"watch-1","from_ts":"baseline","to_ts":"20260422T040000Z"}"#,
         action: "IntegrityDiffStart",
+        admin_only: false,
         audit: r#"{"watch_id":"watch-1","from_ts":"baseline","to_ts":"20260422T040000Z"}"#,
     },
     IntegrityWrite {
@@ -7085,13 +7758,62 @@ const INTEGRITY_WRITES: [IntegrityWrite; 9] = [
         command_type: 32,
         params: r#"{"report_id":"report-1"}"#,
         action: "IntegrityDiffDelete",
+        admin_only: false,
         audit: r#"{"report_id":"report-1"}"#,
     },
 ];
 
-/// The callers that keep the nine routes: a cluster Manager (the lowest role
-/// allowed), a cluster Admin, the owner and a platform admin.
+/// The callers that keep the six Manager-level routes: a cluster Manager (the lowest role
+/// allowed), a cluster Admin, the owner and a platform admin. (The read routes use it too.)
 const INTEGRITY_ALLOWED: [Who; 4] = [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin];
+
+/// The same without the Manager: the three Admin-level routes (VEZHA-211).
+const INTEGRITY_ADMIN_ALLOWED: [Who; 3] = [Who::ClusterAdmin, Who::Owner, Who::Admin];
+
+/// The callers a write route keeps.
+fn integrity_allowed(route: &IntegrityWrite) -> &'static [Who] {
+    if route.admin_only {
+        &INTEGRITY_ADMIN_ALLOWED
+    } else {
+        &INTEGRITY_ALLOWED
+    }
+}
+
+/// The 403 a caller of too low a role gets from the write route.
+fn integrity_role_code(route: &IntegrityWrite) -> &'static str {
+    if route.admin_only {
+        "0x000B000E"
+    } else {
+        "0x000B000B"
+    }
+}
+
+fn integrity_role_text(route: &IntegrityWrite) -> &'static str {
+    if route.admin_only {
+        INTEGRITY_ADMIN_TEXT
+    } else {
+        INTEGRITY_VIEWER_TEXT
+    }
+}
+
+/// Every caller refused on a write route, with the answer: the role gate (a Viewer, and on the
+/// Admin-level routes a Manager too), the membership check (an outsider) and the account checks
+/// (blocked, deleted).
+fn integrity_denied(route: &IntegrityWrite) -> Vec<(Who, &'static str)> {
+    let mut denied = vec![(Who::Viewer, integrity_role_code(route))];
+    if route.admin_only {
+        denied.push((Who::Manager, "0x000B000E"));
+    }
+    denied.extend([
+        (Who::Outsider, "0x00030022"),
+        (Who::Blocked, "0x00010017"),
+        (Who::Deleted, "0x00010016"),
+    ]);
+    denied
+}
+
+const INTEGRITY_ADMIN_TEXT: &str =
+    "Admin or Owner role required to change or delete integrity watches or reset the baseline";
 
 fn json_of(text: &str) -> serde_json::Value {
     serde_json::from_str(text).expect("a JSON constant")
@@ -7104,7 +7826,7 @@ async fn integrity_write_routes_reach_the_agent_for_a_manager_an_admin_the_owner
     let (built, _dirs) = agent_app(AgentScript::Json).await;
     let agent = built.agent.as_ref().unwrap();
     for route in &INTEGRITY_WRITES {
-        for who in INTEGRITY_ALLOWED {
+        for &who in integrity_allowed(route) {
             let mark = agent.mark();
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
@@ -7158,7 +7880,7 @@ async fn integrity_write_routes_are_relayed_for_a_manager_to_an_agent_on_another
     .await;
     let nats = built.nats.as_ref().unwrap();
     for route in &INTEGRITY_WRITES {
-        for who in INTEGRITY_ALLOWED {
+        for &who in integrity_allowed(route) {
             let before = nats.published_on("vezha.cmd.").len();
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
@@ -7183,41 +7905,48 @@ async fn integrity_write_routes_are_relayed_for_a_manager_to_an_agent_on_another
     }
 }
 
-/// Every caller that must be refused on the nine routes, with the answer: the
-/// role gate of VEZHA-104 (a Viewer, 0x000B000B), the membership check (an
-/// outsider) and the account checks (blocked, deleted), which stay as they were.
-const INTEGRITY_DENIED: [(Who, &str); 4] = [
-    (Who::Viewer, "0x000B000B"),
-    (Who::Outsider, "0x00030022"),
-    (Who::Blocked, "0x00010017"),
-    (Who::Deleted, "0x00010016"),
-];
-
 const INTEGRITY_VIEWER_TEXT: &str = "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server";
 
 /// Requests a Viewer gets refused for BEFORE the id, the body or the licence is
 /// looked at (an invalid watch id, an empty path, a malformed stamp, a report id
-/// that is a path).
-const INTEGRITY_MALFORMED: [(&str, &str, Option<&str>); 4] = [
+/// that is a path), with the role code of the route (VEZHA-211: the watch update, delete and
+/// baseline reset have their own) and whether a Manager is refused there too.
+const INTEGRITY_MALFORMED: [(&str, &str, Option<&str>, &str); 6] = [
     (
         "PUT",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b",
         Some(WATCH_JSON),
+        "0x000B000E",
     ),
     (
         "POST",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
         Some(r#"{"path":""}"#),
+        "0x000B000B",
     ),
     (
         "POST",
         "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/watch-1/diff",
         Some(r#"{"fromTs":"2026-04-22","toTs":"baseline"}"#),
+        "0x000B000B",
     ),
     (
         "DELETE",
         "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/..%2Fetc%2Fpasswd",
         None,
+        "0x000B000B",
+    ),
+    (
+        "DELETE",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b",
+        None,
+        "0x000B000E",
+    ),
+    (
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/a%20b/reset-baseline",
+        None,
+        "0x000B000E",
     ),
 ];
 
@@ -7228,7 +7957,7 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
     let agent = built.agent.as_ref().unwrap();
     let mark = agent.mark();
     for route in &INTEGRITY_WRITES {
-        for (who, code) in INTEGRITY_DENIED {
+        for (who, code) in integrity_denied(route) {
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
@@ -7239,34 +7968,52 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
                 response.text()
             );
         }
-        // the answer for a Viewer names the integrity and forensic features
-        let viewer = call(
-            &built,
-            Some(Who::Viewer),
-            route.method,
-            route.path,
-            route.body,
-        )
-        .await;
-        assert_eq!(
-            viewer.json()["error"],
-            INTEGRITY_VIEWER_TEXT,
-            "{}",
-            route.path
-        );
+        // the answer for a Viewer names the integrity and forensic features (on the three
+        // Admin-level routes the Manager gets the same text as the Viewer: VEZHA-211)
+        let refused_roles: &[Who] = if route.admin_only {
+            &[Who::Viewer, Who::Manager]
+        } else {
+            &[Who::Viewer]
+        };
+        for &who in refused_roles {
+            let refused = call(&built, Some(who), route.method, route.path, route.body).await;
+            assert_eq!(
+                refused.json()["error"],
+                integrity_role_text(route),
+                "{who:?} {}",
+                route.path
+            );
+        }
         // no token at all is still the sign-in answer
         let anonymous = call(&built, None, route.method, route.path, route.body).await;
         assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", route.path);
     }
     // the role is decided before the request is looked at
-    for (method, path, body) in INTEGRITY_MALFORMED {
+    for (method, path, body, code) in INTEGRITY_MALFORMED {
         let response = call(&built, Some(Who::Viewer), method, path, body).await;
         assert_eq!(
             (response.status, code_of(&response).as_deref()),
-            (StatusCode::FORBIDDEN, Some("0x000B000B")),
+            (StatusCode::FORBIDDEN, Some(code)),
             "{method} {path}: {}",
             response.text()
         );
+        // a Manager is refused on the Admin-level ones before the id is looked at too, and
+        // passes the role on the others (a malformed id or body is then the 400 it always was)
+        let manager = call(&built, Some(Who::Manager), method, path, body).await;
+        if code == "0x000B000E" {
+            assert_eq!(
+                (manager.status, code_of(&manager).as_deref()),
+                (StatusCode::FORBIDDEN, Some(code)),
+                "Manager {method} {path}: {}",
+                manager.text()
+            );
+        } else {
+            assert_ne!(
+                code_of(&manager).as_deref(),
+                Some("0x000B000B"),
+                "Manager {method} {path}"
+            );
+        }
     }
     assert!(
         sent_since(agent, mark).is_empty(),
@@ -7274,13 +8021,21 @@ async fn integrity_write_routes_refuse_a_viewer_and_send_the_agent_nothing() {
         sent_since(agent, mark)
     );
     // Order against the licence check (server db-01 has no Total licence): a
-    // Viewer is refused for its ROLE first; a Manager and a platform admin, who
-    // pass the role, still get the licence refusal they got before.
+    // Viewer is refused for its ROLE first, and so is a Manager on the three Admin-level
+    // routes; a Manager elsewhere and an Admin or platform admin, who pass the role, still
+    // get the licence refusal they got before.
     for route in &INTEGRITY_WRITES {
         let path = route.path.replace("{server_id}", "{db_server_id}");
+        let manager_code = if route.admin_only {
+            "0x000B000E"
+        } else {
+            "0x000D0032"
+        };
         for (who, code) in [
-            (Who::Viewer, "0x000B000B"),
-            (Who::Manager, "0x000D0032"),
+            (Who::Viewer, integrity_role_code(route)),
+            (Who::Manager, manager_code),
+            (Who::ClusterAdmin, "0x000D0032"),
+            (Who::Owner, "0x000D0032"),
             (Who::Admin, "0x000D0032"),
             (Who::Outsider, "0x00030022"),
         ] {
@@ -7335,7 +8090,7 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
     let relayed = || nats.published_on("vezha.cmd.").len();
     let before = relayed();
     for route in &INTEGRITY_WRITES {
-        for (who, code) in INTEGRITY_DENIED {
+        for (who, code) in integrity_denied(route) {
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(
                 (response.status, code_of(&response).as_deref()),
@@ -7347,14 +8102,19 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
         }
         let path = route.path.replace("{server_id}", "{db_server_id}");
         let response = call(&built, Some(Who::Viewer), route.method, &path, route.body).await;
-        assert_eq!(code_of(&response).as_deref(), Some("0x000B000B"), "{path}");
+        assert_eq!(
+            code_of(&response).as_deref(),
+            Some(integrity_role_code(route)),
+            "{path}"
+        );
     }
-    for (method, path, body) in INTEGRITY_MALFORMED {
+    for (method, path, body, code) in INTEGRITY_MALFORMED {
         let response = call(&built, Some(Who::Viewer), method, path, body).await;
-        assert_eq!(code_of(&response).as_deref(), Some("0x000B000B"), "{path}");
+        assert_eq!(code_of(&response).as_deref(), Some(code), "{path}");
     }
     assert_eq!(relayed(), before, "a refused call was relayed");
-    // and the lowest allowed role is relayed once per call
+    // and the lowest allowed role is relayed once per call: a Manager on the create route, an
+    // Admin on the three Admin-level ones
     let route = &INTEGRITY_WRITES[2];
     let response = call(
         &built,
@@ -7366,6 +8126,106 @@ async fn integrity_write_routes_refuse_a_viewer_before_anything_is_published_to_
     .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     assert_eq!(relayed(), before + 1);
+    for (done, route) in INTEGRITY_WRITES
+        .iter()
+        .filter(|route| route.admin_only)
+        .enumerate()
+    {
+        let response = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        assert_eq!(relayed(), before + 2 + done, "{}", route.path);
+    }
+}
+
+/// The decision of VEZHA-211 in one place (a documented default the owner may change): a Manager
+/// is refused on the three operations that can blind the monitoring, with the code and text of the
+/// Admin-level gate, and the agent is sent nothing; the same Manager keeps the other six writes;
+/// an Admin, the Owner and a platform admin keep all nine.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps_the_other_six_writes()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let blinding: Vec<&IntegrityWrite> = INTEGRITY_WRITES
+        .iter()
+        .filter(|route| route.admin_only)
+        .collect();
+    assert_eq!(
+        blinding.iter().map(|r| r.action).collect::<Vec<_>>(),
+        [
+            "IntegrityWatchUpdate",
+            "IntegrityWatchDelete",
+            "IntegrityBaselineReset"
+        ]
+    );
+    for route in &INTEGRITY_WRITES {
+        let mark = agent.mark();
+        let response = call(
+            &built,
+            Some(Who::Manager),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        let sent = sent_since(agent, mark);
+        if route.admin_only {
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::FORBIDDEN, Some("0x000B000E")),
+                "{} {}: {}",
+                route.method,
+                route.path,
+                response.text()
+            );
+            assert_eq!(response.json()["error"], INTEGRITY_ADMIN_TEXT);
+            assert!(sent.is_empty(), "{}: the agent got {sent:?}", route.path);
+        } else {
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+            assert_eq!(sent.len(), 1, "{}: {sent:?}", route.path);
+        }
+    }
+    // no audit row for the three refused calls, one for each of the six kept ones
+    for route in &INTEGRITY_WRITES {
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = '{}' \
+                 AND actor_id = '{{manager_user_id}}'",
+                route.action
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows,
+            if route.admin_only { "0" } else { "1" },
+            "{}",
+            route.action
+        );
+    }
+    // Admin, Owner and a platform admin keep all nine
+    for route in &INTEGRITY_WRITES {
+        for who in [Who::ClusterAdmin, Who::Owner, Who::Admin] {
+            let mark = agent.mark();
+            let response = call(&built, Some(who), route.method, route.path, route.body).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{who:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_eq!(sent_since(agent, mark).len(), 1, "{who:?} {}", route.path);
+        }
+    }
 }
 
 /// One READ route of the directory-integrity and web-forensic features (VEZHA-216) with the
@@ -7994,7 +8854,7 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
     let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
     // A Viewer, an outsider, a blocked and a deleted account are refused: no row.
     for route in &INTEGRITY_WRITES {
-        for (who, _) in INTEGRITY_DENIED {
+        for (who, _) in integrity_denied(route) {
             call(&built, Some(who), route.method, route.path, route.body).await;
         }
     }
@@ -8007,8 +8867,14 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
         (Who::Owner, "owner_user_id"),
         (Who::Admin, "platform_admin_user_id"),
     ];
+    let mut expected_rows = 0;
     for route in &INTEGRITY_WRITES {
         for (who, user) in callers {
+            // a Manager is refused on the Admin-level routes (VEZHA-211): no row (above)
+            if !integrity_allowed(route).contains(&who) {
+                continue;
+            }
+            expected_rows += 1;
             let response = call(&built, Some(who), route.method, route.path, route.body).await;
             assert_eq!(response.status, StatusCode::OK, "{who:?} {}", route.path);
             let (rows, metadata) = integrity_audit(&built, route.action, user).await;
@@ -8022,7 +8888,12 @@ async fn integrity_write_routes_audit_an_allowed_success_and_nothing_else() {
     }
     assert_eq!(
         scalar(&built, all_rows).await,
-        (seeded + INTEGRITY_WRITES.len() * callers.len()).to_string()
+        (seeded + expected_rows).to_string()
+    );
+    assert_eq!(
+        expected_rows,
+        9 * 4 - 3,
+        "nine routes, four callers, minus the three Managers"
     );
     // A call the agent fails is not an action that happened: no row.
     let dirs = TestDirs::create();
@@ -8160,6 +9031,692 @@ async fn a_failing_audit_write_does_not_fail_an_integrity_write() {
             route.path
         );
     }
+}
+
+/// Calls a write route as the Owner and lets the backend's own 30 s command timeout pass. The
+/// clock is moved by hand: once `command_is_out` says the command has left, the handler only waits
+/// on that timer, so 29 s must not end it and 31 s must. It is resumed before the request is
+/// awaited, because what follows (the audit row) is real database I/O that a paused clock would
+/// hurry along with its auto-advance.
+async fn call_through_the_command_timeout(
+    built: &Built,
+    route: &IntegrityWrite,
+    command_is_out: impl std::future::Future<Output = ()>,
+) -> super::http_harness::HttpResponse {
+    let request = call(
+        built,
+        Some(Who::Owner),
+        route.method,
+        route.path,
+        route.body,
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        response = &mut request => panic!(
+            "{}: the route answered before the command was sent: {}",
+            route.path,
+            response.status
+        ),
+        _ = command_is_out => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(
+        futures_util::poll!(&mut request).is_pending(),
+        "{}: the command timed out after 29 s",
+        route.path
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    request.await
+}
+
+/// The row of an integrity / forensic write whose outcome is unknown (VEZHA-211): the audit
+/// action of the route, the caller, the cluster and the server of the path and the client IP like
+/// every row of the nine routes, and as metadata the SAME ids as a successful row plus
+/// `"outcome": "unknown"` and a fixed `"reason"`; never what the agent said.
+async fn assert_unknown_outcome_row(
+    built: &Built,
+    route: &IntegrityWrite,
+    reason: &str,
+    agent_text: &str,
+) {
+    let (rows, metadata) = integrity_audit(built, route.action, "owner_user_id").await;
+    assert_eq!(rows, "1", "{}: audit rows {}", route.path, route.action);
+    let mut expected = json_of(route.audit);
+    expected["outcome"] = serde_json::json!("unknown");
+    expected["reason"] = serde_json::json!(reason);
+    assert_eq!(metadata, expected, "{}", route.path);
+    assert!(
+        !metadata.to_string().contains(agent_text),
+        "{}: the row carries what the agent said: {metadata}",
+        route.path
+    );
+}
+
+/// A call that ended in the 30 s timeout on the local stream did send its command: the agent may
+/// have run it. It answers the 504 it always did, and leaves one row marked `unknown`.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row() {
+    let (built, _dirs) = agent_app(AgentScript::Silent).await;
+    let agent = built.agent.as_ref().unwrap();
+    let all_rows = "SELECT count(*)::text FROM audit_log";
+    let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let mark = agent.mark();
+        let response = call_through_the_command_timeout(
+            &built,
+            route,
+            agent.wait_for("the command at the silent agent", mark, STEP, |r| {
+                matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
+                    .then_some(())
+            }),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+        assert!(
+            response.text().contains("Command timed out"),
+            "{}",
+            response.text()
+        );
+        assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    }
+    assert_eq!(
+        scalar(&built, all_rows).await,
+        (seeded + INTEGRITY_WRITES.len()).to_string()
+    );
+}
+
+/// The same over the NATS relay (the agent is on another node): the relay times out at 30 s after
+/// the publish (504 `0x000D0015`).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_time_out_on_the_nats_relay_leave_an_outcome_unknown_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Silent),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let before = nats.published_on("vezha.cmd.").len();
+        let response = call_through_the_command_timeout(
+            &built,
+            route,
+            eventually("the command on the relay", || {
+                nats.published_on("vezha.cmd.").len() > before
+            }),
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0015")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+        assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    }
+}
+
+/// An agent that answered `success` with an output that is not JSON (500 `0x000D0034`), or a
+/// relay reply that is no command result at all (500 `0x00FF000D`), has run the command: the row
+/// is marked `unknown`, and neither the output nor the parse error is in it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row() {
+    use super::characterization::AgentReply;
+    for (reply, code, agent_text) in [
+        (AgentReply::NotJson, "0x000D0034", "this is not json"),
+        (
+            AgentReply::BadEnvelope,
+            "0x00FF000D",
+            "this is not an envelope",
+        ),
+    ] {
+        let dirs = TestDirs::create();
+        let built = build_database_app(&SUITE, Env::Nats(reply), &dirs).await;
+        for route in &INTEGRITY_WRITES {
+            let response = call(
+                &built,
+                Some(Who::Owner),
+                route.method,
+                route.path,
+                route.body,
+            )
+            .await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::INTERNAL_SERVER_ERROR, Some(code)),
+                "{reply:?} {}: {}",
+                route.path,
+                response.text()
+            );
+            assert_unknown_outcome_row(&built, route, "unparsable_reply", agent_text).await;
+            assert_unknown_outcome_row(&built, route, "unparsable_reply", "expected value").await;
+        }
+    }
+}
+
+/// What does NOT leave a row (VEZHA-142 policy, VEZHA-211): a call the agent failed, refused or
+/// could not be reached for, and an unknown-outcome error that is not one (the agent said
+/// `success: false`). Refused callers are covered by the tests of the gates.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_that_certainly_did_not_run_leave_no_row() {
+    use super::characterization::AgentReply;
+    // success=false from the agent (500 0x000D0033): did not run
+    let dirs = TestDirs::create();
+    let failing = build_database_app(&SUITE, Env::Nats(AgentReply::Failure), &dirs).await;
+    let seeded = scalar(&failing, "SELECT count(*)::text FROM audit_log").await;
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &failing,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            code_of(&response).as_deref(),
+            Some("0x000D0033"),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+    }
+    assert_eq!(
+        scalar(&failing, "SELECT count(*)::text FROM audit_log").await,
+        seeded
+    );
+    // no agent reachable at all (502 0x000D0011: nothing was sent): the plain app has neither a
+    // hub agent nor a relay
+    let dirs = TestDirs::create();
+    let offline = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
+    let seeded = scalar(&offline, "SELECT count(*)::text FROM audit_log").await;
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &offline,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::BAD_GATEWAY, Some("0x000D0011")),
+            "{}: {}",
+            route.path,
+            response.text()
+        );
+    }
+    assert_eq!(
+        scalar(&offline, "SELECT count(*)::text FROM audit_log").await,
+        seeded
+    );
+}
+
+/// The no-op policy (VEZHA-211): `{"ok":true,"note":"watch did not exist"}` for a watch delete and
+/// `{"ok":true,"started":false,"busy":true}` for a snapshot run are accepted replies that the
+/// caller gets unchanged, but nothing happened on the host, so they are NOT audited as actions
+/// (the same rule as a refusal, VEZHA-142); the other seven writes with a plain `{"ok":true}` are.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_writes_the_agent_reports_as_no_ops_leave_no_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::NoOp),
+        &dirs,
+    )
+    .await;
+    let all_rows = "SELECT count(*)::text FROM audit_log";
+    let seeded = scalar(&built, all_rows).await.parse::<usize>().unwrap();
+    for route in &INTEGRITY_WRITES {
+        let response = call(
+            &built,
+            Some(Who::Owner),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", route.path);
+        let expected = match route.command_type {
+            26 => serde_json::json!({"ok": true, "note": "watch did not exist"}),
+            23 => serde_json::json!({"ok": true, "note": "report not found"}),
+            33 => serde_json::json!({"ok": true, "started": false, "busy": true}),
+            _ => serde_json::json!({"ok": true}),
+        };
+        assert_eq!(response.json(), expected, "{}", route.path);
+        let rows = scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM audit_log WHERE action = '{}' \
+                 AND actor_id = '{{owner_user_id}}'",
+                route.action
+            ),
+        )
+        .await;
+        let is_no_op = matches!(route.command_type, 23 | 26 | 33);
+        assert_eq!(
+            rows,
+            if is_no_op { "0" } else { "1" },
+            "{}: {}",
+            route.path,
+            route.action
+        );
+    }
+    assert_eq!(
+        scalar(&built, all_rows).await,
+        (seeded + INTEGRITY_WRITES.len() - 3).to_string()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-211 QA: the writes under role changes, roles of other clusters, credentials that are no
+// identity, a Manager's reach, and an agent that goes away mid-command.
+// ---------------------------------------------------------------------------------------------
+
+/// Commands that have left the backend for the agent of `built` (local stream or relay).
+fn integrity_commands_out(built: &Built) -> usize {
+    match (built.agent.as_ref(), built.nats.as_ref()) {
+        (Some(agent), _) => sent_since(agent, 0).len(),
+        (None, Some(nats)) => nats.published_on("vezha.cmd.").len(),
+        _ => panic!("an app with an agent or a relay"),
+    }
+}
+
+/// Status and code of each of the nine writes as `who`.
+async fn integrity_write_outcomes(built: &Built, who: Who) -> Vec<(u16, Option<String>)> {
+    let mut out = Vec::new();
+    for route in &INTEGRITY_WRITES {
+        let response = call(built, Some(who), route.method, route.path, route.body).await;
+        out.push((response.status.as_u16(), code_of(&response)));
+    }
+    out
+}
+
+/// What the nine writes must answer to a caller of the cluster role `role` (`Viewer`, a string no
+/// role is, `Manager`, `Admin`) or to somebody who is no member (`Outsider`), and how many
+/// commands that sends to the agent.
+fn integrity_expected(role: &str) -> (Vec<(u16, Option<String>)>, usize) {
+    let outcomes: Vec<(u16, Option<String>)> = INTEGRITY_WRITES
+        .iter()
+        .map(|route| match role {
+            "Admin" => (200, None),
+            "Manager" if !route.admin_only => (200, None),
+            "Outsider" => (403, Some("0x00030022".to_string())),
+            _ => (403, Some(integrity_role_code(route).to_string())),
+        })
+        .collect();
+    let sent = outcomes.iter().filter(|(status, _)| *status == 200).count();
+    (outcomes, sent)
+}
+
+/// The role of the caller is read on EVERY request: a change in `cluster_members` takes effect on
+/// the next call in both directions, an Admin demoted to Manager loses the three blinding writes
+/// at once and keeps the other six, an odd role string never passes, and a removed member is an
+/// outsider. Nothing is sent for a refused call (local stream and relay alike).
+async fn integrity_writes_follow_role_changes(built: Built) {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let set_role = |role: &str| {
+        fixture.resolve(&format!(
+            "UPDATE cluster_members SET role = '{role}' WHERE user_id = '{{user_id}}' AND cluster_id = '{{cluster_id}}'"
+        ))
+    };
+    for (step, role, expect) in [
+        ("as a Viewer", "Viewer", "Viewer"),
+        ("promoted to Manager", "Manager", "Manager"),
+        ("promoted to Admin", "Admin", "Admin"),
+        ("demoted to Manager", "Manager", "Manager"),
+        ("demoted to Viewer", "Viewer", "Viewer"),
+        ("an unknown role", "Superuser", "Viewer"),
+        ("a lower-case role", "admin", "Viewer"),
+        ("Admin again", "Admin", "Admin"),
+    ] {
+        run_sql(&built, step, &set_role(role)).await;
+        let before = integrity_commands_out(&built);
+        let (expected, sent) = integrity_expected(expect);
+        assert_eq!(
+            integrity_write_outcomes(&built, Who::Viewer).await,
+            expected,
+            "{step}"
+        );
+        assert_eq!(
+            integrity_commands_out(&built) - before,
+            sent,
+            "{step}: commands that reached the agent"
+        );
+    }
+    // removed from the cluster: an outsider at once
+    run_sql(
+        &built,
+        "remove",
+        &fixture.resolve(
+            "DELETE FROM cluster_members WHERE user_id = '{user_id}' AND cluster_id = '{cluster_id}'",
+        ),
+    )
+    .await;
+    let before = integrity_commands_out(&built);
+    let (expected, sent) = integrity_expected("Outsider");
+    assert_eq!(
+        integrity_write_outcomes(&built, Who::Viewer).await,
+        expected,
+        "removed from the cluster"
+    );
+    assert_eq!(integrity_commands_out(&built) - before, sent);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_follow_a_role_change_on_the_next_request() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    integrity_writes_follow_role_changes(built).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_follow_a_role_change_on_the_next_request_over_the_relay() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    integrity_writes_follow_role_changes(built).await;
+}
+
+/// A role in ANOTHER cluster is worth nothing on the nine writes: the gate takes the cluster from
+/// the server, not from the path. A Manager of cluster-a who is Admin of cluster-b is still
+/// refused the three blinding writes on web-01 (whatever cluster the path names); a Viewer of
+/// cluster-a who is Admin of cluster-b stays a Viewer; the Admin of cluster-a is an outsider on
+/// the server of cluster-b; an Admin of cluster-b alone is an outsider on web-01. Nothing is sent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_give_a_role_in_another_cluster_no_weight() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    run_sql(
+        &built,
+        "admins of cluster-b",
+        &fixture.resolve(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES \
+             ('{other_cluster_id}', '{outsider_user_id}', 'Admin'), \
+             ('{other_cluster_id}', '{manager_user_id}', 'Admin'), \
+             ('{other_cluster_id}', '{user_id}', 'Admin')",
+        ),
+    )
+    .await;
+    let before = integrity_commands_out(&built);
+    for route in &INTEGRITY_WRITES {
+        for path in [
+            route.path.to_string(),
+            route.path.replace("{cluster_id}", "{other_cluster_id}"),
+        ] {
+            let mut cases = vec![
+                (Who::Outsider, "0x00030022"),
+                (Who::Viewer, integrity_role_code(route)),
+            ];
+            if route.admin_only {
+                cases.push((Who::Manager, "0x000B000E"));
+            }
+            for (who, code) in cases {
+                let response = call(&built, Some(who), route.method, &path, route.body).await;
+                assert_eq!(
+                    (response.status, code_of(&response).as_deref()),
+                    (StatusCode::FORBIDDEN, Some(code)),
+                    "{who:?} (Admin of cluster-b) {} {path}: {}",
+                    route.method,
+                    response.text()
+                );
+            }
+        }
+        // the Admin of cluster-a on the server of cluster-b
+        let other = route.path.replace("{server_id}", "{other_server_id}");
+        let response = call(
+            &built,
+            Some(Who::ClusterAdmin),
+            route.method,
+            &other,
+            route.body,
+        )
+        .await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::FORBIDDEN, Some("0x00030022")),
+            "Admin of cluster-a on the server of cluster-b {other}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(
+        integrity_commands_out(&built),
+        before,
+        "a refused call reached the agent"
+    );
+}
+
+/// Credentials that are no identity on the nine writes: a garbage token, a static scrape-style
+/// string, an expired Manager token, the Basic scheme and no credential at all are 401 and decide
+/// nothing; nothing reaches the agent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn integrity_write_routes_refuse_every_credential_that_is_no_identity() {
+    use super::http_harness::TestRequest;
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let expired = built
+        .app
+        .stub
+        .mint(&token_spec(Who::Owner, Some(fixture)).expired());
+    let before = integrity_commands_out(&built);
+    for route in &INTEGRITY_WRITES {
+        let path = fixture.resolve(route.path);
+        let with_body = |request: TestRequest| match route.body {
+            Some(body) => request.json_body(&fixture.resolve(body)),
+            None => request,
+        };
+        let requests = [
+            (
+                "garbage bearer",
+                with_body(TestRequest::new(route.method, &path).bearer("not-a-jwt")),
+            ),
+            (
+                "static scrape-style bearer",
+                with_body(
+                    TestRequest::new(route.method, &path).bearer("static-scrape-token-for-qa"),
+                ),
+            ),
+            (
+                "expired Owner bearer",
+                with_body(TestRequest::new(route.method, &path).bearer(&expired)),
+            ),
+            (
+                "Basic scheme",
+                with_body(
+                    TestRequest::new(route.method, &path).header("authorization", "Basic dTpw"),
+                ),
+            ),
+            (
+                "no credential",
+                with_body(TestRequest::new(route.method, &path)),
+            ),
+        ];
+        for (label, request) in requests {
+            let response = built.app.fetch(request).await;
+            assert_eq!(
+                response.status,
+                StatusCode::UNAUTHORIZED,
+                "{label} {} {path}: {}",
+                route.method,
+                response.text()
+            );
+        }
+    }
+    assert_eq!(
+        integrity_commands_out(&built),
+        before,
+        "a refused call reached the agent"
+    );
+}
+
+/// What a Manager can put on the wire through the nine writes is the six non-blinding commands,
+/// and the watch CREATE cannot be turned into an update: whatever the body says (a watch id in
+/// any spelling, a path that is already watched), the parameters of command 25 carry no
+/// `watch_id`, which is what makes the agent create a NEW watch with a new id instead of
+/// replacing the includes / excludes of an existing one (the blinding that the Admin gate on the
+/// update exists to stop).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_manager_reaches_only_the_non_blinding_commands_and_a_create_never_names_a_watch() {
+    let (built, _dirs) = agent_app(AgentScript::Json).await;
+    let agent = built.agent.as_ref().unwrap();
+    let mark = agent.mark();
+    for route in INTEGRITY_WRITES.iter().filter(|r| !r.admin_only) {
+        let response = call(
+            &built,
+            Some(Who::Manager),
+            route.method,
+            route.path,
+            route.body,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", route.path);
+    }
+    // the create again, with every field that could name an existing watch
+    let smuggled = r#"{"path":"/etc/nginx","name":"dup","includes":[],"excludes":["**"],
+        "watch_id":"11111111-1111-1111-1111-111111111111","watchId":"11111111-1111-1111-1111-111111111111",
+        "id":"11111111-1111-1111-1111-111111111111"}"#;
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        Some(smuggled),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let mut types: Vec<i32> = Vec::new();
+    for sent in sent_since(agent, mark) {
+        let Received::Command {
+            command_type,
+            params,
+            ..
+        } = sent
+        else {
+            continue;
+        };
+        types.push(command_type);
+        if command_type == 25 {
+            assert!(
+                !params.contains_key("watch_id"),
+                "a watch create named a watch: {params:?}"
+            );
+        }
+    }
+    let mut kept: Vec<i32> = INTEGRITY_WRITES
+        .iter()
+        .filter(|r| !r.admin_only)
+        .map(|r| r.command_type)
+        .collect();
+    kept.push(25);
+    types.sort_unstable();
+    kept.sort_unstable();
+    assert_eq!(types, kept);
+    for blinding in [26, 27] {
+        assert!(
+            !types.contains(&blinding),
+            "a Manager sent command {blinding}"
+        );
+    }
+}
+
+/// An agent that goes away while a command is out does NOT make the hub drop the waiter (it
+/// stays registered until the 30 s timer ends it): the call ends in the 504 `0x000D0013` and
+/// leaves the `timeout` row. The 500 `0x000D0008` "Command waiter dropped" is only produced when
+/// the hub itself is dropped.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_agent_that_disconnects_mid_command_leaves_a_timeout_row() {
+    let (mut built, _dirs) = agent_app(AgentScript::Silent).await;
+    let mut agent = built.agent.take().expect("the fake agent");
+    let route = INTEGRITY_WRITES
+        .iter()
+        .find(|r| r.action == "IntegrityWatchUpdate")
+        .unwrap();
+    let mark = agent.mark();
+    let response = call_through_the_command_timeout(&built, route, async {
+        agent
+            .wait_for("the command at the silent agent", mark, STEP, |r| {
+                matches!(r, Received::Command { command_type, .. } if *command_type == route.command_type)
+                    .then_some(())
+            })
+            .await;
+        agent.disconnect();
+    })
+    .await;
+    assert_eq!(
+        (response.status, code_of(&response).as_deref()),
+        (StatusCode::GATEWAY_TIMEOUT, Some("0x000D0013")),
+        "{}",
+        response.text()
+    );
+    assert_unknown_outcome_row(&built, route, "timeout", "Command timed out").await;
+    // and the row reads back through the audit route as the platform admin and the Owner, with the
+    // fixed vocabulary only; a Manager may not read the log at all
+    for who in [Who::Admin, Who::Owner] {
+        let response = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{who:?}: {}",
+            response.text()
+        );
+        let items = response.json()["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let row = items
+            .iter()
+            .find(|item| item["action"] == route.action)
+            .unwrap_or_else(|| panic!("{who:?}: no {} row in {items:?}", route.action));
+        assert_eq!(row["metadata"]["outcome"], "unknown", "{who:?}: {row}");
+        assert_eq!(row["metadata"]["reason"], "timeout", "{who:?}: {row}");
+        assert!(!row.to_string().contains("Command timed out"), "{row}");
+    }
+    let response = call(
+        &built,
+        Some(Who::Manager),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        response.text()
+    );
 }
 
 #[tokio::test]
@@ -9458,4 +11015,360 @@ async fn db_a_statement_in_flight_does_not_keep_a_revoked_session_past_the_secon
         .await
         .expect("the request task");
     assert!(status.contains(" 200 "), "{status}");
+}
+
+// ---- VEZHA-217 QA: what the audit rows of the container actions must not do ----------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one()
+ {
+    use super::http_harness::TestRequest;
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    // The harness runs with ONE trusted proxy: the rightmost `X-Forwarded-For` entry is the one
+    // the proxy appended, everything left of it is client-written and must never be recorded.
+    let forged = "6.6.6.6, 10.77.1.1";
+    let token = built
+        .app
+        .stub
+        .mint(&token_spec(Who::ClusterAdmin, built.fixture.as_ref()));
+    for (method, path) in [
+        ("GET", CONTAINER_LOGS),
+        ("POST", CONTAINER_RESTART),
+        ("POST", PRUNE),
+    ] {
+        let request = TestRequest::new(method, &resolve(&built, path))
+            .client_ip(forged)
+            .bearer(&token);
+        let response = built.app.fetch(request).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+    }
+    // The two session kinds, with the same forged header on the handshake.
+    let addr = built.socket().await.addr();
+    for (path, start) in [(VNC, 3), (CONTAINER_EXEC, 16)] {
+        let mut headers = auth(&built, Who::ClusterAdmin);
+        headers.retain(|(name, _)| name != "x-forwarded-for");
+        headers.push(("x-forwarded-for".to_string(), forged.to_string()));
+        let agent = built.agent.as_ref().expect("a fake agent");
+        let mark = agent.mark();
+        let WsOutcome::Open(mut ws, _) = ws_connect(addr, &resolve(&built, path), &headers).await
+        else {
+            panic!("{path}: handshake refused");
+        };
+        agent.session_of(start, mark).await;
+        ws.send_close(1000, "bye").await;
+    }
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('VncClose', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    // 3 calls + 4 session rows: all under the proxy's entry, all by the cluster admin.
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "7");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE ip = '10.77.1.1' \
+             AND actor_id = '{admin_user_id}' AND actor_type = 'User'"
+        )
+        .await,
+        "7",
+        "every row carries the trusted address and the caller"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM audit_log WHERE COALESCE(ip, '') LIKE '%6.6.6.6%'"
+        )
+        .await,
+        "0"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let seeded = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let addr = built.socket().await.addr();
+    let template =
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec";
+    // Every refused kind of caller, repeatedly, on every audited route (HTTP and both tunnels):
+    // the gate answers first, so the audit table never sees them.
+    for _round in 0..5 {
+        for (who, _) in LOGS_DENIED {
+            let response = call(&built, Some(who), "GET", CONTAINER_LOGS, None).await;
+            assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} logs");
+        }
+        for (who, _) in CONTROL_DENIED {
+            for path in [CONTAINER_RESTART, PRUNE] {
+                let response = call(&built, Some(who), "POST", path, None).await;
+                assert_eq!(response.status, StatusCode::FORBIDDEN, "{who:?} {path}");
+            }
+        }
+        for who in [
+            Who::Viewer,
+            Who::Manager,
+            Who::Outsider,
+            Who::Blocked,
+            Who::Deleted,
+        ] {
+            for path in [VNC, template] {
+                let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, who)).await;
+                assert!(
+                    matches!(outcome, WsOutcome::Refused(_)),
+                    "{who:?} {path}: the upgrade must be refused"
+                );
+            }
+        }
+        // no token at all
+        for path in [VNC, template] {
+            let outcome = ws_connect(addr, &resolve(&built, path), &[]).await;
+            assert!(matches!(outcome, WsOutcome::Refused(_)), "anonymous {path}");
+        }
+        // An Admin who does not upgrade (a plain GET), or names a bad container id: refused
+        // before any session exists.
+        for path in [VNC, template] {
+            let response = http_request(
+                addr,
+                "GET",
+                &resolve(&built, path),
+                &auth(&built, Who::Owner),
+                b"",
+            )
+            .await;
+            assert!(
+                response.status.is_client_error(),
+                "{path}: a plain GET is not a session: {}",
+                response.status
+            );
+        }
+        let bad = "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/web%20--privileged/exec";
+        let outcome = ws_connect(addr, &resolve(&built, bad), &auth(&built, Who::Owner)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "bad container id");
+    }
+    // give a (wrongly) late close row time to appear, then count
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        seeded,
+        "the fixture rows only"
+    );
+    // the same object does write for an allowed caller (the zero is not a dead probe)
+    let response = call(&built, Some(Who::Owner), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row() {
+    let dirs = TestDirs::create();
+    let built = build_database_app(&SUITE, Env::AgentOffline, &dirs).await;
+    let seeded = scalar(&built, "SELECT count(*)::text FROM audit_log").await;
+    let addr = built.socket().await.addr();
+    for path in [
+        VNC,
+        "/api/clusters/{cluster_id}/servers/{server_id}/docker/containers/c0ffee0123/exec",
+    ] {
+        match ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Owner)).await {
+            WsOutcome::Open(mut ws, _) => {
+                let end = ws
+                    .expect_end("the socket of an offline agent to end", STEP)
+                    .await;
+                assert!(
+                    matches!(end, WsEvent::Ended | WsEvent::Error(_) | WsEvent::Close(_)),
+                    "{path}: {end:?}"
+                );
+            }
+            WsOutcome::Refused(_) => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        scalar(&built, "SELECT count(*)::text FROM audit_log").await,
+        seeded,
+        "the fixture rows only"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    plant_failing_audit_table(&built).await;
+    for (path, start, stop) in [(VNC, 3, 4), (CONTAINER_EXEC, 16, 17)] {
+        let (mut ws, session) = open_tunnel(&built, Who::Owner, path, start).await;
+        let mark = built.agent.as_ref().unwrap().mark();
+        ws.send_binary(b"ping-through-a-broken-audit-table").await;
+        let _ = agent_got(&built, "the bytes of the browser", mark, |r| match r {
+            Received::TerminalData { data, .. } | Received::VncData { data, .. }
+                if data.starts_with(b"ping-through") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        let stop_mark = built.agent.as_ref().unwrap().mark();
+        ws.send_close(1000, "bye").await;
+        assert_one_local_stop(&built, stop_mark, stop, &session).await;
+    }
+    repair_audit_table(&built).await;
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "0");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row()
+ {
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let longest = "a".repeat(128);
+    let path = format!(
+        "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/{longest}/logs?tail=3"
+    );
+    let response = call(&built, Some(Who::Owner), "GET", &path, None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        audit_metadata(&built, "ContainerLogsRead").await,
+        vec![serde_json::json!({ "container_id": longest, "tail": 3 })]
+    );
+    let too_long = format!(
+        "/api/clusters/{{cluster_id}}/servers/{{server_id}}/docker/containers/{}/logs",
+        "a".repeat(129)
+    );
+    let response = call(&built, Some(Who::Owner), "GET", &too_long, None).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(scalar(&built, CONTAINER_AUDIT_ROWS).await, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret()
+ {
+    // The whole path a customer sees: callers of every role act through the real router and
+    // sockets against a connected agent whose log line carries a secret, then an Admin reads the
+    // audit log through its route.
+    let (built, _dirs) = agent_app(AgentScript::Secret).await;
+    let addr = built.socket().await.addr();
+    // Viewer: refused everywhere.
+    assert_eq!(
+        call(&built, Some(Who::Viewer), "GET", CONTAINER_LOGS, None)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    for path in [CONTAINER_RESTART, PRUNE] {
+        assert_eq!(
+            call(&built, Some(Who::Viewer), "POST", path, None)
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // Manager: control and prune yes, logs and tunnels no.
+    assert_eq!(
+        call(&built, Some(Who::Manager), "GET", CONTAINER_LOGS, None)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    for path in [CONTAINER_RESTART, PRUNE] {
+        assert_eq!(
+            call(&built, Some(Who::Manager), "POST", path, None)
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+    for path in [VNC, CONTAINER_EXEC] {
+        let outcome = ws_connect(addr, &resolve(&built, path), &auth(&built, Who::Manager)).await;
+        assert!(matches!(outcome, WsOutcome::Refused(_)), "{path}");
+    }
+    // Cluster admin: logs (the secret IS returned to him), then a VNC and an exec session.
+    let logs = call(&built, Some(Who::ClusterAdmin), "GET", CONTAINER_LOGS, None).await;
+    assert_eq!(logs.status, StatusCode::OK);
+    assert!(
+        logs.text().contains("CANARY217"),
+        "the allowed reader gets the log"
+    );
+    let (mut vnc, _) = open_tunnel(&built, Who::ClusterAdmin, VNC, 3).await;
+    vnc.send_close(1000, "bye").await;
+    let (mut exec, _) = open_tunnel(&built, Who::ClusterAdmin, CONTAINER_EXEC, 16).await;
+    exec.send_binary(b"cat /secrets/CANARY217\n").await;
+    exec.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action IN ('VncClose', 'DockerExecClose')",
+        "2",
+    )
+    .await;
+    // The audit route, as the Owner.
+    let audit = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit?page_size=200",
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, StatusCode::OK, "{}", audit.text());
+    let text = audit.text();
+    eprintln!("AUDIT ROUTE OUTPUT (VEZHA-217 QA): {text}");
+    for canary in ["hunter2", "CANARY217", "sk_live", "password=", "secrets"] {
+        assert!(
+            !text.contains(canary),
+            "{canary} is in the audit route output"
+        );
+    }
+    let body = audit.json();
+    let items = body["items"].as_array().expect("items");
+    let mut got: Vec<(String, String)> = items
+        .iter()
+        .filter(|row| {
+            let action = row["action"].as_str().unwrap_or("");
+            action.starts_with("Container")
+                || action.starts_with("Docker")
+                || action.starts_with("Vnc")
+        })
+        .map(|row| {
+            (
+                row["action"].as_str().unwrap().to_string(),
+                row["metadata"].to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, String)> = [
+        (
+            "ContainerLogsRead",
+            r#"{"container_id":"c0ffee0123","tail":1000}"#,
+        ),
+        ("ContainerRestart", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerExecClose", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerExecOpen", r#"{"container_id":"c0ffee0123"}"#),
+        ("DockerImagesPrune", "{}"),
+        ("VncClose", "{}"),
+        ("VncOpen", "{}"),
+    ]
+    .iter()
+    .map(|(a, m)| (a.to_string(), m.to_string()))
+    .collect();
+    assert_eq!(got, want, "exactly the allowed actions, metadata only");
+    // A Manager and a Viewer cannot read the audit log at all.
+    for who in [Who::Viewer, Who::Manager] {
+        let denied = call(
+            &built,
+            Some(who),
+            "GET",
+            "/api/clusters/{cluster_id}/audit",
+            None,
+        )
+        .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{who:?}");
+    }
 }

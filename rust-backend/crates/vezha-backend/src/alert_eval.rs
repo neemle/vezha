@@ -466,7 +466,11 @@ async fn evaluate(
             if rule.metric_key != metric.metric_key {
                 continue;
             }
-            if !matches_dimension_filter(rule.dimension_filter_json.as_deref(), &metric.labels) {
+            if !matches_dimension_filter(
+                rule.id,
+                rule.dimension_filter_json.as_deref(),
+                &metric.labels,
+            ) {
                 continue;
             }
             if let Some(severity) = evaluate_threshold(rule, avg) {
@@ -1185,17 +1189,173 @@ fn compute_dim_hash(labels: &HashMap<String, String>) -> String {
     hex::encode(&hash[..8])
 }
 
-fn matches_dimension_filter(filter_json: Option<&str>, labels: &HashMap<String, String>) -> bool {
+/// Whether a metric's label set is selected by a rule's dimension filter.
+///
+/// No filter and `{}` select everything. A filter that does not parse as a JSON object of
+/// string keys to string values selects NOTHING (VEZHA-109: it used to select everything,
+/// so a rule meant for one mount or interface alerted on all of them). The create and
+/// update routes reject such a filter ([`validate_dimension_filter`]); one that was stored
+/// before that stays in the table, and its rule goes quiet with a single log line per rule
+/// id per process ([`note_malformed_filter`]).
+fn matches_dimension_filter(
+    rule_id: Uuid,
+    filter_json: Option<&str>,
+    labels: &HashMap<String, String>,
+) -> bool {
     let Some(json) = filter_json else {
         return true;
     };
     let filter: HashMap<String, String> = match serde_json::from_str(json) {
         Ok(f) => f,
-        Err(_) => return true,
+        Err(_) => {
+            note_malformed_filter(rule_id);
+            return false;
+        }
     };
     filter
         .iter()
         .all(|(k, v)| labels.get(k).map(|lv| lv == v).unwrap_or(false))
+}
+
+/// The most rule ids remembered as already logged. A cap, not a policy: a rule table does not
+/// hold this many rules whose filters are all broken, so reaching it means something else is
+/// wrong, and it keeps the set from growing without bound.
+const MAX_REPORTED_MALFORMED_FILTERS: usize = 1024;
+
+/// What [`note_malformed_filter`] decided for one call.
+#[derive(Debug, PartialEq, Eq)]
+enum MalformedFilterReport {
+    /// First time this process sees this rule id: log it.
+    First,
+    /// Already logged.
+    Seen,
+    /// The set is full and this id is new: logged once as an overflow, silent afterwards.
+    Overflow,
+    OverflowSeen,
+}
+
+/// Pure bookkeeping of the once-per-rule-id rule, over a caller-supplied set.
+fn track_malformed_filter(
+    reported: &mut std::collections::HashSet<Uuid>,
+    overflowed: &mut bool,
+    rule_id: Uuid,
+) -> MalformedFilterReport {
+    if reported.contains(&rule_id) {
+        return MalformedFilterReport::Seen;
+    }
+    if reported.len() >= MAX_REPORTED_MALFORMED_FILTERS {
+        return if std::mem::replace(overflowed, true) {
+            MalformedFilterReport::OverflowSeen
+        } else {
+            MalformedFilterReport::Overflow
+        };
+    }
+    reported.insert(rule_id);
+    MalformedFilterReport::First
+}
+
+/// Log, once per rule id for the life of the process, that a rule's filter does not parse and
+/// so selects nothing. Neither the filter text nor any label value is logged (they are user
+/// data); the rule id is enough to find the rule.
+fn note_malformed_filter(rule_id: Uuid) {
+    static REPORTED: std::sync::Mutex<Option<(std::collections::HashSet<Uuid>, bool)>> =
+        std::sync::Mutex::new(None);
+    let verdict = {
+        let mut guard = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        let (reported, overflowed) = guard.get_or_insert_with(Default::default);
+        track_malformed_filter(reported, overflowed, rule_id)
+    };
+    match verdict {
+        MalformedFilterReport::First => warn!(
+            rule_id = %rule_id,
+            "alert rule has a malformed dimension filter: it matches no label set and cannot fire until the filter is fixed"
+        ),
+        MalformedFilterReport::Overflow => warn!(
+            limit = MAX_REPORTED_MALFORMED_FILTERS,
+            "more alert rules with malformed dimension filters than are tracked: further ones are not logged"
+        ),
+        MalformedFilterReport::Seen | MalformedFilterReport::OverflowSeen => {}
+    }
+}
+
+/// The largest filter text, key and value (bytes) and the most keys the routes accept. The
+/// evaluator itself accepts any size; these bound what a client can store.
+const MAX_FILTER_JSON_BYTES: usize = 4096;
+const MAX_FILTER_KEYS: usize = 16;
+const MAX_FILTER_KEY_BYTES: usize = 128;
+const MAX_FILTER_VALUE_BYTES: usize = 1024;
+
+/// The key/value pairs of a filter in document order, so that a repeated key is visible (a
+/// `HashMap` keeps the last one silently).
+struct FilterPairs(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for FilterPairs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PairsVisitor;
+        impl<'de> serde::de::Visitor<'de> for PairsVisitor {
+            type Value = FilterPairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of string keys to string values")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry::<String, String>()? {
+                    pairs.push(pair);
+                }
+                Ok(FilterPairs(pairs))
+            }
+        }
+        deserializer.deserialize_map(PairsVisitor)
+    }
+}
+
+/// Check a `dimensionFilterJson` before it is stored (VEZHA-109). `Ok` means the evaluator
+/// will parse it (it is stricter than the evaluator, never looser); `Err` is a fixed reason
+/// that does not echo the input.
+///
+/// Valid: a JSON object of string keys to string values; `{}` (no restriction) is valid.
+/// Rejected: anything the evaluator would not parse (not JSON, not an object, a non-string
+/// value, trailing text, blank text); a repeated key; an empty or whitespace-padded key; an
+/// empty or whitespace-only value; a control character (NUL among them) in a key or value;
+/// and a filter over the size limits.
+pub(crate) fn validate_dimension_filter(filter_json: &str) -> Result<(), &'static str> {
+    if filter_json.len() > MAX_FILTER_JSON_BYTES {
+        return Err("is too long");
+    }
+    // the evaluator's own parse first: whatever it rejects is rejected here
+    if serde_json::from_str::<HashMap<String, String>>(filter_json).is_err() {
+        return Err("must be a JSON object of string keys to string values");
+    }
+    let FilterPairs(pairs) = serde_json::from_str(filter_json)
+        .map_err(|_| "must be a JSON object of string keys to string values")?;
+    if pairs.len() > MAX_FILTER_KEYS {
+        return Err("has too many keys");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in &pairs {
+        if key.trim().is_empty() {
+            return Err("has an empty key");
+        }
+        if key.trim() != key {
+            return Err("has a key with leading or trailing whitespace");
+        }
+        if value.trim().is_empty() {
+            return Err("has an empty value");
+        }
+        if key.chars().chain(value.chars()).any(char::is_control) {
+            return Err("has a control character in a key or value");
+        }
+        if key.len() > MAX_FILTER_KEY_BYTES || value.len() > MAX_FILTER_VALUE_BYTES {
+            return Err("has a key or value that is too long");
+        }
+        if !seen.insert(key.as_str()) {
+            return Err("repeats a key");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

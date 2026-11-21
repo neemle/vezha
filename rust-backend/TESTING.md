@@ -442,7 +442,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/http_characterization_clusters_tests.rs` | suite 2, `clusters_servers`: cluster and server management; its header states the in-scope predicate, `UNCOVERED_BEHAVIOURS` the branches that cannot run, `PINNED_QUESTIONABLE` what looks wrong; dedicated tests for the licence rules of VEZHA-73 and, since VEZHA-138, for the audit-log role gate (Owner and Admin only: the ladder on both storage paths, a denied read runs no audit query, a grant holder) and, since VEZHA-197, for the Admin role of the join and reconnect OTP routes (both storage paths, nothing written by a refusal, the role of the server's own cluster) |
 | `src/http_characterization_admin_tests.rs` | suite 3, `platform_admin`: the 31 request/response routes under `/api/platform-admin/*` (the dashboard WebSocket is owned by suite 5, `streaming`); its own database world (`seed`: the suite-2 fixture plus a second platform admin, geo blocks, paused / cancelled / deleted licences, a fourth server and assignments that exercise every licence filter, customers whose list orderings differ per column), 223 cases and 33 matrices, the Keycloak admin-call cases, dedicated tests for what a snapshot cannot express; `UNCOVERED_BEHAVIOURS` (TimescaleDB, service-account Keycloak client ...) and `PINNED_QUESTIONABLE` |
 | `src/http_characterization_alerts_tests.rs` | suite 4, `alerts` (VEZHA-47): the 41 routes of alert rules and groups, process favorites, incidents, notification channels (and the email / Telegram verification flows), and the forensic-report and directory-integrity proxies to the agent; its own database world (`seed`: the suite-2 fixture plus rules, groups, favorites, incidents of every state, channels, two stored email codes), 272 cases and 43 matrices, dedicated tests (incident lifecycle on the production code path, the email code flow, the poller's link flow, the verify-otp attempt limit of VEZHA-102: five guesses per code, then 429 `0x00060018` (the same for the right code as for a wrong one) until a new send-otp, exact under 40 concurrent connections, the abuse caps of VEZHA-201: 20 database tests and 2 plain tests, see "Email verification abuse caps" below, ...); `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE` |
-| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 75 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
+| `src/http_characterization_streaming_tests.rs` | suite 5, `streaming` (VEZHA-48): the 12 routes that need an agent in the hub, a real WebSocket upgrade or a streamed body (live-telemetry and historical-metrics-stream SSE, services, docker, the terminal / VNC / docker-exec tunnels, the platform-admin dashboard socket); 146 snapshots (133 cases, 13 matrices), 75 dedicated tests for what a snapshot cannot say (bytes, directions, closes, timings; counted as the 147 tests of the file less its two snapshot tiers and eight structural guards, and including the dedicated tests of the suite-4 integrity and forensic routes, see "Suite 5" below), `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 5" below |
 | `src/grpc_ingress_tests.rs` | suite 6, `grpc` (VEZHA-49): the gRPC services `Enrollment` (JoinWithOtp, ReconnectWithOtp, MintCert) and `AgentControl` (AgentStream) on the real servers over loopback, with the raw fake agent; 20 snapshots (160 matrix rows), 58 tests (50 need the database), a method inventory guard, `UNCOVERED_BEHAVIOURS` and `PINNED_QUESTIONABLE`; see "Suite 6" below |
 | `src/socket_harness.rs` | the real-socket tier: the same router served by `axum::serve` on `127.0.0.1:0`, an HTTP/1.1 client, an SSE reader and a WebSocket client; see "The real-socket tier" |
 | `src/fake_agent.rs` | an agent that connects to the REAL ingress gRPC server and registers with the hub exactly as a real one; see "The fake agent" |
@@ -645,7 +645,8 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   or `integrity` (the route-owner guard keeps exactly one owner per route).
   The agent connected to THIS node through the hub is recorded by suite 5 as
   dedicated tests (it must not re-own these routes), see `UNCOVERED_BEHAVIOURS`
-  and "Suite 5".
+  and "Suite 5". The dedicated tests of the integrity and forensic routes (role gates,
+  audit rows, timeouts) are in the suite-5 file too, not in this one (VEZHA-211).
 - **The agent proxies.** With no agent and no NATS they answer 502 (`Env::Plain`
   cases). `Env::Nats(reply)` points `NATS_URL` at the NATS stub, which answers
   every `vezha.cmd.*` request like an agent on another node would (success with
@@ -668,6 +669,35 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   creates a rule through the API, plays telemetry into the real `alert_eval::run`
   (NATS and Redis stubs, metrics stand-in), reads the incident through the API,
   acknowledges it, and lets the evaluator resolve it.
+- **Dimension filters (VEZHA-109).** `dimensionFilterJson` is a JSON object of string keys
+  to string values. POST and PUT of an alert rule answer 400 `0x0005001F` for anything the
+  evaluator would not parse and for a repeated key, an empty or whitespace-padded key, an
+  empty or whitespace-only value, a control character, more than 16 keys, a key over 128
+  bytes, a value over 1024 bytes or text over 4096 bytes (the check runs after the token and
+  before any lookup, so a caller without access to the cluster gets the same 400). The
+  evaluator selects NOTHING with a stored filter that does not parse (it used to select
+  everything) and logs `alert rule has a malformed dimension filter` once per rule id and
+  process, with the `rule_id` and never the filter or a label value; a rule fixed and then
+  broken again under the same id is not logged a second time until the process restarts. Rules
+  stored before the fix go quiet; the owner finds them with this read-only query (PostgreSQL
+  16 or later; it lists a rule whose filter is not a JSON object of strings, and also one
+  that holds a `\u0000` escape, which PostgreSQL cannot store as `jsonb` but the evaluator
+  reads):
+  ```sql
+  SELECT id, cluster_id, user_id, metric_key, dimension_filter_json
+  FROM alert_rules
+  WHERE dimension_filter_json IS NOT NULL
+    AND CASE
+          WHEN NOT pg_input_is_valid(dimension_filter_json, 'jsonb') THEN true
+          WHEN jsonb_typeof(dimension_filter_json::jsonb) <> 'object' THEN true
+          ELSE EXISTS (SELECT 1 FROM jsonb_each(dimension_filter_json::jsonb) AS e
+                       WHERE jsonb_typeof(e.value) <> 'string')
+        END;
+  ```
+  The tests that read the log use the process-wide capture of `enrolment_otp_tests`
+  (`capture_warnings`) and look only at the lines that name their own rule id: a capture
+  scoped to the thread (`set_default`) loses events when another test reaches the same
+  `warn!` at the same time and failed 5 runs in 12 (VEZHA-165).
 - **Shared helpers.** `call`, `scalar`, `code_of` and the read / write matrix
   builders moved from suites 2 and 3 into `characterization.rs` (suites 1-3
   snapshots are byte-identical); the suites keep thin wrappers only where they
@@ -696,7 +726,12 @@ an agent that is really connected to the hub.
   WebSocket. The server routes suite 2 already recorded (get / update / delete /
   pause / upgrade / reconnect-otp / license-assignments / license-log /
   metrics-range / historical-metrics) and the forensic / integrity proxies
-  (suite 4) are not re-owned. The guards accept `101` as the success of a
+  (suite 4) are not re-owned: their snapshots and matrices stay in suite 4 (`snapshots/alerts/`), but
+  the DEDICATED tests of those routes (the role gates of VEZHA-104, 211 and 216, the audit rows, the
+  timeouts, the relay) are in the suite-5 file, `http_characterization_streaming_tests.rs`, because
+  they need what only that file has: the fake agent connected to the hub, the paused clock and the NATS
+  stub's reply modes. Look there, not in `http_characterization_alerts_tests.rs`, for the tests named
+  `integrity_*`. The guards accept `101` as the success of a
   WebSocket route, and a case path may carry a concrete value where the route has a
   parameter (`/services/nginx.service/restart`).
 - **Execution modes** (`characterization::Transport`, set per case with
@@ -753,6 +788,66 @@ an agent that is really connected to the hub.
   `container_logs_need_the_admin_role_and_a_denied_caller_sends_the_agent_nothing` (local stream) and
   `container_logs_refuse_a_manager_or_viewer_before_anything_is_published_to_an_agent_on_another_node`
   (NATS relay); the in-memory path is `server_role_gate_tests`.
+- **Audit rows of the sensitive allowed container actions (VEZHA-217, policy of VEZHA-142).** Until
+  now only the terminal (`TerminalOpen` / `TerminalCommand` / `TerminalClose`) and the nine integrity and
+  forensic writes (VEZHA-104) wrote an audit row. Now one metadata-only row, through `audit_server_write`
+  (Server resource, the server's own cluster, client IP), is written by: a container log read
+  (`ContainerLogsRead`: `{"container_id": <capped at 128 characters>, "tail": <number>}`, NEVER the log
+  content), a container control (`ContainerStart` / `ContainerStop` / `ContainerRestart`:
+  `{"container_id"}`) and an image prune (`DockerImagesPrune`: `{}`), each only AFTER the agent answered
+  with `success: true`; and by a VNC or docker exec session (`VncOpen` / `VncClose`: `{}`; `DockerExecOpen` /
+  `DockerExecClose`: `{"container_id"}`), written around the session and only when an agent can be reached
+  (the local hub, or a NATS client to relay: otherwise the socket closes at once and no session ran). A
+  refused caller (the gate returns first), an agent that failed (`success: false`, a 502, a 504) and an offline agent
+  write nothing, and a failing audit insert is only logged, so the call itself is never failed by it.
+  NOT audited, deliberately: the forensic and integrity READ routes (VEZHA-216; the VEZHA-142 policy
+  asks for the actions that change or open a host, and the one scope note on the tracker lists service and
+  container control, prune, logs, VNC and docker exec; a read audit for those is a policy question for the
+  owner, not decided here) and SERVICE control (start / stop / restart of a service: same family as the
+  container control, outside this ticket's list, still open). The session rows do not wait for the agent
+  to confirm the start (it is a stream, not a reply): a start refused by the agent still leaves an open and
+  a close row. Dedicated tests (suite 5): `container_log_reads_leave_one_metadata_only_audit_row_and_never_the_log_content`
+  (the fake agent `AgentScript::Secret` answers with a log line carrying a password and a token, which
+  appear in no column of any audit row), `container_control_and_prune_leave_one_metadata_only_audit_row_each`,
+  `container_actions_write_no_audit_row_for_a_denied_caller_or_an_agent_that_failed`,
+  `a_failing_audit_write_never_fails_the_container_log_read_control_or_prune` (a trigger on `audit_log` that
+  raises on every insert), `vnc_and_docker_exec_sessions_leave_an_open_and_a_close_row_without_what_is_typed`
+  and the plain `the_container_id_of_an_audit_row_is_capped_at_128_characters`. Snapshots: the allowed
+  container cases of suite 5 now read `audit_log rows 3 -> 4` (own database each, they change it), the VNC and
+  docker exec cases probe the open row only (the close row follows the stop and would race the probe).
+  Swagger: the container, terminal and VNC routes are documented at their real path
+  (`/api/clusters/{cluster_id}/servers/{server_id}/...`) with the 403 of their gate (`0x000B000A`,
+  `0x000B000C`, `0x000B0009`); the spec is pinned by the digest snapshot `health_auth/swagger_spec`
+  (re-recorded with `VEZHA_UPDATE_SNAPSHOTS=1`, the only snapshot of it that changed) and the plain test
+  `swagger_documents_the_gated_server_routes_at_their_real_paths_with_their_403_codes` ties paths, codes and
+  texts to `main.rs`. `0x000B000B` and `0x000B000D` are not documented: the integrity and forensic routes are
+  not in the spec at all.
+  **The audit log gate stays as it is (part 4 of the ticket, decision: not moved onto `verify_server_role`).**
+  `get_audit_by_cluster` is a CLUSTER route (`/api/clusters/{cluster_id}/audit`): it loads the cluster
+  itself (404 `0x00070001`), checks access with `has_cluster_access_db` (403 `0x00070002`) and the rank with
+  `get_caller_cluster_role_db` (403 `0x00070005`), and its in-memory branch answers with its own codes
+  (`0x00070003` / `0x00070004` / `0x00070006`). `verify_server_role` takes a SERVER id (membership of the
+  server's cluster, 404 for an unknown server, `0x00030022` for an outsider): there is no server in the
+  path, and moving the gate would change the code, the text and the status of every denial of the audit
+  route (an unknown cluster, an outsider), which the suite 2 snapshots pin. There is no cluster-level
+  helper to move it onto; one would be new code and a behaviour decision, not a refactor.
+  **QA of VEZHA-217 (judgements and extra tests).** The address of every new row is the one
+  `client_ip::stamp_client_ip` resolved (VEZHA-209: the TCP peer, or the entry the trusted proxy appended),
+  never a client-written `X-Forwarded-For` entry (the note that the audit IP is client-controlled is stale:
+  `the_audit_rows_of_container_actions_carry_the_actor_and_the_trusted_address_never_a_forged_one`). SERVICE
+  control is deliberately NOT given a row: the agent has no service-control arm (VEZHA-198), so an allowed
+  attempt does nothing on the host and a row would claim an action that never happened; add the row together
+  with the arm. A session whose start the agent refuses leaves an open and a close row: that pair is an
+  honest record of the attempt (who tried to open a VNC or exec session, and when) and costs one pair per
+  attempt; it is kept. One row per log read, control or prune and two per tunnel session is unbounded for an
+  Admin (the audit retention is VEZHA-206); a refused caller never writes (`a_caller_the_gate_refuses_cannot_make_the_container_routes_write_audit_rows_however_often_it_tries`).
+  The open row of a VNC or exec session is awaited before the session starts (the terminal does the same),
+  so a slow audit insert delays the start by its duration. Other QA tests: an offline agent writes no row
+  (`vnc_and_docker_exec_with_no_agent_to_reach_write_no_audit_row`), a failing audit table does not stop a
+  session (`a_failing_audit_table_does_not_stop_a_vnc_or_docker_exec_session_from_starting_relaying_or_ending`),
+  the 128-character id is recorded whole (`the_longest_valid_container_id_is_recorded_whole_and_one_character_more_is_refused_without_a_row`)
+  and the audit ROUTE shows only the allowed actions with metadata and never the log secret
+  (`the_audit_route_shows_only_the_allowed_container_actions_with_metadata_and_never_the_log_secret`).
 - **Integrity and forensic READ routes (VEZHA-216).** The seven read routes (forensic report status
   and chunk: agent commands 21 and 22; watch list and get: 34 and 24; snapshot list: 28; diff status
   and chunk: 30 and 31) need the Manager role or higher (`verify_server_forensics_read_access`, through
@@ -797,7 +892,90 @@ an agent that is really connected to the hub.
   before any gate runs; it carries no data. The frontend: the integrity page asks for the watch list on open
   for every member of a Total-licence server, so a Viewer gets this 403 on load; it shows "Manager role
   required" (`integrity.component.spec.ts`) and reads the error body `{ error, code }` through
-  `getApiErrorMessage`. The rest of the UI gating belongs to VEZHA-211 / 217.
+  `getApiErrorMessage`. The write controls of the page follow the next entry (VEZHA-211).
+- **Integrity and forensic WRITE routes: who may blind the monitoring, what is audited (VEZHA-211).**
+  Two decisions of the product owner are recorded here as DEFAULTS, taken so that the work could go
+  on and open to being changed: (1) **separation of duties.** Watch UPDATE, watch DELETE and baseline
+  RESET need Admin or Owner (`verify_server_integrity_admin_access`, through `verify_server_role`, 403
+  `0x000B000E`, text "Admin or Owner role required to change or delete integrity watches or reset the
+  baseline"; `0x000B0009` is the remote-control gate, `0x000B000C` the container-logs gate, `0x000B000A`,
+  `0x000B000B` and `0x000B000D` the Manager gates, so this one has its own). They are the three that
+  can switch file-integrity monitoring off: an update with `excludes` of `**` watches nothing, which is
+  a delete; a delete takes the snapshots and the baseline with it; a reset wipes every snapshot so far,
+  so an earlier tampering is no longer a difference. Order as everywhere (sign-in, membership, role,
+  THEN the Total licence, the id, the send): a Manager, a Viewer and an outsider get their refusal
+  before the licence and before the id is read, a platform admin and an owner-equivalent grant holder
+  pass, and a refused caller sends nothing to the agent over the local stream or the NATS relay. A
+  **Manager keeps** watch create, snapshot run-now, diff start and delete, forensic start and delete
+  (`verify_server_forensics_write_access`, `0x000B000B`): they only add monitoring or remove temporary
+  derived files the agent reaps itself. **To change the decision** call
+  `verify_server_forensics_write_access` instead of `verify_server_integrity_admin_access` in
+  `integrity_watch_update`, `integrity_watch_delete` and `integrity_reset_baseline` (and change the Admin
+  rows of `INTEGRITY_WRITES`, the three snapshots and the sweep's `overrides`/classes in
+  `server_role_gate_tests.rs`, and `canAdminister` in `integrity.component.ts`). (2) **Offender IPs and
+  diff reads** (the live-telemetry web-stats, forensic status and chunk, integrity diff status and
+  chunk): already decided by VEZHA-216 (Manager), nothing was added. Tests (suite 5, DB):
+  `a_manager_cannot_update_or_delete_a_watch_or_reset_a_baseline_but_keeps_the_other_six_writes` (the
+  decision in one place: refusal, text, nothing sent, no audit row; Admin, Owner and platform admin keep
+  all nine), and the existing `integrity_write_routes_*` tests, now per route (`admin_only`): the denied
+  callers with the role code of the route, the licence and malformed-request order, the relay;
+  in `server_role_gate_tests`: the six-gate ladder table on both storage paths,
+  `the_integrity_admin_gate_refuses_a_manager_with_its_own_code_and_text` and the sweep of agent-command
+  handlers (command 25 is sent by the create and the update, which differ in their gate: the update is
+  listed as an override; a handler may call its own gate and no other). Snapshots: the Manager and Viewer
+  rows of `matrix_put_integrity_watch`, `matrix_delete_integrity_watch` and
+  `matrix_post_integrity_reset_baseline` (`403 0x000B000E ... agent commands relayed: 0`); no other
+  snapshot changed except the swagger pin below.
+  **Audit (VEZHA-142 policy).** The nine routes write one row per call through
+  `run_agent_json_command_audited`: (a) the agent accepted the command and changed something: the row
+  of VEZHA-104 (action, server, cluster of the server, the address, small metadata of ids and paths);
+  (b) the command WAS SENT and the call ended with an UNKNOWN outcome, a 30 s timeout (504 `0x000D0013`
+  local stream, `0x000D0015` relay) or an unparsable reply (500 `0x000D0034` for an output that is not
+  JSON, `0x00FF000D` for a relay reply that is no command result): the SAME action and metadata plus
+  `"outcome": "unknown"` and `"reason"` of `timeout` or `unparsable_reply`, never the agent's text or
+  the parse error (the convention: a row WITHOUT `outcome` is a success, so no row changed; the field
+  is metadata only, there is no column for it); (c) no row when the command never left (no agent: 502
+  `0x000D0011`, a failed publish), when the agent said `success: false` (500 `0x000D0033`) or refused
+  inside a success (`{"ok": false, ...}`, a bare `error`), and, a decision recorded here, when the agent
+  answered that nothing changed: a watch delete `{"ok": true, "note": "watch did not exist"}`, a
+  forensic delete `{"ok": true, "note": "report not found"}` (added by the QA: same kind of reply) and a
+  snapshot run `{"ok": true, "started": false, "busy": true}` (the diff delete answers a plain
+  `{"ok": true}` whether the report existed or not, so it cannot be told and is audited). Why not audited as no-ops: an audit row is
+  the record of an action on the host, those two replies are accepted but nothing happened, the policy
+  already leaves out a refusal and an agent failure for the same reason, a row "watch deleted" for a
+  watch that was not there would mislead whoever reads it, and the caller gets the note in the reply it
+  is shown; to record them instead, drop the `agent_reply_changed_nothing` condition and give the row
+  `"outcome": "noop"`. **Refused callers are NOT recorded** (a role or membership 403 stops before
+  anything is sent; whether to audit attempts at all stays with VEZHA-142). The 500 `0x000D0008` is
+  shared by two hub errors: `Send to agent failed` (the command never left: no row) and `Command
+  waiter dropped` (the command was sent: the row, `"reason": "reply_lost"`, told apart by the hub's
+  text, which is a constant of `grpc_modes.rs` used on both sides; the client sees the same code and
+  text as before). The relay's 502 `0x000D0014` (the reply subscription closed after the publish) is
+  `reply_lost` too. An agent that disconnects while a command is out does NOT drop the waiter (it
+  stays registered, only `await_result` removes it): the call ends in the 30 s 504 and leaves the
+  `timeout` row (`an_agent_that_disconnects_mid_command_leaves_a_timeout_row`); the waiter is dropped
+  only when the hub itself is. Tests (suite 5, DB):
+  `integrity_writes_that_time_out_on_the_local_stream_leave_an_outcome_unknown_row` and
+  `..._on_the_nats_relay_...` (the 30 s timer is moved by hand: 29 s must not end the call, 31 s must),
+  `integrity_writes_with_an_unparsable_agent_reply_leave_an_outcome_unknown_row` (both shapes),
+  `integrity_writes_that_certainly_did_not_run_leave_no_row` and
+  `integrity_writes_the_agent_reports_as_no_ops_leave_no_row`; plain, in `server_role_gate_tests`:
+  `only_a_timeout_or_an_unparsable_reply_is_an_unknown_outcome` and
+  `the_agent_replies_that_changed_nothing_are_the_two_the_agent_sends`. The fake-agent replies
+  `AgentReply::{Silent, BadEnvelope, NoOp}` of `characterization.rs` exist for them.
+  **Frontend.** The integrity page reads `my-role` and hides, mirroring the gates exactly: update,
+  delete and reset below Admin; create, snapshot now and diff below Manager (a platform admin passes);
+  nothing is offered while the role loads or when it cannot be read. The web-stats error report is hidden
+  below Manager and its failure toast shows the API's `{ error, code }` text (`web-stats.component.spec.ts`,
+  `integrity.component.roles.spec.ts`). The lists are the shared ones of `core/utils/server-roles.ts`
+  (`SERVER_ADMIN_ROLES`, `SERVER_MANAGER_ROLES`, `roleAllows`). The integrity page does not pass the
+  grant-holder flag: a legacy access-grant holder (no `cluster_members` row; the backend ranks one as
+  Owner, and the `cluster_access_grants` table has no migration, only legacy deployments have it) sees
+  no write controls there, while the backend would let them through: stricter, deliberate, the server
+  stays the authority. **Swagger:** the nine routes are documented with their 403 codes
+  and checked against the router and the gates by
+  `the_swagger_entries_of_the_nine_integrity_writes_match_the_router_and_the_gates`; the pin is
+  re-recorded (the seven read routes are still undocumented).
 - **Process command lines on the live-telemetry stream (VEZHA-215).** A command line routinely
   carries credentials (`--password=...`), so `GET .../servers/{id}/live-telemetry` sends the full
   `processEntries[].cmdline` only to an Owner, an Admin, a platform admin and a grant holder (the
@@ -1288,6 +1466,62 @@ contains a certificate, a key, the test identity secret or a port.
     documented for operators in `stack/DEPLOY.md` ("Tunnel ownership over NATS"; commented lines in `stack.env` /
     `stack.yml`, production unchanged). A real multi-node run with a real NATS server was not made: the QA run used
     an in-process NATS stub with the real client.
+- **The end of an agent's stream, told to the browser node** (VEZHA-240; `src/grpc_modes/tunnel_closed_tests.rs`,
+  plain tier, the NATS stub; `a_relayed_tunnel_closes_when_the_agents_stream_on_the_other_node_ends`,
+  `a_replaced_stream_closes_the_old_relayed_tunnel_and_not_the_new_one`,
+  `only_a_closed_message_of_the_sessions_owner_closes_a_relayed_tunnel` and
+  `a_live_relayed_tunnel_stays_open_when_another_agents_stream_ends` in `http_characterization_streaming_tests.rs`,
+  and `the_ingress_tells_the_browser_node_when_the_stream_of_a_relayed_session_ends` in `grpc_ingress_tests.rs`,
+  database tier). Before, a tunnel relayed over NATS (the browser socket on one node, the agent's stream on another)
+  stayed open and dead after the agent's stream ended: the ingress node's sweep (VEZHA-199) only knows tunnels whose
+  socket is in ITS hub, and the browser node reads nothing from the subject but payload frames, so its relay gave up
+  only after the silence watchdog had re-subscribed six times (209 s measured with a real NATS server). Now the
+  sweep that forgets a stream's recorded NATS sessions (stream end or replacement; `close_tunnels_where`) also
+  publishes one EMPTY message per removed session on `vezha.tunnel-out.<session>.closed.<server id>`
+  (`AgentHub::publish_closed`: best effort, after every hub lock is released and the sessions are forgotten, by a
+  DETACHED task, so neither the stream's cleanup nor a registration that replaces a stream, and with it the agent's
+  Welcome, ever waits for NATS; the task publishes at most the 512 sessions of the cap within a 2 s bound and logs a
+  batch it gave up; the stream task passes the NATS client through `register_relaying` /
+  `deregister_relaying`, the plain `register` / `deregister_if_current` publish nothing). A REPLACED stream
+  closes only sessions of OLDER generations; the end of an already replaced stream closes nothing of the newer one.
+  Both relay loops of `main.rs` ask `AgentHub::classify_tunnel_out`: only a message that `admit_tunnel_out` accepted
+  (so it names the session's server) AND whose kind is `closed` ends the relay, with a normal close frame (1000, a
+  short reason) and the same cleanup as a stop (the stop message goes out as it does when the user closes the
+  socket); it is never forwarded as a payload. A `closed` from another owner is refused by the owner gate like any
+  frame (counted, logged); a `closed` that names NO owner is ALWAYS ignored, with `VEZHA_TUNNEL_OUT_REQUIRE_OWNER`
+  off or on (an owner-less frame is still relayed for a rolling upgrade, but closing is destructive and an older
+  node never publishes `closed`). Sessions of the hub path (browser socket on the same node) are unaffected: they
+  end through their channel as before and nothing is published for them; idle LIVE terminals stay open (the end of
+  another agent's stream or the passing of time closes nothing; the agent's own heartbeats keep the silence watchdog
+  quiet).
+  - **Rolling upgrade:** a NEW ingress node with an OLD browser node: the old node subscribes to
+    `vezha.tunnel-out.<session>.>`, receives the `closed` message with the data frames and forwards its (empty) body
+    to the browser as ONE empty binary frame, which a terminal, VNC or exec client takes as nothing (the plain test
+    `a_browser_node_of_the_previous_version_gets_one_empty_frame` checks the body of what a subscription of the old
+    shape receives; that a real xterm / noVNC client takes an empty frame as a no-op was not driven), and after that the
+    tunnel behaves as before (the silence watchdog gives up after about 209 s). A new browser node with an old ingress
+    node never receives `closed`. No migration, no configuration, no change of any subject the old nodes use.
+  - **Not covered, still possible:** the message is best effort. A publish that fails (NATS down at that moment, the
+    client buffer full for 2 s), a node that dies without running the stream task's cleanup, or a browser node that
+    is disconnected from NATS when it is published leaves the old behaviour (the silence watchdog). A `closed` that
+    arrives before a late data frame of the same session is not reordered with it; a data frame after it reaches a
+    relay that has already left its loop and is dropped. Authentication of NATS is still VEZHA-210: anything that can
+    publish can name the owner and close a session of that server (the owner gate is the one of the data frames).
+    A genuine `closed` arrives after the agent's stream is gone, so the stop the browser node then sends (the cleanup is
+    the one of a user closing the socket) reaches nobody; a FORGED owner-correct `closed` closes the victim's tunnel and,
+    through that stop, stops the agent's shell, the capability forging the stop message itself already gives
+    (`after_a_closed_message_the_browser_node_stops_the_session_once_and_a_second_closed_is_harmless` pins the stop).
+  - **Empty frames, read in the SPA (QA):** the terminal and the exec component skip a zero-length message
+    (`byteLength > 0` before `write`; the agent's own heartbeat is such a frame) and the VNC component returns on one
+    (`onSocketMessage`), so the one empty frame an older browser node forwards changes nothing on screen. The SPA's
+    reconnecting socket counts it as received data once for its stale watchdog.
+  - **QA cases** (`src/grpc_modes/tunnel_closed_tests/qa.rs`, and in the database tier
+    `the_late_end_of_an_unevicted_older_stream_closes_no_session_of_the_newer_stream`: the flap breaker keeps the older
+    stream open so its cleanup runs AFTER the newer stream started a session; `an_idle_live_relayed_tunnel_stays_open_across_three_heartbeats`):
+    every kind of session through a replacement, a reused session id, stopped sessions, the hub path next to the relayed
+    one, a wedged NATS (the cleanup and a replacing registration do not wait for it at all, the detached batch is
+    bounded by 2 s; QA found the first version awaited the publish inline, up to 2 s), a failing publish (the rest of the
+    cleanup runs; a failed publish is logged), and that no hub lock is held while the messages wait for NATS.
 - **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
   silent for an hour stays registered; behind a TCP forwarder that swallows every
   byte (`Blackhole`) the server drops the agent only after the h2 keep-alive

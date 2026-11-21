@@ -6573,6 +6573,20 @@ fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), ApiError>
     Ok(())
 }
 
+/// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
+/// update route alike. A filter that does not parse used to be stored and then matched every
+/// label set. The message is a fixed reason and never echoes the filter. Runs before any lookup, so
+/// the in-memory and the database stores answer alike.
+fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
+    match filter.map(alert_eval::validate_dimension_filter) {
+        Some(Err(reason)) => Err(ApiError::bad_request(
+            0x0005001F,
+            format!("invalid dimensionFilterJson: it {reason}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6581,7 +6595,8 @@ async fn create_alert_rule(
 ) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
-    // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107).
+    // Before any lookup, so the in-memory and the database stores answer alike (VEZHA-107, VEZHA-109).
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     validate_alert_rule_input(&AlertRuleInput::for_create(&payload))?;
 
     if let Some(ref pool) = state.business_db {
@@ -6754,6 +6769,7 @@ async fn update_alert_rule(
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -15506,13 +15522,13 @@ async fn control_container(
 ) -> Result<Json<CommandResultDto>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     // Starting or stopping a container changes the host: Manager or higher (VEZHA-137).
-    verify_server_manager_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
     // After the role, before the id goes anywhere near the agent's Docker API path (VEZHA-196).
     validate_container_id(&container_id)?;
-    let cmd_type = match action.as_str() {
-        "start" => 12,
-        "stop" => 13,
-        "restart" => 14,
+    let (cmd_type, audit_action) = match action.as_str() {
+        "start" => (12, "ContainerStart"),
+        "stop" => (13, "ContainerStop"),
+        "restart" => (14, "ContainerRestart"),
         _ => {
             return Err(ApiError::bad_request(
                 0x00030021,
@@ -15520,8 +15536,25 @@ async fn control_container(
             ));
         }
     };
+    let audited_id = audit_container_id(&container_id);
     let params = HashMap::from([("container_id".to_string(), container_id)]);
-    execute_agent_command(&state, server_id, cmd_type, params).await
+    let result = execute_agent_command(&state, server_id, cmd_type, params).await?;
+    // One metadata-only row per allowed control the agent reported as done (VEZHA-217, the
+    // audit policy of VEZHA-142): never for a refused caller (the gate above returned) nor
+    // when the agent failed (`success: false`, or no answer: `?` above).
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            audit_action,
+            serde_json::json!({ "container_id": audited_id }),
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 async fn get_container_logs(
@@ -15535,16 +15568,42 @@ async fn get_container_logs(
     // docker exec already need Admin to reach the same data: Admin or higher (VEZHA-141).
     // The role is decided before the container id is read, before any command is built and
     // before anything is sent to the agent (local stream or NATS relay alike).
-    verify_server_container_logs_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_container_logs_access(&state, server_id, &auth).await?;
     // Then the id and `tail` (VEZHA-196): a Viewer or Manager never learns what a valid one
     // looks like. The agent is told `tail` as the plain number (leading zeros dropped).
     validate_container_id(&container_id)?;
     let tail = validate_log_tail(query.get("tail").map(String::as_str))?;
+    let audited_id = audit_container_id(&container_id);
     let params = HashMap::from([
         ("container_id".to_string(), container_id),
         ("tail".to_string(), tail.to_string()),
     ]);
-    execute_agent_command(&state, server_id, 15, params).await
+    let result = execute_agent_command(&state, server_id, 15, params).await?;
+    // One metadata-only row per allowed read the agent answered (VEZHA-217, the audit policy
+    // of VEZHA-142): the action, the container id (capped) and the tail as a number. NEVER
+    // the log content, which commonly carries credentials. A refused caller returned above,
+    // an agent that failed (`success: false`, or no answer: `?` above) writes nothing, and
+    // `audit_server_write` only logs a failing insert, so the read is never failed by it.
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "ContainerLogsRead",
+            serde_json::json!({ "container_id": audited_id, "tail": tail }),
+        )
+        .await;
+    }
+    Ok(result)
+}
+
+/// The container id as written to an audit row: at most `MAX_CONTAINER_ID_LEN` (128)
+/// characters, whatever a caller sent (the id is charset-validated since VEZHA-196, the cap
+/// keeps a row small even if that validation is ever loosened).
+fn audit_container_id(id: &str) -> String {
+    id.chars().take(MAX_CONTAINER_ID_LEN).collect()
 }
 
 async fn prune_docker_images(
@@ -15555,8 +15614,24 @@ async fn prune_docker_images(
     let auth = require_user(&headers, &state).await?;
     // Pruning images deletes data on the host: Manager or higher (VEZHA-137; whether
     // Manager should be allowed here at all is a product question).
-    verify_server_manager_access(&state, server_id, &auth).await?;
-    execute_agent_command(&state, server_id, 18, HashMap::new()).await
+    let cluster_id = verify_server_manager_access(&state, server_id, &auth).await?;
+    let result = execute_agent_command(&state, server_id, 18, HashMap::new()).await?;
+    // One metadata-only row per allowed prune the agent reported as done (VEZHA-217): no
+    // parameters exist, so the metadata is empty. Nothing for a refused caller or an agent
+    // that failed.
+    if result.0.success {
+        audit_server_write(
+            &state,
+            &headers,
+            cluster_id,
+            &auth,
+            server_id,
+            "DockerImagesPrune",
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 // ───── Web forensic report (Total plan, background + chunked fetch) ─────
@@ -15596,20 +15671,20 @@ async fn forensic_start(
     require_total_license(&state, server_id).await?;
     let days = body.days.unwrap_or(7).clamp(1, 30);
     let params = HashMap::from([("days".to_string(), days.to_string())]);
-    let result = run_agent_json_command(&state, server_id, 20, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        20,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportStart",
-            serde_json::json!({ "days": days }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportStart",
+            metadata: serde_json::json!({ "days": days }),
+        },
+    )
+    .await
 }
 
 async fn forensic_status(
@@ -15661,20 +15736,20 @@ async fn forensic_delete(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 23, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        23,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "ForensicReportDelete",
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "ForensicReportDelete",
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 // ───── Directory integrity (Total plan) ─────
@@ -15743,20 +15818,20 @@ async fn integrity_watch_create(
     let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     let params = build_watch_set_params(None, &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchCreate",
-            serde_json::json!({ "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchCreate",
+            metadata: serde_json::json!({ "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_get(
@@ -15779,24 +15854,25 @@ async fn integrity_watch_update(
     Json(body): Json<IntegrityWatchBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // An update can switch the monitoring off (excludes `**`): Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = build_watch_set_params(Some(&watch_id), &body)?;
-    let result = run_agent_json_command(&state, server_id, 25, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        25,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchUpdate",
-            serde_json::json!({ "watch_id": watch_id, "path": body.path }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchUpdate",
+            metadata: serde_json::json!({ "watch_id": watch_id, "path": body.path }),
+        },
+    )
+    .await
 }
 
 async fn integrity_watch_delete(
@@ -15805,24 +15881,25 @@ async fn integrity_watch_delete(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // Deleting a watch removes its snapshots and baseline: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 26, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        26,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityWatchDelete",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityWatchDelete",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 // ───── Per-watch lifecycle ─────
@@ -15833,24 +15910,25 @@ async fn integrity_reset_baseline(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    let cluster_id = verify_server_forensics_write_access(&state, server_id, &auth).await?;
+    // A reset wipes every snapshot taken so far: Admin or Owner (VEZHA-211).
+    let cluster_id = verify_server_integrity_admin_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 27, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        27,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityBaselineReset",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityBaselineReset",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_snapshot_list(
@@ -15876,20 +15954,20 @@ async fn integrity_snapshot_run_now(
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 33, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        33,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegritySnapshotRun",
-            serde_json::json!({ "watch_id": watch_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegritySnapshotRun",
+            metadata: serde_json::json!({ "watch_id": watch_id }),
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_start(
@@ -15914,20 +15992,20 @@ async fn integrity_diff_start(
         ("from_ts".to_string(), body.from_ts),
         ("to_ts".to_string(), body.to_ts),
     ]);
-    let result = run_agent_json_command(&state, server_id, 29, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        29,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffStart",
-            audit,
-        )
-        .await;
-    }
-    Ok(result)
+            auth: &auth,
+            action: "IntegrityDiffStart",
+            metadata: audit,
+        },
+    )
+    .await
 }
 
 async fn integrity_diff_status(
@@ -15993,22 +16071,22 @@ async fn integrity_diff_delete(
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id.clone())]);
-    let result = run_agent_json_command(&state, server_id, 32, params).await?;
-    if agent_reply_accepted(&result.0) {
-        audit_server_write(
-            &state,
-            &headers,
+    run_agent_json_command_audited(
+        &state,
+        server_id,
+        32,
+        params,
+        AuditedWrite {
+            headers: &headers,
             cluster_id,
-            &auth,
-            server_id,
-            "IntegrityDiffDelete",
+            auth: &auth,
+            action: "IntegrityDiffDelete",
             // the watch id of the path is never sent to the agent nor validated by this
             // route, so it is not written either
-            serde_json::json!({ "report_id": report_id }),
-        )
-        .await;
-    }
-    Ok(result)
+            metadata: serde_json::json!({ "report_id": report_id }),
+        },
+    )
+    .await
 }
 
 /// Shared upsert-params builder. The agent treats empty `watch_id` as
@@ -16596,20 +16674,97 @@ async fn ws_vnc(
         .ok_or_else(|| ApiError::unauthorized(0x000B0002, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
-    verify_server_admin_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |socket| async move {
+        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        audit.open(audited, "VncOpen", serde_json::json!({})).await;
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
             run_tunnel_session(hub, nats, server_id, socket, 3, 4, "vnc"),
         )
+        .await;
+        // After the watchdog (a session it ended must still leave its close row, as for the
+        // terminal).
+        audit
+            .close(audited, "VncClose", serde_json::json!({}))
+            .await;
     }))
+}
+
+/// What a remote-control session that has no audit rows of its own writes (VEZHA-217, the
+/// policy of VEZHA-142): one open and one close row through `audit_server_write`, metadata
+/// only (never what is typed or shown), under the cluster that owns the server. The
+/// terminal keeps its own, richer rows.
+struct RemoteSessionAudit {
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    cluster_id: Uuid,
+    auth: AuthContext,
+    server_id: Uuid,
+}
+
+impl RemoteSessionAudit {
+    fn new(
+        state: &Arc<AppState>,
+        headers: &HeaderMap,
+        cluster_id: Uuid,
+        auth: &AuthContext,
+        server_id: Uuid,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            headers: headers.clone(),
+            cluster_id,
+            auth: auth.clone(),
+            server_id,
+        }
+    }
+
+    async fn write(&self, action: &str, metadata: serde_json::Value) {
+        audit_server_write(
+            &self.state,
+            &self.headers,
+            self.cluster_id,
+            &self.auth,
+            self.server_id,
+            action,
+            metadata,
+        )
+        .await;
+    }
+
+    /// `audited` is false when no agent can be reached: the socket closes at once and no
+    /// session ever ran, so nothing is recorded.
+    async fn open(&self, audited: bool, action: &str, metadata: serde_json::Value) {
+        if audited {
+            self.write(action, metadata).await;
+        }
+    }
+
+    async fn close(&self, audited: bool, action: &str, metadata: serde_json::Value) {
+        if audited {
+            self.write(action, metadata).await;
+        }
+    }
+}
+
+/// Whether `run_tunnel_session` / `run_docker_exec_session` will really start a session: the
+/// agent is on this node, or another node can relay to it. Otherwise the socket is closed at
+/// once and the upgrade, which already succeeded, did not open anything.
+async fn remote_session_has_agent(
+    hub: &grpc_modes::AgentHub,
+    has_nats: bool,
+    server_id: Uuid,
+) -> bool {
+    hub.is_online(server_id).await || has_nats
 }
 
 // ───── WebSocket: Docker Exec ─────
@@ -16625,7 +16780,7 @@ async fn ws_docker_exec(
         .ok_or_else(|| ApiError::unauthorized(0x000B0003, "missing token"))?;
     let auth = require_user_from_token(&state, token).await?;
     // Remote control requires Admin/Owner per product policy.
-    verify_server_admin_access(&state, server_id, &auth).await?;
+    let cluster_id = verify_server_admin_access(&state, server_id, &auth).await?;
     // After the role, BEFORE the upgrade: a bad id is a plain 400 answer to the handshake (as
     // every other refusal of this route is), and no session, no start command and no NATS
     // message exists for it. The id becomes an argument of `docker exec` on the host (VEZHA-196).
@@ -16634,14 +16789,23 @@ async fn ws_docker_exec(
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
     let nats = state.nats_client.clone();
+    let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
+    let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
-    Ok(ws.on_upgrade(move |socket| {
+    Ok(ws.on_upgrade(move |socket| async move {
+        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        let metadata = serde_json::json!({ "container_id": audited_id });
+        audit
+            .open(audited, "DockerExecOpen", metadata.clone())
+            .await;
         run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
             run_docker_exec_session(hub, nats, server_id, container_id, socket),
         )
+        .await;
+        audit.close(audited, "DockerExecClose", metadata).await;
     }))
 }
 
@@ -17072,10 +17236,16 @@ async fn run_terminal_nats_with_audit(
                     Some(msg) => {
                         // VEZHA-174: only a frame the agent this session was opened for
                         // sent; a refused one does not count as traffic for the watchdog
-                        if !hub.admit_tunnel_out(
+                        match hub.classify_tunnel_out(
                             msg.subject.as_str(), &session_id, server_id, msg.payload.len(),
                         ) {
-                            continue;
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: the node that held the agent's stream says it ended
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
@@ -17366,6 +17536,28 @@ async fn tell_stalled_browser(socket: &mut WebSocket) {
     .await;
 }
 
+/// The close code the browser of a NATS-relayed tunnel is told when the node that held the agent's
+/// stream says the stream ended (VEZHA-240): RFC 6455 1000, a normal close (the session is over;
+/// nothing went wrong on the browser's side).
+const AGENT_GONE_CLOSE_CODE: u16 = 1000;
+/// The reason of that close frame.
+const AGENT_GONE_CLOSE_REASON: &str = "the agent's connection ended";
+
+/// Tells the browser of a NATS-relayed tunnel that the agent's stream ended, with a normal close
+/// frame, bounded like [`tell_stalled_browser`] (the caller then leaves its loop, runs the same
+/// cleanup as for a stop and drops the socket).
+async fn tell_browser_agent_gone(socket: &mut WebSocket) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: AGENT_GONE_CLOSE_CODE,
+        reason: AGENT_GONE_CLOSE_REASON.into(),
+    };
+    let _ = tokio::time::timeout(
+        STALLED_TUNNEL_CLOSE_WAIT,
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
+}
+
 async fn handle_ws_to_local(
     hub: &grpc_modes::AgentHub,
     server_id: Uuid,
@@ -17498,10 +17690,16 @@ async fn relay_nats_loop(
                 match msg {
                     Some(msg) => {
                         // VEZHA-174: see run_terminal_nats_with_audit
-                        if !hub.admit_tunnel_out(
+                        match hub.classify_tunnel_out(
                             msg.subject.as_str(), session_id, server_id, msg.payload.len(),
                         ) {
-                            continue;
+                            grpc_modes::TunnelOutVerdict::Refused => continue,
+                            // VEZHA-240: see run_terminal_nats_with_audit
+                            grpc_modes::TunnelOutVerdict::Closed => {
+                                tell_browser_agent_gone(socket).await;
+                                break;
+                            }
+                            grpc_modes::TunnelOutVerdict::Payload => {}
                         }
                         last_rx_at = std::time::Instant::now();
                         resub_attempts = 0;
@@ -18250,11 +18448,13 @@ async fn verify_server_manager_access(
 }
 
 /// Role gate for the WRITE routes of the directory-integrity and web-forensic
-/// features (VEZHA-104): create / update / delete a watch, reset its baseline,
-/// run a snapshot now, start / delete a diff, start / delete a forensic report
-/// (a log scan of up to 30 days). The agent executes every one of them on the
-/// host, so the read-only Viewer role is refused. Same ladder, platform-admin
-/// and grant-holder rules and membership-first order as
+/// features (VEZHA-104): create a watch, run a snapshot now, start / delete a
+/// diff, start / delete a forensic report (a log scan of up to 30 days). The
+/// agent executes every one of them on the host, so the read-only Viewer role
+/// is refused. Update / delete of a watch and the baseline reset, which can
+/// blind the monitoring, need `verify_server_integrity_admin_access`
+/// (VEZHA-211). Same ladder, platform-admin and grant-holder rules and
+/// membership-first order as
 /// `verify_server_manager_access` (Owner, Admin or Manager pass), with its own
 /// code and text because that message is about services and docker.
 ///
@@ -18274,6 +18474,39 @@ async fn verify_server_forensics_write_access(
         cluster_role_rank("Manager"),
         0x000B000B,
         "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+    )
+    .await
+}
+
+/// Role gate for the three integrity operations that can BLIND file-integrity
+/// monitoring (VEZHA-211): update a watch (an update whose excludes are `**` watches
+/// nothing, which is a delete), delete a watch (its snapshots and baseline go with it) and
+/// reset a baseline (every snapshot taken so far is wiped, so earlier tampering is no
+/// longer a difference). Separation of duties: the Manager who creates watches, runs
+/// snapshots and starts diffs and scans (`verify_server_forensics_write_access`) cannot
+/// also switch the monitoring off. Owner or Admin (rank <= 2) pass; same ladder,
+/// platform-admin and grant-holder rules and membership-first order as the other gates,
+/// with its own code and text.
+///
+/// This is a DEFAULT of the product owner, documented in TESTING.md: the Manager level is
+/// restored by calling `verify_server_forensics_write_access` instead of this gate in the
+/// three handlers (`integrity_watch_update`, `integrity_watch_delete`,
+/// `integrity_reset_baseline`).
+///
+/// Call it right after `require_user`, before the licence check, before the ids are
+/// validated and before anything is sent to the agent.
+async fn verify_server_integrity_admin_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Admin"),
+        0x000B000E,
+        "Admin or Owner role required to change or delete integrity watches or reset the baseline",
     )
     .await
 }
@@ -18364,6 +18597,109 @@ async fn audit_server_write(
         ip.as_deref(),
     )
     .await;
+}
+
+/// Whether the agent ANSWERED that the command changed nothing (VEZHA-211): the delete of a
+/// watch that was already gone (`{"ok": true, "note": "watch did not exist"}`) and a snapshot
+/// run that did not start because another cycle was running (`{"ok": true, "started": false,
+/// "busy": true}`; `agent/src/integrity.rs`) and the delete of a forensic report that was
+/// already gone (`{"ok": true, "note": "report not found"}`; `agent/src/metrics/webstats.rs`,
+/// added by the VEZHA-211 QA: the same kind of reply as the watch). All are accepted replies
+/// (`agent_reply_accepted`) but no action happened on the host, which is what an audit row
+/// records, so they leave no row: the same rule as for a refusal and for an agent failure
+/// (VEZHA-142), and what the caller wanted to know (the watch is gone, a cycle is running) is in
+/// the reply it gets. The diff delete cannot be told: the agent answers a plain `{"ok": true}`
+/// whether the report existed or not.
+fn agent_reply_changed_nothing(reply: &serde_json::Value) -> bool {
+    reply.get("started").and_then(serde_json::Value::as_bool) == Some(false)
+        || matches!(
+            reply.get("note").and_then(serde_json::Value::as_str),
+            Some("watch did not exist" | "report not found")
+        )
+}
+
+/// Why the outcome of an agent command that WAS sent is unknown (VEZHA-211), from the error
+/// the call ended in; `None` for every other error. The command had left the backend and the
+/// agent may well have run it:
+/// - the 30 s wait ended with no answer (504, `0x000D0013` on the local stream, `0x000D0015` on
+///   the NATS relay: the hub and the relay only time out after the command was sent),
+/// - the agent answered with an output that is not JSON (`0x000D0034`), or the NATS reply
+///   envelope was not (`0x00FF000D`),
+/// - the way back was lost after the command was sent (`reply_lost`): the hub dropped the waiter
+///   (500 `0x000D0008`, whose text is `COMMAND_WAITER_DROPPED`; the same code and a different
+///   text, `Send to agent failed`, mean the command never left and are NOT recorded), or the
+///   relay's reply subscription closed after the publish (502 `0x000D0014`).
+///
+/// Errors that happen BEFORE the command leaves (no agent, a failed publish) and the agent's own
+/// `success: false` (`0x000D0033`) mean it did not run, and stay unaudited.
+fn unknown_outcome_reason(error: &ApiError) -> Option<&'static str> {
+    match error.code {
+        0x000D0013 | 0x000D0015 => Some("timeout"),
+        0x000D0034 | 0x00FF000D => Some("unparsable_reply"),
+        0x000D0014 => Some("reply_lost"),
+        0x000D0008 if error.message == grpc_modes::COMMAND_WAITER_DROPPED => Some("reply_lost"),
+        _ => None,
+    }
+}
+
+/// The audit row an integrity / forensic write leaves, written by
+/// `run_agent_json_command_audited` once the call has ended (VEZHA-104, VEZHA-211).
+struct AuditedWrite<'a> {
+    headers: &'a HeaderMap,
+    /// The cluster of the server, as the role gate returned it.
+    cluster_id: Uuid,
+    auth: &'a AuthContext,
+    action: &'static str,
+    /// Small JSON, ids and paths only: never what the agent answered.
+    metadata: serde_json::Value,
+}
+
+/// `run_agent_json_command` for a write that leaves an audit row. The row is a record of what
+/// was done on the host, so:
+/// - the agent ACCEPTED the command and changed something: one row with `metadata`;
+/// - the call ended with an unknown outcome (`unknown_outcome_reason`): one row with the same
+///   action and `metadata` plus `"outcome": "unknown"` and a fixed `"reason"` (`timeout`,
+///   `unparsable_reply` or `reply_lost`), never the agent's text; a row without `outcome` is a success;
+/// - the agent refused, failed, answered that nothing changed (`agent_reply_changed_nothing`),
+///   or the command never left: no row. A refused CALLER (a role or membership 403) never gets
+///   here, and is not recorded either (the policy of VEZHA-142).
+///
+/// The reply or the error is returned as it always was.
+async fn run_agent_json_command_audited(
+    state: &AppState,
+    server_id: Uuid,
+    cmd_type: i32,
+    params: HashMap<String, String>,
+    audit: AuditedWrite<'_>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let outcome = run_agent_json_command(state, server_id, cmd_type, params).await;
+    let metadata = match &outcome {
+        Ok(Json(reply)) if agent_reply_accepted(reply) && !agent_reply_changed_nothing(reply) => {
+            Some(audit.metadata.clone())
+        }
+        Ok(_) => None,
+        Err(error) => unknown_outcome_reason(error).map(|reason| {
+            let mut metadata = audit.metadata.clone();
+            if let Some(map) = metadata.as_object_mut() {
+                map.insert("outcome".into(), serde_json::json!("unknown"));
+                map.insert("reason".into(), serde_json::json!(reason));
+            }
+            metadata
+        }),
+    };
+    if let Some(metadata) = metadata {
+        audit_server_write(
+            state,
+            audit.headers,
+            audit.cluster_id,
+            audit.auth,
+            server_id,
+            audit.action,
+            metadata,
+        )
+        .await;
+    }
+    outcome
 }
 
 /// Membership check plus the caller's effective rank against `max_rank`

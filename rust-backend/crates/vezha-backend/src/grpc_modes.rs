@@ -93,6 +93,11 @@ pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 /// A working policy of the orchestrator of VEZHA-241 (the owner may change the value); tests
 /// lower it per hub (`AgentHub::set_tunnel_send_timeout`).
 pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// The text of the hub error for a command whose waiter was dropped AFTER the command was sent
+/// (`AgentHub::await_result`). The backend maps it, like `Send to agent failed` (the command
+/// never left), to 500 `0x000D0008`; the audit of the integrity writes (VEZHA-211 QA) tells the
+/// two apart by this text, so both sides use the constant.
+pub(crate) const COMMAND_WAITER_DROPPED: &str = "Command waiter dropped";
 /// The `reason` of the `SessionEvicted` message sent to a replaced stream (static: no ids).
 pub(crate) const SESSION_EVICTED_REASON: &str =
     "replaced by a newer connection with the same server identity";
@@ -182,6 +187,23 @@ const NATS_SESSION_ID_MAX: usize = 128;
 /// this is far above that, and small enough that a flood holds some tens of KiB per agent.
 const NATS_SESSIONS_PER_SERVER_MAX: usize = 512;
 
+/// The `<kind>` token of the message that tells the browser node of a NATS tunnel session that the
+/// agent's stream ended (VEZHA-240): `vezha.tunnel-out.<session>.closed.<server id>`, with an EMPTY
+/// body. Only the node that holds the agent's stream publishes it, once per session it recorded.
+/// The browser node's `vezha.tunnel-out.<session>.>` subscription receives it with the data
+/// frames; a browser node of the previous version forwards it as one empty binary frame (a no-op
+/// for a terminal, VNC and exec client) and keeps its old behaviour (the silence watchdog gives up
+/// after about 209 s). Closing is destructive, so the consumer honours it ONLY with the owner token
+/// of the session's server ([`AgentHub::classify_tunnel_out`]): a `closed` without an owner is
+/// ignored whatever `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` says.
+pub(crate) const TUNNEL_OUT_CLOSED_KIND: &str = "closed";
+
+/// The longest the publishing of the `closed` messages of one swept stream may take altogether
+/// (VEZHA-240): a wedged NATS connection (a full client buffer) must not hold a task for good. The
+/// batch is published by a detached task, so this bounds that task, not the stream's cleanup or a
+/// replacing registration (neither waits for NATS at all).
+const TUNNEL_CLOSED_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+
 /// The least time between two warn lines of one kind of refusal (VEZHA-174 QA).
 const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
 
@@ -241,6 +263,13 @@ struct TunnelRelayCounters {
     out_malformed: AtomicU64,
     out_unattributed_refused: AtomicU64,
     out_legacy_accepted: AtomicU64,
+    /// `closed` messages published when a stream ended or was replaced (VEZHA-240). Shared with
+    /// the detached task that publishes a batch ([`AgentHub::publish_closed`]).
+    closed_published: Arc<AtomicU64>,
+    /// How many of those batches are still being published (a detached task each).
+    closed_batches_in_flight: Arc<AtomicU64>,
+    /// `closed` messages the consumer dropped for naming no owner.
+    out_closed_unattributed_ignored: AtomicU64,
 }
 
 /// A reading of [`TunnelRelayCounters`] (TEST ONLY: in production the running total is in the
@@ -266,6 +295,10 @@ pub(crate) struct TunnelRelayStats {
     pub out_unattributed_refused: u64,
     /// Messages the consumer relayed although they named no owner (an older ingress node).
     pub out_legacy_accepted: u64,
+    /// `closed` messages published at a stream's end or replacement (VEZHA-240).
+    pub closed_published: u64,
+    /// `closed` messages the consumer ignored: they named no owner (VEZHA-240).
+    pub out_closed_unattributed_ignored: u64,
 }
 
 /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER=1` (or `true`): refuse `vezha.tunnel-out.*` messages that name
@@ -284,6 +317,21 @@ fn tunnel_out_requires_owner_from_env() -> bool {
 /// (any case, surrounding blanks ignored) switch it on.
 fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// Splits a `vezha.tunnel-out.<session>.<kind>[.<owner>]` subject into its kind and its owner
+/// token (the rest after the kind, whatever it holds). A subject of another shape yields an empty
+/// kind (and no owner), which [`AgentHub::admit_tunnel_out`] counts as malformed.
+fn split_tunnel_out_subject<'a>(subject: &'a str, session_id: &str) -> (&'a str, Option<&'a str>) {
+    let rest = subject
+        .strip_prefix("vezha.tunnel-out.")
+        .and_then(|rest| rest.strip_prefix(session_id))
+        .and_then(|rest| rest.strip_prefix('.'));
+    match rest.map(|rest| rest.split_once('.')) {
+        Some(Some((kind, owner))) => (kind, Some(owner)),
+        Some(None) => (rest.unwrap_or_default(), None),
+        None => ("", None),
+    }
 }
 
 /// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
@@ -314,6 +362,81 @@ struct ClosedTunnel {
     session_id: String,
     generation: StreamGeneration,
     stop_cmd: Option<i32>,
+}
+
+/// What a sweep of a stream's sessions removed ([`AgentHub::close_tunnels_where`]).
+struct SweptTunnels {
+    /// The tunnels whose browser socket is on this node (their relay loops end).
+    closed: Vec<ClosedTunnel>,
+    /// The NATS-relayed sessions (VEZHA-174 record) of the same streams: the browser node of each
+    /// is told with a `closed` message ([`AgentHub::publish_closed`]). At most
+    /// [`NATS_SESSIONS_PER_SERVER_MAX`] of one server.
+    nats_sessions: Vec<String>,
+}
+
+/// What a consumer of `vezha.tunnel-out.*` does with one message ([`AgentHub::classify_tunnel_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelOutVerdict {
+    /// Not the session's agent's (wrong or malformed owner), or an owner-less `closed`: dropped.
+    Refused,
+    /// A payload frame of the agent: relay it to the browser.
+    Payload,
+    /// The agent's stream ended (VEZHA-240), said by the node that held it: end the relay.
+    Closed,
+}
+
+/// Counts one batch of `closed` messages as in flight until the task that publishes it ends (or is
+/// dropped unstarted with the runtime).
+struct ClosedBatchInFlight(Arc<AtomicU64>);
+
+impl ClosedBatchInFlight {
+    fn start(counter: &Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ClosedBatchInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The body of the task [`AgentHub::publish_closed`] spawns: publishes the `closed` message of each
+/// session, at most [`NATS_SESSIONS_PER_SERVER_MAX`], all within [`TUNNEL_CLOSED_PUBLISH_BOUND`].
+async fn publish_closed_batch(
+    nats: &async_nats::Client,
+    published: &AtomicU64,
+    server_id: Uuid,
+    sessions: Vec<String>,
+) {
+    let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
+        for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
+            let subject =
+                format!("vezha.tunnel-out.{session_id}.{TUNNEL_OUT_CLOSED_KIND}.{server_id}");
+            if nats.publish(subject, Vec::new().into()).await.is_err() {
+                return false;
+            }
+            published.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    })
+    .await;
+    match outcome {
+        Ok(true) => {}
+        // (VEZHA-240 QA: a failed publish was silent; the other way to lose messages is logged)
+        Ok(false) => warn!(
+            %server_id, sessions = sessions.len(),
+            "publishing the closed messages of an ended agent stream failed (NATS connection \
+             closed); the browser nodes of the rest give up on their own",
+        ),
+        Err(_) => warn!(
+            %server_id, sessions = sessions.len(),
+            bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(),
+            "publishing the closed messages of an ended agent stream took too long; the \
+             browser nodes of the rest give up on their own",
+        ),
+    }
 }
 
 /// Eviction times of the flap breaker: per server, the times of its evictions inside the window.
@@ -872,7 +995,24 @@ impl AgentHub {
     /// streams are noticed to be dead (VEZHA-199, see [`AgentHub::close_tunnels_where`]): a
     /// replaced stream is superseded, nothing can reach its sessions any more. This takes
     /// the `tunnel_senders` write lock after `connections` is released (lock order).
+    ///
+    /// (Without a NATS client: tests only; the stream task of the service calls
+    /// [`AgentHub::register_relaying`] with the node's client, VEZHA-240.)
+    #[cfg(test)]
     pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamRegistration {
+        self.register_relaying(server_id, tx, &None).await
+    }
+
+    /// [`AgentHub::register`] for a node with a NATS client (VEZHA-240): the NATS-relayed sessions
+    /// of the streams this registration replaces are swept with their tunnels, and the browser node
+    /// of each is told with a `closed` message ([`AgentHub::publish_closed`]), after every lock is
+    /// released. Only the sessions of OLDER generations: the new stream's are never closed.
+    pub(crate) async fn register_relaying(
+        &self,
+        server_id: Uuid,
+        tx: AgentTx,
+        nats: &Option<async_nats::Client>,
+    ) -> StreamRegistration {
         let cancel = tokio_util::sync::CancellationToken::new();
         let (generation, replaced) = {
             let mut conns = self.connections.write().await;
@@ -900,7 +1040,10 @@ impl AgentHub {
         // after it read this generation (it reads under the registry's write lock, this sweep
         // needs the same lock).
         let verdict = self.flap_verdict(server_id, replaced.is_some());
-        let closed = self
+        let SweptTunnels {
+            closed,
+            nats_sessions: relayed,
+        } = self
             .close_tunnels_where(server_id, |recorded| recorded < generation)
             .await;
         let closed_tunnels = closed.len();
@@ -961,6 +1104,8 @@ impl AgentHub {
             ),
             None => info!(%server_id, generation, closed_tunnels, "agent registered in hub"),
         }
+        // the browser nodes of the replaced stream's NATS sessions (no hub lock is held here)
+        self.publish_closed(nats, server_id, relayed);
         StreamRegistration { generation, cancel }
     }
 
@@ -1043,10 +1188,27 @@ impl AgentHub {
     /// Everything else the hub keeps per server (license days, cluster collectors,
     /// remote on-demand config, viewer counts, the NATS relay and the command waiters)
     /// is not removed at stream end, with or without this check.
+    ///
+    /// (Without a NATS client: tests only; the stream task of the service calls
+    /// [`AgentHub::deregister_relaying`] with the node's client, VEZHA-240.)
+    #[cfg(test)]
     pub async fn deregister_if_current(
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
+    ) -> bool {
+        self.deregister_relaying(server_id, generation, &None).await
+    }
+
+    /// [`AgentHub::deregister_if_current`] for a node with a NATS client (VEZHA-240): the
+    /// NATS-relayed sessions of THIS generation end with the stream, and the browser node of each
+    /// is told with a `closed` message ([`AgentHub::publish_closed`]), after every lock is
+    /// released, whether or not the stream still owned the registration.
+    pub(crate) async fn deregister_relaying(
+        &self,
+        server_id: Uuid,
+        generation: StreamGeneration,
+        nats: &Option<async_nats::Client>,
     ) -> bool {
         let removed = {
             let mut conns = self.connections.write().await;
@@ -1066,7 +1228,9 @@ impl AgentHub {
         // `connections` is released here: the sweep takes `tunnel_senders` (lock order). No stop
         // is sent for the sessions of these tunnels: the stream that ran them has ended (and a
         // replaced stream's were stopped by the registration that replaced it).
-        let closed_tunnels = self.close_tunnels_of(server_id, generation).await.len();
+        let swept = self.close_tunnels_of(server_id, generation).await;
+        let closed_tunnels = swept.closed.len();
+        self.publish_closed(nats, server_id, swept.nats_sessions);
         // The streams the flap breaker refused to evict are still open and routable to nobody.
         // When the stream that OWNED the server ends there is nobody left to own it: tell them,
         // so each reconnects as a first registration (the real agent: after its fixed 5 s) and
@@ -1124,7 +1288,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
-    ) -> Vec<ClosedTunnel> {
+    ) -> SweptTunnels {
         self.close_tunnels_where(server_id, |recorded| recorded == generation)
             .await
     }
@@ -1137,7 +1301,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         closes: impl Fn(StreamGeneration) -> bool,
-    ) -> Vec<ClosedTunnel> {
+    ) -> SweptTunnels {
         let mut closed = Vec::new();
         self.tunnel_senders
             .write()
@@ -1160,12 +1324,64 @@ impl AgentHub {
         // The NATS sessions of the same streams go with them (VEZHA-174): the agent stopped
         // those sessions when its stream ended (or was replaced), so frames that still name
         // them are not its own any more. Not part of `closed`: no browser socket of this node
-        // waits on them, and nothing is sent to the agent for them.
+        // waits on them, and nothing is sent to the agent for them. Their ids are returned so
+        // that the caller tells each browser node, over NATS, that the stream is gone
+        // (VEZHA-240), after every lock is released.
+        let mut nats_sessions = Vec::new();
         self.nats_sessions
             .write()
             .await
-            .retain(|_, session| !(session.server_id == server_id && closes(session.generation)));
-        closed
+            .retain(|session_id, session| {
+                if session.server_id == server_id && closes(session.generation) {
+                    nats_sessions.push(session_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        SweptTunnels {
+            closed,
+            nats_sessions,
+        }
+    }
+
+    /// Tells the browser node of each NATS-relayed session in `sessions` (swept at the end or the
+    /// replacement of `server_id`'s stream) that the agent's stream is gone (VEZHA-240): one empty
+    /// message on `vezha.tunnel-out.<session>.closed.<server id>` per session, so that its relay
+    /// ends at once instead of after the silence watchdog gave up (about 209 s). Best effort and
+    /// bounded: called with NO hub lock held and AFTER the sweep forgot the sessions, it hands the
+    /// batch to a detached task and returns at once, so neither the stream's cleanup nor a
+    /// registration that replaces a stream (and so the agent's Welcome) ever waits for NATS. The
+    /// task publishes at most [`NATS_SESSIONS_PER_SERVER_MAX`] messages (the cap of the record)
+    /// within [`TUNNEL_CLOSED_PUBLISH_BOUND`]; a publish that fails stops the batch (the
+    /// connection is down: the browser node resubscribes and gives up as before); a batch given up
+    /// is logged. Without a NATS client nothing is published (a single-node deployment has no
+    /// relayed sessions). Must run inside the tokio runtime.
+    fn publish_closed(
+        &self,
+        nats: &Option<async_nats::Client>,
+        server_id: Uuid,
+        sessions: Vec<String>,
+    ) {
+        let Some(nats) = nats else { return };
+        if sessions.is_empty() {
+            return;
+        }
+        let nats = nats.clone();
+        let published = self.tunnel_relay.closed_published.clone();
+        let in_flight = ClosedBatchInFlight::start(&self.tunnel_relay.closed_batches_in_flight);
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            publish_closed_batch(&nats, &published, server_id, sessions).await;
+        });
+    }
+
+    /// TEST ONLY (VEZHA-240): how many batches of `closed` messages are still being published.
+    #[cfg(test)]
+    pub(crate) fn closed_batches_in_flight(&self) -> u64 {
+        self.tunnel_relay
+            .closed_batches_in_flight
+            .load(Ordering::Acquire)
     }
 
     /// TEST ONLY (VEZHA-175): how many servers the flap breaker holds eviction times for.
@@ -1691,15 +1907,7 @@ impl AgentHub {
         expected_server: Uuid,
         payload_len: usize,
     ) -> bool {
-        let rest = subject
-            .strip_prefix("vezha.tunnel-out.")
-            .and_then(|rest| rest.strip_prefix(session_id))
-            .and_then(|rest| rest.strip_prefix('.'));
-        let (kind, owner) = match rest.map(|rest| rest.split_once('.')) {
-            Some(Some((kind, owner))) => (kind, Some(owner)),
-            Some(None) => (rest.unwrap_or_default(), None),
-            None => ("", None),
-        };
+        let (kind, owner) = split_tunnel_out_subject(subject, session_id);
         let counters = &self.tunnel_relay;
         let malformed = kind.is_empty() || owner.is_some_and(|o| o.is_empty() || o.contains('.'));
         if malformed {
@@ -1754,6 +1962,46 @@ impl AgentHub {
         }
     }
 
+    /// What the browser node does with one `vezha.tunnel-out.<session>.>` message (VEZHA-174,
+    /// VEZHA-240): [`AgentHub::admit_tunnel_out`] decides whether the sender is the session's
+    /// agent, and only an ADMITTED message of kind `closed` ([`TUNNEL_OUT_CLOSED_KIND`]) means that
+    /// its stream ended. A `closed` message that names NO owner is ignored whatever the switch
+    /// `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` says: a payload frame without an owner is only a frame
+    /// of an older ingress node (and an older node never publishes `closed`), but closing is
+    /// destructive, so nothing that cannot say who it is may close a session. A `closed` of another
+    /// owner is refused (and counted) by the owner gate like any frame. The body is not read: a
+    /// `closed` message is never a payload.
+    pub(crate) fn classify_tunnel_out(
+        &self,
+        subject: &str,
+        session_id: &str,
+        expected_server: Uuid,
+        payload_len: usize,
+    ) -> TunnelOutVerdict {
+        let (kind, owner) = split_tunnel_out_subject(subject, session_id);
+        if kind == TUNNEL_OUT_CLOSED_KIND && owner.is_none() {
+            let counters = &self.tunnel_relay;
+            let total = counters
+                .out_closed_unattributed_ignored
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
+                warn!(
+                    %expected_server, payload_len, total, suppressed,
+                    "tunnel-out closed message names no owner; ignored (closing needs the owner)",
+                );
+            }
+            return TunnelOutVerdict::Refused;
+        }
+        if !self.admit_tunnel_out(subject, session_id, expected_server, payload_len) {
+            TunnelOutVerdict::Refused
+        } else if kind == TUNNEL_OUT_CLOSED_KIND {
+            TunnelOutVerdict::Closed
+        } else {
+            TunnelOutVerdict::Payload
+        }
+    }
+
     /// TEST ONLY: requires (or stops requiring) an owner in `vezha.tunnel-out.*` subjects
     /// ([`AgentHub::admit_tunnel_out`]; production reads `VEZHA_TUNNEL_OUT_REQUIRE_OWNER` once).
     #[cfg(test)]
@@ -1775,6 +2023,10 @@ impl AgentHub {
             out_malformed: c.out_malformed.load(Ordering::Relaxed),
             out_unattributed_refused: c.out_unattributed_refused.load(Ordering::Relaxed),
             out_legacy_accepted: c.out_legacy_accepted.load(Ordering::Relaxed),
+            closed_published: c.closed_published.load(Ordering::Relaxed),
+            out_closed_unattributed_ignored: c
+                .out_closed_unattributed_ignored
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -1819,7 +2071,7 @@ impl AgentHub {
         self.command_waiters.write().await.remove(command_id);
         match res {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(_)) => Err("Command waiter dropped".to_string()),
+            Ok(Err(_)) => Err(COMMAND_WAITER_DROPPED.to_string()),
             Err(_) => Err("Command timed out".to_string()),
         }
     }
@@ -2629,7 +2881,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             // its cleanup, and a reset call just ends the stream it reads.
             let (registered_tx, registered_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
-                let registration = hub.register(sid, tx.clone()).await;
+                let registration = hub.register_relaying(sid, tx.clone(), &nats).await;
                 let generation = registration.generation;
                 // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
                 let evicted = registration.cancel;
@@ -2674,7 +2926,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // agent has already reconnected (a newer stream replaced this one
                 // in the hub, and evicted it: its loop above ended because of that) the
                 // newer registration stays (VEZHA-153, VEZHA-175).
-                hub.deregister_if_current(sid, generation).await;
+                hub.deregister_relaying(sid, generation, &nats).await;
             });
             // answer only once the agent is registered (as before: the welcome and the first
             // commands then find a routable server)
@@ -4305,6 +4557,9 @@ mod enrolment_retry_tests;
 
 #[cfg(test)]
 mod tunnel_consumer_tests;
+
+#[cfg(test)]
+mod tunnel_closed_tests;
 
 #[cfg(test)]
 mod tunnel_out_ownership_tests;

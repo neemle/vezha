@@ -29,10 +29,15 @@
         @if (currentStats) {
           <nz-tag nzColor="blue">{{ currentStats.serverType }}</nz-tag>
         }
-        @if (hasTotalLicense()) {
+        @if (hasTotalLicense() && !canRunForensics()) {
+          <nz-tag nzColor="default" data-testid="web-stats-report-role" [title]="'webStats.errorReportManagerOnly' | translate">
+            {{ 'webStats.errorReport' | translate }}
+          </nz-tag>
+        } @else if (hasTotalLicense()) {
           <button
             nz-button
             nzType="primary"
+            data-testid="web-stats-report"
             [nzLoading]="reportBusy()"
             [disabled]="reportBusy()"
             [title]="'webStats.errorReportHint' | translate"

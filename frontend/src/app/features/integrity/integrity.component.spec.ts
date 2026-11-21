@@ -10,6 +10,7 @@ import {
   IntegrityComponent,
   isIntegrityRoleRefusal,
 } from './integrity.component';
+import { ClusterService } from '../../core/api/cluster.service';
 import { ServerService } from '../../core/api/server.service';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { Server } from '../../core/models/server.model';
@@ -66,6 +67,12 @@ describe('IntegrityComponent: the role refusal of the read routes', () => {
         provideHttpClient(),
         provideRouter([]),
         { provide: ServerService, useValue: serverService },
+        {
+          provide: ClusterService,
+          useValue: {
+            getMyRole: vi.fn().mockReturnValue(of({ role: 'Manager', isPlatformAdmin: false })),
+          },
+        },
         { provide: NzModalService, useValue: { confirm: vi.fn(), create: vi.fn() } },
       ],
     }).compileComponents();

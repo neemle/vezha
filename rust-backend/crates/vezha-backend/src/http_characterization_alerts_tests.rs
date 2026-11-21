@@ -163,7 +163,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "matrix_post_integrity_watch / matrix_put_integrity_watch / matrix_delete_integrity_watch / matrix_post_integrity_reset_baseline / matrix_post_integrity_run_now / matrix_post_integrity_diff / matrix_delete_integrity_diff / matrix_post_forensic_report / matrix_delete_forensic_report",
-        "SEVERITY LOW (a product question, not a defect of the fix). The nine WRITE routes of the integrity and forensic proxies (watch create / update / delete, reset-baseline, run-now, diff start / delete, forensic start / delete) need the Manager role or higher (`verify_server_forensics_write_access`, 0x000B000B; a Viewer is refused after sign-in and membership and before the licence check, the body and the agent: VEZHA-104, which was a MEDIUM bug: any member, a Viewer included, could change watches on the customer's host and start a 30-day log scan). Manager is allowed on purpose, as for service and container control (VEZHA-137); the terminal and VNC need Admin or Owner, so whether a Manager should be able to reset a baseline or start a 30-day scan when it cannot open a shell is undecided. An allowed, successful call now leaves one audit row, unless the agent reports in its reply that it refused (`ok: false` with an `error`, or a bare `error`; the agent sends those as a success, so the reply is passed through but nothing is recorded) (IntegrityWatchCreate / IntegrityWatchUpdate / IntegrityWatchDelete / IntegrityBaselineReset / IntegritySnapshotRun / IntegrityDiffStart / IntegrityDiffDelete / ForensicReportStart / ForensicReportDelete: `audit_log rows 3 -> 4` in the owner's cases); a denied call writes none, like every refusal of this API. The READ routes (list, get, status, snapshots, chunks) were left membership-only by VEZHA-104 and are gated by the next entry (VEZHA-216). Proof: the matrices and the dedicated tests of suite 5 (VEZHA-104)",
+        "SEVERITY LOW (a product question, not a defect of the fix). The nine WRITE routes of the integrity and forensic proxies (watch create / update / delete, reset-baseline, run-now, diff start / delete, forensic start / delete) need the Manager role or higher (`verify_server_forensics_write_access`, 0x000B000B; a Viewer is refused after sign-in and membership and before the licence check, the body and the agent: VEZHA-104, which was a MEDIUM bug: any member, a Viewer included, could change watches on the customer's host and start a 30-day log scan), EXCEPT the three that can blind file-integrity monitoring: watch update (an update with excludes `**` is a delete), watch delete and baseline reset need Admin or Owner (`verify_server_integrity_admin_access`, 0x000B000E, its own text; the Manager gets the 403 there, the Viewer gets it too, and nothing is sent to the agent: VEZHA-211). That split is a DEFAULT of the product owner (separation of duties: whoever creates watches and runs snapshots cannot also switch the monitoring off), documented in TESTING.md and reverted by changing the helper of three handlers; Manager keeps create, snapshot run, diff start / delete and forensic start / delete, as for service and container control (VEZHA-137), because those only add monitoring or remove temporary derived files the agent reaps itself. An allowed, successful call now leaves one audit row, unless the agent reports in its reply that it refused (`ok: false` with an `error`, or a bare `error`; the agent sends those as a success, so the reply is passed through but nothing is recorded) (IntegrityWatchCreate / IntegrityWatchUpdate / IntegrityWatchDelete / IntegrityBaselineReset / IntegritySnapshotRun / IntegrityDiffStart / IntegrityDiffDelete / ForensicReportStart / ForensicReportDelete: `audit_log rows 3 -> 4` in the owner's cases); a denied call writes none, like every refusal of this API. The READ routes (list, get, status, snapshots, chunks) were left membership-only by VEZHA-104 and are gated by the next entry (VEZHA-216). Proof: the matrices and the dedicated tests of suite 5 (VEZHA-104)",
     ),
     (
         "matrix_get_forensic_report / matrix_get_forensic_chunk / matrix_get_integrity_watches / matrix_get_integrity_watch / matrix_get_integrity_snapshots / matrix_get_integrity_diff / matrix_get_integrity_diff_chunk",
@@ -185,10 +185,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     (
         "create_alert_rule_accepts_a_group_of_another_cluster / create_alert_rule_accepts_a_group_that_does_not_exist / update_alert_rule_moves_it_into_a_group_it_may_not_see / alert_eval::tests::a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules / create_alert_rule_accepts_a_target_user_outside_the_cluster",
         "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test (VEZHA-108)",
-    ),
-    (
-        "alert_eval::tests::a_filter_that_is_not_a_string_map_matches_everything / alert_eval::tests::a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all",
-        "the dimension filter fails OPEN: dimensionFilterJson is stored as free text, and invalid JSON, a non-object, or an object with a non-string value ({\"core\": 1}) is treated as 'no filter', so a rule meant for one mount or core fires for every label set. Proven by the evaluator tests (VEZHA-109)",
     ),
     (
         "alert_eval::tests::one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown",
@@ -630,6 +626,10 @@ const DIFF_REPORT: &str =
 const DIFF_CHUNK: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk";
 
 const RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}"#;
+/// VEZHA-109: a filter that is not a JSON object of strings (the `key=value` spelling).
+const MALFORMED_FILTER_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"disk.used_pct","dimensionFilterJson":"mount=/","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#;
+const MALFORMED_FILTER_UPDATE_BODY: &str = r#"{"dimensionFilterJson":"mount=/"}"#;
+const VALID_FILTER_UPDATE_BODY: &str = r#"{"dimensionFilterJson":"{\"mount\":\"/data\"}"}"#;
 const MINIMAL_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":0,"critEnabled":false}"#;
 const UPDATE_RULE_BODY: &str =
     r#"{"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}"#;
@@ -657,6 +657,14 @@ const P_GROUPS: (&str, &str) = (
 const P_GROUPED_RULES: (&str, &str) = (
     "rules attached to a group",
     "SELECT count(*) FROM alert_rules WHERE group_id IS NOT NULL",
+);
+const P_MALFORMED_FILTER_RULES: (&str, &str) = (
+    "rules with the malformed filter `mount=/`",
+    "SELECT count(*) FROM alert_rules WHERE dimension_filter_json = 'mount=/'",
+);
+const P_VALID_FILTER_RULES: (&str, &str) = (
+    "rules with the filter {\"mount\":\"/data\"}",
+    "SELECT count(*) FROM alert_rules WHERE dimension_filter_json = '{\"mount\":\"/data\"}'",
 );
 const P_FAVORITES: (&str, &str) = (
     "process favorites",
@@ -785,6 +793,14 @@ fn memory_cases() -> Vec<Case> {
         case("create_alert_rule_in_memory_unknown_cluster", "POST", RULES)
             .bearer_of(user)
             .json(RULE_BODY),
+        // VEZHA-109: the filter is checked before any lookup, so the answer is 400 even here
+        case(
+            "create_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
+            "POST",
+            RULES,
+        )
+        .bearer_of(user)
+        .json(MALFORMED_FILTER_RULE_BODY),
         case(
             "list_cluster_alert_rules_in_memory_unknown_cluster",
             "GET",
@@ -794,6 +810,13 @@ fn memory_cases() -> Vec<Case> {
         case("update_alert_rule_in_memory_unknown_rule", "PUT", RULE)
             .bearer_of(user)
             .json(UPDATE_RULE_BODY),
+        case(
+            "update_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
+            "PUT",
+            RULE,
+        )
+        .bearer_of(user)
+        .json(MALFORMED_FILTER_UPDATE_BODY),
         case("delete_alert_rule_in_memory_unknown_rule", "DELETE", RULE).bearer_of(user),
         case("list_groups_in_memory_is_empty", "GET", GROUPS).bearer_of(user),
         case("get_group_in_memory_is_not_found", "GET", GROUP).bearer_of(user),
@@ -1015,6 +1038,11 @@ fn rule_cases() -> Vec<Case> {
                 "alert rules of cluster B",
                 "SELECT count(*) FROM alert_rules WHERE cluster_id = '{other_cluster_id}'",
             )]),
+        case("create_alert_rule_malformed_dimension_filter_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(MALFORMED_FILTER_RULE_BODY)
+            .own_db()
+            .probes(&[P_RULES_A, P_AUDIT, P_MALFORMED_FILTER_RULES]),
         case("create_alert_rule_invalid_target_user_id", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false,"targetUserId":"nobody"}"#)
@@ -1037,6 +1065,16 @@ fn rule_cases() -> Vec<Case> {
             .json(UPDATE_RULE_BODY)
             .own_db()
             .probes(&[P_RULES]),
+        case("update_alert_rule_malformed_dimension_filter_is_rejected", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(MALFORMED_FILTER_UPDATE_BODY)
+            .own_db()
+            .probes(&[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES]),
+        case("update_alert_rule_valid_dimension_filter_is_accepted", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(VALID_FILTER_UPDATE_BODY)
+            .own_db()
+            .probes(&[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES]),
         case("update_alert_rule_empty_body_changes_nothing", "PUT", RULE)
             .bearer_of(Owner)
             .json("{}")
@@ -2371,6 +2409,23 @@ fn write_matrices() -> Vec<Matrix> {
                 "rules with warn threshold 65",
                 "SELECT count(*) FROM alert_rules WHERE warn_threshold = 65",
             )],
+        ),
+        // VEZHA-109 QA: the filter check comes after the token and before every lookup, so a
+        // caller without a token, a blocked or a deleted user is refused as before, and everyone
+        // else (an outsider of the cluster included) is told only that the filter is malformed
+        write_matrix(
+            "post_alert_rule_with_a_malformed_filter",
+            "POST",
+            RULES,
+            Some(MALFORMED_FILTER_RULE_BODY),
+            &[P_RULES, P_MALFORMED_FILTER_RULES],
+        ),
+        write_matrix(
+            "put_alert_rule_with_a_malformed_filter",
+            "PUT",
+            RULE,
+            Some(MALFORMED_FILTER_UPDATE_BODY),
+            &[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES],
         ),
         write_matrix("delete_alert_rule", "DELETE", RULE, None, &[P_RULES]),
         write_matrix(
