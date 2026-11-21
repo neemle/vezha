@@ -26,6 +26,7 @@ import {
   getApiErrorMessage,
   parseRetryAfterSeconds,
 } from '../../core/utils/type-guards';
+import { escapeHtml } from '../../core/utils/escape-html';
 import {
   CODE_USED_UP_CODE,
   RESEND_GUARD_CODE,
@@ -407,7 +408,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   onDelete(channel: NotificationChannel): void {
     this.modal.confirm({
       nzTitle: 'Delete Channel',
-      nzContent: `Are you sure you want to delete this ${channel.type} channel?`,
+      nzContent: `Are you sure you want to delete this ${escapeHtml(channel.type)} channel?`,
       nzOkText: 'Delete',
       nzOkDanger: true,
       nzOnOk: () => {

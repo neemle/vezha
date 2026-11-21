@@ -31,6 +31,7 @@ import { ProcessFavoriteService } from '../../core/api/process-favorite.service'
 import { ProcessFavorite } from '../../core/models/alert-rule.model';
 import { ClosedStreamExplainer } from '../../core/services/closed-stream-explainer';
 import { Server } from '../../core/models/server.model';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 export interface ProcessEntry {
   pid: number;
@@ -249,10 +250,10 @@ export class ProcessListComponent implements OnInit, OnDestroy {
       nzContent: `
         <p>Mark this process as a favorite so it always appears in telemetry
         and can be used in alert rules.</p>
-        <p><strong>Cmdline pattern:</strong> <code>${this.escapeHtml(pattern)}</code></p>
+        <p><strong>Cmdline pattern:</strong> <code>${escapeHtml(pattern)}</code></p>
         <p><label>Display name:
           <input id="fav-display-name" class="ant-input"
-                 value="${this.escapeHtml(displayNameInput)}"
+                 value="${escapeHtml(displayNameInput)}"
                  style="width:100%;margin-top:4px" />
         </label></p>`,
       nzOkText: 'Add Favorite',
@@ -305,15 +306,6 @@ export class ProcessListComponent implements OnInit, OnDestroy {
       next: (favs) => this.favorites.set(favs),
       error: () => {},
     });
-  }
-
-  private escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   readonly sortByPid = (a: ProcessEntry, b: ProcessEntry): number => a.pid - b.pid;

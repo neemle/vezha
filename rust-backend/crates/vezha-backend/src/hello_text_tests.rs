@@ -2,8 +2,8 @@
 //! `grpc_ingress_tests::hello_text_db_tests`.
 
 use super::hello_text::{
-    AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, sanitize_hello_text,
-    stored_hello_text,
+    AGENT_VERSION_MAX_BYTES, HOSTNAME_MAX_BYTES, OTHER_TEXT_MAX_BYTES, SERVER_LABEL_MAX_BYTES,
+    sanitize_hello_text, stored_hello_text,
 };
 
 #[test]
@@ -13,6 +13,8 @@ fn the_documented_limits_are_the_agreed_numbers() {
     assert_eq!(HOSTNAME_MAX_BYTES, 253);
     assert_eq!(AGENT_VERSION_MAX_BYTES, 64);
     assert_eq!(OTHER_TEXT_MAX_BYTES, 128);
+    // an admin's rename (name, alias) is held to the same bound as the hostname it replaces
+    assert_eq!(SERVER_LABEL_MAX_BYTES, 253);
 }
 
 #[test]

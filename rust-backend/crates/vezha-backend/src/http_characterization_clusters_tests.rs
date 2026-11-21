@@ -1078,6 +1078,26 @@ fn server_cases() -> Vec<Case> {
         .bearer_of(ClusterAdmin)
         .json(r#"{"alias":""}"#)
         .own_db(),
+        // VEZHA-169: an admin's name and alias are bounded (253 bytes) and cleaned like the text
+        // an agent sends: cut, never rejected (over 300 characters each below)
+        case(
+            "update_server_oversized_name_and_alias_are_cut_to_253_bytes",
+            "PUT",
+            SERVER,
+        )
+        .bearer_of(Owner)
+        .json(
+            r#"{"name":"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn","alias":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .own_db(),
+        case(
+            "update_server_name_and_alias_lose_control_and_bidi_characters",
+            "PUT",
+            SERVER,
+        )
+        .bearer_of(Owner)
+        .json("{\"name\":\"  web\u{202e}\\n-\\u00001\\t<b>x</b> \",\"alias\":\"\\u0000al\\nias\u{202e}\"}")
+        .own_db(),
         case("update_server_empty_body_changes_nothing", "PUT", SERVER)
             .bearer_of(Owner)
             .json("{}")

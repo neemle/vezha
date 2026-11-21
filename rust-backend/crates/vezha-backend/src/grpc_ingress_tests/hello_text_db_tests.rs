@@ -282,3 +282,83 @@ async fn a_signed_hello_whose_signed_fields_hold_control_characters_is_admitted_
         .get(0);
     assert_eq!(stored, None, "a refused hello stores nothing");
 }
+
+/// VEZHA-169 / QA: the text an agent sends about itself is never written to the log, in any
+/// shape (raw, or after it was cleaned), on the accepted AND the refused paths. The capture is the
+/// process-wide one of `enrolment_otp_tests` (warnings and errors only: a value echoed at a lower
+/// level is not caught, and the code has no such log). A rejected hello is the positive control:
+/// it DOES log (the server id), so an empty capture would not pass for "nothing leaked".
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_text_an_agent_sends_is_never_written_to_the_log() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let ingress = Ingress::start(&world.app.state).await;
+
+    // every value carries CANARY169 so that one search covers the raw and the cleaned shapes
+    let dirty = |field: &str| {
+        format!(
+            "CANARY169-{field}\n\u{0}\u{202e}<b>x</b>{}",
+            "z".repeat(500)
+        )
+    };
+
+    // a join that is accepted
+    let (name, _, _) = joined(&world, &client, &dirty("host-ok"), &dirty("os-ok")).await;
+    assert!(
+        name.starts_with("CANARY169-host-ok"),
+        "the join stored the clean text: {name}"
+    );
+    // a join that is refused (wrong code): the text is not even read, and not logged
+    let main = world.id("c_main");
+    world.seed_join_otp("c_main", "333333", FUTURE).await;
+    let mut refused = join_request(main, "999999");
+    refused.hostname = dirty("host-refused");
+    refused.os = dirty("os-refused");
+    refused.os_version = dirty("osver-refused");
+    refused.arch = dirty("arch-refused");
+    assert!(client.join_with_otp(refused).await.is_err());
+
+    // a hello that is admitted, with dirty text in every field (stored and not stored)
+    let mut hello = hello_for(&world, "s_total");
+    hello.agent_version = dirty("version");
+    hello.arch = dirty("arch");
+    hello.hostname = dirty("hello-host");
+    hello.os = dirty("hello-os");
+    hello.os_version = dirty("hello-osver");
+    hello.proxy_type = dirty("proxy");
+    hello.local_ips = vec![dirty("ip")];
+    let _ = said(&world, &ingress, "s_total", hello).await;
+
+    // a hello that is refused (the server has an identity secret and the hello is unsigned)
+    let mut hello = hello_for(&world, "s_secret");
+    hello.agent_version = dirty("version-refused");
+    hello.arch = dirty("arch-refused");
+    hello.hostname = dirty("hello-host-refused");
+    let secret_id = world.id("s_secret");
+    reset_server_row(&world, secret_id).await;
+    let (outcome, _) = run_hello(&world, &ingress, hello, &[]).await;
+    match outcome {
+        HelloOutcome::Welcome(w) => {
+            assert_eq!(w.admission, grpc::AdmissionStatus::Rejected as i32)
+        }
+        other => panic!(
+            "an unsigned hello is answered with a rejected welcome: {}",
+            render_outcome(&world, &other, false)
+        ),
+    }
+
+    let captured = logs.text();
+    assert!(
+        captured.contains(&secret_id.to_string()),
+        "the positive control: the refused hello is logged with its server id, so the capture is live"
+    );
+    for line in captured.lines() {
+        assert!(
+            !line.contains("CANARY169"),
+            "agent text reached the log: {line}"
+        );
+    }
+}

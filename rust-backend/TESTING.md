@@ -1662,6 +1662,24 @@ unbounded behaviour in `grpc/enrollment_join_matrix` and `grpc/handshake_matrix`
 nz-modal string `nzContent` is rendered as HTML, so `server-list` escapes the name, hostname and
 agent version it puts there (spec `modals that name a server escape what the agent sent`).
 
+QA additions: (1) a string `nzContent` of `modal.confirm` (and a string `nzTitle` of a modal, and the
+string of a `message`) is rendered with `[innerHTML]` by ng-zorro 21, so every server-, cluster-,
+user- or agent-supplied value put into one goes through the ONE helper
+`frontend/src/app/core/utils/escape-html.ts` (spec `escape-html.spec.ts`; the five private copies are
+gone): `cluster-list`, `cluster-detail`, `admin-customers` (e-mail, also as the `{{email}}` parameter of
+the translated confirmations), `channel-list` (channel type) and the agent-reported error of the
+container and service actions now escape, each with a spec. Angular's own sanitiser still strips
+scripts and event handlers from `[innerHTML]`, so the leak was markup injection, not script
+execution; the escape makes the text show as typed. (2) The `PUT .../servers/{id}` rename is bounded
+by the same sanitiser (name and alias, 253 bytes, cut never refused; snapshot cases
+`update_server_oversized_name_and_alias_are_cut_to_253_bytes` and
+`update_server_name_and_alias_lose_control_and_bidi_characters`). (3) Test
+`the_text_an_agent_sends_is_never_written_to_the_log` captures the process-wide warning log
+(`enrolment_otp_tests::capture_warnings`) over a join and a hello that carry a distinctive dirty text
+on the accepted and the refused paths and asserts no line holds it (the refused hello is the positive
+control: its line is there). Not covered: a value echoed at info or debug level (the capture is
+warn and up).
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed

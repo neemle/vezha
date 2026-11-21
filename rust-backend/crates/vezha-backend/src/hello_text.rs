@@ -37,6 +37,9 @@ pub(crate) const HOSTNAME_MAX_BYTES: usize = 253;
 pub(crate) const AGENT_VERSION_MAX_BYTES: usize = 64;
 /// Any other free-text field that is stored (`os`, `arch`).
 pub(crate) const OTHER_TEXT_MAX_BYTES: usize = 128;
+/// A server name or alias an admin types in (`PUT .../servers/{id}`): the same bound as the
+/// hostname a server is first named after, so a rename cannot be longer than an enrolment.
+pub(crate) const SERVER_LABEL_MAX_BYTES: usize = 253;
 
 /// True for a character `sanitize_hello_text` drops.
 fn is_dropped(c: char) -> bool {
