@@ -555,7 +555,7 @@ async fn a_symlink_or_a_leftover_at_the_temp_name_is_replaced_and_never_written_
 
 // perform_upgrade as a whole: the install path comes from VEZHA_AGENT_INSTALL_PATH, which is
 // process-wide, and the "one upgrade at a time" slot is too, so these tests run one at a time.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn install_in(dir: &tempfile::TempDir) -> PathBuf {
     let install = dir.path().join("vezha-agent");

@@ -29,6 +29,8 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[cfg(test)]
+mod agent_download_tests;
+#[cfg(test)]
 mod agent_hub_tests;
 mod alert_eval;
 #[cfg(test)]
@@ -3287,6 +3289,38 @@ struct AppConfig {
     public_base_url: Option<String>,
     /// `INSECURE_DEV_UPGRADE_URL_FROM_HEADERS`, already false under `PRODUCTION`.
     dev_upgrade_url_from_headers: bool,
+    /// Any spelling of `PRODUCTION` says so (see [`PRODUCTION_KEYS`]).
+    production: bool,
+}
+
+/// What the start-up says about where the agents download their upgrade from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeBaseNotice {
+    /// `PUBLIC_BASE_URL` is set (info).
+    Configured,
+    /// `PUBLIC_BASE_URL` is set, but it is a plain `http` URL in a production deployment (warn):
+    /// the binary stays pinned by its SHA-256, but the network in between can read it and cut
+    /// the download.
+    PlainHttpInProduction,
+    /// No base, the development flag is on (warn).
+    DevHeaders,
+    /// No base: upgrades are refused (warn).
+    Unset,
+}
+
+fn upgrade_base_notice(
+    base: Option<&str>,
+    dev_upgrade_url_from_headers: bool,
+    production: bool,
+) -> UpgradeBaseNotice {
+    match base {
+        Some(base) if production && base.starts_with("http://") => {
+            UpgradeBaseNotice::PlainHttpInProduction
+        }
+        Some(_) => UpgradeBaseNotice::Configured,
+        None if dev_upgrade_url_from_headers => UpgradeBaseNotice::DevHeaders,
+        None => UpgradeBaseNotice::Unset,
+    }
 }
 
 /// Directory the agent binaries are served from (fixed in the image).
@@ -3375,6 +3409,7 @@ impl AppConfig {
             agent_binary_dir: PathBuf::from(AGENT_BINARY_DIR),
             public_base_url,
             dev_upgrade_url_from_headers,
+            production,
         })
     }
 }
@@ -3402,6 +3437,7 @@ async fn build_app_state_from(
         agent_binary_dir,
         public_base_url,
         dev_upgrade_url_from_headers,
+        production,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -3468,13 +3504,25 @@ async fn build_app_state_from(
         info!(%name, %sha, %size, "agent binary checksum computed");
     }
 
-    match (&public_base_url, dev_upgrade_url_from_headers) {
-        (Some(base), _) => info!(%base, "agent upgrades download from PUBLIC_BASE_URL"),
-        (None, true) => warn!(
+    match upgrade_base_notice(
+        public_base_url.as_deref(),
+        dev_upgrade_url_from_headers,
+        production,
+    ) {
+        UpgradeBaseNotice::Configured => {
+            info!(base = ?public_base_url, "agent upgrades download from PUBLIC_BASE_URL")
+        }
+        UpgradeBaseNotice::PlainHttpInProduction => warn!(
+            base = ?public_base_url,
+            "PUBLIC_BASE_URL is a plain http URL in a production deployment: the agent binary is \
+             still pinned by its SHA-256, but the network between the agent and the backend can read \
+             it and cut the download; use https"
+        ),
+        UpgradeBaseNotice::DevHeaders => warn!(
             "PUBLIC_BASE_URL is not set and INSECURE_DEV_UPGRADE_URL_FROM_HEADERS is on: the agent \
              download URL follows the request's X-Forwarded-Host / Host header (development only)"
         ),
-        (None, false) => warn!(
+        UpgradeBaseNotice::Unset => warn!(
             "PUBLIC_BASE_URL is not set: agent upgrades are refused until it is (the download URL \
              is never taken from a request header)"
         ),
@@ -3909,25 +3957,58 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str
 async fn serve_agent_download(
     axum::extract::Path(filename): axum::extract::Path<String>,
 ) -> Response {
+    agent_download_response(Path::new(AGENT_BINARY_DIR), &filename).await
+}
+
+/// The size of one read of an agent binary being served.
+const AGENT_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A regular file opened for serving, with its size; a missing file, a directory or anything
+/// else that is not a file is `None`.
+async fn open_regular_file(path: &Path) -> Option<(tokio::fs::File, u64)> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then_some((file, meta.len()))
+}
+
+/// The unauthenticated download of an agent binary (VEZHA-225): the file is STREAMED, a chunk
+/// at a time, with its `Content-Length`; it is never read into memory as a whole (the binary is
+/// about 190 MB, and reading it per request let a few parallel requests cost the backend
+/// gigabytes).
+async fn agent_download_response(base: &Path, filename: &str) -> Response {
     // Validate filename: only allow known agent binary names
-    if !AGENT_BINARY_FILENAMES.contains(&filename.as_str()) {
+    if !AGENT_BINARY_FILENAMES.contains(&filename) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let base = PathBuf::from("/app/downloads");
-
     // Serve .sfx (self-extracting) if available, otherwise raw binary
     let sfx_path = base.join(format!("{filename}.sfx"));
-    let (bytes, serve_name) = if let Ok(b) = tokio::fs::read(&sfx_path).await {
-        (b, format!("{filename}.sh"))
-    } else if let Ok(b) = tokio::fs::read(base.join(&filename)).await {
-        (b, filename.clone())
+    let ((file, len), serve_name) = if let Some(opened) = open_regular_file(&sfx_path).await {
+        (opened, format!("{filename}.sh"))
+    } else if let Some(opened) = open_regular_file(&base.join(filename)).await {
+        (opened, filename.to_string())
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let mut response = bytes.into_response();
+    // One chunk in memory at a time; a read error ends the body (the client sees a short body).
+    let chunks = stream::unfold(Some(file), |state| async move {
+        use tokio::io::AsyncReadExt;
+        let mut file = state?;
+        let mut buf = vec![0u8; AGENT_DOWNLOAD_CHUNK_BYTES];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(bytes::Bytes::from(buf)), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+
+    let mut response = Response::new(axum::body::Body::from_stream(chunks));
     let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),

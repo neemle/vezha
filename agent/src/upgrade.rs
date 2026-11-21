@@ -75,9 +75,13 @@ pub async fn perform_upgrade(
     tracing::info!("Install path: {}", install_path.display());
 
     // 2. Download the new binary next to the install path
-    let tmp_path = install_path.with_extension("new");
+    let tmp_path = upgrade_temp_path(&install_path);
     // Clean up any leftover from a previous failed attempt
     let _ = fs::remove_file(&tmp_path);
+    // The downloaded file goes with this guard unless the swap succeeds: a failure after the
+    // download (signature, permissions, the swap) leaves no verified-looking binary next to the
+    // install (the download removes its own file on its own failures).
+    let mut tmp_guard = RemoveOnDrop::new(&tmp_path);
     // 3. Download (bounded, streamed, hashed as it arrives) and verify SHA256
     let actual_sha = download_verified(
         url,
@@ -90,7 +94,6 @@ pub async fn perform_upgrade(
     // 4. Verify Ed25519 signature over the SHA256 bytes (when enforced).
     if !SIGNING_PUBKEY_HEX.is_empty() {
         if let Err(e) = verify_signature(&actual_sha, signature_b64) {
-            let _ = fs::remove_file(&tmp_path);
             return Err(format!("signature verification failed: {e}").into());
         }
         tracing::info!("agent binary signature verified");
@@ -105,6 +108,7 @@ pub async fn perform_upgrade(
 
     // 6. Platform-specific swap
     swap_binary(&install_path, &tmp_path)?;
+    tmp_guard.keep();
 
     tracing::info!("Binary swapped. Restarting service shortly...");
     // Keep the slot until the process is gone: no second upgrade in the meantime.
@@ -120,6 +124,35 @@ pub async fn perform_upgrade(
         std::process::exit(0);
     });
     Ok(())
+}
+
+/// Where an upgrade downloads the new binary: next to the install (the swap is a rename inside
+/// one directory), named `<install>.new`.
+fn upgrade_temp_path(install: &Path) -> PathBuf {
+    install.with_extension("new")
+}
+
+/// Remove the `<install>.new` an upgrade that died half way (a crash, a power cut, a kill during
+/// the download) left next to `install`: up to the size cap of the download, and nothing ever
+/// reads it again. Returns whether a file was removed. A link at that name is removed, never its
+/// target.
+fn sweep_stale_download(install: &Path) -> bool {
+    fs::remove_file(upgrade_temp_path(install)).is_ok()
+}
+
+/// At start-up (`run`, `service`): sweep what an interrupted upgrade left next to the install.
+/// The file is only ever written by an upgrade of this agent, whose process is gone when a new one
+/// starts; if a second agent process happens to be mid-download, its upgrade fails (its rename finds
+/// no file) and nothing is installed.
+pub fn cleanup_stale_download() {
+    if let Ok(install) = resolve_install_path() {
+        if sweep_stale_download(&install) {
+            tracing::info!(
+                "removed the leftover {} of an interrupted upgrade",
+                upgrade_temp_path(&install).display()
+            );
+        }
+    }
 }
 
 /// Windows: delete the `.old` binary a previous auto-update renamed

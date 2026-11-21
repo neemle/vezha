@@ -240,7 +240,12 @@ the **server's own configuration**, never from the request that asked for the up
 - `PUBLIC_BASE_URL` may use `http`: the binary is pinned by the SHA-256 the backend sends over
   the agent's own channel, so a changed download is refused, but a plain-`http` base lets the
   network between the agent and the backend read the binary and cut the download. Use `https`
-  in production.
+  in production: with `PRODUCTION` set and a plain-`http` base the backend logs a warning once at
+  start-up (it does not refuse to start).
+- The backend serves the binary by streaming it from disk (a chunk at a time, with its
+  `Content-Length`), never reading the whole file into memory per request. The agent removes the
+  `<install>.new` file an interrupted upgrade (a crash or a kill during the download) left next to
+  its binary when it starts.
 
 ---
 
