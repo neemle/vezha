@@ -8,7 +8,7 @@ GET /api/clusters/{cluster_id}/incidents/{incident_id}
   owner           200
   Admin           200
   Manager         200
-  Viewer          200
+  Viewer          404 0x00040005 incident not found
   outsider        403 0x00040007 incident access denied
   blocked         403 0x00010017 account has been blocked
   deleted         403 0x00010016 account has been deleted
