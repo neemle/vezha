@@ -1889,6 +1889,95 @@ negative test. (3) A right code that is the LAST allowed attempt (the fifth) and
 locked on the retry (the retried check finds `attempts >= 5`): the same lock-out as before this change, bounded
 by one lost answer per code.
 
+### Agent ingress: hello deadline, linger and per-peer stream limits (VEZHA-170)
+
+`src/ingress_guard.rs` (module comment) and `AgentControlGrpcService::agent_stream`. Before it, a stream that never
+said hello and a stream whose hello was rejected were held for ever (40 of 40 still open after an hour of stream time;
+the old pinned test `connections_that_never_authenticate_are_never_timed_out_and_not_limited`, now
+`forty_silent_connections_and_forty_rejected_streams_are_all_closed_after_an_hour`). Now: `HELLO_TIMEOUT` 10 s
+(`DEADLINE_EXCEEDED`), `REJECT_LINGER` 3 s (the rejected `Welcome` is delivered, then the stream ends cleanly),
+`MAX_UNAUTHENTICATED_STREAMS_PER_PEER` 32 and `MAX_STREAMS_PER_PEER` 512 admitted streams, the excess refused with
+`RESOURCE_EXHAUSTED`. The peer is `ClientIpPolicy::limit_key` (the trusted-proxy rule of VEZHA-209 / VEZHA-230: with
+`TRUSTED_PROXY_COUNT` 0 behind a proxy, or with the client entry missing, a caller has NO per-peer limit; the deadline and
+the linger apply to everybody). The total limit is checked when the hello is admitted and lets through a hello for a server
+that is online (the agent reconnecting over its own stale stream replaces it, `AgentHub` eviction unchanged).
+
+- No database, in every `cargo test`: `ingress_guard_tests.rs` (the limits, the permit given back on every way out including
+  a panic, two peers do not share a limit, the numbers, the environment, the peer key for every proxy count).
+- Database tier, `grpc_ingress_tests.rs`, on the paused clock (`jump_clock`; a test waits for `IngressGuard::stats` to show
+  the stream is held before it moves the clock, because the hello clock starts when the handler does): the silent
+  connection at 9 s and 11 s, the rejected stream's reason and close, 40 + 40 after an hour with the limits off, the
+  unauthenticated limit and its slots coming back, rejected streams counting while they linger, the per-peer and
+  trusted-proxy cases, the total limit, the reconnect over a stale stream at the limit, and every exit path leaving the
+  counters at zero.
+- Planted failures that these catch (run once, not kept): no deadline, the unauthenticated limit off, the total limit off, a
+  rejected stream held for ever, a permit not released on the hello-timeout path, the reject path and the registered path.
+- QA additions (`qa_*` in `grpc_ingress_tests.rs`, `src/raw_h2.rs`): `raw_h2` is a hand-written h2c client (preface, SETTINGS,
+  HPACK literals, DATA frames), so a test decides WHEN every byte of the call leaves. The hello deadline is ONE instant for the
+  whole handshake: a valid hello dribbled one byte per second is cut at about 10 s (the deadline is not reset per byte or per
+  frame), half a hello then silence is cut, and the admission (the pooled connection and the queries behind the hello) is under
+  the same deadline (a database that does not answer ends the stream with `DEADLINE_EXCEEDED`, `[0x000C0013] hello not admitted
+  in time`, instead of holding the slot). A valid hello followed by no traffic stays registered (the h2 keep-alive's job). Every
+  kind of rejected hello (unknown server, not a UUID, identity proof missing, bad HMAC) is delivered and then closed. A client
+  with `INITIAL_WINDOW_SIZE` 0 (cannot be written to) gives its slot back at the linger bound. IPv6 clients of one /64 share a
+  limit and an IPv4-mapped address is the IPv4 address. A thousand connections of every exit leave the counters and the table
+  empty. The key risk is pinned in both directions: with the DEFAULT limits and `TRUSTED_PROXY_COUNT` unset behind a proxy
+  (every call carries `X-Forwarded-For`) 40 silent calls of one attacker do not use up any allowance of the agents behind the
+  same proxy; with the count set the attacker is limited to 32 and the others are not; and the residual case (count 0 and NO
+  `X-Forwarded-For`, so the TCP peer is the same for everybody) is pinned as it is: 32 silent calls lock the peer's other calls
+  out for the 10 s of the deadline.
+- Embedded gRPC (`start_embedded_grpc`, the `business-api` process that also serves the agent stream) reads the same
+  `INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER` / `INGRESS_MAX_STREAMS_PER_PEER` overrides (a bad value stops the start) and takes
+  the peer rule from the HTTP API's `TRUSTED_PROXY_COUNT`; only that wiring is not covered by a test of its own (the parsing is,
+  in `ingress_guard_tests.rs`).
+- OWNER ACTION (production; `stack/` is an owner-only area and this ticket does NOT change it): set
+  `VEZHA_TRUSTED_PROXY_COUNT=1` and uncomment the line on the ingress service, otherwise only the hello deadline and the
+  linger apply; per-peer limits are inactive without it. The exact change for `stack/stack.yml`, in the `environment:` of the
+  `ingress` service (after `NATS_URL: ${VEZHA_NATS_URL}`), as the dev wrote it (commented out, the same form as the
+  `business-api` and `enrollment` lines; uncomment together with `VEZHA_TRUSTED_PROXY_COUNT` in `stack/stack.env`):
+
+  ```yaml
+        # VEZHA-170: the ingress closes a stream that sends no hello within 10 s and a rejected stream
+        # within 3 s, and limits the streams of one client address (32 not yet admitted, 512
+        # admitted; INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER / INGRESS_MAX_STREAMS_PER_PEER
+        # change them, 0 = no limit). The per-address limits need TRUSTED_PROXY_COUNT here: without it
+        # a call that comes through Traefik is not limited per address (only the 10 s deadline
+        # applies). Uncomment together with VEZHA_TRUSTED_PROXY_COUNT in stack.env.
+        # TRUSTED_PROXY_COUNT: ${VEZHA_TRUSTED_PROXY_COUNT}
+  ```
+
+  The text for `stack/DEPLOY.md`: in the trusted-proxy paragraph, replace "The `ingress` gRPC service is not covered by this
+  setting; it reads the forwarded header on its own (geo-blocking of agents)." by "The `ingress` gRPC service reads the
+  forwarded header on its own for geo-blocking of agents (unchanged), and reads `TRUSTED_PROXY_COUNT` for the per-address stream
+  limits below (VEZHA-170).", and add this subsection after it:
+
+  > ### Agent ingress: hello deadline and per-address stream limits (VEZHA-170)
+  >
+  > The `ingress` service no longer holds a stream that says nothing or whose hello was rejected:
+  >
+  > - a stream that has not sent its hello within **10 s** is ended with `DEADLINE_EXCEEDED`;
+  > - a stream whose hello was **rejected** gets its `Welcome` with the reason and is closed within **3 s**;
+  > - one client address may have at most **32** streams that are not admitted yet (waiting for the hello, being admitted,
+  >   lingering after a rejection) and at most **512** admitted streams; the excess is refused at once with
+  >   `RESOURCE_EXHAUSTED`. An agent that reconnects while the server still holds its old stream replaces that stream and is
+  >   not counted against the limit. An IPv6 client counts as its /64.
+  >
+  > | Variable | Default | Description |
+  > |---|---|---|
+  > | `INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER` | `32` | Streams of one client address that have not been admitted yet. `0` = no limit. Whole number 0-1000000. |
+  > | `INGRESS_MAX_STREAMS_PER_PEER` | `512` | Admitted streams of one client address (raise it when more than 512 agents share one address, for example behind one NAT). `0` = no limit. |
+  >
+  > The two limits need `TRUSTED_PROXY_COUNT` on the `ingress` service (uncomment the line in the `ingress` `environment:` of
+  > `stack.yml`). Without it, behind Traefik, a call that carries `X-Forwarded-For` cannot be told apart from the others (every
+  > client has Traefik's address) and is **not limited per address**: only the 10 s hello deadline and the 3 s linger protect the
+  > ingress. The service logs that at start and, at most every 10 minutes, while it happens. A value that is not a whole number
+  > in range stops the service at start.
+
+  Choose the count with care: a count higher than the real number of hops leaves a call with no entry to key on (no per-peer
+  limit); a count lower than the real number keys every client on the proxy in front of Traefik (one shared limit). Traefik facing
+  the clients directly = 1; a CDN in front that Traefik trusts = 2. Until the owner does this only the 10 s hello deadline and
+  the 3 s linger apply.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`

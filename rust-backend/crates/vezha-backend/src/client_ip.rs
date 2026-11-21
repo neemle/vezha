@@ -97,6 +97,28 @@ impl WarnGate {
     }
 }
 
+/// Why a caller cannot be told apart from the others (see [`ClientIpPolicy::limit_key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndistinctPeer {
+    /// `TRUSTED_PROXY_COUNT` is 0 and the call carries `X-Forwarded-For`: a proxy is in front.
+    ForwardedHeaderWithoutTrust,
+    /// `TRUSTED_PROXY_COUNT` is N >= 1 and the Nth entry from the right cannot be found.
+    ClientEntryNotFound,
+    /// No address at all.
+    NoAddress,
+}
+
+impl IndistinctPeer {
+    /// A fixed word for a log line.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            IndistinctPeer::ForwardedHeaderWithoutTrust => "forwarded-header-without-trust",
+            IndistinctPeer::ClientEntryNotFound => "client-entry-not-found",
+            IndistinctPeer::NoAddress => "no-address",
+        }
+    }
+}
+
 /// The trust decision of one running process: how many proxies stand in front of it, and the
 /// memory of the last warnings (the setting looks missing; a request has no peer).
 pub(crate) struct ClientIpPolicy {
@@ -145,15 +167,38 @@ impl ClientIpPolicy {
         peer: Option<IpAddr>,
         now: Instant,
     ) -> Option<String> {
-        if self.trusted_proxy_count == 0 && headers.contains_key(FORWARDED_FOR) {
-            if self.indistinct_peer_gate.due(now) {
-                let occurrence = self
-                    .indistinct_peer_warnings_logged
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                warn!(occurrence, "{INDISTINCT_PEER_WARNING}");
+        match self.limit_key(headers, peer) {
+            Ok(key) => Some(key),
+            Err(IndistinctPeer::NoAddress) => None,
+            Err(reason) => {
+                if self.indistinct_peer_gate.due(now) {
+                    let occurrence = self
+                        .indistinct_peer_warnings_logged
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
+                    match reason {
+                        IndistinctPeer::ForwardedHeaderWithoutTrust => {
+                            warn!(occurrence, "{INDISTINCT_PEER_WARNING}")
+                        }
+                        _ => warn!(occurrence, "{UNRESOLVED_PEER_WARNING}"),
+                    }
+                }
+                None
             }
-            return None;
+        }
+    }
+
+    /// The decision behind [`Self::failure_limit_key`], without the logging (which is the
+    /// caller's, each limit has its own words): the key of a per-peer limit, or why this caller
+    /// cannot be told apart from the others (the enrolment limit of VEZHA-230 and the ingress
+    /// stream limits of VEZHA-170 share it, so both mean the same peer).
+    pub(crate) fn limit_key(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Result<String, IndistinctPeer> {
+        if self.trusted_proxy_count == 0 && headers.contains_key(FORWARDED_FOR) {
+            return Err(IndistinctPeer::ForwardedHeaderWithoutTrust);
         }
         if self.trusted_proxy_count >= 1 {
             // A trusted proxy stands in front: the client is the entry it wrote, nothing else.
@@ -161,19 +206,13 @@ impl ClientIpPolicy {
             // address: a count higher than the real number of hops, or a call that did not pass
             // the proxy) the TCP peer is the PROXY, the same for every caller, and keying on it
             // would make one bucket for everybody (VEZHA-230 QA). Skip the limit, say so.
-            let key = forwarded_for_hop(headers, self.trusted_proxy_count)
-                .map(|ip| throttle_key(&ip.to_string()));
-            if key.is_none() && self.indistinct_peer_gate.due(now) {
-                let occurrence = self
-                    .indistinct_peer_warnings_logged
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                warn!(occurrence, "{UNRESOLVED_PEER_WARNING}");
-            }
-            return key;
+            return forwarded_for_hop(headers, self.trusted_proxy_count)
+                .map(|ip| throttle_key(&ip.to_string()))
+                .ok_or(IndistinctPeer::ClientEntryNotFound);
         }
         self.resolve(headers, peer)
             .map(|ip| throttle_key(&ip.to_string()))
+            .ok_or(IndistinctPeer::NoAddress)
     }
 
     /// How many times the indistinct-peer warning was logged by this policy.
