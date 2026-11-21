@@ -1,7 +1,8 @@
-//! The four server role gates (`verify_server_admin_access` for the remote-control routes,
+//! The five server role gates (`verify_server_admin_access` for the remote-control routes,
 //! `verify_server_container_logs_access` for the container logs read: VEZHA-141,
 //! `verify_server_manager_access` for service / container control and image prune: VEZHA-137,
-//! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104)
+//! `verify_server_forensics_write_access` for the integrity and forensic write routes: VEZHA-104,
+//! `verify_server_forensics_read_access` for their seven read routes: VEZHA-216)
 //! against the documented ladder Owner > Admin > Manager > Viewer, on both storage paths.
 //!
 //! The HTTP characterization suites only reach these gates through the database tier, so the
@@ -23,7 +24,7 @@ enum Expect {
     /// from the container logs gate, which is Admin-level too.
     ManagerOnly,
     /// A member whose role is too low for all of them (Viewer, an unknown role): 0x000B0009,
-    /// 0x000B000C, 0x000B000A and 0x000B000B.
+    /// 0x000B000C, 0x000B000A, 0x000B000B and 0x000B000D.
     Neither,
     /// No access to the cluster at all: 0x00030022 from both.
     Outsider,
@@ -47,33 +48,50 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
         let manager = code_of(verify_server_manager_access(state, server, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, server, &case.auth).await);
-        let (want_admin, want_logs, want_manager, want_forensics) = match case.expect {
-            Expect::Both => (Ok(cluster), Ok(cluster), Ok(cluster), Ok(cluster)),
-            Expect::ManagerOnly => (
-                forbidden(0x000B0009),
-                forbidden(0x000B000C),
-                Ok(cluster),
-                Ok(cluster),
-            ),
-            Expect::Neither => (
-                forbidden(0x000B0009),
-                forbidden(0x000B000C),
-                forbidden(0x000B000A),
-                forbidden(0x000B000B),
-            ),
-            Expect::Outsider => (
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-                forbidden(0x00030022),
-            ),
-        };
+        let forensics_read =
+            code_of(verify_server_forensics_read_access(state, server, &case.auth).await);
+        let (want_admin, want_logs, want_manager, want_forensics, want_forensics_read) =
+            match case.expect {
+                Expect::Both => (
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                ),
+                Expect::ManagerOnly => (
+                    forbidden(0x000B0009),
+                    forbidden(0x000B000C),
+                    Ok(cluster),
+                    Ok(cluster),
+                    Ok(cluster),
+                ),
+                Expect::Neither => (
+                    forbidden(0x000B0009),
+                    forbidden(0x000B000C),
+                    forbidden(0x000B000A),
+                    forbidden(0x000B000B),
+                    forbidden(0x000B000D),
+                ),
+                Expect::Outsider => (
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                    forbidden(0x00030022),
+                ),
+            };
         assert_eq!(admin, want_admin, "admin gate for {}", case.label);
         assert_eq!(logs, want_logs, "container logs gate for {}", case.label);
         assert_eq!(manager, want_manager, "manager gate for {}", case.label);
         assert_eq!(
             forensics, want_forensics,
             "integrity / forensic write gate for {}",
+            case.label
+        );
+        assert_eq!(
+            forensics_read, want_forensics_read,
+            "integrity / forensic read gate for {}",
             case.label
         );
     }
@@ -85,9 +103,12 @@ async fn assert_gates(state: &AppState, server: Uuid, cluster: Uuid, cases: &[Ca
         let manager = code_of(verify_server_manager_access(state, unknown, &case.auth).await);
         let forensics =
             code_of(verify_server_forensics_write_access(state, unknown, &case.auth).await);
+        let forensics_read =
+            code_of(verify_server_forensics_read_access(state, unknown, &case.auth).await);
         assert_eq!(admin, logs, "unknown server, {}", case.label);
         assert_eq!(admin, manager, "unknown server, {}", case.label);
         assert_eq!(admin, forensics, "unknown server, {}", case.label);
+        assert_eq!(admin, forensics_read, "unknown server, {}", case.label);
         assert_eq!(
             admin.unwrap_err().0,
             StatusCode::NOT_FOUND,
@@ -203,6 +224,93 @@ async fn role_gates_follow_the_ladder_without_a_business_database() {
         serde_json::json!({ "path": "/srv" }),
     )
     .await;
+}
+
+/// The refusal of the integrity / forensic READ gate (VEZHA-216) is a 403 with a code and a text of
+/// its own: 0x000B000B says "change integrity watches or run forensic scans", which is not what a
+/// Viewer did on a read route, and no other gate may share the code.
+#[tokio::test]
+async fn the_forensics_read_gate_refuses_a_viewer_with_its_own_code_and_text() {
+    let app = TestApp::in_memory().await;
+    let state = app.state.clone();
+    let (owner, cluster, server, viewer) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    {
+        let mut store = state.store.write().await;
+        store.clusters.insert(
+            cluster,
+            Cluster {
+                id: cluster,
+                owner_id: owner,
+                name: "c".into(),
+                offline_threshold_seconds: 300,
+                metric_window_config_json: None,
+                selected_charts_json: None,
+                enabled_collectors_json: None,
+                created_at: datetime::now(),
+            },
+        );
+        store.servers.insert(
+            server,
+            Server {
+                id: server,
+                cluster_id: cluster,
+                name: "s".into(),
+                hostname: None,
+                os: None,
+                pinned_ip: None,
+                platform_paused: false,
+                ingest_mode: "Active".into(),
+                alias: None,
+                ip_stick_mode: false,
+                created_at: datetime::now(),
+                agent_version: None,
+                arch: None,
+                last_ip: None,
+                last_seen_at: None,
+                has_gui: None,
+            },
+        );
+        store
+            .cluster_members
+            .insert(cluster, HashMap::from([(viewer, "Viewer".to_string())]));
+    }
+    let denied = verify_server_forensics_read_access(&state, server, &caller(viewer, false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (denied.status, denied.code, denied.message.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            0x000B000D,
+            "Manager, Admin or Owner role required to read integrity watches, snapshots, diffs and forensic reports on a server"
+        )
+    );
+    let write = verify_server_forensics_write_access(&state, server, &caller(viewer, false))
+        .await
+        .unwrap_err();
+    assert_ne!(denied.code, write.code);
+    assert_ne!(denied.message, write.message);
+    // the lowest role that passes is Manager, not Admin
+    let manager = Uuid::new_v4();
+    state
+        .store
+        .write()
+        .await
+        .cluster_members
+        .get_mut(&cluster)
+        .unwrap()
+        .insert(manager, "Manager".to_string());
+    assert_eq!(
+        verify_server_forensics_read_access(&state, server, &caller(manager, false))
+            .await
+            .unwrap(),
+        cluster
+    );
 }
 
 /// The join and reconnect OTP routes (VEZHA-197) are cluster-level, not server-level, so they do

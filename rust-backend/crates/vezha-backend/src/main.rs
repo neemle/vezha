@@ -15124,7 +15124,9 @@ async fn forensic_status(
     AxumPath((_cluster_id, server_id, report_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // The report is a log analysis with client IPs and URLs: Manager or higher (VEZHA-216),
+    // decided before the licence, the id and anything sent to the agent.
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
@@ -15138,7 +15140,8 @@ async fn forensic_fetch(
     Query(query): Query<ForensicFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // The chunks ARE the report (client IPs and URLs): Manager or higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
@@ -15228,7 +15231,8 @@ async fn integrity_watch_list(
     AxumPath((_cluster_id, server_id)): AxumPath<(String, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // Watch configuration (watched directories, globs): Manager or higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     run_agent_json_command(&state, server_id, 34, HashMap::new()).await
 }
@@ -15267,7 +15271,7 @@ async fn integrity_watch_get(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?; // same char set as a report id
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
@@ -15361,7 +15365,7 @@ async fn integrity_snapshot_list(
     AxumPath((_cluster_id, server_id, watch_id)): AxumPath<(String, Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&watch_id)?;
     let params = HashMap::from([("watch_id".to_string(), watch_id)]);
@@ -15443,7 +15447,7 @@ async fn integrity_diff_status(
     )>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let params = HashMap::from([("report_id".to_string(), report_id)]);
@@ -15462,7 +15466,9 @@ async fn integrity_diff_fetch(
     Query(query): Query<IntegrityDiffFetchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require_user(&headers, &state).await?;
-    verify_server_access(&state, server_id, &auth).await?;
+    // The chunks ARE the diff (paths, sizes and hashes of the watched files): Manager or
+    // higher (VEZHA-216).
+    verify_server_forensics_read_access(&state, server_id, &auth).await?;
     require_total_license(&state, server_id).await?;
     validate_report_id(&report_id)?;
     let offset = query.offset.unwrap_or(0);
@@ -17606,8 +17612,9 @@ async fn verify_server_manager_access(
 /// code and text because that message is about services and docker.
 ///
 /// Call it right after `require_user`, before the licence check and before
-/// anything is sent to the agent. The read routes (list, get, status, chunk)
-/// stay on `verify_server_access`.
+/// anything is sent to the agent. The read routes of the same features (list,
+/// get, status, chunk) are held to the same level by
+/// `verify_server_forensics_read_access` (VEZHA-216).
 async fn verify_server_forensics_write_access(
     state: &AppState,
     server_id: Uuid,
@@ -17620,6 +17627,38 @@ async fn verify_server_forensics_write_access(
         cluster_role_rank("Manager"),
         0x000B000B,
         "Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server",
+    )
+    .await
+}
+
+/// Role gate for the READ routes of the directory-integrity and web-forensic
+/// features (VEZHA-216): forensic report status and chunk, integrity watch list
+/// and get, snapshot list, diff status and chunk. What the agent answers is
+/// the customer's web access-log analysis (client IPs and the URL paths they
+/// requested), the watch configuration (watched directories, include and
+/// exclude globs), snapshot metadata and file-level diffs (paths, sizes and
+/// SHA-256 hashes, never file contents), so a read-only Viewer is refused.
+/// Manager is the minimum, not Admin: a Manager may already start a scan and a
+/// diff and create watches (`verify_server_forensics_write_access`), and the
+/// status and chunk routes are how it reads back what it started. Same ladder,
+/// platform-admin and grant-holder rules and membership-first order as the
+/// write gate, with its own code and text because that message is about
+/// changing watches and running scans.
+///
+/// Call it right after `require_user`, before the licence check, before the
+/// ids are validated and before anything is sent to the agent.
+async fn verify_server_forensics_read_access(
+    state: &AppState,
+    server_id: Uuid,
+    auth: &AuthContext,
+) -> Result<Uuid, ApiError> {
+    verify_server_role(
+        state,
+        server_id,
+        auth,
+        cluster_role_rank("Manager"),
+        0x000B000D,
+        "Manager, Admin or Owner role required to read integrity watches, snapshots, diffs and forensic reports on a server",
     )
     .await
 }
