@@ -778,14 +778,18 @@ async fn a_refresh_that_cannot_read_the_owner_keeps_the_stream_until_it_can() {
         "the lookup failed: no policy, and the stream is not ended"
     );
     assert!(hub.is_online(case.server).await);
-    world
-        .exec("ALTER TABLE app_users RENAME COLUMN platform_paused_gone TO platform_paused")
-        .await;
+    // The owner is blocked BEFORE the column is back (TL of VEZHA-163): the refresh that failed
+    // above runs on its own task, and one that was still in flight when the column came back
+    // read an owner who was not yet blocked and sent a policy (flaky, 1 run in 3 on the merged
+    // tree). Whenever a refresh can read the owner again, the owner is already out.
     world
         .exec(&format!(
             "UPDATE app_users SET blocked_at = NOW() WHERE id = '{}'",
             case.owner
         ))
+        .await;
+    world
+        .exec("ALTER TABLE app_users RENAME COLUMN platform_paused_gone TO platform_paused")
         .await;
     jump_clock(Duration::from_secs(30)).await;
     match stream.next(STEP).await {
