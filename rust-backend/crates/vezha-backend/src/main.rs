@@ -6129,17 +6129,23 @@ async fn get_server(
 
 /// Every error of the source chain of `err`, as its `Display`, joined with `: ` (VEZHA-229). The
 /// `Display` of a `tokio_postgres::Error` alone is only `db error`: the server's message is its
-/// cause. A `DbError` displays its severity and message only, never the detail (the failing row,
-/// the offending key), so a log line made of this never carries the value of a column.
+/// cause. The `Display` of a `DbError` is its severity and message FOLLOWED BY its `DETAIL` and
+/// `HINT` lines (tokio-postgres 0.7.18), and the detail of a constraint failure carries the failing
+/// row or key (`Key (otp)=(123456) already exists`, `Failing row contains (..., 123456, ...)`): a
+/// log line made of the plain `Display` would print a code. A `DbError` is therefore written as its
+/// severity and message only, on one line (VEZHA-229 QA; pinned by the database tests that use a
+/// real unique and a real check violation).
 fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = err.to_string();
-    let mut current = err.source();
+    let mut parts = Vec::new();
+    let mut current = Some(err);
     while let Some(cause) = current {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
+        parts.push(match cause.downcast_ref::<tokio_postgres::error::DbError>() {
+            Some(db) => format!("{}: {}", db.severity(), db.message()),
+            None => cause.to_string(),
+        });
         current = cause.source();
     }
-    text
+    parts.join(": ")
 }
 
 async fn generate_join_otp(
