@@ -30,6 +30,29 @@ fresh() {
   cp "$root/rust-backend/clippy.toml" "$tmp/t/rust-backend/"
   cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$tmp/t/rust-backend/crates/vezha-backend/"
   cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$tmp/t/rust-backend/crates/vezha-backend/tests/"
+  # the host agent's clippy.toml, canary and manifest (VEZHA-246): only when the tree has them
+  if [ -f "$root/agent/clippy.toml" ]; then
+    mkdir -p "$tmp/t/agent/tests"
+    cp "$root/agent/clippy.toml" "$tmp/t/agent/"
+    [ ! -f "$root/agent/Cargo.toml" ] || cp "$root/agent/Cargo.toml" "$tmp/t/agent/"
+    [ ! -f "$root/agent/tests/clippy_threshold_canary.rs" ] || cp "$root/agent/tests/clippy_threshold_canary.rs" "$tmp/t/agent/tests/"
+  fi
+}
+# agent_files: a known-good agent clippy.toml, canary and manifest in the copy, whatever the tree has
+agent_files() {
+  mkdir -p "$tmp/t/agent/tests"
+  printf '# agent clippy config\nlarge-error-threshold = 177\n' >"$tmp/t/agent/clippy.toml"
+  printf '[package]\nname = "vezha-agent"\nversion = "0.0.0"\n' >"$tmp/t/agent/Cargo.toml"
+  printf '#![allow(dead_code)]\n\n#[expect(clippy::result_large_err)]\npub fn canary() -> Result<(), [u8; 177]> {\n    Ok(())\n}\n' >"$tmp/t/agent/tests/clippy_threshold_canary.rs"
+}
+# no_agent: the copy of a tree that has no agent canary (the state before VEZHA-246 is merged)
+no_agent() {
+  rm -f "$tmp/t/agent/clippy.toml" "$tmp/t/agent/Cargo.toml" "$tmp/t/agent/tests/clippy_threshold_canary.rs"
+}
+# set_flag N: the require_agent_canary switch of the copy's check-ci-guards.sh
+set_flag() {
+  sed -e "s/^require_agent_canary=.*/require_agent_canary=$1/" "$tmp/t/scripts/ci/check-ci-guards.sh" >"$tmp/t/flag.new"
+  mv "$tmp/t/flag.new" "$tmp/t/scripts/ci/check-ci-guards.sh"
 }
 
 # a fake toolchain for setup-rust.sh: every command succeeds and prints that it was called
@@ -53,9 +76,12 @@ edit() {
 failures=0
 # run_script NAME EXPECT(0|1) SCRIPT: run a script of the copy (the fake toolchain first on the
 # PATH) and compare its exit status
+# GITHUB_ENV is blanked (VEZHA-243 QA): on a runner it names the REAL environment file, and a
+# setup-rust.sh run against the fake toolchain would append RUSTUP_TOOLCHAIN=... to it, from a step
+# that runs before the real toolchain install. A case that needs it passes its own file (4th arg).
 run_script() {
-  local name=$1 want=$2 script=$3 rc=0
-  (cd "$tmp/t" && PATH="$tmp/shim:$PATH" bash "$script" >"$tmp/out" 2>&1) || rc=$?
+  local name=$1 want=$2 script=$3 genv=${4:-} rc=0
+  (cd "$tmp/t" && GITHUB_ENV="$genv" PATH="$tmp/shim:$PATH" bash "$script" >"$tmp/out" 2>&1) || rc=$?
   if [ "$rc" -eq "$want" ]; then
     echo "ok   $name"
   else
@@ -66,7 +92,7 @@ run_script() {
 }
 run() { run_script "$1" "$2" scripts/ci/check-toolchain-pin.sh; }
 meta() { run_script "$1" "$2" scripts/ci/check-ci-guards.sh; }
-setup() { run_script "$1" "$2" scripts/ci/setup-rust.sh; }
+setup() { run_script "$1" "$2" scripts/ci/setup-rust.sh "${3:-}"; }
 # the toolchain must not be installed when setup-rust.sh stopped on a guard
 not_installed() {
   if grep -q 'fake rustup' "$tmp/out"; then
@@ -141,6 +167,90 @@ fresh; edit README.md 's/Rust 1\.100/Rust 1.99/';                           setu
 fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/d'; setup "setup-rust: the guard step deleted from ci.yml fails the job" 1; not_installed "setup-rust: the guard step deleted"
 fresh; rm "$tmp/t/$canary";                                                 setup "setup-rust: the canary deleted fails the job" 1
 fresh; edit $sr '/^bash "$root\/scripts\/ci\/check-toolchain-pin.sh"$/d';   setup "setup-rust: the pin guard call deleted from itself fails the job" 1
+# on a runner GITHUB_ENV is the real environment file: the harness blanks it (see run_script), and
+# this is the reason: with it set, the fake install does write to it
+fresh; : >"$tmp/genv";                                                      setup "setup-rust: with GITHUB_ENV set it exports the toolchain" 0 "$tmp/genv"
+if ! grep -qx 'RUSTUP_TOOLCHAIN=1.100.0' "$tmp/genv"; then
+  echo "FAIL setup-rust: GITHUB_ENV did not get RUSTUP_TOOLCHAIN=1.100.0 (the harness assumption moved)"
+  failures=$((failures + 1))
+fi
+fresh; : >"$tmp/genv";                                                      setup "setup-rust: without GITHUB_ENV the caller's file stays untouched" 0
+if [ -s "$tmp/genv" ]; then
+  echo "FAIL setup-rust: a run without GITHUB_ENV wrote to an environment file"
+  failures=$((failures + 1))
+fi
+
+# --- spellings and shapes of a skipped or fake guard step (found by the QA of VEZHA-243) -------------
+# Each of these used to pass the meta-check (the step looked unconditional) although the guard would
+# not run, or would run as something else. They are the reason a guard step may carry only the keys
+# name, id and timeout-minutes.
+pin_step='^      - name: Toolchain pin consistency.*$'
+self_step='^      - name: Toolchain pin guard self-test.*$'
+fresh; edit $ci "s|$pin_step|&\n        \"if\": false|";                   meta "meta: a quoted \"if\" key on the pin guard step" 1
+fresh; edit $ci "s|$pin_step|&\n        'continue-on-error' : true|";      meta "meta: continue-on-error, quoted and spaced, on the pin guard step" 1
+fresh; edit $ci "s|$self_step|&\n        shell: sh -c \"exit 0\" {0}|";     meta "meta: a shell: override on the self-test step" 1
+fresh; edit $ci "s|$self_step|&\n        working-directory: /tmp|";         meta "meta: a working-directory on the self-test step" 1
+fresh; edit $ci "s|$pin_step|&\n        env:\n          PATH: /nonexistent|"; meta "meta: an env: override on the pin guard step" 1
+fresh; edit $ci 's#^        run: bash scripts/ci/check-toolchain-pin.sh$#&\n          || true#'; meta "meta: a continuation line after the pin guard run:" 1
+fresh; edit $ci 's#^        run: bash scripts/ci/test-toolchain-pin.sh$#&\n        run: echo noop#'; meta "meta: a second run: key on the self-test step" 1
+fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - uses: actions/checkout@v4\n        with:\n          run: bash scripts/ci/check-toolchain-pin.sh'; meta "meta: the pin guard run: moved into a with: input" 1
+fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - name: fake\n        run: |\n          echo hi\n          run: bash scripts/ci/check-toolchain-pin.sh'; meta "meta: the pin guard run: text inside another step's script" 1
+fresh; edit $ci '/- name: Toolchain pin consistency/,/run: bash scripts\/ci\/check-toolchain-pin.sh/c\      - {name: pin, run: bash scripts/ci/check-toolchain-pin.sh, if: false}'; meta "meta: the pin guard as a flow mapping with if: false" 1
+fresh; edit $ci 's|^    name: Rust fmt + clippy$|&\n    "if": false|';                 meta "meta: a quoted job-level \"if\" on lint-rust" 1
+fresh; edit $ci 's|^    name: Rust fmt + clippy$|&\n    needs: [no-such-job]|';        meta "meta: a job-level needs on lint-rust" 1
+fresh; edit $ci 's|^    name: Rust fmt + clippy$|&\n    defaults:\n      run:\n        shell: sh -c "exit 0" {0}|'; meta "meta: a job-level default shell on lint-rust" 1
+fresh; edit $ci 's|^jobs:$|defaults:\n  run:\n    shell: sh -c "exit 0" {0}\n\njobs:|'; meta "meta: a workflow-level default shell" 1
+fresh; edit $ci 's|^  test-agent:$|  lint-rust:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n\n  test-agent:|'; meta "meta: the job lint-rust defined a second time" 1
+# every Rust job runs setup-rust.sh, which runs the guards: a job that stops calling it is flagged
+fresh; edit $ci '/^      # the toolchain comes from ci\/RUST_VERSION (VEZHA-190)/,/^        run: bash scripts\/ci\/setup-rust.sh$/d'; meta "meta: the toolchain step deleted from test-agent" 1
+fresh; edit $ci 's|^      - name: cargo audit against the committed baselines$|      - name: cargo audit against the committed baselines|; /^  audit-rust:$/,/^  audit-node:$/ s|^        timeout-minutes: 10$|        if: false\n&|'; meta "meta: the toolchain step of audit-rust made conditional" 1
+fresh; edit $ci 's|^    name: Backend tests (unit + integration)$|&\n    if: false|'; meta "meta: test-backend made conditional as a job" 1
+fresh; edit $ci 's|^        id: setup-rust$|&\n        continue-on-error: true|'; meta "meta: the toolchain step of lint-rust made non-fatal" 1
+# line endings and indentation of ci.yml
+fresh; edit $ci 's/$/\r/';                                                  meta "meta: a CRLF ci.yml passes" 0
+fresh; edit $ci 's/$/\r/'; edit $ci '/- name: Toolchain pin consistency/,/check-toolchain-pin.sh/d'; meta "meta: a CRLF ci.yml with the pin guard step deleted" 1
+fresh; edit $ci 's/$/\r/'; edit $ci "s|$self_step|&\r\n        if: false|"; meta "meta: a CRLF ci.yml with the self-test step conditional" 1
+fresh; edit $ci 's/$/\r/'; edit $ci 's#^        run: bash scripts/ci/check-toolchain-pin.sh\r$#        run: bash scripts/ci/check-toolchain-pin.sh || true\r#'; meta "meta: a CRLF ci.yml with the pin guard made non-fatal" 1
+fresh; edit $ci '/^jobs:$/,$ s/^\( \+\)/\1  /';                              meta "meta: a ci.yml indented by two more columns under jobs: passes" 0
+fresh; edit $ci '/^jobs:$/,$ s/^\( \+\)/\1  /'; edit $ci 's|^ *- name: Toolchain pin guard self-test.*$|&\n          if: false|'; meta "meta: the same, with the self-test step conditional" 1
+
+# --- setup-rust.sh: the calls must really run first (the dev version only looked for the lines) ------
+pin_call='^bash "$root/scripts/ci/check-toolchain-pin.sh"$'
+fresh; edit $sr "s|$pin_call|if false; then\n&\nfi|";                      meta "meta: the guard calls inside an if false" 1
+fresh; edit $sr "s|$pin_call|exit 0\n&|";                                   meta "meta: an exit 0 ahead of the guard calls" 1
+fresh; edit $sr "s|$pin_call|set +e\n&|";                                   meta "meta: set +e ahead of the guard calls" 1
+fresh; edit $sr "s|$pin_call|bash() { :; }\n&|";                            meta "meta: bash shadowed by a function ahead of the guard calls" 1
+fresh; edit $sr "s|$pin_call|: <<'EOF'\n&\nEOF|";                           meta "meta: the guard calls inside a heredoc" 1
+fresh; edit $sr "s|$pin_call|f() {\n&\n}|";                                 meta "meta: the guard calls inside a function nobody calls" 1
+fresh; edit $sr '/^set -euo pipefail$/d'; edit $sr 's|^bash "$root/scripts/ci/check-ci-guards.sh"$|&\nset -euo pipefail|'; meta "meta: set -euo pipefail moved behind the guard calls" 1
+fresh; edit $sr '/^bash "$root\/scripts\/ci\/check-toolchain-pin.sh"$/d'; edit $sr '/^bash "$root\/scripts\/ci\/check-ci-guards.sh"$/d'; edit $sr 's|^rustc --version$|bash "$root/scripts/ci/check-toolchain-pin.sh"\nbash "$root/scripts/ci/check-ci-guards.sh"\n&|'; meta "meta: the guard calls moved behind the toolchain install" 1
+fresh; edit $sr "s|$pin_call|&\n&|";                                        meta "meta: the pin guard call twice" 1
+fresh; edit $sr "s|$pin_call|&\n  # a note about the guards|";              meta "meta: an indented comment between the guard calls passes" 0
+fresh; edit $sr 's/$/\r/';                                                  meta "meta: a CRLF setup-rust.sh passes" 0
+
+# --- the canary must be compiled (found by the QA of VEZHA-243) ----------------------------------
+fresh; edit $canary 's|^#\[expect(clippy::result_large_err)\]$|#[cfg(any())]\n&|'; meta "meta: the canary compiled out with cfg(any())" 1
+fresh; edit $canary 's|^#\[expect(clippy::result_large_err)\]$|#[ignore]\n&|';       meta "meta: an ignore attribute on the canary" 1
+
+# --- the host agent's canary (VEZHA-246): checked like the backend's once it exists ----------------
+# While VEZHA-246 is not merged the agent files are optional (require_agent_canary=0); each case
+# below plants known-good agent files first, so it holds in both states of the tree.
+agent_toml=agent/clippy.toml
+agent_canary=agent/tests/clippy_threshold_canary.rs
+fresh; no_agent; set_flag 0;                                                meta "meta: no agent canary yet (VEZHA-246 not merged) passes" 0
+fresh; no_agent; set_flag 1;                                                meta "meta: no agent canary while required" 1
+fresh; agent_files; set_flag 0;                                             meta "meta: an agent canary pair, threshold 177 on both sides, passes" 0
+fresh; agent_files; set_flag 1;                                             meta "meta: an agent canary pair, required, passes" 0
+fresh; agent_files; edit $agent_toml 's/^large-error-threshold = 177/large-error-threshold = 300/'; meta "meta: the agent threshold raised alone" 1
+fresh; agent_files; edit $agent_toml 's/^large-error-threshold = 177/# large-error-threshold = 177/'; meta "meta: the agent threshold commented out" 1
+fresh; agent_files; rm "$tmp/t/$agent_canary";                              meta "meta: the agent canary deleted, clippy.toml kept" 1
+fresh; agent_files; rm "$tmp/t/$agent_toml";                                meta "meta: the agent clippy.toml deleted, canary kept" 1
+fresh; agent_files; edit $agent_canary 's/#\[expect(clippy::result_large_err)\]/#[allow(clippy::result_large_err)]/'; meta "meta: the agent canary's expect turned into allow" 1
+fresh; agent_files; edit $agent_canary 's/\[u8; 177\]/[u8; 128]/';          meta "meta: the agent canary array shrunk alone" 1
+fresh; agent_files; edit $agent_canary 's|^#\[expect(clippy::result_large_err)\]$|#[cfg(any())]\n&|'; meta "meta: the agent canary compiled out" 1
+fresh; agent_files; printf '\nautotests = false\n' >>"$tmp/t/agent/Cargo.toml"; meta "meta: autotests = false in the agent manifest" 1
+fresh; agent_files; edit $agent_toml 's/^large-error-threshold = 177/large-error-threshold = 200/'; edit $agent_canary 's/\[u8; 177\]/[u8; 200]/'; meta "meta: the agent threshold and canary moved together pass" 0
+fresh; agent_files; setup "setup-rust: an agent canary pair passes" 0; rm "$tmp/t/$agent_canary"; setup "setup-rust: the agent canary deleted fails the job" 1
 
 if [ "$failures" -ne 0 ]; then
   echo "test-toolchain-pin: $failures case(s) failed" >&2

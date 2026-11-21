@@ -75,24 +75,46 @@ in plain scripts so they can be run in a container:
 - `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
   `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
   `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no
-  `|| true` or trailing comment, no step-level or job-level `if:` / `continue-on-error:`, so a
-  deleted, commented-out, skipped or non-fatal guard all fail); when `setup-rust.sh` lacks the
-  exact lines that run the two guards or its `set -euo pipefail`; or when the clippy canary is
-  gone: `rust-backend/clippy.toml` must have one `large-error-threshold = N` line and
+  `|| true`, trailing comment or continuation line). A guard step may carry only the keys `name`,
+  `id` and `timeout-minutes`: any other key (`if`, `continue-on-error`, `shell`, `working-directory`,
+  `env`, `with`, a second `run`, in any spelling or quoting) and any job-level `if`,
+  `continue-on-error`, `needs`, `strategy`, `container` or `defaults` (or top-level `defaults`)
+  counts as a deleted guard, so a deleted, commented-out, skipped, non-fatal or re-shelled guard
+  all fail. The same holds for the `run: bash scripts/ci/setup-rust.sh` step of each of
+  `test-backend`, `lint-rust`, `test-agent` and `audit-rust` (a Rust job that stops calling it no
+  longer runs the guards). The scan reads plain block-style YAML of any indentation width, LF or
+  CRLF; a flow-style step (`- {run: ...}`), an anchor/alias or a step that is not a one-line
+  `run: bash scripts/ci/<name>` is treated as missing (fails closed). It also fails when
+  `setup-rust.sh` does not START (after its bash check, `set -euo pipefail` and `root=...`, which
+  are the only lines allowed ahead) with the exact lines that run the two guards, one per line:
+  they cannot sit in an `if false`, a function or a heredoc, behind an `exit`, `set +e` or a
+  shadowing `bash()`; or when a clippy canary is gone: `rust-backend/clippy.toml` must have one
+  `large-error-threshold = N` line and
   `crates/vezha-backend/tests/clippy_threshold_canary.rs` must keep `#[expect(clippy::result_large_err)]`
-  above `pub fn canary() -> Result<(), [u8; N]>` with the same `N` (the canary is the only thing that
-  notices a raised threshold; a deliberate change moves both files, and the check follows, it holds
-  no copy of the number).
+  above `pub fn canary() -> Result<(), [u8; N]>` with the same `N`, with no `cfg` / `ignore`
+  attribute that compiles it out (the canary is the only thing that notices a raised threshold;
+  a deliberate change moves both files, and the check follows, it holds no copy of the number).
+  The host agent's `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` (VEZHA-246)
+  are checked the same way as soon as either exists; `require_agent_canary=1` at the top of the
+  script makes their absence an error (set it when VEZHA-246 is merged: until then a tree
+  without both passes). The two thresholds are each pinned to their own canary, not to each other.
 - `test-toolchain-pin.sh` covers both scripts: it plants each of those deletions and mismatches in
   a copy of the tree, and it runs `setup-rust.sh` in the copy with a fake `rustup`/`rustc`/`cargo`
   (no install, no network) to show that a bumped Dockerfile, a deleted `ci.yml` step or a deleted
-  canary stops the job before the toolchain install.
+  canary stops the job before the toolchain install. It blanks `GITHUB_ENV` for those runs (on a
+  runner it names the real environment file, and the fake install would append
+  `RUSTUP_TOOLCHAIN=...` to it). It needs GNU `sed` (`\n` in a replacement): `ubuntu-latest` has
+  it, a macOS developer needs `gsed` first on the `PATH`. Neither guard script is run by the macOS
+  or Windows jobs.
 
 The self-test step is the one thing a `setup-rust.sh` run does not execute (it runs once per CI run,
 in `lint-rust`): `check-ci-guards.sh` is what makes its removal fail every Rust job. What
 this cannot stop: a change that removes a guard AND the meta-check's own checks in one commit; that
 is review (a CODEOWNERS rule on `scripts/ci/`, `ci/` and `.github/workflows/` would make it
 mandatory) and the required status checks, which are GitHub repository settings, not files here.
+Also outside its reach: a guard script whose content was emptied (the self-test then fails, unless
+it was emptied too), an `env: PATH` trick on a step other than the guard steps, and a `runs-on:`
+label that no runner serves (the job hangs, it does not pass).
 
 `if: always()` on the later `lint-rust` steps was considered and not adopted. After a failed guard,
 `always()` would RUN `rustfmt` and `clippy` on the runner's preinstalled Rust (the toolchain install
@@ -451,6 +473,8 @@ Postgres container on a Docker network, and `actionlint` / `shellcheck` pass.
 - **The guard wiring** (VEZHA-243): `check-ci-guards.sh`, its cases in `test-toolchain-pin.sh` and
   `setup-rust.sh` were run in a container (`rust:1.100.0` image, fake toolchain for the cases that
   run `setup-rust.sh`; `actionlint` and `shellcheck` were not available there, so neither was run on
-  these changes). Not shown without GitHub: that the `steps.setup-rust.outcome == 'success'`
+  these changes; no YAML parser was available offline either, a Perl `CPAN::Meta::YAML` read of
+  `ci.yml` was the only structural check, and `bash 3.2` / BSD `awk` were not run). Not shown
+  without GitHub: that the `steps.setup-rust.outcome == 'success'`
   condition skips the later `lint-rust` gates after a failed guard, and that a required status check
   is configured for the jobs (repository settings).

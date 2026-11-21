@@ -16,7 +16,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 # VEZHA-243: every Rust job runs this script, so every Rust job fails here when the toolchain pin
 # drifted (a Dockerfile, the README, a workflow) or when a CI guard was deleted (the lint-rust steps
 # of ci.yml, the calls below, the clippy canary). The lines are searched for literally by
-# check-ci-guards.sh: keep them exactly as they are, one command per line, and before the install.
+# check-ci-guards.sh: keep them exactly as they are, one command per line, directly after the
+# bash check, `set -euo pipefail` and `root=...` (it rejects any other line ahead of them, so they
+# cannot be hidden in an `if`, a function or behind an `exit`), and before the install.
 bash "$root/scripts/ci/check-toolchain-pin.sh"
 bash "$root/scripts/ci/check-ci-guards.sh"
 
