@@ -6137,6 +6137,29 @@ async fn get_server(
     Ok(Json(server_to_response(server)))
 }
 
+/// Every error of the source chain of `err`, as its `Display`, joined with `: ` (VEZHA-229). The
+/// `Display` of a `tokio_postgres::Error` alone is only `db error`: the server's message is its
+/// cause. The `Display` of a `DbError` is its severity and message FOLLOWED BY its `DETAIL` and
+/// `HINT` lines (tokio-postgres 0.7.18), and the detail of a constraint failure carries the failing
+/// row or key (`Key (otp)=(123456) already exists`, `Failing row contains (..., 123456, ...)`): a
+/// log line made of the plain `Display` would print a code. A `DbError` is therefore written as its
+/// severity and message only, on one line (VEZHA-229 QA; pinned by the database tests that use a
+/// real unique and a real check violation).
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        parts.push(
+            match cause.downcast_ref::<tokio_postgres::error::DbError>() {
+                Some(db) => format!("{}: {}", db.severity(), db.message()),
+                None => cause.to_string(),
+            },
+        );
+        current = cause.source();
+    }
+    parts.join(": ")
+}
+
 async fn generate_join_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6186,8 +6209,11 @@ async fn generate_join_otp(
             .await
             .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
         // Write to unified otps table (enrolment reads only the legacy table; the count is
-        // reset here too so the two rows never disagree)
-        let _ = client
+        // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
+        // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
+        // enrolment reads, is stored), but it is no longer swallowed: the warning names the
+        // cluster and the database's error, never the code.
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('cluster_join', $1, $2, $3) \
@@ -6195,7 +6221,10 @@ async fn generate_join_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&cluster_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(error = %error_chain(&e), %cluster_id, "failed to store the unified otps row of a join code; the code in cluster_join_otps, which enrolment reads, is stored");
+        }
 
         let mut store = state.store.write().await;
         store.otps.insert(
@@ -6303,8 +6332,8 @@ async fn generate_reconnect_otp(
             )
             .await
             .map_err(|err| db_error("failed to persist reconnect OTP", err))?;
-        // Write to unified otps table (see the join route)
-        let _ = client
+        // Write to unified otps table (see the join route, VEZHA-229: logged, never swallowed)
+        if let Err(e) = client
             .execute(
                 "INSERT INTO otps (otp_type, subject_id, otp, expires_at) \
                  VALUES ('server_reconnect', $1, $2, $3) \
@@ -6312,7 +6341,10 @@ async fn generate_reconnect_otp(
                  SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0",
                 &[&server_id, &otp, &expires_at],
             )
-            .await;
+            .await
+        {
+            warn!(error = %error_chain(&e), %server_id, "failed to store the unified otps row of a reconnect code; the code in server_reconnect_otps, which enrolment reads, is stored");
+        }
 
         let mut store = state.store.write().await;
         store.otps.insert(

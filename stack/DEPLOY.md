@@ -392,6 +392,28 @@ To update Vezha to a new version:
    one stays locked (its mint does not reset the count): once the update is finished, ask an
    Admin to generate a new code.
 
+   **Optional: close the window of pre-VEZHA-197 codes at once (VEZHA-229; documentation only,
+   nothing here is run by the stack).** Since VEZHA-197 only a cluster Admin or Owner can mint a join
+   or reconnect code. A code that a Viewer or Manager minted on the OLD build stays valid for up to
+   10 minutes after it was minted, and then expires by itself. If you cannot wait, and only after
+   EVERY `business-api` and `enrollment` replica runs the new image (an old replica keeps minting for
+   any member), connect to the business database as its superuser and run, once:
+
+   ```sql
+   BEGIN;
+   DELETE FROM cluster_join_otps;
+   DELETE FROM server_reconnect_otps;
+   DELETE FROM otps WHERE otp_type IN ('cluster_join', 'server_reconnect');
+   COMMIT;
+   ```
+
+   No restart is needed. Cost: nothing records who minted a code, so every code that is still valid is
+   deleted, an Admin's too: anyone who minted a code in the last 10 minutes must generate it
+   again. Do not put this in a start-up script or an init container: it would delete the live codes at
+   every restart. You can see what it would remove with
+   `SELECT count(*) FROM cluster_join_otps WHERE expires_at > now();` (and the same on
+   `server_reconnect_otps`). This is the owner's decision; see `rust-backend/TESTING.md` (VEZHA-229).
+
 ---
 
 ## Troubleshooting
