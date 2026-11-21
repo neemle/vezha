@@ -102,14 +102,14 @@ mod nats_stub;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
+#[cfg(test)]
+mod owner_gate_tests;
+mod owner_standing;
 mod pagination;
 #[cfg(test)]
 mod pagination_route_tests;
 #[cfg(test)]
 mod pagination_tests;
-#[cfg(test)]
-mod owner_gate_tests;
-mod owner_standing;
 #[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]

@@ -843,7 +843,10 @@ const OWNER_OUT_SQL: [(&str, &str); 3] = [
 impl World {
     async fn identity_secret(&self, server: Uuid) -> Option<Vec<u8>> {
         self.admin
-            .query_one("SELECT identity_secret FROM servers WHERE id = $1", &[&server])
+            .query_one(
+                "SELECT identity_secret FROM servers WHERE id = $1",
+                &[&server],
+            )
             .await
             .expect("read the identity secret")
             .get(0)
@@ -1084,10 +1087,7 @@ async fn joins_racing_an_owner_who_is_blocked_and_unblocked_are_all_or_nothing()
             let cluster = *cluster;
             tokio::spawn(async move {
                 // spread over the toggling
-                tokio::time::sleep(Duration::from_millis(
-                    (cluster.as_u128() % 40) as u64,
-                ))
-                .await;
+                tokio::time::sleep(Duration::from_millis((cluster.as_u128() % 40) as u64)).await;
                 client.join_with_otp(join_request(cluster, JOIN_CODE)).await
             })
         })
@@ -1179,7 +1179,10 @@ async fn a_peer_that_retried_a_blocked_owners_join_is_throttled_until_its_window
     let client = enrollment.client().await;
     let blocked = world.case(Standing::Blocked);
     let limit = EnrolmentLimits::default().peer_failure_limit;
-    assert_eq!((limit, EnrolmentLimits::default().peer_window_seconds), (20, 600));
+    assert_eq!(
+        (limit, EnrolmentLimits::default().peer_window_seconds),
+        (20, 600)
+    );
     for _ in 0..limit {
         client
             .join_with_otp(join_request(blocked.cluster, JOIN_CODE))
