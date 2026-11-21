@@ -1,0 +1,16 @@
+PUT /api/clusters/{cluster_id}/alert-rules/{rule_id}
+> auth: bearer token of a cluster owner
+> database: disposable Postgres with the cluster fixture (9 users, clusters A/B/C, servers web-01/db-01/b-01) plus the alerts additions (rules, groups, favorites, incidents of every state, notification channels, two stored email codes)
+> body: {"dimensionFilterJson":"mount=/"}
+
+400 Bad Request
+content-type: application/json
+
+{
+  "code": "0x0005001F",
+  "error": "invalid dimensionFilterJson: it must be a JSON object of string keys to string values"
+}
+
+database rows, before -> after the call:
+  rules with the malformed filter `mount=/`: 0 -> 0
+  rules with the filter {"mount":"/data"}: 0 -> 0
