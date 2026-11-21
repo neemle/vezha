@@ -13156,8 +13156,8 @@ async fn get_historical_metrics(
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', bucket) \
-                           + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                         date_trunc('hour', bucket, 'UTC') \
+                           + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $4) \
                              * ($4 || ' minutes')::interval AS coarse, \
                          metric_key, \
                          SUM(avg_val * sample_count) \
@@ -13177,8 +13177,8 @@ async fn get_historical_metrics(
             met_client
                 .query(
                     "SELECT \
-                         date_trunc('hour', bucket) \
-                           + (EXTRACT(MINUTE FROM bucket)::int / $2) \
+                         date_trunc('hour', bucket, 'UTC') \
+                           + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $2) \
                              * ($2 || ' minutes')::interval AS coarse, \
                          metric_key, \
                          SUM(avg_val * sample_count) \
@@ -13216,6 +13216,32 @@ async fn get_historical_metrics(
 
 // ── Historical metrics SSE streaming (Splunk-style chunked) ───────
 
+/// The most hourly chunks one historical stream plans: 100 days. The 1-minute aggregate the chunks
+/// read keeps 90 days (its retention policy in `METRICS_SCHEMA_SQL`) and the raw table the range
+/// comes from 7, so in production nothing is cut; the bound stops a database whose retention
+/// was lifted from making one request run for as many hours as the history is old.
+const HISTORY_MAX_CHUNKS: i64 = 24 * 100;
+
+/// The hourly chunks `[start, end)` of the historical stream, oldest first and contiguous (each
+/// one starts where the one before ended); the last one ends at `end`. `start` and `end` are
+/// bucket bounds (see `stream_historical_metrics`); `end <= start` plans nothing.
+///
+/// A range longer than `HISTORY_MAX_CHUNKS` hours is planned from its NEWEST end: whole hours
+/// are skipped at the old end, so the grid stays on a bucket start and the chunks stay
+/// contiguous (VEZHA-154 QA: a history with one sample 400 days back and one now streamed
+/// 9600 chunks, 9599 of them empty, for 20 s on one metrics connection).
+fn plan_history_chunks(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
+    let mut chunks = Vec::new();
+    let hours = (datetime::seconds_between(end, start) + 3599) / 3600;
+    let mut cursor = datetime::plus_hours(start, (hours - HISTORY_MAX_CHUNKS).max(0));
+    while cursor < end {
+        let chunk_end = datetime::plus_hours(cursor, 1).min(end);
+        chunks.push((cursor, chunk_end));
+        cursor = chunk_end;
+    }
+    chunks
+}
+
 async fn stream_historical_metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -13244,12 +13270,31 @@ async fn stream_historical_metrics(
         .ok_or_else(|| ApiError::internal(0x000E0003, "no metrics database"))?;
     let met_client = met_pool.get().await?;
 
-    // Query the time range
+    // Query the time range ON THE SCALE OF THE BUCKETS the chunks read (VEZHA-154). A chunk keeps
+    // the buckets `bucket >= chunk_start AND bucket < chunk_end`, and a bucket is stamped with its
+    // START, so the bounds must be bucket bounds too: the lower bound is the coarse bucket (the
+    // expression of the chunk query below) that holds the oldest sample, not the sample's own
+    // time (a first sample at 10:00:30 lives in the bucket stamped 10:00:00, which a bound of
+    // 10:00:30 left out), and the upper bound is the END of the minute of the newest sample (a
+    // bucket stamped exactly at the newest sample, or the only sample of a server, is then inside
+    // the range, not on its open end). The grid starts on a coarse bucket and every chunk is a
+    // whole number of hours long, so every later chunk boundary is a coarse bucket start as well:
+    // no coarse bucket is split between two chunks (and sent twice). Every hour and minute here
+    // is taken in UTC, whatever the time zone of the database session is: `date_trunc('hour', x)`
+    // follows the session zone, and in a zone that changes by 30 minutes inside the range
+    // (Australia/Lord_Howe) the zone's hours drift off the grid of fixed 3600 s chunks, so a
+    // coarse bucket of 45 or 60 minutes was cut between two chunks and sent twice (VEZHA-154 QA).
+    // The chunk query and the historical-metrics route use the same UTC expression, so a
+    // bucket is stamped the same by both.
     let range_row = met_client
         .query_one(
-            "SELECT MIN(recorded_at) AS min_ts, MAX(recorded_at) AS max_ts \
+            "SELECT \
+                 date_trunc('hour', MIN(recorded_at), 'UTC') \
+                   + (EXTRACT(MINUTE FROM MIN(recorded_at) AT TIME ZONE 'UTC')::int / $2) \
+                     * ($2 || ' minutes')::interval AS min_ts, \
+                 date_trunc('minute', MAX(recorded_at), 'UTC') + interval '1 minute' AS max_ts \
              FROM metric_samples WHERE server_id = $1",
-            &[&server_id_str],
+            &[&server_id_str, &interval],
         )
         .await
         .map_err(|e| db_error("failed to query time range", e))?;
@@ -13258,18 +13303,10 @@ async fn stream_historical_metrics(
     let max_ts: Option<Timestamp> = range_row.get("max_ts");
 
     // Split into 1-hour chunks from oldest to newest (empty if no data)
-    let mut chunks: Vec<(Timestamp, Timestamp)> = Vec::new();
-    if let (Some(min_ts), Some(max_ts)) = (min_ts, max_ts) {
-        let mut cursor = min_ts;
-        while cursor < max_ts {
-            let chunk_end = datetime::plus_hours(cursor, 1).min(max_ts);
-            chunks.push((cursor, chunk_end));
-            cursor = chunk_end;
-        }
-        if chunks.is_empty() {
-            chunks.push((min_ts, max_ts));
-        }
-    }
+    let chunks: Vec<(Timestamp, Timestamp)> = match (min_ts, max_ts) {
+        (Some(min_ts), Some(max_ts)) => plan_history_chunks(min_ts, max_ts),
+        _ => Vec::new(),
+    };
     let total_chunks = chunks.len();
 
     // Clone the pool for the async stream
@@ -13317,8 +13354,8 @@ async fn stream_historical_metrics(
                     met_client
                         .query(
                             "SELECT \
-                                 date_trunc('hour', bucket) \
-                                   + (EXTRACT(MINUTE FROM bucket)::int / $4) \
+                                 date_trunc('hour', bucket, 'UTC') \
+                                   + (EXTRACT(MINUTE FROM bucket AT TIME ZONE 'UTC')::int / $4) \
                                      * ($4 || ' minutes')::interval AS coarse, \
                                  metric_key, \
                                  SUM(avg_val * sample_count) \
