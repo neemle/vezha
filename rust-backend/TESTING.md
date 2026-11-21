@@ -2463,6 +2463,125 @@ that is online (the agent reconnecting over its own stale stream replaces it, `A
   the clients directly = 1; a CDN in front that Traefik trusts = 2. Until the owner does this only the 10 s hello deadline and
   the 3 s linger apply.
 
+### Role refusals: logged, not audited (VEZHA-226)
+
+No role gate used to leave a trace of a refusal (VEZHA-137, 138, 141, 104, 197, 211, 217): a Viewer
+probing the routes above its role got a 403 and nothing else was recorded; only the licence-owner check
+(`require_license_of_cluster_owner_db`) logged a `warn!`. Now every ROLE refusal of a cluster or server
+gate goes through ONE helper, `log_role_refusal` (built into `refuse_role`, which returns the unchanged
+`ApiError::forbidden(code, text)`): a `warn!` with the stable text `role gate refused the request` and the
+fields `user_id`, `resource_kind` (`cluster` or `server`), `resource_id`, `required_role`, `caller_role`
+(`Owner`, `Admin`, `Manager`, `Viewer`, `none`, `none_or_unrecognised` where the gate folds a caller
+with no role into the lowest rank, or `unknown` where the gate never looked it up), `code` (`0x000B0009`)
+and `suppressed_since_last_line`. The ids are the ones the gate holds (the cluster of the route, the
+server of the route); NEVER a body, a query, a header, an e-mail, a token or any free text of the caller,
+and since the licence-owner refusal went through the helper its line no longer carries the licence id,
+which is a request input. No response changed: status, code and text of every refusal are the ones
+before, and every snapshot is unchanged.
+
+**Suppression.** A probing user makes one line per request. The helper caps identical lines at
+`ROLE_REFUSAL_LOG_BURST` (10) per (user, resource id, code) per `ROLE_REFUSAL_LOG_WINDOW` (60 s) and
+counts the rest; the first line of the next window carries the count in `suppressed_since_last_line`.
+The table holds at most `ROLE_REFUSAL_LOG_MAX_KEYS` (4096) keys, drops expired ones when full, and when
+it is full of live keys it logs without counting: the limiter is never the reason a refusal is lost.
+Not proven / accepted: the counter of a key that sees no further refusal is never reported, and the table
+is per process (several backend processes each cap on their own).
+
+**Inventory** (the table in the sweep, `ROLE_SITES` in `role_refusal_log_tests.rs`, is the same list by
+code and handler). `Twin` is the code of the in-memory path (no business database), the second code of
+a pair.
+
+| Gate | Route group | Minimum role | Refusal code (database / in memory) |
+| --- | --- | --- | --- |
+| `verify_server_admin_access` | terminal, VNC and docker exec tunnels (and the watchdog's re-check) | Admin | 403 `0x000B0009` |
+| `verify_server_container_logs_access` | container logs read | Admin | 403 `0x000B000C` |
+| `verify_server_manager_access` | service and container control, image prune | Manager | 403 `0x000B000A` |
+| `verify_server_forensics_write_access` | integrity watch create, snapshot run, diff start / delete, forensic report start / delete | Manager | 403 `0x000B000B` |
+| `verify_server_integrity_admin_access` | integrity watch update / delete, baseline reset | Admin | 403 `0x000B000E` |
+| `verify_server_forensics_read_access` | the seven integrity / forensic reads | Manager | 403 `0x000B000D` |
+| the same six, outsider branch | every route above, caller with no access to the server's cluster | member | 403 `0x00030022` (logged with `caller_role=none`) |
+| `generate_join_otp` | `POST .../servers/generate-otp` | Admin (`OTP_MINT_MIN_ROLE`) | 403 `0x0003002A` / `0x0003002B` |
+| `generate_reconnect_otp` | `POST .../servers/{id}/reconnect-otp` | Admin | 403 `0x0003002C` / `0x0003002D` |
+| `get_audit_by_cluster` | `GET /api/clusters/{id}/audit` | Admin | 403 `0x00070005` / `0x00070006` |
+| `acknowledge_incident` | `POST .../incidents/{id}/acknowledge` (database only) | Manager (Admin for a global incident) | 403 `0x00040019`, `0x0004001A` |
+| `update_cluster` | `PUT /api/clusters/{id}` | Admin (database), Owner (memory) | 403 `0x00020008` / `0x0002000A` |
+| `delete_cluster` | `DELETE /api/clusters/{id}` | Owner | 403 `0x0002000C` / `0x0002000F` |
+| `add_cluster_member` | `POST .../members` | Admin; a role above the caller's own | 403 `0x00020013`, `0x00020014` / `0x00020018`, `0x00020019` |
+| `remove_cluster_member` | `DELETE .../members/{user}` | Admin; not the owner; not an equal or higher role | 403 `0x0002001D`, `0x0002001E`, `0x00020020` / `0x00020022`, `0x00020024`, `0x00020026` |
+| `update_member_role` | `PUT .../members/{user}` | Admin; not the owner's role; not above the caller's own | 403 `0x00020029`, `0x0002002A`, `0x0002002B` / `0x0002002F`, `0x00020031`, `0x00020032` |
+| `list_cluster_invitations`, `update_cluster_invitation`, `cancel_cluster_invitation` | `.../invitations` | Admin; not above the caller's own | 403 `0x0002003E`; `0x00020042`, `0x00020043`; `0x00020047` (database only) |
+| `require_server_cluster_admin_db` (and the in-memory copies in `update_server`, `pause_server`, `delete_server`, `upgrade_agent`) | server update, pause, delete, upgrade, licence assign / list, the Prometheus server route | Admin | 403 `0x00FF0004` (no role), `0x00FF0005` / `0x00030017`..`0x00030018`, `0x0003001A`..`0x0003001B`, `0x0003001D`..`0x0003001E`, `0x000D0003`..`0x000D0004` |
+| `require_license_of_cluster_owner_db` | licence attach (an Admin who passed the role) | the licence is the cluster owner's | 404 `0x00080039` (logged through `log_role_refusal`, `required_role=rule:license_of_cluster_owner`) |
+
+`required_role` is a role name, or `rule:<name>` for a hierarchy rule that is not a minimum role
+(`grant_not_above_own`, `owner_is_not_removable`, `target_below_caller`, `owner_role_is_fixed`,
+`license_of_cluster_owner`). The grant-holder paths are not separate gates: a grant holder ranks as Owner
+in `get_caller_cluster_role_db` and `server_role_rank_with`, so it never refuses; a Viewer member who
+also holds a grant stays a Viewer and is logged as one. There is no `verify_cluster_role` function; the
+cluster-level gates are the inline comparisons above.
+
+**Not a role gate, therefore not logged here** (the sweep lists every such code with its reason,
+`NOT_A_ROLE_GATE`): the membership refusals (`cluster access denied`, `server access denied`,
+`incident access denied`, ... of a caller with no access: about 40 codes), the ownership of an alert
+rule, a rule group, a channel or a favorite, the platform-administrator role (`require_admin`,
+`0x00080038`, and the dashboard stream, `0x0008000B`), the account state, the licence plan and the
+refusal to control the agent's own service. Follow-ups for the owner: the platform-admin and the
+membership refusals are the same probe signal and can use the same helper; they were left out because
+the ticket scopes the helper to cluster and server ROLES and the membership routes are about 40 sites.
+
+**Audit rows: the decision.** A refusal is a log line and never an `audit_log` row: a row per refusal
+would let a user who probes in a loop fill the audit table of a cluster that others read (it is paged,
+and the cluster Admin reads it). A SUCCESSFUL OTP mint was not audited by VEZHA-211 or VEZHA-217 (they
+cover the integrity / forensic writes, container actions, VNC, exec and the terminal), so it is now,
+by the same convention: `JoinOtpGenerate` (resource type `Cluster`, the cluster) and
+`ReconnectOtpGenerate` (resource type `Server`, the server, under the cluster of the server), the
+actor, the client IP, NO metadata and never the code, written after the code is stored and never
+failing the mint (a failed write is counted and logged at ERROR like every audit row); nothing with no
+business database. The swagger entries of the two OTP routes do not mention the rows yet (a documented
+change that the owner decides).
+
+**Tests** (`src/role_refusal_log_tests.rs`). Database tier: the six server gates called directly as
+Viewer, Manager, an outsider, an owner, an Admin and a platform admin (one line per refusal, none for a
+pass or an unknown server); every cluster-level gate the database path can reach, over the router, with
+a sentinel in each body that must not reach the log, and the answer of each probe checked; the audit rows
+of an OTP mint and none for a refusal. Plain tier: the line and the burst cap, the limiter with an
+injectable clock, and the sweep, which scans `main.rs` for any `ApiError::forbidden` that is neither
+classified nor the helper's own, any inventory code that is not refused through the helper in the named
+handler, any handler that asks for the caller's cluster role and neither refuses through the helper nor is
+listed as reading it only, and a 403 built by hand. The in-memory twins (the second code of each pair) are
+proved by the sweep only, not by a run.
+
+**QA of the ticket** (`src/role_refusal_corpus_tests.rs`, `src/role_refusal_qa_tests.rs`). The corpus
+replays about 450 requests (every role gate of the inventory as no token, an outsider, Viewer, Manager,
+cluster Admin, Owner and platform admin, plus the same routes on a cluster and a server that do not exist)
+and, with `VEZHA_QA_DUMP=<file>`, writes status, ALL headers and body of each answer with ids numbered by
+first appearance; the file compiles on the commit before VEZHA-226, and a `diff` of the two dumps (with the
+two things that are random per run, timestamps and OTP codes, replaced) is empty: logging a refusal changes
+no byte. The QA tests then pin: exactly one line per role refusal of the corpus and none for any other
+answer (the burst cap excepted), no part of a request (query, body, headers, user agent, referer, cookie,
+e-mail, client address) in any log line, 32 threads on one key counting exactly (the burst logged, every
+other refusal counted), a table that never grows past its cap nor loses a line for 100 000 distinct keys,
+10 000 probes of one route logging at most the burst per window with lines + reported + pending equal to the
+probes, a failing audit table never stopping an OTP mint (the convention of `write_audit_log`, VEZHA-214: the
+row is counted and logged at ERROR, the code is stored and returned; there is no audit-or-refuse rule for the
+mints, the sensitive allowed actions of VEZHA-211 and VEZHA-217 follow the same one), the audit API listing the
+mint rows (newest first, actor as an e-mail, client address, no metadata, never the code), and a second
+sweep for a 403 spelled in a way the first cannot see (`(StatusCode::FORBIDDEN, Json(..))`,
+`from_u16(403)`, `.status(403)`): every such line of `main.rs` is listed with its reason. Known, accepted: a
+table full of live keys scans its 4096 entries once per new key (about 140 microseconds in a debug build); a
+refusal of a membership gate (the outsider of a cluster route) is not logged, a server route's outsider is.
+
+**TL review of the ticket.** The terminal-audit order test of VEZHA-156
+(`tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_the_close_row`) failed twice in 21 solo
+runs of the QA branch and once in 16 alternating solo runs of the integration tip WITHOUT this branch (the branch:
+0 of 16 in the same alternation), each time at the 30 s `TERMINAL_AUDIT_DRAIN_LIMIT` on a machine shared with other
+builds: it is load-sensitive and the change touches nothing on its path (a passing gate runs the same queries as before,
+the OTP mint is not part of it). Recorded, not fixed here (the VEZHA-156 order test belongs to its own slice).
+`ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines` makes 10 000 sequential requests and takes minutes on
+a loaded machine (its burst bound scales with the elapsed windows); it is short on an idle runner. Follow-up for the
+owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
+the same sweep classification.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
