@@ -153,6 +153,9 @@ mod telemetry_redaction_tests;
 mod terminal_audit_tests;
 #[cfg(test)]
 mod tunnel_relay_tests;
+mod verification_mail_guard;
+#[cfg(test)]
+mod verification_mail_guard_tests;
 #[cfg(test)]
 mod ws_platform_admin_recheck_tests;
 #[cfg(test)]
@@ -689,6 +692,25 @@ impl PgPool {
         Ok(Self::handed_out(&current, self.generation()))
     }
 
+    /// Is the pool in its hold-off after a failed reconnect (VEZHA-214)? A caller that does not
+    /// need an answer (the `last_seen_at` refresh of an agent stream, VEZHA-173) asks this first
+    /// and does not touch the pool while it is true.
+    fn cooling_down(&self) -> bool {
+        self.health.backoff.holding_off()
+    }
+
+    /// The connection the pool holds, only if it is usable now; `None` otherwise. Unlike
+    /// [`PgPool::get`] it NEVER reconnects: for the callers that must not make an attempt of
+    /// their own (a best-effort statement of an agent stream, VEZHA-173), so that they can never
+    /// queue on the reconnect lock or add attempts against a database that is down.
+    async fn usable_connection(&self) -> Option<PgConn> {
+        let current = self.client.read().await;
+        if self.is_unusable(&current) {
+            return None;
+        }
+        Some(Self::handed_out(&current, self.generation()))
+    }
+
     /// Get raw client reference (for code that holds its own lock).
     #[allow(dead_code)]
     fn raw(&self) -> &Arc<tokio::sync::RwLock<Arc<tokio_postgres::Client>>> {
@@ -804,6 +826,9 @@ struct AppState {
     /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214): consecutive watchdog ticks that could not
     /// reach the database after which a non-administrator's session ends; 0 = no bound.
     session_unanswered_tick_limit: u32,
+    /// The platform-wide bounds on verification mail: per source, per recipient domain and a
+    /// global daily ceiling (VEZHA-235).
+    verification_mail: Arc<verification_mail_guard::VerificationMailGuard>,
 }
 
 #[derive(Clone)]
@@ -3103,6 +3128,15 @@ CREATE TABLE IF NOT EXISTS email_verification_user_sends (
 );
 CREATE INDEX IF NOT EXISTS email_verification_user_sends_last_sent_idx ON email_verification_user_sends (last_sent_at);
 
+-- VEZHA-235: the verification mails the platform sent in each UTC day, all users and addresses:
+-- the global daily ceiling (VERIFICATION_MAIL_DAILY_CEILING). One row per day, keyed by 00:00 UTC
+-- of the day (a timestamptz, so no database time zone is involved); the next send after a week
+-- deletes the older rows, so the table never holds more than about eight rows.
+CREATE TABLE IF NOT EXISTS email_verification_daily_total (
+    day_start TIMESTAMPTZ PRIMARY KEY,
+    sent BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,
     incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -3584,6 +3618,13 @@ async fn run_business_api() -> Result<()> {
     if let Some(advice) = client_ip::startup_advice(!expose_swagger, trusted_proxy_count) {
         warn!("{advice}");
     }
+    if let Some(note) = state
+        .verification_mail
+        .limits()
+        .startup_note(trusted_proxy_count)
+    {
+        info!("{note}");
+    }
 
     let app = build_router(state, expose_swagger);
 
@@ -4010,6 +4051,9 @@ struct AppConfig {
     /// `SESSION_UNANSWERED_TICK_LIMIT` (VEZHA-214, see [`DEFAULT_SESSION_UNANSWERED_TICK_LIMIT`]):
     /// 5 when unset, 0 = no bound.
     session_unanswered_tick_limit: u32,
+    /// `VERIFICATION_MAIL_DAILY_CEILING`, `VERIFICATION_MAIL_PER_IP_PER_HOUR` and
+    /// `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` (VEZHA-235); a typo stops the start.
+    verification_mail_limits: verification_mail_guard::VerificationMailLimits,
 }
 
 /// What the start-up says about where the agents download their upgrade from.
@@ -4123,10 +4167,14 @@ impl AppConfig {
         let session_unanswered_tick_limit =
             parse_session_unanswered_tick_limit(lookup("SESSION_UNANSWERED_TICK_LIMIT").as_deref())
                 .map_err(|message| anyhow!(message))?;
+        let verification_mail_limits =
+            verification_mail_guard::VerificationMailLimits::from_lookup(lookup)
+                .map_err(|message| anyhow!(message))?;
         Ok(Self {
             oidc,
             trusted_proxy_count,
             session_unanswered_tick_limit,
+            verification_mail_limits,
             business_db_url: first_present(lookup, BUSINESS_DB_KEYS),
             metrics_db_url: first_present(lookup, METRICS_DB_KEYS),
             redis_addr: lookup("REDIS_CONNECTION"),
@@ -4167,6 +4215,7 @@ async fn build_app_state_from(
         production,
         trusted_proxy_count,
         session_unanswered_tick_limit,
+        verification_mail_limits,
     } = config;
     let oidc = build_oidc_config_from(oidc)?;
     info!(
@@ -4278,6 +4327,9 @@ async fn build_app_state_from(
         dev_upgrade_url_from_headers,
         client_ip: Arc::new(client_ip::ClientIpPolicy::new(trusted_proxy_count)),
         session_unanswered_tick_limit,
+        verification_mail: Arc::new(verification_mail_guard::VerificationMailGuard::new(
+            verification_mail_limits,
+        )),
     }))
 }
 
@@ -9213,18 +9265,45 @@ async fn send_channel_otp(
     // nobody costs the user nothing; if the address is taken first and the user then refuses, the
     // address would lose an allowance to a mail that was never sent. The answers carry neither the
     // address nor the counts.
-    let now = datetime::now();
+    //
+    // VEZHA-235, BEFORE those: the platform-wide limits (per source, per recipient domain, and the
+    // global daily ceiling; see `verification_mail_guard`), cheapest first. A request they refuse
+    // has taken nothing from the user's allowance, and what they took is given back when the
+    // user's or the address's cap then refuses the request, so a mail that is never sent does not
+    // use up the ceiling everybody shares.
+    let guard = &state.verification_mail;
+    let now = guard.now();
     let user_id = auth.user_id;
-    if let SendReservation::Refused = reserve_user_verify_send(client, user_id, now).await? {
-        return Err(ApiError::too_many_requests(
-            0x0006001C,
-            "too many verification codes requested, try again later",
-        ));
+    let source_key = guard.source_key(&state.client_ip, &headers, now);
+    let domain_key = verification_mail_guard::recipient_domain_key(&email);
+    let permit = guard
+        .admit(
+            client,
+            source_key.as_deref(),
+            domain_key.as_deref(),
+            user_id,
+            now,
+        )
+        .await?;
+    match reserve_user_verify_send(client, user_id, now).await {
+        Ok(SendReservation::Reserved) => {}
+        Ok(SendReservation::Refused) => {
+            guard.release(client, permit).await;
+            return Err(ApiError::too_many_requests(
+                0x0006001C,
+                "too many verification codes requested, try again later",
+            ));
+        }
+        Err(e) => {
+            guard.release(client, permit).await;
+            return Err(e);
+        }
     }
     match reserve_email_verify_send(client, &email, now).await {
         Ok(SendReservation::Reserved) => {}
         Ok(SendReservation::Refused) => {
             refund_user_verify_send(client, user_id, now).await;
+            guard.release(client, permit).await;
             return Err(ApiError::too_many_requests(
                 0x00060019,
                 "too many verification codes requested for this address, try again later",
@@ -9233,6 +9312,7 @@ async fn send_channel_otp(
         Err(e) => {
             // Nothing was recorded for the address, nothing is mailed.
             refund_user_verify_send(client, user_id, now).await;
+            guard.release(client, permit).await;
             return Err(e);
         }
     }
@@ -15903,7 +15983,7 @@ fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryRespon
         name: server.name.clone(),
         hostname: server.hostname.clone(),
         os: server.os.clone(),
-        last_seen_at: None,
+        last_seen_at: server.last_seen_at.map(to_rfc3339),
         active_license_level: None,
         active_license_id: None,
     }
@@ -20880,8 +20960,14 @@ const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 const NOT_TRANSIENT_503_CODES: &[u64] = &[ERR_UPGRADE_BASE_URL_UNSET];
 
 impl ApiError {
-    /// The `Retry-After` of this answer in seconds: only a transient 503 has one.
+    /// The `Retry-After` of this answer in seconds: a transient 503, and the three 429s of the
+    /// platform-wide verification-mail limits (VEZHA-235, `verification_mail_guard`).
     fn retry_after_secs(&self) -> Option<u64> {
+        if self.status == StatusCode::TOO_MANY_REQUESTS
+            && verification_mail_guard::REFUSAL_CODES.contains(&self.code)
+        {
+            return Some(verification_mail_guard::RETRY_AFTER_SECS);
+        }
         (self.status == StatusCode::SERVICE_UNAVAILABLE
             && !NOT_TRANSIENT_503_CODES.contains(&self.code))
         .then_some(SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
@@ -21060,6 +21146,12 @@ mod tests {
             }
             // answers that come from a helper and not from a literal in the handler body
             returned.insert(("429".to_string(), "0x0006001B".to_string())); // email_verify_locked_error
+            if route == "send-otp" {
+                // the platform-wide limits of VEZHA-235 (verification_mail_guard::Refusal)
+                for code in ["0x0006001D", "0x0006001E", "0x0006001F"] {
+                    returned.insert(("429".to_string(), code.to_string()));
+                }
+            }
             returned.insert(("400".to_string(), "0x00FF0006".to_string())); // parse_uuid
 
             let operation = spec["paths"]

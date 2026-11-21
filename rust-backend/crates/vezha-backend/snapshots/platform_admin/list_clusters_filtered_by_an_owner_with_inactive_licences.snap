@@ -63,7 +63,7 @@ content-type: application/json
         "activeLicenseLevel": null,
         "hostname": "web-01.example.test",
         "id": "<server-web>",
-        "lastSeenAt": null,
+        "lastSeenAt": "<ts>",
         "name": "web-01",
         "os": "linux"
       }

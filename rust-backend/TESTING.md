@@ -480,6 +480,7 @@ readable diff. Parts (all test-only, `cfg(test)`):
 | `src/mail_stub.rs`, `src/nats_stub.rs`, `src/redis_stub.rs`, `src/telegram_stub.rs` | in-process stand-ins for the outbound dependencies (SMTP, NATS, Redis, the Telegram Bot API), see "Outbound stubs" below |
 | `src/alert_pipeline.rs` | runs the REAL alert evaluator worker (`alert_eval::run`) on the NATS and Redis stubs, so a test can play "an agent reported telemetry" |
 | `src/telemetry_ingest.rs`, `src/telemetry_ingest/tests.rs`, `src/grpc_ingress_tests/telemetry_ingest_tests.rs` | (VEZHA-172) the ingress validation of agent telemetry and its tests: the pure rules (`filter_metrics`, `SequenceGuard`, `TokenBucket` with an injected clock) as plain unit tests, and the same rules through the real stream, hub, NATS stub, alert evaluator and metrics database (database tier); see "Telemetry validation at the ingress" |
+| `src/grpc_modes/agent_frames.rs`, `src/grpc_modes/agent_frames_tests.rs`, `src/grpc_ingress_tests/agent_frames_tests.rs`, `src/grpc_modes/agent_frames_tests/qa.rs`, `src/grpc_ingress_tests/agent_frames_tests/qa.rs`, `src/grpc_modes/policy_loop_bound_tests.rs` | (VEZHA-173) the frames of the agent stream that nothing consumes (counted), the bounded `last_seen_at` refresh of a stream and the status of an unreadable message: the rules against a pool on a fake database (plain tier) and the refresh through the real stream with a trigger counting the statements (database tier); see "What the agent stream does with each frame" |
 | `src/alert_eval/tests.rs`, `src/notify/tests.rs` | unit and database-level characterization of the alert evaluator and of the notification worker / Telegram poller (child modules, so they reach the private functions) |
 | `src/enrolment_otp_tests.rs` | the attempt limit of the join and reconnect codes below the Enrollment service (VEZHA-165): the constant, the constant-time comparison (a source check that the enrolment path calls `constant_time_eq`, and one that the helper has no early exit besides its length check), the attempt statement taken from 40 separate connections at once (exactly five are given the code), the same while the mint statement keeps resetting the row, and the `warn!` (subject and count, never a code); see "Join and reconnect code attempt limit" |
 | `src/grpc_modes/db_outage_tests.rs` | (VEZHA-182, child module of `grpc_modes` so it reaches `db()`, `ca()` and the bootstrap token) what the unauthenticated gRPC paths answer when the business database cannot be reached, 11 tests in every `cargo test`, no database: on a pool whose connection is dead and whose reconnect is refused (`FaultyPostgres::cut`), `db()` and `ca()`, the three Enrollment methods and the AgentControl handshake over the REAL servers answer exactly `[0x000C0001] database unavailable` (gRPC code `Internal`, none of `ApiError`, `status:`, `code:`, `message:`, `host`, `port`, `Connection refused`, `Error {`, braces) and never the transient text the join retries on; the error is in the server log (once, at ERROR, read from the process-wide capture by a span marker); the sibling `db_status` (a live connection whose statements fail) keeps its fixed text and logs the database error; the CA initialisation site (`[0x000C0010]`) on a connection whose statements fail; a source scan of the production part of `grpc_modes.rs` (and, without any allowance, of every other production module `main.rs` declares) fails on any use of a `Status` constructor (`Status::<constructor>(..)`, the constructor as a function, `from_error`, `with_details`) whose text is not one plain string literal (allowed, as the exact call: `parse_uuid`'s field name only; the `0x000C0007` entry was removed by VEZHA-176), with a self-test of the scan (QA: char literals, concatenations, function-path forms, a widened allowed call) and a pin of the body of `db()`; see "Database unavailable on the unauthenticated gRPC paths" |
@@ -1612,6 +1613,75 @@ contains a certificate, a key, the test identity secret or a port.
   What is left open is the last `PINNED_QUESTIONABLE` entry of VEZHA-172 (the unauthenticated NATS subject, VEZHA-210;
   the evaluator's per-metric window restarting after a dropped frame, kept on purpose; the NATS `max_payload`
   of 1 MiB, a deployment setting that `stack/stack.yml` does not carry, which the 900 000 byte budget relies on, owner note).
+- **What the agent stream does with each frame** (VEZHA-173; `src/grpc_modes/agent_frames.rs`,
+  `src/grpc_modes/agent_frames_tests.rs` (plain tier), `src/grpc_ingress_tests/agent_frames_tests.rs` (database tier),
+  `frames_matrix`). Read from `proto/vezha/v1/agent_control.proto`, `agent/src/grpc/stream.rs`, `agent/src/events`,
+  `agent/src/terminal`, `agent/src/vnc` and the stream handler (`run_agent_loop`, `handle_agent_message`). The
+  application has NO heartbeat of its own besides the one below (the transport's keep-alive is an HTTP/2 PING).
+
+  | Frame (`AgentToServer` payload) | What the agent sends, and when | What the backend does with it |
+  |---|---|---|
+  | `Hello` (1) | once, first | admission, policy, `servers` row (version, arch, IP, GUI, `last_seen_at`); a SECOND hello on the stream is counted (`repeated_hellos`), logged at warn (one line a second for the process) and dropped |
+  | `TelemetrySample` (2) | every 1 s while the server is admitted as ACTIVE; none in IGNORE | ingress screening (VEZHA-172), then hub, Redis, NATS; an ACCEPTED sample also refreshes `servers.last_seen_at` (bounded, below) |
+  | `HeartbeatEvent` (3) | every 10 s in IGNORE mode only (nothing in ACTIVE: the telemetry is the sign of life) | refreshes `servers.last_seen_at` (bounded, below); counted (`heartbeats`); stores nothing |
+  | `UserSessionEvent` (4) | when the 5 s poll sees a login or logout (Linux only; macOS and Windows polls are stubs) | counted (`user_session_events`), one debug line a second for the process, no field of the frame logged; NOT stored: no table, route or view of the product holds login events (the specification asks for them, and for `removable_storage_change` incidents; adding the store is a separate ticket: it needs a migration) |
+  | `RemovableStorageEvent` (5) | when the 5 s poll sees a mount or unmount (Linux only) | counted (`removable_storage_events`), as above; NOT stored |
+  | `CommandResult` (6) | one per command it was sent | delivered to the waiting command, only if it came from the server the command was sent to; a result nobody waits for (timed out, never sent) is counted (`unmatched_command_results`); one from another server is dropped, counted (`wrong_server_command_results`) and logged at warn at most once a second (QA of VEZHA-173: it was a line per frame) |
+  | `TerminalData` (8) | output of a terminal session | NATS relay (only for a session recorded for this agent, VEZHA-174) and the tunnel of the session on this node; a frame naming no session is counted (`unrouted_tunnel_frames`); one naming ANOTHER server's session is dropped, counted (`wrong_server_tunnel_frames`) and logged at most once a second |
+  | `VncData` (7) | JPEG frames of a VNC session | as `TerminalData` |
+  | no payload | never | counted (`empty_frames`), logged at warn, dropped |
+  | an unreadable message (not protobuf, cut off by the agent's own end of the call, over the 4 MiB limit) | never (a broken peer) | the stream ENDS with the fixed status `Internal "[0x000C0018] agent message could not be read"`, counted (`unreadable_frames`); the log has the gRPC code only (no decoder text, no peer bytes) |
+  | a connection that fails under the stream (a reset, a broken pipe, an unanswered keep-alive) | whenever an agent goes away | NOT an unreadable message (QA of VEZHA-173): told apart by the transport error that tonic's status carries as its source (the decoder's statuses carry none), counted apart (`connection_failures`), logged at warn as the gRPC code only; the stream ends with NO status, as it always did (the agent is gone) |
+
+  The handler's `match` over the payload has no catch-all arm (a test pins it): a frame kind added to the proto
+  must be decided, and the ones nothing uses are counted, never dropped without a counter. The counters live in the
+  hub (`AgentFrameCounters`; process lifetime, read by tests as `agent_frame_stats()`).
+
+  `servers.last_seen_at` while an agent is connected (the online count of the cluster statistics falls back to it
+  when the metrics database cannot answer): one statement at most per 30 s per STREAM (`LAST_SEEN_REFRESH_INTERVAL`,
+  the first one 30 s after the stream began, the hello having written it), started by the first accepted telemetry
+  sample or heartbeat after the window, on the runtime's clock (tests move it with `jump_clock` or
+  `tokio::time::advance`). It never runs inline: the read loop spawns a detached task that runs
+  `UPDATE servers SET last_seen_at = NOW() WHERE id = $1` under `LAST_SEEN_UPDATE_BOUND` (1 s). It respects the pool
+  (VEZHA-214): nothing is tried while the pool is in its hold-off after a failed reconnect
+  (`last_seen_skipped_cooling`), and it never reconnects (a pool without a usable connection is skipped,
+  `last_seen_skipped_unavailable`: the stream's policy loop, every 30 s, is what reconnects the pool); a statement
+  that fails or is not answered in time is counted (`last_seen_failed`) and logged (one line a second for the
+  process) and not retried before the next window. The statements counted by a trigger on `servers` (not by the
+  code under test) are the proof of the bound in `many_frames_make_few_statements`.
+
+  QA of VEZHA-173 added a bound for the PROCESS: every refresh is a statement on the one connection the business
+  pool holds (shared with the hello, the policy loops and the telemetry persistence), and the windows of agents that
+  reconnected together after a restart end together, so at most `LAST_SEEN_MAX_IN_FLIGHT` (8) refresh statements
+  are in flight at once for all streams (`last_seen_deferred_busy` counts a refresh put off; its stream asks again
+  with the next frame, a heartbeat comes every 10 s). The proof:
+  `many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_process_allows` (200 streams, one pool, a
+  database that never answers: the peak in flight is the allowance and the database sees at most that many
+  statements) and `several_streams_make_one_statement_each_per_window` (four streams, the trigger counts exactly
+  one statement per stream per window). A stream that ends while its refresh is in flight leaves nothing behind
+  (`a_stream_that_ends_during_its_refresh_leaves_nothing_in_flight`: the detached task is given up at its 1 s bound
+  and gives its slot back); a refused hello and a blocked owner's stream are never refreshed
+  (`a_refused_stream_is_never_refreshed`, `a_stream_whose_owner_is_blocked_gets_no_refresh_once_it_is_cut`). An owner
+  blocked while the agent is connected is cut at the next policy refresh (30 s, VEZHA-163); a frame read in those at
+  most 30 s may still refresh `last_seen_at` once: harmless, recorded.
+
+  OWNER NOTE (VEZHA-173): `clusters.offline_threshold_seconds` is not validated anywhere (the create route defaults
+  it to 120 and the update route takes any integer, a negative one or 0 included), and the cluster statistics'
+  fallback counts a server online when `last_seen_at` is newer than that many seconds. The refresh is every
+  30 s per stream (plus up to a 10 s heartbeat interval before the frame that starts it, and the 1 s bound), so a
+  threshold below about 60 s makes every server flap offline between refreshes; 120 s (the default) is four windows.
+  A lower bound at the create and update routes (for example 60) is an owner decision, not made here (it changes
+  an API answer). The online count normally comes from `metric_samples`, so an agent told to IGNORE (no telemetry)
+  counts as offline there whatever `last_seen_at` says: also not touched.
+
+  TL of VEZHA-173 closed QA's leftover (the policy loop's database queries had no time bound): the stream's cleanup
+  waits for the loop (`policy_task.await`), so a database that swallows every statement kept an agent that had left
+  registered. The two database steps of a 30 s tick (the connection and the policy statement, then the licence days)
+  now run under `within_db_bound_on` (the body of the VEZHA-251 enrolment bound, `within_db_bound`, now shared) with
+  the runtime's own limit (`db_call_limit`, 15 s in production): out of time the TICK ends, nothing of it is cached or
+  sent, the connection that did not answer is condemned (so the next tick reconnects) and the stream goes on. The
+  hub-side steps of the tick (`set_license_days`, `push_collection_config`, the send to the agent) are not database
+  steps and are not under it. The proof is in `src/grpc_modes/policy_loop_bound_tests.rs` (plain tier, fake database).
 - **Commands, tunnels, relay** (`command_round_trip`, `tunnel_data`, `nats_relay`):
   success, an agent error, 104 params, odd command types, 20 at once, the 30 s
   timeout on the paused clock, a late result, a result from another agent
@@ -2967,6 +3037,157 @@ becomes one delivery. Since the alert cooldown became per rule and dimension (VE
 server with several rules or dimensions can raise more incidents, and so more mails and
 Telegram messages, than before; the 8-in-flight bound limits the load on the relays, not the
 number of messages a recipient receives.
+
+### Alert evaluator: the worst breach of a rule's label sets wins (VEZHA-112)
+
+A rule over a dimensioned metric (per mount, per interface) is evaluated once per label set. The
+evaluator keeps ONE breach per rule and message (`triggers` is keyed by rule id), so when several
+label sets of one rule breach in the same message the choice between them decides the incident's
+level, its value (`avg_value` in the metadata, the event text and the NATS message) and its
+dimension (`dim_hash`, so also the cooldown key). VEZHA-47 pinned that the LAST breaching label
+set won, which reported a critical value as a warning whenever a warning label set came later;
+reversing the order of the metrics reversed the answer. The rule is now an explicit maximum
+(`is_worse_breach`, applied by `keep_worst_breach`), independent of the iteration order:
+
+1. the higher severity (critical over warning), whatever the distances;
+2. at equal severity, the larger breach distance: how far the average is past the threshold of
+   the level it reached (`|avg - threshold|`, for `Above` and `Below` alike);
+3. at an exact tie, the smaller dimension hash (`compute_dim_hash`, a string comparison), so the
+   same label set is reported in every order.
+
+A breach is replaced only by a strictly worse one. Single-label-set behaviour, the cooldown (per
+rule and dimension, VEZHA-110) and the auto-resolve are unchanged; a group incident takes the
+worst severity of its rules' triggers, so it now sees the worst label set of a rule too.
+
+Tests: `src/alert_eval/tests/worst112.rs` (plain: the fold in every order of up to three label
+sets, severity before distance, `Below`, the exact tie, the single breach, the fold per rule;
+database tier: the same through `evaluate` with the incident row, metadata, event and NATS
+message checked, and a group). The VEZHA-47 pin
+`a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_the_last` was re-recorded
+from Warning at 85 to Critical at 99 (the only value that pinned last-wins). Its entry in
+`PINNED_QUESTIONABLE` of `http_characterization_alerts_tests.rs` was rewritten to say FIXED (QA).
+
+QA of VEZHA-112 (`src/alert_eval/tests/qa112.rs`), what the fold does at its edges and over
+several evaluations:
+
+- `Severity` has two levels (`Warn`, `Crit`); there is no info or unknown level to rank.
+- The breach distance is only ever compared at equal severity, and `triggers` holds the breaches
+  of ONE rule, so both distances are past the same threshold of the same metric: percent and
+  bytes never meet. Thresholds are `i32` and exact in `f64`; negative thresholds and values order
+  the same way (`Above` and `Below` alike).
+- A NaN average is no breach (`evaluate_threshold` answers `None`), so NaN never reaches the
+  fold; an infinite average is a breach of infinite distance (it wins, two of them tie on the
+  hash). The order uses `f64::total_cmp`, so it is total and antisymmetric even for a NaN
+  distance that could only come from a future caller. Telemetry ingest already drops a metric
+  whose value is not finite (`filter_metrics` in `telemetry_ingest`), so an
+  infinite average can only come from a window sum that overflows `f64`.
+- Two label sets that tie on severity, distance and dimension hash (the same label set twice in
+  a message, or a `compute_dim_hash` collision, VEZHA-115) are one to the fold: the first one
+  held stays.
+- OWNER NOTE, behaviour consequences of the worst-wins rule, not defects and not redesigned here:
+  1. The cooldown is per rule and label set (VEZHA-110) and the reported label set is the worst
+     one, so when the worst label set ALTERNATES between evaluations each of them opens its own
+     incident (the first is still open) and then stays silent for its own cooldown: the incidents
+     are bounded by the number of label sets per cooldown, not one per evaluation, so the
+     alternation does not flap. A later different worst label set does open a new incident.
+  2. One incident per rule and message means a breaching label set that is never the worst gets
+     no incident while a worse one keeps being the worst, even after the worse one's incident is
+     inside its cooldown: a warning next to a critical label set is not reported until the
+     critical one stops breaching (before VEZHA-112 the LATER label set was reported and the
+     critical one was the hidden one). Reporting every breaching label set, or the next worst
+     one while the worst is in its cooldown, would be a change to how `evaluate` fires incidents
+     (one per label set) and is a product decision.
+  3. A group incident carries no value and no dimension: it takes the worst severity of its
+     rules' worst breaches, so a group whose rule has a critical and a later warning label set
+     is now Critical (was Warning). Its metadata is only the group id, it publishes no
+     `vezha.incident.started`, and its notification names the severity.
+  4. Auto-resolve (VEZHA-113) only asks whether the rule has ANY breach in the message, so it is
+     unchanged: with the worst label set quiet and another still breaching, the incident of the
+     first stays open.
+- Single-label-set evaluations were compared between the tip and this branch with the same
+  inputs (incident rows, events, NATS messages, snapshots, the resolve path, a group): identical
+  (a temporary differential test, not kept).
+
+### Verification mail: registration paths, mail senders and the platform-wide limits (VEZHA-235)
+
+VEZHA-201 bounds one ACCOUNT (30 verification mails a day on its behalf, 3 an hour and 10 a day to one address). Accounts
+are cheap, so N accounts were N x 30 mails a day from the platform's own SMTP identity (reproduced on the tip: three
+accounts, one client address, one victim domain, 90 of 90 `send-otp` mails delivered). How accounts come to exist and
+what mails the platform sends (read from `main.rs`, `notify.rs` and `stack/vezha-realm.json`, read-only):
+
+| Path | What it does | Gate today |
+| --- | --- | --- |
+| Keycloak self-registration (the realm file has `registrationAllowed: true`) | the visitor registers at Keycloak, signs in, and `oidc_exchange` -> `ensure_oidc_user_for_access_token` creates the `app_users` row at the first sign-in | Keycloak only. The realm file sets no `verifyEmail`, no captcha, no brute-force or registration rate limit and no `smtpServer`: an account needs no confirmed mailbox. OWNER-SIDE (realm file, not changed here) |
+| `POST /api/auth/register` | creates the Keycloak user through the admin API, then signs in | off unless `ALLOW_SELF_SERVE_REGISTRATION` is truthy (403 `0x00010012`); 1 request per 5 s per client address (`enforce_auth_rate_limit`, the `client_ip` policy); no mail verification, no captcha |
+| cluster invitation (`POST .../members`) | writes a `cluster_invitations` row for an address that has no account yet; sends NO mail; the invited person registers by one of the paths above | needs a cluster Admin |
+
+| Mail sender | Recipient | Trigger | Bound |
+| --- | --- | --- | --- |
+| `send_channel_otp` (`POST /api/notifications/channels/{id}/send-otp`) | any address a signed-in member typed into one of its Email channels (a THIRD PARTY's address) | the member | the VEZHA-201 caps (per user 30 a day `0x0006001C`, per address 3 an hour and 10 a day `0x00060019`, unverified channels per user 10 `0x0006001A`, lifetime failures per channel `0x0006001B`, the 2-minute resend guard `0x0006000F`) and the three limits below |
+| the notification worker (`notify.rs`, `send_email_within`) | the VERIFIED Email channels of a rule's creator (an address that passed the code above) | an incident | the 8-in-flight bound and the 20 s delivery bound (VEZHA-134); no rate limit |
+| Keycloak's own mails (verify e-mail, reset password) | the account's address | the visitor | none configured in the realm file (no `smtpServer`), so Keycloak sends none; if the owner sets one, it is ANOTHER sender with its own limits |
+
+The only path where an attacker chooses the recipient is `send-otp`, so the limits are on it. Three additive limits
+(`src/verification_mail_guard.rs`, module comment), checked after the existing cooldown and lock checks, before the code is
+stored and before anything is sent, cheapest first: per source, per recipient domain, global. A request one of them refuses
+takes nothing from the others and nothing from the per-user allowance (taken after them); what they took is given back when
+the per-user or the per-address cap then refuses the request. Each refusal is a 429 with a fixed text (no digit, no
+address, no count) and `Retry-After: 3600`; the 429 codes are in `swagger.json` (`0x0006001D`..`0x0006001F`) and the swagger
+consistency tests.
+
+| Limit | Default | Setting (0 = off) | Where counted | Code |
+| --- | --- | --- | --- | --- |
+| per client address: requests an hour (fixed window from the first request) | 20 | `VERIFICATION_MAIL_PER_IP_PER_HOUR` | memory, per process, at most 10,000 entries | `0x0006001D` |
+| per recipient domain: mails a day (fixed window from the first mail; `googlemail.com` is `gmail.com`, a sub-domain is another domain) | 50 | `VERIFICATION_MAIL_PER_DOMAIN_PER_DAY` | memory, per process, at most 10,000 entries | `0x0006001E` |
+| global: verification mails the platform sends in a UTC day | 2000 | `VERIFICATION_MAIL_DAILY_CEILING` | database, one counter row per UTC day (`email_verification_daily_total`, the rows of the last week), one statement checks and counts, so every replica agrees | `0x0006001F` |
+
+The settings are read at start like `TRUSTED_PROXY_COUNT`: unset or blank is the default, a whole number from 0 to 1,000,000
+is taken, anything else stops the start. The client address is `ClientIpPolicy::limit_key` (the rule of the enrolment-code
+limit, VEZHA-230, and the ingress stream limits, VEZHA-170): the TCP peer, or the `TRUSTED_PROXY_COUNT`th entry of
+`X-Forwarded-For` counted from the right, an IPv6 caller as its /64; a header value the caller wrote is never a key. A caller
+that cannot be told apart (`TRUSTED_PROXY_COUNT` 0 behind a proxy, or the proxy's entry missing) has NO per-source limit and
+that is logged once per ten minutes; the domain, user and global limits still apply. One warning per window of a limit when
+it trips (the limit, the user id and, for the domain, the domain; never an address or a count); the process counters
+(`refused` per limit, `indistinct`) are in the guard and the log line, not in `/metrics`. The clock of every decision is
+`VerificationMailGuard::now` (a test moves it with `advance_clock_for_test`).
+
+Tests: `verification_mail_guard_tests.rs` (no database: the settings and a typo stopping the start, the windows, the bounded
+tables, the source key for every proxy count and a forged header, the domain key, the 429s and `Retry-After`, the day start,
+the warn-once rule, the swagger codes) and, in `http_characterization_alerts_tests.rs` (database tier): the three-accounts
+case, the forged-header and IPv6 source cases, the ceiling and its UTC midnight rollover, twenty parallel sends against a
+ceiling of fifteen, the victim-domain case, the give-back when the address or the user cap refuses, a normal user, all limits
+off, the schema script and the week of rows. Planted failures that these catch (run once, not kept): no ceiling, the source
+keyed by the first (forgeable) `X-Forwarded-For` entry, an unbounded table.
+
+Not covered, and owner-side: the in-memory limits are per process (R replicas give an attacker R times the source and domain
+budgets; the ceiling and the per-user and per-address caps are shared); the windows are fixed, not sliding (a burst of up to
+twice the limit across a window edge); a large public provider's domain (`gmail.com`) is ONE domain for the whole platform,
+so 50 a day is the platform's total for it at the default (raise the setting where many members use one); the per-domain
+key does not fold sub-domains, Unicode or punycode spellings (the ceiling and the per-user cap bound those); accounts
+themselves are still free to create: the real fix is at registration (Keycloak: verify the e-mail before the account may sign
+in, a captcha and registration rate limits, or turn self-registration off where it is not needed, and the SMTP provider's own
+sending limits); one account can still hold the whole ceiling for a day (a denial of verification mail to everybody else until
+00:00 UTC; the per-source budget and the per-user cap bound how fast), which is the price of a ceiling.
+
+QA of VEZHA-235 (read this before relying on the per-source budget). (1) OWNER ACTION, the per-source budget is INERT in
+the production stack as it is checked in: `stack/stack.env` has `VEZHA_TRUSTED_PROXY_COUNT` commented out and the
+`TRUSTED_PROXY_COUNT` line of the business-api service in `stack/stack.yml` is commented out, so behind Traefik every
+request carries `X-Forwarded-For` while the count is 0; `ClientIpPolicy::limit_key` then says the caller cannot be told
+apart and the budget is skipped (one warning per ten minutes names it, and the business-api start logs one information line,
+`VerificationMailLimits::startup_note`, when the budget is on and the count is 0). The same holds for a deployment that really is
+direct: a caller that adds an `X-Forwarded-For` header of its own is not limited per source (the rule of the enrolment limit,
+VEZHA-230, taken over on purpose). Until the owner sets `VEZHA_TRUSTED_PROXY_COUNT=1` (one proxy, Traefik) in both places the
+protection in production is the per-domain budget, the per-user cap and the global ceiling. (2) Fixed in the QA: an entry
+that a refused request took and gave back stayed in the table at zero, so a caller whose requests were all refused later
+(its per-user cap used up, the address cap, the ceiling) could fill a table of 10,000 keys at no cost and evict a victim
+domain's window; an emptied window is now dropped (`WindowTable::give_back`), and only requests that are let through add
+entries. What is left, bounded: with the ceiling off, a caller can still evict the oldest windows with 10,000 mails really
+sent (the per-user cap of 30 a day per account and the other limits bound the rate; with the default ceiling of 2000 a day
+it cannot fill the table in a day). (3) Pinned decisions: a mail the SMTP server refuses or that times out KEEPS its slot in
+the ceiling, the source and the domain budget (an attempt counts, like the VEZHA-201 caps); when the database cannot answer
+the ceiling's statement the request is REFUSED with the ordinary `0x00FF0002` and what the in-memory limits took is given
+back (fail closed, no hang). (4) Not folded, owner note: an internationalised domain written in Unicode and in punycode are
+two keys of the domain budget, as is a sub-domain of a victim domain; the ceiling and the user cap bound those.
 
 ## 3. Writing a test that needs a database
 
