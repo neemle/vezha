@@ -19,6 +19,7 @@ use base64::Engine;
 use client_ip::extract_client_ip;
 use datetime::{Day, Timestamp};
 use futures_util::{SinkExt, StreamExt, stream};
+use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_hello_text};
 use pbkdf2::pbkdf2_hmac;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,9 @@ mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
 mod grpc_modes;
+mod hello_text;
+#[cfg(test)]
+mod hello_text_tests;
 #[cfg(test)]
 mod http_characterization_admin_tests;
 #[cfg(test)]
@@ -11725,10 +11729,18 @@ async fn update_server(
         }
     }
 
-    // Normalize empty alias to None
-    let alias_value: Option<Option<String>> = payload
-        .alias
-        .map(|a| if a.is_empty() { None } else { Some(a) });
+    // VEZHA-169: a name or alias an admin types is bounded and cleaned like the text an agent
+    // sends (control and bidi characters dropped, cut at 253 bytes on a character boundary): it
+    // is never rejected, so a client that sent a plain name sees no change.
+    let mut payload = payload;
+    payload.name = payload
+        .name
+        .map(|n| sanitize_hello_text(&n, SERVER_LABEL_MAX_BYTES));
+    // Normalize empty alias (also one that is empty once cleaned) to None
+    let alias_value: Option<Option<String>> = payload.alias.take().map(|a| {
+        let clean = sanitize_hello_text(&a, SERVER_LABEL_MAX_BYTES);
+        if clean.is_empty() { None } else { Some(clean) }
+    });
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;

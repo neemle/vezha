@@ -23,6 +23,7 @@ import { PaginatorComponent, PageEvent } from '../../shared/components';
 import { RelativeTimePipe } from '../../shared/pipes';
 import { PlatformAdminService } from '../../core/api/platform-admin.service';
 import { CustomerRow } from '../../core/models/platform-admin.model';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 @Component({
   selector: 'app-admin-customers',
@@ -119,7 +120,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
 
     this.modal.confirm({
       nzTitle: 'Change User Role',
-      nzContent: `Change <b>${row.email}</b> from `
+      nzContent: `Change <b>${escapeHtml(row.email)}</b> from `
         + `<b>${currentRole}</b> to <b>${newRole}</b>?`,
       nzOkText: `Yes, make ${newRole}`,
       nzOkDanger: row.isPlatformAdmin,
@@ -157,7 +158,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
       this.modal.confirm({
         nzTitle: this.translate.instant('admin.unblockUser'),
         nzContent: this.translate.instant('admin.unblockConfirm', {
-          email: row.email,
+          email: escapeHtml(row.email),
         }),
         nzOkText: this.translate.instant('admin.unblockUser'),
         nzCancelText: this.translate.instant('common.cancel'),
@@ -167,7 +168,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
       this.modal.confirm({
         nzTitle: this.translate.instant('admin.blockUser'),
         nzContent: this.translate.instant('admin.blockConfirm', {
-          email: row.email,
+          email: escapeHtml(row.email),
         }),
         nzOkText: this.translate.instant('admin.blockUser'),
         nzOkDanger: true,
@@ -181,7 +182,7 @@ export class AdminCustomersComponent implements OnInit, OnDestroy {
     this.modal.confirm({
       nzTitle: this.translate.instant('admin.deleteUser'),
       nzContent: this.translate.instant('admin.deleteConfirm', {
-        email: row.email,
+        email: escapeHtml(row.email),
       }),
       nzOkText: this.translate.instant('admin.deleteUser'),
       nzOkDanger: true,

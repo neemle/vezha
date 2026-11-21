@@ -40,6 +40,7 @@ import {
 } from '../../core/utils/server-roles';
 import { Server } from '../../core/models/server.model';
 import { ContainerInfo } from '../../core/models/container.model';
+import { escapeHtml } from '../../core/utils/escape-html';
 
 interface ContainerGroup {
   stackName: string;
@@ -184,7 +185,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   onStop(c: ContainerInfo): void {
     this.modal.confirm({
       nzTitle: 'Stop Container',
-      nzContent: `Are you sure you want to stop <b>${this.escapeHtml(c.name)}</b>?`,
+      nzContent: `Are you sure you want to stop <b>${escapeHtml(c.name)}</b>?`,
       nzOkText: 'Stop',
       nzOkDanger: true,
       nzOnOk: () => this.executeAction(c, 'stop'),
@@ -194,7 +195,7 @@ export class ContainerListComponent implements OnInit, OnDestroy {
   onRestart(c: ContainerInfo): void {
     this.modal.confirm({
       nzTitle: 'Restart Container',
-      nzContent: `Are you sure you want to restart <b>${this.escapeHtml(c.name)}</b>?`,
+      nzContent: `Are you sure you want to restart <b>${escapeHtml(c.name)}</b>?`,
       nzOkText: 'Restart',
       nzOnOk: () => this.executeAction(c, 'restart'),
     });
@@ -273,13 +274,16 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           if (result.success) {
             this.message.success(`Container ${action} successful`);
           } else {
-            this.message.error(result.error || `Container ${action} failed`);
+            // the text the agent reported is shown as text: a message renders a string as HTML
+            this.message.error(escapeHtml(result.error || `Container ${action} failed`));
           }
         },
         error: (err: unknown) => {
           this.actionLoading.set(null);
           if (err instanceof HttpErrorResponse) {
-            this.message.error(getApiErrorMessage(err.error, `Container ${action} failed`));
+            this.message.error(
+              escapeHtml(getApiErrorMessage(err.error, `Container ${action} failed`)),
+            );
           } else {
             this.message.error(`Container ${action} failed`);
           }
@@ -307,15 +311,6 @@ export class ContainerListComponent implements OnInit, OnDestroy {
           );
         },
       });
-  }
-
-  private escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   private loadServer(): void {

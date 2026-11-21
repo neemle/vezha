@@ -169,6 +169,20 @@ describe('ChannelListComponent', () => {
     );
   });
 
+  it('names the channel type in the delete confirmation as text (a string nzContent is HTML, VEZHA-169)', () => {
+    component.onDelete({ ...mockChannels[0], type: '<img src=x onerror=alert(1)>' });
+
+    const html = modalConfirmSpy.mock.calls[0][0].nzContent as string;
+    expect(html).not.toMatch(/<img/i);
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+
+    modalConfirmSpy.mockClear();
+    component.onDelete(mockChannels[0]);
+    expect(modalConfirmSpy.mock.calls[0][0].nzContent).toBe(
+      'Are you sure you want to delete this Email channel?',
+    );
+  });
+
   it('should delete channel when confirm callback is invoked', () => {
     notificationServiceSpy.deleteChannel.mockReturnValue(of(undefined));
 
