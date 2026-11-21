@@ -10,7 +10,8 @@
   </div>
 
   @if (otpResult()) {
-    <nz-card [nzTitle]="'servers.joinOtp' | translate" class="otp-card">
+    <!-- VEZHA-232: a reconnect code (serverId set, as in joinCommand) says "Reconnect OTP". -->
+    <nz-card [nzTitle]="(otpResult()!.serverId ? 'servers.reconnectOtp' : 'servers.joinOtp') | translate" class="otp-card">
       <div class="otp-display">{{ otpResult()!.otp }}</div>
       <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt | localDatetime }}</p>
       <!-- VEZHA-232: the same text for the join and the reconnect code; it never depends on the

@@ -703,6 +703,35 @@ describe('ServerListComponent', () => {
       expect(help()).toBe('servers.otpHelp');
     });
 
+    function cardTitle(): string {
+      const el: HTMLElement | null = fixture.nativeElement.querySelector('.otp-card .ant-card-head-title');
+      return (el?.textContent ?? '').trim();
+    }
+
+    it('titles a join code "Join OTP" and a reconnect code "Reconnect OTP" (QA)', async () => {
+      serverServiceSpy.generateJoinOtp.mockReturnValue(of(mockOtp));
+      serverServiceSpy.generateReconnectOtp.mockReturnValue(
+        of({ ...mockOtp, serverId: 'server-1' }),
+      );
+      await render();
+      component.generateJoinOtp();
+      await render();
+      expect(cardTitle()).toBe('servers.joinOtp');
+      component.generateReconnectOtp('server-1');
+      await render();
+      expect(cardTitle()).toBe('servers.reconnectOtp');
+      // the help text is the same under both titles
+      expect(help()).toBe('servers.otpHelp');
+    });
+
+    it('both card titles exist in English and Ukrainian (QA)', () => {
+      for (const lang of [en, uk]) {
+        expect(lang.servers.joinOtp).toBeTruthy();
+        expect(lang.servers.reconnectOtp).toBeTruthy();
+        expect(lang.servers.reconnectOtp).not.toBe(lang.servers.joinOtp);
+      }
+    });
+
     it('renders the English text, and the Ukrainian one, in the dialog', async () => {
       const translate = TestBed.inject(TranslateService);
       translate.setFallbackLang('en');
