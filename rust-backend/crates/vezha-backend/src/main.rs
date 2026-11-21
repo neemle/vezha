@@ -83,6 +83,9 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod ingress_guard;
+#[cfg(test)]
+mod ingress_guard_tests;
 #[cfg(test)]
 mod mail_stub;
 mod metrics;
@@ -1623,7 +1626,7 @@ async fn run_enrollment_mode() -> Result<()> {
     // VEZHA-230: the lock-out protection of the enrolment codes, from the environment; a value
     // that is not a number in range stops the start, before the database is touched.
     let guard = enrolment_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
-    let state = build_grpc_runtime_state(Some(guard)).await?;
+    let state = build_grpc_runtime_state(Some(guard), None).await?;
     grpc_modes::run_enrollment_server(bind_addr, state, shutdown_signal()).await
 }
 
@@ -1659,12 +1662,47 @@ fn enrolment_guard_from_lookup(
 
 async fn run_ingress_mode() -> Result<()> {
     let bind_addr = resolve_bind_addr()?;
-    let state = build_grpc_runtime_state(None).await?;
+    // VEZHA-170: the hello deadline and the per-peer stream limits; a value that is not a number
+    // in range stops the start, before the database is touched.
+    let guard = ingress_guard_from_lookup(&env_lookup).map_err(|message| anyhow!(message))?;
+    let state = build_grpc_runtime_state(None, Some(guard)).await?;
     grpc_modes::run_ingress_server(bind_addr, state, shutdown_signal()).await
+}
+
+/// The ingress protection (`INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER`,
+/// `INGRESS_MAX_STREAMS_PER_PEER`, and the `TRUSTED_PROXY_COUNT` that decides who a peer is) and
+/// what it says about it at start.
+fn ingress_guard_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<grpc_modes::IngressGuard>, String> {
+    let limits = grpc_modes::IngressLimits::from_lookup(lookup)?;
+    let trusted_proxy_count =
+        client_ip::parse_trusted_proxy_count(lookup("TRUSTED_PROXY_COUNT").as_deref())?;
+    info!(
+        hello_timeout_seconds = limits.hello_timeout.as_secs(),
+        reject_linger_seconds = limits.reject_linger.as_secs(),
+        max_unauthenticated_streams_per_peer = limits.max_unauthenticated,
+        max_streams_per_peer = limits.max_streams,
+        trusted_proxy_count,
+        "agent ingress protection"
+    );
+    if trusted_proxy_count == 0 {
+        warn!(
+            "TRUSTED_PROXY_COUNT is 0 (unset) on the ingress service: behind a reverse proxy the \
+             callers cannot be told apart, so the per-peer stream limits are skipped for every \
+             call that carries X-Forwarded-For and only the hello deadline protects the ingress. \
+             Set TRUSTED_PROXY_COUNT to the number of proxy hops (stack/DEPLOY.md)"
+        );
+    }
+    Ok(Arc::new(grpc_modes::IngressGuard::new(
+        limits,
+        trusted_proxy_count,
+    )))
 }
 
 async fn build_grpc_runtime_state(
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
+    ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
 ) -> Result<Arc<grpc_modes::GrpcRuntimeState>> {
     let business_conn = required_business_connection_string()?;
     apply_migration(&business_conn, BUSINESS_SCHEMA_SQL, "business").await?;
@@ -1677,6 +1715,9 @@ async fn build_grpc_runtime_state(
         grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client);
     if let Some(guard) = enrolment_guard {
         state = state.with_enrolment_guard(guard);
+    }
+    if let Some(guard) = ingress_guard {
+        state = state.with_ingress_guard(guard);
     }
     Ok(Arc::new(state))
 }
@@ -1691,13 +1732,21 @@ async fn start_embedded_grpc(state: &Arc<AppState>, agent_hub: Arc<grpc_modes::A
         .parse()
         .unwrap_or(5002);
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], grpc_port));
-    let grpc_state = Arc::new(grpc_modes::GrpcRuntimeState::new(
-        pool,
-        agent_hub,
-        state.geoip_reader.clone(),
-        state.redis_conn.clone(),
-        state.nats_client.clone(),
+    // the embedded ingress decides who a peer is as the HTTP API of this process does
+    let ingress_guard = Arc::new(grpc_modes::IngressGuard::new(
+        grpc_modes::IngressLimits::default(),
+        state.client_ip.trusted_proxy_count(),
     ));
+    let grpc_state = Arc::new(
+        grpc_modes::GrpcRuntimeState::new(
+            pool,
+            agent_hub,
+            state.geoip_reader.clone(),
+            state.redis_conn.clone(),
+            state.nats_client.clone(),
+        )
+        .with_ingress_guard(ingress_guard),
+    );
     tokio::spawn(async move {
         if let Err(e) =
             grpc_modes::run_ingress_server(grpc_addr, grpc_state, shutdown_signal()).await

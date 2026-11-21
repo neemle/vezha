@@ -155,9 +155,31 @@ The login / register / refresh limit keys an IPv6 client on its **/64 prefix** (
 whole /64 and could otherwise take a new address for every request); IPv4 clients are keyed on the
 address. The audit log always stores the full address.
 
-The `ingress` gRPC service is not covered by this setting; it reads the forwarded header on its own
-(geo-blocking of agents). The `enrollment` service reads `TRUSTED_PROXY_COUNT` for the per-peer limit
-below (VEZHA-230).
+The `ingress` gRPC service reads the forwarded header on its own for geo-blocking of agents (unchanged),
+and reads `TRUSTED_PROXY_COUNT` for the per-address stream limits below (VEZHA-170). The `enrollment`
+service reads `TRUSTED_PROXY_COUNT` for the per-peer limit below (VEZHA-230).
+
+### Agent ingress: hello deadline and per-address stream limits (VEZHA-170)
+
+The `ingress` service no longer holds a stream that says nothing or whose hello was rejected:
+
+- a stream that has not sent its hello within **10 s** is ended with `DEADLINE_EXCEEDED`;
+- a stream whose hello was **rejected** gets its `Welcome` with the reason and is closed within **3 s**;
+- one client address may have at most **32** streams that are not admitted yet (waiting for the hello,
+  being admitted, lingering after a rejection) and at most **512** admitted streams; the excess is
+  refused at once with `RESOURCE_EXHAUSTED`. An agent that reconnects while the server still holds its
+  old stream replaces that stream and is not counted against the limit. An IPv6 client counts as its /64.
+
+| Variable | Default | Description |
+|---|---|---|
+| `INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER` | `32` | Streams of one client address that have not been admitted yet. `0` = no limit. Whole number 0-1000000. |
+| `INGRESS_MAX_STREAMS_PER_PEER` | `512` | Admitted streams of one client address (raise it when more than 512 agents share one address, for example behind one NAT). `0` = no limit. |
+
+The two limits need `TRUSTED_PROXY_COUNT` on the `ingress` service (wiring as above: uncomment the line in the `ingress`
+`environment:` of `stack.yml`). Without it, behind Traefik, a call that carries `X-Forwarded-For` cannot be told apart from
+the others (every client has Traefik's address) and is **not limited per address**: only the 10 s hello deadline and the
+3 s linger protect the ingress. The service logs that at start and, at most every 10 minutes, while it happens.
+A value that is not a whole number in range stops the service at start.
 
 ### Enrolment code lock-out: `ENROLMENT_*` (VEZHA-230)
 

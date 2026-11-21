@@ -249,6 +249,13 @@ services:
         Host=timescaledb;Port=5432;Database=${VEZHA_METRICS_DB};Username=${VEZHA_POSTGRES_USER};Password=${VEZHA_POSTGRES_PASSWORD}
       REDIS_CONNECTION: redis:6379
       NATS_URL: ${VEZHA_NATS_URL}
+      # VEZHA-170: the ingress closes a stream that sends no hello within 10 s and a rejected stream
+      # within 3 s, and limits the streams of one client address (32 not yet admitted, 512
+      # admitted; INGRESS_MAX_UNAUTHENTICATED_STREAMS_PER_PEER / INGRESS_MAX_STREAMS_PER_PEER
+      # change them, 0 = no limit). The per-address limits need TRUSTED_PROXY_COUNT here: without it
+      # a call that comes through Traefik is not limited per address (only the 10 s deadline
+      # applies). Uncomment together with VEZHA_TRUSTED_PROXY_COUNT in stack.env.
+      # TRUSTED_PROXY_COUNT: ${VEZHA_TRUSTED_PROXY_COUNT}
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NETWORK}"

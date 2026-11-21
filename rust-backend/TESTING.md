@@ -1754,6 +1754,30 @@ negative test. (3) A right code that is the LAST allowed attempt (the fifth) and
 locked on the retry (the retried check finds `attempts >= 5`): the same lock-out as before this change, bounded
 by one lost answer per code.
 
+### Agent ingress: hello deadline, linger and per-peer stream limits (VEZHA-170)
+
+`src/ingress_guard.rs` (module comment) and `AgentControlGrpcService::agent_stream`. Before it, a stream that never
+said hello and a stream whose hello was rejected were held for ever (40 of 40 still open after an hour of stream time;
+the old pinned test `connections_that_never_authenticate_are_never_timed_out_and_not_limited`, now
+`forty_silent_connections_and_forty_rejected_streams_are_all_closed_after_an_hour`). Now: `HELLO_TIMEOUT` 10 s
+(`DEADLINE_EXCEEDED`), `REJECT_LINGER` 3 s (the rejected `Welcome` is delivered, then the stream ends cleanly),
+`MAX_UNAUTHENTICATED_STREAMS_PER_PEER` 32 and `MAX_STREAMS_PER_PEER` 512 admitted streams, the excess refused with
+`RESOURCE_EXHAUSTED`. The peer is `ClientIpPolicy::limit_key` (the trusted-proxy rule of VEZHA-209 / VEZHA-230: with
+`TRUSTED_PROXY_COUNT` 0 behind a proxy, or with the client entry missing, a caller has NO per-peer limit; the deadline and
+the linger apply to everybody). The total limit is checked when the hello is admitted and lets through a hello for a server
+that is online (the agent reconnecting over its own stale stream replaces it, `AgentHub` eviction unchanged).
+
+- No database, in every `cargo test`: `ingress_guard_tests.rs` (the limits, the permit given back on every way out including
+  a panic, two peers do not share a limit, the numbers, the environment, the peer key for every proxy count).
+- Database tier, `grpc_ingress_tests.rs`, on the paused clock (`jump_clock`; a test waits for `IngressGuard::stats` to show
+  the stream is held before it moves the clock, because the hello clock starts when the handler does): the silent
+  connection at 9 s and 11 s, the rejected stream's reason and close, 40 + 40 after an hour with the limits off, the
+  unauthenticated limit and its slots coming back, rejected streams counting while they linger, the per-peer and
+  trusted-proxy cases, the total limit, the reconnect over a stale stream at the limit, and every exit path leaving the
+  counters at zero.
+- Planted failures that these catch (run once, not kept): no deadline, the unauthenticated limit off, the total limit off, a
+  rejected stream held for ever, a permit not released on the hello-timeout path, the reject path and the registered path.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
