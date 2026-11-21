@@ -597,7 +597,7 @@ struct WarnThrottle {
 }
 
 impl WarnThrottle {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             state: std::sync::Mutex::new((None, 0)),
         }

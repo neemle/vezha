@@ -1311,8 +1311,8 @@ fn the_gate_is_one_early_call_in_each_entry_point() {
         "the join gate is before the code check"
     );
     assert!(
-        gate < at(join, "create_server_record(") && gate < at(join, "issue_trial_license("),
-        "and before any row or licence"
+        gate < at(join, "redeem_join_otp("),
+        "and before the redeem that makes the server and its licence (VEZHA-166)"
     );
     let reconnect = slice("async fn do_reconnect_with_otp(", "#[tonic::async_trait]");
     assert_eq!(reconnect.matches("server_owner_may_run_agents(").count(), 1);
@@ -1353,4 +1353,27 @@ fn the_gate_is_one_early_call_in_each_entry_point() {
             && at(mint, "server_owner_may_run_agents(") < at(mint, "mint_agent_cert("),
         "the mint gate is before the certificate is signed and the identity secret rotated"
     );
+}
+
+/// Every refusal of an owner who is out is one warning, and a blocked customer's agents retry
+/// every few seconds: the one `warn!` of the gate sits behind the process-wide `WarnThrottle`
+/// (VEZHA-213), so the log gets one line per window with the count it held back, not one line
+/// per refusal (TL of VEZHA-163; the throttle itself is tested with the JWKS warning).
+#[test]
+fn the_refusal_warning_of_the_gate_is_rate_limited() {
+    let start = GRPC_MODES_SOURCE
+        .find("fn owner_gate(")
+        .expect("the gate function");
+    let end = GRPC_MODES_SOURCE[start..]
+        .find("async fn cluster_owner_may_run_agents(")
+        .expect("the cluster wrapper after the gate")
+        + start;
+    let gate = &GRPC_MODES_SOURCE[start..end];
+    assert_eq!(gate.matches("warn!(").count(), 1, "one warning in the gate");
+    let admit = gate.find("OWNER_REFUSED_WARN.admit(").expect("throttled");
+    assert!(
+        admit < gate.find("warn!(").unwrap(),
+        "the warning is inside the throttle's admission"
+    );
+    assert!(gate.contains("similar_refusals_held_back = held_back"));
 }

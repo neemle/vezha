@@ -4368,16 +4368,28 @@ fn owner_gate(
         None => true,
         Some(standing) if standing.state.may_run_agents() => true,
         Some(standing) => {
-            warn!(
-                %id,
-                what,
-                owner_state = standing.state.label(),
-                "owner may not run agents: refused"
-            );
+            // An owner who is out has every agent retrying every few seconds (and a human's
+            // joins): one line per window, counting what it held back (the `WarnThrottle` of
+            // VEZHA-213), not one line per refusal.
+            if let Some(held_back) =
+                OWNER_REFUSED_WARN.admit(std::time::Instant::now(), OWNER_REFUSED_WARN_WINDOW)
+            {
+                warn!(
+                    %id,
+                    what,
+                    owner_state = standing.state.label(),
+                    similar_refusals_held_back = held_back,
+                    "owner may not run agents: refused"
+                );
+            }
             false
         }
     }
 }
+
+/// Bounds the refusal warning of [`owner_gate`]: one line per window for the whole process.
+static OWNER_REFUSED_WARN: crate::WarnThrottle = crate::WarnThrottle::new();
+const OWNER_REFUSED_WARN_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// [`owner_gate`] for a cluster (join). A failing lookup is the database failure of every other
 /// failing statement (fail closed: the caller stops, nothing is created).

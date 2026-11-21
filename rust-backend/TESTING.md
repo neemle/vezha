@@ -1868,6 +1868,51 @@ injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed conne
 legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
 sanitised os and hostname reach the redeem).
 
+### Owner standing: the agent side refuses an owner who is out (VEZHA-163)
+
+`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the agent hello and the 30 s refresh of a live stream used to
+ignore the account of the cluster's owner, so a blocked, deleted or paused customer's servers could still
+enrol (each join also minted a 30-day trial licence), reconnect and stream. `owner_standing.rs` holds the ONE
+statement over `app_users` (`deleted_at`, `blocked_at`, `platform_paused`) and the ONE classification
+(deleted, then blocked, then paused, then missing); the HTTP side's `read_account_standing` calls it and
+behaves as before (403 `0x00010016` deleted, 403 `0x00010017` blocked, `platform_paused` ignored), and the
+agent side lets only an `Active` owner through. Nothing is cached: an owner who is restored passes the next
+call with no manual step, the refused code unspent.
+
+Where the gate sits (each a single early call, `grpc_modes.rs`): the join and the reconnect inside the code-check
+closure BEFORE the attempt is taken (so after VEZHA-166 the gate only reads, and the redeem keeps its own lock
+order); the hello after the identity proof and before the `UPDATE servers` write; `MintCert` after the token is
+spent and before anything is signed; the live stream's refresh through the owner columns of the policy
+statement it already runs (no second query, `owner_` prefixed columns). The answers reveal no owner state: the
+join and the reconnect answer exactly like a wrong code (`[0x000C0002]` / `[0x000C0003]`, byte for byte), the
+hello answers `CLUSTER_DISABLED` ("Cluster disabled", the same for every state), `MintCert` answers like an
+unknown token (`[0x000C0004]`). A failing owner lookup fails closed (`[0x000C000D]`); on a live stream a failed
+refresh keeps the stream (a blip of the database must not drop every agent), while a new stream's hello still
+fails closed. The one warning per refusal is rate limited (the `WarnThrottle` of VEZHA-213, one line per 60 s
+with the count held back).
+
+**Owner decision (recorded, not changed): a user-level pause is now a full cut-off for agents.** Spec BR-014 gives
+`app_users.platform_paused` no meaning; `PUT /api/platform-admin/users/{id}/pause` sets it and nothing read it
+before this change (no UI control, no HTTP route looks at it). The "pause means ingest only" behaviour is the
+PER-SERVER `servers.platform_paused` (ingest IGNORE with reason PLATFORM_PAUSED, the agent stays connected),
+which this change does not touch. The agent side now treats a paused OWNER like a blocked one: join, reconnect,
+mint, hello and the live stream are refused. The HTTP side still lets a paused user in. If the owner wants a
+user-level pause to be ingest only, or not to count, it is a one-line change of `OwnerState::may_run_agents`.
+
+Recorded and left: (1) a refusal for the owner counts as a failed code guess of the peer (VEZHA-165/230): after
+the owner is restored the peer may stay throttled for up to 600 s from its first failure. It was kept on purpose:
+counting is what bounds the unauthenticated database work per peer (an uncounted refusal would let one peer
+flood the owner lookup of a blocked owner's cluster without limit), and the harm is bounded by the code's own
+life, because a blocked owner cannot mint a new code on the HTTP side and an old code lives 10 minutes; the
+refused answer is byte-identical either way. (2) The owner is read before the code check and not inside the
+redeem statement: an owner blocked in the milliseconds between the two still completes that one join; the
+hello and the 30 s refresh stop that agent. (3) A live stream is cut at the next 30 s refresh, so up to 30 s of
+frames can still arrive after a block. (4) A fielded agent whose owner is out retries every 5 s without backoff
+(about 3 queries per 5 s per agent). Tests: `src/owner_gate_tests.rs` (database tier and plain: every state for
+join, reconnect, hello, mint and the live stream, nothing consumed or created on refusal, restored owner, fail
+closed, byte-identical refusals, a join race, source pins); four snapshots of suite 6 (`enrollment_join_matrix`,
+`enrollment_reconnect_matrix`, `handshake_matrix`, `enrollment_mint_matrix`) were re-recorded.
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed
