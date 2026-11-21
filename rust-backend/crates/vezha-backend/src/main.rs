@@ -107,6 +107,8 @@ mod telegram_stub;
 #[cfg(test)]
 mod tunnel_relay_tests;
 #[cfg(test)]
+mod ws_platform_admin_recheck_tests;
+#[cfg(test)]
 mod ws_session_recheck_tests;
 
 /// The latest agent version the server is aware of. When an agent's reported
@@ -4626,8 +4628,25 @@ fn account_status_unavailable() -> ApiError {
 /// No retry: nothing nearby retries a lookup, and the pool already reconnects once
 /// per `get()`. The caller decides what a 503 means for it.
 async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Result<(), ApiError> {
+    read_account_standing(state, user_id).await.map(|_| ())
+}
+
+/// The row `reject_if_blocked_or_deleted` read, as far as the session watchdog needs it
+/// (VEZHA-219): the STORED platform-admin flag, read with the status in the same statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountRow {
+    /// No business database (the in-memory mode): nothing was looked up.
+    NoDatabase,
+    /// A database, and no `app_users` row for the id.
+    Missing,
+    /// The row: `app_users.is_admin`.
+    Stored { is_admin: bool },
+}
+
+/// `reject_if_blocked_or_deleted` that also says what it read (see there for the answers).
+async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<AccountRow, ApiError> {
     let Some(ref pool) = state.business_db else {
-        return Ok(());
+        return Ok(AccountRow::NoDatabase);
     };
     let guard = pool.get().await.map_err(|err| {
         warn!(
@@ -4641,7 +4660,7 @@ async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Resul
     let client: &tokio_postgres::Client = &*guard;
     let row = client
         .query_opt(
-            "SELECT blocked_at, deleted_at FROM app_users WHERE id = $1",
+            "SELECT blocked_at, deleted_at, is_admin FROM app_users WHERE id = $1",
             &[user_id],
         )
         .await
@@ -4653,17 +4672,20 @@ async fn reject_if_blocked_or_deleted(state: &AppState, user_id: &Uuid) -> Resul
             );
             account_status_unavailable()
         })?;
-    if let Some(row) = row {
-        let blocked: Option<Timestamp> = row.get("blocked_at");
-        let deleted: Option<Timestamp> = row.get("deleted_at");
-        if deleted.is_some() {
-            return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
-        }
-        if blocked.is_some() {
-            return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-        }
+    let Some(row) = row else {
+        return Ok(AccountRow::Missing);
+    };
+    let blocked: Option<Timestamp> = row.get("blocked_at");
+    let deleted: Option<Timestamp> = row.get("deleted_at");
+    if deleted.is_some() {
+        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
     }
-    Ok(())
+    if blocked.is_some() {
+        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
+    }
+    Ok(AccountRow::Stored {
+        is_admin: row.get("is_admin"),
+    })
 }
 
 async fn exchange_oidc_token(
@@ -4771,7 +4793,7 @@ struct OidcUserSync {
     /// The user as stored: `is_admin` is the stored flag, synced from the token only
     /// when the verdict was a decision (`AdminVerdict::Admin` / `NotAdmin`).
     user: User,
-    /// `verify_admin_role` answered `AdminVerdict::Unknown`: the request is not
+    /// `verify_admin_role` gave no decision (`AdminVerdict::Unknown` or `NoClaim`): the request is not
     /// elevated and the stored flag was not written.
     admin_unverified: bool,
 }
@@ -4848,7 +4870,7 @@ async fn ensure_oidc_user_db(
         }
         return Ok(OidcUserSync {
             user,
-            admin_unverified: verdict == AdminVerdict::Unknown,
+            admin_unverified: verdict.decided().is_none(),
         });
     }
 
@@ -4863,7 +4885,7 @@ async fn ensure_oidc_user_db(
         // VERIFIED; an unverified claim (VEZHA-213) leaves it unelevated, and the
         // next request that can verify the token syncs it.
         let verdict = verify_admin_role(oidc, token).await;
-        admin_unverified = verdict == AdminVerdict::Unknown;
+        admin_unverified = verdict.decided().is_none();
         User {
             id: kc_id,
             email: profile.email.clone(),
@@ -4944,7 +4966,7 @@ async fn ensure_oidc_user_in_memory(
     token: &str,
 ) -> Result<OidcUserSync, ApiError> {
     let verdict = verify_admin_role(&state.oidc, token).await;
-    let admin_unverified = verdict == AdminVerdict::Unknown;
+    let admin_unverified = verdict.decided().is_none();
     let mut store = state.store.write().await;
     if let Some(user_id) = store.users_by_email.get(&profile.email).copied() {
         if let Some(user) = store.users.get_mut(&user_id) {
@@ -5012,6 +5034,14 @@ enum AdminVerdict {
     /// was never checked. This request is not elevated, and nothing is written: the
     /// stored flag is neither cleared nor set.
     Unknown,
+    /// Verified, and silent: the token authenticates but carries no `realm_access.roles`
+    /// claim at all (VEZHA-219: a client of the same realm whose scope leaves the realm
+    /// roles out, such as a CLI or service client). It says nothing about the role either
+    /// way, so this request is not elevated (fail closed) and nothing is written: only a
+    /// token that carries the role list may grant or take the stored flag, otherwise a
+    /// narrower-scope client of an admin would end their dashboard and tunnels at the next
+    /// tick. A role list that is present and lacks `platform-admin` is `NotAdmin`.
+    NoClaim,
 }
 
 impl AdminVerdict {
@@ -5020,12 +5050,13 @@ impl AdminVerdict {
         self == AdminVerdict::Admin
     }
 
-    /// The verdict as a decision to act on (`Some(is_admin)`), `None` for `Unknown`.
+    /// The verdict as a decision to act on (`Some(is_admin)`), `None` for `Unknown` and
+    /// `NoClaim`.
     fn decided(self) -> Option<bool> {
         match self {
             AdminVerdict::Admin => Some(true),
             AdminVerdict::NotAdmin => Some(false),
-            AdminVerdict::Unknown => None,
+            AdminVerdict::Unknown | AdminVerdict::NoClaim => None,
         }
     }
 }
@@ -5043,8 +5074,11 @@ impl AdminVerdict {
 ///   * The JWKS was fetched (or is fresh) and has no key for the token's `kid`.
 ///   * Signature verification fails (alg mismatch, tampered token,
 ///     wrong key, expired, wrong issuer): a failed authentication.
-///   * `realm_access.roles` array missing or doesn't contain
-///     `platform-admin`.
+///   * `realm_access.roles` is present and doesn't contain `platform-admin`.
+///
+/// `NoClaim` (VEZHA-219; the token is valid and silent: no `realm_access.roles` at all, as
+/// from a client whose scope leaves the realm roles out; not elevated, nothing is written, so
+/// a narrower-scope client of an admin cannot demote them and end their sessions).
 ///
 /// `Unknown` (the token was NOT checked; nothing is written):
 ///   * The JWKS endpoint could not be fetched (transport error, timeout,
@@ -5093,17 +5127,16 @@ async fn verify_admin_role(oidc: &OidcConfig, token: &str) -> AdminVerdict {
     #[derive(serde::Deserialize)]
     struct RealmAccess {
         #[serde(default)]
-        roles: Vec<String>,
+        roles: Option<Vec<String>>,
     }
 
     match jsonwebtoken::decode::<Claims>(token, &key, &validation) {
         Ok(data) => {
-            let has_role = data
-                .claims
-                .realm_access
-                .map(|ra| ra.roles.iter().any(|r| r == "platform-admin"))
-                .unwrap_or(false);
-            if has_role {
+            // No `realm_access.roles` at all (VEZHA-219): the token is silent, not a "no".
+            let Some(roles) = data.claims.realm_access.and_then(|ra| ra.roles) else {
+                return AdminVerdict::NoClaim;
+            };
+            if roles.iter().any(|r| r == "platform-admin") {
                 AdminVerdict::Admin
             } else {
                 AdminVerdict::NotAdmin
@@ -9708,7 +9741,7 @@ async fn stream_admin_dashboard(
             run_ws_with_session_watchdog(
                 watchdog_state,
                 user_id,
-                SessionRecheck::Account,
+                SessionRecheck::PlatformAdmin,
                 stream_admin_dashboard_socket(socket, app_state),
             )
         })
@@ -12843,7 +12876,29 @@ async fn stream_historical_metrics(
         },
     );
 
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()))
+    // VEZHA-220: the stream is authorised once, above, and used to run to the end of the history
+    // for a member removed (or blocked, deleted, demoted) meanwhile. The same watchdog as the
+    // live stream asks again every `WS_REAUTH_INTERVAL`. The watchdog is a future of the response
+    // body, polled beside the stream by `take_until` (not spawned: it goes with the body when the
+    // client leaves) and never per chunk, so a healthy long history is no slower. It uses the
+    // gate this route used at its start: the Admin gate `require_server_cluster_admin_db`, whose decision
+    // `SessionRecheck::RemoteControl` (`verify_server_admin_access_with`) repeats for every kind
+    // of caller (pinned by `db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`).
+    // When a tick decides the access is gone the stream simply ENDS, as the live stream does: the
+    // chunk query in flight is dropped with it and no `done` event is sent, so a client can tell
+    // a cut history from a finished one. A tick that cannot get an answer keeps the stream. The
+    // ticks read the business pool; the chunks are read on the metrics pool, so a long history
+    // never holds the connection a tick needs (and a stalled tick condemns nothing it holds).
+    let user_id = auth.user_id;
+    let watchdog = session_watchdog(
+        state.clone(),
+        user_id,
+        SessionRecheck::RemoteControl {
+            server_id: server_uuid,
+            auth,
+        },
+    );
+    Ok(Sse::new(s.take_until(watchdog)).keep_alive(KeepAlive::default()))
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -17167,15 +17222,37 @@ fn extract_streaming_token<'a>(
 /// The watchdog ticks every `WS_REAUTH_INTERVAL` (60 s — chosen so that revoking a user takes
 /// effect within a minute) and asks our own database, in this order:
 ///
-/// 1. the account status of the captured user id (`reject_if_blocked_or_deleted`): a 403
-///    (blocked, deleted) ends the session;
+/// 1. the account status of the captured user id (`read_account_standing`, the statement of
+///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
+///    row): a 403 (blocked, deleted) ends the session;
 /// 2. only when that passed, the SAME gate the route used at its upgrade
 ///    (`SessionRecheck`): the Admin gate `verify_server_admin_access` for the three remote
 ///    control tunnels (terminal, VNC, docker exec), the membership gate
 ///    `verify_server_access` for the SSE stream. A removal from the cluster, a demotion below
 ///    Admin (tunnels only), the deletion of the server and a server that moved to a cluster the
-///    caller cannot reach all answer 403 or 404 and end the session. Platform admins and grant
-///    holders are decided as at the upgrade (`AuthContext` is the one captured there).
+///    caller cannot reach all answer 403 or 404 and end the session. Grant holders are decided
+///    as at the upgrade; so is a platform admin, for as long as the stored flag is still true
+///    (see below).
+///
+/// The platform-admin flag (VEZHA-219). A session whose `AuthContext` was captured with
+/// `is_admin` (the claim of the token at the upgrade) is held by the platform flag, wholly or
+/// in part: the dashboard socket (`SessionRecheck::PlatformAdmin`) entirely, a tunnel or SSE
+/// stream of a server of a cluster the user is not in (the gates let `is_admin` through). The
+/// tick reads the stored `app_users.is_admin` in the same statement as the status; once it is
+/// no longer true, the dashboard ends, and a tunnel or stream is asked its gate AGAIN as a
+/// non-admin (`current_authority`): a user who is also a member or the Owner of the cluster
+/// keeps the access that membership gives (an Owner passes the Admin gate, a Viewer does not),
+/// anyone else is refused and the session ends. A session captured without the flag never
+/// reads it: a cluster role is not the platform's to withdraw. The BOUND, stated plainly: the
+/// stored flag is written by `update_user_role` (the demotion route, at once) and by
+/// `ensure_oidc_user_db` / `ensure_oidc_user_in_memory` when THAT user makes a request with a
+/// token whose admin verdict is a decision (VEZHA-213: `Unknown` writes nothing; VEZHA-219:
+/// neither does `NoClaim`, a token with no `realm_access.roles`, so a narrower-scope client of
+/// the same user cannot demote them), so a platform
+/// admin whose role is withdrawn only in the identity provider keeps the session until they
+/// (or the route) next write the flag; and the identity provider is still the authority of
+/// that flag: a user demoted by the route whose token still carries the role is promoted again
+/// by their next request.
 ///
 /// What does NOT end a session (VEZHA-96, VEZHA-139, VEZHA-218): a tick that cannot get an
 /// answer. The status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 (see
@@ -17192,9 +17269,9 @@ fn extract_streaming_token<'a>(
 /// for hours, and the SPA's silent refresh rotates the cookie without updating the snapshot,
 /// so the snapshot was guaranteed to fail within a few minutes, killing terminals / VNC /
 /// docker exec for no security benefit. The cost: whatever lives only in the identity provider
-/// (the platform-admin claim of `AuthContext::is_admin`) is read at the upgrade and not again,
-/// so a platform admin whose claim is withdrawn keeps a session until it ends; everything
-/// that lives in OUR database (status, cluster membership, cluster role, grants, the
+/// (the platform-admin claim of `AuthContext::is_admin`) is read at the upgrade and not again:
+/// the tick sees it only through the stored flag (above); everything that lives in OUR
+/// database (status, the stored flag, cluster membership, cluster role, grants, the
 /// server's cluster) is re-read each tick.
 ///
 /// Cost of one tick per open session, all primary-key or two-column lookups: 1 (status), plus
@@ -17207,9 +17284,9 @@ const WS_REAUTH_INTERVAL: StdDuration = StdDuration::from_secs(60);
 /// What the session watchdog asks again at every tick, besides the account status.
 #[derive(Clone)]
 enum SessionRecheck {
-    /// The account only: the platform-admin dashboard socket, whose gate is the platform-admin
-    /// claim of the token (not in our database, see `WS_REAUTH_INTERVAL`).
-    Account,
+    /// The platform-admin dashboard socket: its only gate is the platform-admin flag, so it
+    /// ends as soon as the STORED flag of the user is not true any more (VEZHA-219).
+    PlatformAdmin,
     /// The terminal, VNC and docker exec tunnels: the Admin gate of their upgrade.
     RemoteControl { server_id: Uuid, auth: AuthContext },
     /// The live-telemetry stream: the membership gate of its upgrade. No role is looked at:
@@ -17311,8 +17388,18 @@ async fn ask_the_session_gates(
     user_id: Uuid,
     recheck: &SessionRecheck,
 ) -> SessionVerdict {
-    match reject_if_blocked_or_deleted(state, &user_id).await {
-        Ok(()) => {}
+    let stored_admin = match read_account_standing(state, &user_id).await {
+        Ok(AccountRow::Stored { is_admin }) => is_admin,
+        // no row: no platform authority either (the user is not known to us)
+        Ok(AccountRow::Missing) => false,
+        // no business database (dev and test builds): the stored flag is the store's
+        Ok(AccountRow::NoDatabase) => state
+            .store
+            .read()
+            .await
+            .users
+            .get(&user_id)
+            .is_some_and(|user| user.is_admin),
         // VEZHA-96: the status could not be read at this tick (the check answers 503
         // then). The session was authorised at its upgrade and a database hiccup must
         // not end every open terminal: keep it, the next tick asks again. (A new upgrade
@@ -17332,19 +17419,55 @@ async fn ask_the_session_gates(
             );
             return SessionVerdict::End;
         }
-    }
+    };
     let (server_id, gate) = match recheck {
-        SessionRecheck::Account => return SessionVerdict::Keep,
-        SessionRecheck::RemoteControl { server_id, auth } => (
-            *server_id,
-            verify_server_admin_access_with(state, *server_id, auth, LookupFailure::Surface).await,
-        ),
-        SessionRecheck::ServerAccess { server_id, auth } => (
-            *server_id,
-            verify_server_access_with(state, *server_id, auth, LookupFailure::Surface).await,
-        ),
+        SessionRecheck::PlatformAdmin => {
+            if stored_admin {
+                return SessionVerdict::Keep;
+            }
+            tracing::info!(
+                user_id = %user_id,
+                "session invalidated mid-flight (platform admin role withdrawn); closing",
+            );
+            return SessionVerdict::End;
+        }
+        SessionRecheck::RemoteControl { server_id, auth } => {
+            let auth = current_authority(user_id, auth, stored_admin);
+            (
+                *server_id,
+                verify_server_admin_access_with(state, *server_id, &auth, LookupFailure::Surface)
+                    .await,
+            )
+        }
+        SessionRecheck::ServerAccess { server_id, auth } => {
+            let auth = current_authority(user_id, auth, stored_admin);
+            (
+                *server_id,
+                verify_server_access_with(state, *server_id, &auth, LookupFailure::Surface).await,
+            )
+        }
     };
     gate_verdict(user_id, server_id, gate)
+}
+
+/// The authority a session holds at this tick (VEZHA-219): the one captured at its upgrade,
+/// except that a captured platform admin (`is_admin`) whose STORED flag is no longer true has
+/// lost that part of it. The gate is then asked as a non-admin: the cluster side of the
+/// user (the Owner, a member, a grant) is decided as ever, and a user who had nothing but the
+/// platform flag is refused (403) and ends. A session captured without the flag is never
+/// touched: the flag cannot give it anything it did not have, so it cannot take anything.
+fn current_authority(user_id: Uuid, captured: &AuthContext, stored_admin: bool) -> AuthContext {
+    if captured.is_admin && !stored_admin {
+        tracing::debug!(
+            user_id = %user_id,
+            "session re-check: the platform admin role is withdrawn; asking the gate as a non-admin",
+        );
+        return AuthContext {
+            user_id: captured.user_id,
+            is_admin: false,
+        };
+    }
+    captured.clone()
 }
 
 /// What a tick decides from the answer of the gate: only a REFUSAL (403, 404) ends the

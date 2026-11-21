@@ -394,6 +394,7 @@
     "loading": "Loading historical data...",
     "noData": "No data",
     "noDataHint": "No metrics found for this server.",
+    "incomplete": "The history is incomplete: the stream ended before the end of the history (your access to this server may have changed). Load it again to retry.",
     "load": "Load",
     "interval": "Interval",
     "1min": "1 minute",

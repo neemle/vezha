@@ -6,8 +6,9 @@
 //! (blocked / deleted, VEZHA-96), then the SAME gate the route used at the upgrade: the Admin gate
 //! for the tunnels (`SessionRecheck::RemoteControl`), the membership gate for the SSE stream
 //! (`SessionRecheck::ServerAccess`), nothing more for the dashboard socket
-//! (`SessionRecheck::Account`). A refusal (403, 404) ends the session, an answer that is not a
-//! refusal (the database could not be asked) keeps it.
+//! (`SessionRecheck::PlatformAdmin`: the stored platform-admin flag, VEZHA-219; the worlds below
+//! store their `Platform` user as an admin and the others as not). A refusal (403, 404) ends the
+//! session, an answer that is not a refusal (the database could not be asked) keeps it.
 //!
 //! The end-to-end proof, with real sockets and a paused clock, is in the streaming suite
 //! (`tunnel_watchdog_*`, `sse_live_telemetry_*`); here the DECISION is pinned as a table, by calling
@@ -265,7 +266,9 @@ async fn run_table<W: World, F: std::future::Future<Output = W>>(
                 );
             }
         }
-        // the dashboard socket asks for the account status and nothing else
+        // the dashboard socket asks for the account status and the stored platform-admin flag
+        // (VEZHA-219) and nothing else: only the platform admin of the world holds it, and the
+        // table's changes never touch that flag; a block or a deletion ends it
         for who in ALL
             .into_iter()
             .filter(|w| database || !matches!(w, Who::GrantOnly | Who::GrantViewer))
@@ -273,15 +276,19 @@ async fn run_table<W: World, F: std::future::Future<Output = W>>(
             let account = session_tick(
                 world.state(),
                 world.auth(who).user_id,
-                &SessionRecheck::Account,
+                &SessionRecheck::PlatformAdmin,
             )
             .await;
             let blocked =
                 matches!(scenario.change, Change::Block(w) | Change::Delete(w) if w == who);
             assert_eq!(
                 account,
-                if blocked { END } else { KEEP },
-                "{}: the Account recheck of {who:?}",
+                if who == Who::Platform && !blocked {
+                    KEEP
+                } else {
+                    END
+                },
+                "{}: the PlatformAdmin recheck of {who:?}",
                 scenario.name
             );
         }
@@ -363,6 +370,24 @@ impl MemoryWorld {
                 members.insert(users[name], role.to_string());
             }
             store.cluster_members.insert(cluster, members);
+            // the platform admin is STORED as one (VEZHA-219: the tick reads the flag)
+            store.users.insert(
+                users["platform"],
+                User {
+                    id: users["platform"],
+                    email: "platform@recheck.test".into(),
+                    password: "x".into(),
+                    name: "platform".into(),
+                    is_admin: true,
+                    created_at: datetime::now(),
+                    license_level: "Total".into(),
+                    license_expires_at: None,
+                    platform_paused: false,
+                    ip_mismatch_policy: "Allow".into(),
+                    blocked_at: None,
+                    deleted_at: None,
+                },
+            );
         }
         MemoryWorld {
             app,
@@ -576,8 +601,12 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         user_id: user,
         is_admin: false,
     };
+    let platform = AuthContext {
+        user_id: user,
+        is_admin: true,
+    };
     for recheck in [
-        SessionRecheck::Account,
+        SessionRecheck::PlatformAdmin,
         SessionRecheck::RemoteControl {
             server_id: server,
             auth: auth.clone(),
@@ -585,6 +614,15 @@ async fn a_tick_that_cannot_read_the_status_keeps_every_kind_of_session() {
         SessionRecheck::ServerAccess {
             server_id: server,
             auth: auth.clone(),
+        },
+        // a captured platform admin: the flag is not read, so nothing is decided either
+        SessionRecheck::RemoteControl {
+            server_id: server,
+            auth: platform.clone(),
+        },
+        SessionRecheck::ServerAccess {
+            server_id: server,
+            auth: platform,
         },
     ] {
         assert_eq!(session_tick(&state, user, &recheck).await, KEEP);
@@ -748,7 +786,7 @@ fn rechecks(user: Uuid, server: Uuid) -> [SessionRecheck; 3] {
         is_admin: false,
     };
     [
-        SessionRecheck::Account,
+        SessionRecheck::PlatformAdmin,
         SessionRecheck::RemoteControl {
             server_id: server,
             auth: auth.clone(),
@@ -1391,10 +1429,12 @@ impl DatabaseWorld {
             names.iter().map(|n| (*n, Uuid::new_v4())).collect();
         let (cluster, other_cluster, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for (name, id) in &users {
+            // the platform admin is STORED as one (VEZHA-219: the tick reads the flag)
+            let admin = *name == "platform";
             client
                 .batch_execute(&format!(
                     "INSERT INTO app_users (id, email, password, name, is_admin) \
-                     VALUES ('{id}', '{name}@recheck.test', 'x', '{name}', false)"
+                     VALUES ('{id}', '{name}@recheck.test', 'x', '{name}', {admin})"
                 ))
                 .await
                 .unwrap();
@@ -1531,6 +1571,52 @@ async fn db_the_recheck_decides_every_case_of_the_table_with_the_grants_table() 
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_the_recheck_decides_every_case_of_the_table_without_the_grants_table() {
     run_table(|| DatabaseWorld::new(false), true, false).await;
+}
+
+/// The historical-metrics stream is let in by `require_server_cluster_admin_db` (after the status
+/// check of `require_user_from_token`) and cut by the `RemoteControl` recheck (VEZHA-220). They
+/// are two implementations of one rule, so a change to either must not leave a user the stream
+/// lets in and the tick ends at once, or the other way round: every user of the table, in every
+/// scenario of it, with and without the legacy grants table, is asked both ways.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
+    let mut compared = 0;
+    for grants_table in [true, false] {
+        for scenario in SCENARIOS {
+            if matches!(scenario.change, Change::DeleteGrant(_)) && !grants_table {
+                continue;
+            }
+            let world = DatabaseWorld::new(grants_table).await;
+            world.apply(scenario.change).await;
+            for who in ALL
+                .into_iter()
+                .filter(|w| grants_table || !matches!(w, Who::GrantOnly | Who::GrantViewer))
+            {
+                let auth = world.auth(who);
+                let user = auth.user_id;
+                // what the route does at the start: the account, then the Admin gate
+                let admitted = reject_if_blocked_or_deleted(world.state(), &user)
+                    .await
+                    .is_ok()
+                    && require_server_cluster_admin_db(&world.client, world.server(), &auth)
+                        .await
+                        .is_ok();
+                let recheck = SessionRecheck::RemoteControl {
+                    server_id: world.server(),
+                    auth,
+                };
+                let kept = session_tick(world.state(), user, &recheck).await == KEEP;
+                assert_eq!(
+                    admitted, kept,
+                    "{} (grants table: {grants_table}): {who:?}: the route admits={admitted}, the tick keeps={kept}",
+                    scenario.name
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 100, "only {compared} cases were compared");
 }
 
 /// A gate that cannot be ASKED is not a gate that says no. The status lookup passes (`app_users`
