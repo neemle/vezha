@@ -49,8 +49,10 @@
 //!    table is returned by `ensure_oidc_user_db` with the legacy
 //!    `is_platform_admin` flag before any claim sync, so on that first
 //!    request the claim has not taken over yet. (writes DB)
-//! 6. `reject_if_blocked_or_deleted` - `SELECT blocked_at, deleted_at, is_admin FROM
-//!    app_users WHERE id = $1`; deleted -> **403 0x00010016**, blocked ->
+//! 6. `reject_if_blocked_or_deleted` - the shared `owner_standing::read_user` (`SELECT .. blocked_at,
+//!    deleted_at, platform_paused, is_admin FROM app_users WHERE id = $1`, VEZHA-163: the agent
+//!    side asks the same question about a cluster owner; a platform-paused account is not
+//!    refused here); deleted -> **403 0x00010016**, blocked ->
 //!    **403 0x00010017**. (reads: DB only; NO claim is involved; the stored `is_admin`
 //!    it also returns is only used by the session watchdog, VEZHA-219. With no
 //!    business DB - the in-memory mode - nothing is checked and it passes.
