@@ -12,6 +12,10 @@
 //! window stays the cooldown of the rule or group about to fire, at least 60 s. Consequence,
 //! intended: a server with several breaching rules now opens one incident per rule (and, over
 //! several messages, per dimension), so the alert volume for such servers rises.
+//! The check and the insert of one key are serialised across connections (replicas) by an
+//! advisory lock named after the key (`lock_cooldown`), so two replicas that evaluate the same
+//! telemetry open one incident, not two; a lock that cannot be had within five seconds is skipped
+//! (a duplicate is then possible, a missed alert never).
 //! Per message only one dimension of a rule fires (`triggers` is keyed by rule id, the last
 //! breaching label set wins; see the test that pins it).
 
@@ -173,6 +177,64 @@ async fn in_cooldown(
         }),
         Err(_) => false,
     }
+}
+
+/// The name of the advisory lock that serialises the check-then-insert of one cooldown key
+/// (VEZHA-110 TL review): the same cluster, server and key on two connections get the same name.
+fn cooldown_lock_name(cluster_id: Uuid, server_id: Uuid, key: &CooldownKey<'_>) -> String {
+    match key {
+        CooldownKey::Rule { rule_id, dim_hash } => {
+            format!("vezha:alert-cooldown:{cluster_id}:{server_id}:rule:{rule_id}:{dim_hash}")
+        }
+        CooldownKey::Group { group_id } => {
+            format!("vezha:alert-cooldown:{cluster_id}:{server_id}:group:{group_id}")
+        }
+    }
+}
+
+/// How long `lock_cooldown` waits for a holder: tries 20 ms apart, five seconds at most (a holder
+/// keeps the lock for two statements, so a longer wait means a stalled connection or a database
+/// that is very slow; one second was too short for the latter in a loaded test run).
+const COOLDOWN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const COOLDOWN_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Takes the advisory lock of a cooldown key, so that the cooldown check and the incident insert
+/// of two replicas (two connections) cannot both pass the check for the same rule and dimension
+/// (VEZHA-110 TL review: without it the same rule fired twice in 30 of 30 concurrent rounds).
+///
+/// It is a SESSION lock, because the database connection of the pool is shared by every task
+/// of the process, so a transaction (and a transaction-scoped lock) cannot be opened on it
+/// without capturing the statements of other tasks. The caller must call `unlock_cooldown` on
+/// every path after a `true`. It never blocks the evaluator for long: a holder that does not let
+/// go within five seconds (a stalled connection) or a failed query returns `false` and the caller
+/// goes on without the lock, as before this fix (a duplicate is possible, never a missed alert).
+async fn lock_cooldown(db: &PgClient, name: &str) -> bool {
+    let give_up_at = std::time::Instant::now() + COOLDOWN_LOCK_WAIT;
+    loop {
+        match db
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                &[&name],
+            )
+            .await
+        {
+            Ok(row) if row.get::<_, bool>(0) => return true,
+            Ok(_) if std::time::Instant::now() < give_up_at => {
+                tokio::time::sleep(COOLDOWN_LOCK_RETRY).await;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Releases a lock taken by `lock_cooldown` (a failed release is left to the end of the session).
+async fn unlock_cooldown(db: &PgClient, name: &str) {
+    let _ = db
+        .query_one(
+            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+            &[&name],
+        )
+        .await;
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
@@ -730,7 +792,14 @@ async fn fire_incident(
         rule_id: rule.id,
         dim_hash,
     };
+    // The lock covers the check and the insert, so two replicas cannot both open the incident
+    // of one rule and dimension (VEZHA-110 TL review).
+    let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
+    let locked = lock_cooldown(db, &lock_name).await;
     if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
+        if locked {
+            unlock_cooldown(db, &lock_name).await;
+        }
         return;
     }
 
@@ -767,6 +836,9 @@ async fn fire_incident(
             ],
         )
         .await;
+    if locked {
+        unlock_cooldown(db, &lock_name).await;
+    }
 
     if let Err(e) = result {
         error!(%e, "[0x00050002] failed to create incident");
@@ -980,7 +1052,12 @@ async fn fire_group_incident(
     // least 60 s (unchanged).
     let cooldown_secs = group.cooldown_seconds.max(60);
     let key = CooldownKey::Group { group_id: group.id };
+    let lock_name = cooldown_lock_name(cluster_id, server_id, &key);
+    let locked = lock_cooldown(db, &lock_name).await;
     if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
+        if locked {
+            unlock_cooldown(db, &lock_name).await;
+        }
         return;
     }
 
@@ -1008,6 +1085,9 @@ async fn fire_group_incident(
             ],
         )
         .await;
+    if locked {
+        unlock_cooldown(db, &lock_name).await;
+    }
 
     let event_id = Uuid::new_v4();
     let _ = db

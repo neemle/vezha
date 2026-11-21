@@ -421,7 +421,6 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
     let mount_a = compute_dim_hash(&labels(&[("mount", "/")]));
     let mount_b = compute_dim_hash(&labels(&[("mount", "/data")]));
 
-    let mut duplicated_same_rule = 0;
     for round in 0..30 {
         w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
         // two different rules at once: two incidents, every round
@@ -446,24 +445,19 @@ async fn rules_firing_at_the_same_moment_on_two_connections_do_not_hide_each_oth
             "round {round}: two dimensions"
         );
         w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
-        // the SAME rule and dimension at once (two replicas): check-then-insert is not atomic,
-        // as it was not before VEZHA-110; one or two incidents, never none and never more
+        // the SAME rule and dimension at once (two replicas): the advisory lock around the
+        // check and the insert makes it exactly one incident every round (before the lock of
+        // the VEZHA-110 TL review it was two in 30 of 30 rounds)
         tokio::join!(
             fire_on(&w, &w.biz, &cpu, "default"),
             fire_on(&w, &second, &cpu, "default"),
         );
-        let n = w.count("SELECT count(*) FROM incidents").await;
-        assert!(
-            (1..=2).contains(&n),
-            "round {round}: same rule fired {n} incidents"
+        assert_eq!(
+            w.count("SELECT count(*) FROM incidents").await,
+            1,
+            "round {round}: the same rule and dimension on two connections"
         );
-        if n == 2 {
-            duplicated_same_rule += 1;
-        }
     }
-    eprintln!(
-        "QA110 race: the same rule and dimension fired twice in {duplicated_same_rule} of 30 rounds"
-    );
 }
 
 #[tokio::test]

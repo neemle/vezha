@@ -2584,6 +2584,11 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS metadata_json TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by UUID NULL;
+-- VEZHA-110: the alert evaluator's cooldown window query (every incident of one server and type
+-- started inside the window) was a sequential scan, about 210 ms at 250,000 incidents. Additive
+-- and idempotent; no data change.
+CREATE INDEX IF NOT EXISTS idx_incidents_cooldown_window
+    ON incidents (cluster_id, server_id, type, started_at);
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ NULL;
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
 
