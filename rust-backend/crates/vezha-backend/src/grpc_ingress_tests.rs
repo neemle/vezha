@@ -7461,7 +7461,10 @@ async fn the_late_end_of_an_unevicted_older_stream_closes_no_session_of_the_newe
         0,
         "the late end of the older stream closed a session of the newer stream"
     );
-    assert!(hub.is_online(server).await, "the newer stream still owns the server");
+    assert!(
+        hub.is_online(server).await,
+        "the newer stream still owns the server"
+    );
     // the newer stream's own end closes its session
     drop(newer);
     within("the closed message of the newer stream", STEP, async {

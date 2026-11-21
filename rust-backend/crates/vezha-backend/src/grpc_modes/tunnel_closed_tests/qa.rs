@@ -224,7 +224,10 @@ async fn while_the_closed_messages_wait_for_nats_no_hub_lock_is_held() {
     .await
     .expect("the registries were locked while the closed messages waited for NATS");
     assert!(!ending.is_finished(), "(the batch was still waiting)");
-    assert!(ending.await.expect("the cleanup task did not panic"));
+    let done = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND + Duration::from_secs(3), ending)
+        .await
+        .expect("the batch is bounded");
+    assert!(done.expect("the cleanup task did not panic"));
 }
 
 #[tokio::test]

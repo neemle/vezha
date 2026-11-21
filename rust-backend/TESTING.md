@@ -1237,6 +1237,20 @@ contains a certificate, a key, the test identity secret or a port.
     arrives before a late data frame of the same session is not reordered with it; a data frame after it reaches a
     relay that has already left its loop and is dropped. Authentication of NATS is still VEZHA-210: anything that can
     publish can name the owner and close a session of that server (the owner gate is the one of the data frames).
+    A genuine `closed` arrives after the agent's stream is gone, so the stop the browser node then sends (the cleanup is
+    the one of a user closing the socket) reaches nobody; a FORGED owner-correct `closed` closes the victim's tunnel and,
+    through that stop, stops the agent's shell, the capability forging the stop message itself already gives
+    (`after_a_closed_message_the_browser_node_stops_the_session_once_and_a_second_closed_is_harmless` pins the stop).
+  - **Empty frames, read in the SPA (QA):** the terminal and the exec component skip a zero-length message
+    (`byteLength > 0` before `write`; the agent's own heartbeat is such a frame) and the VNC component returns on one
+    (`onSocketMessage`), so the one empty frame an older browser node forwards changes nothing on screen. The SPA's
+    reconnecting socket counts it as received data once for its stale watchdog.
+  - **QA cases** (`src/grpc_modes/tunnel_closed_tests/qa.rs`, and in the database tier
+    `the_late_end_of_an_unevicted_older_stream_closes_no_session_of_the_newer_stream`: the flap breaker keeps the older
+    stream open so its cleanup runs AFTER the newer stream started a session; `an_idle_live_relayed_tunnel_stays_open_across_three_heartbeats`):
+    every kind of session through a replacement, a reused session id, stopped sessions, the hub path next to the relayed
+    one, a wedged NATS (the batch is bounded and the cleanup still completes), a failing publish (the rest of the
+    cleanup runs; a failed publish is logged), and that no hub lock is held while the messages wait for NATS.
 - **Idle and keep-alive** (paused clock, no sleeping decides a result): an agent
   silent for an hour stays registered; behind a TCP forwarder that swallows every
   byte (`Blackhole`) the server drops the agent only after the h2 keep-alive
