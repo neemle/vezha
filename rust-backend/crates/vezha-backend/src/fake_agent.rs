@@ -634,9 +634,26 @@ pub(crate) enum Inbound {
 pub(crate) struct OpenStream {
     to_server: Option<mpsc::Sender<Vec<u8>>>,
     inbound: tonic::Streaming<grpc::ServerToAgent>,
+    /// The response headers the server answered the call with (VEZHA-176 QA: compared byte for
+    /// byte across the refusals).
+    headers: tonic::metadata::MetadataMap,
 }
 
 impl OpenStream {
+    /// The response headers of the call.
+    pub(crate) fn headers(&self) -> &tonic::metadata::MetadataMap {
+        &self.headers
+    }
+
+    /// The trailers of the call, once the server ended the stream (`None` before, or when the
+    /// server sent none).
+    pub(crate) async fn trailers(&mut self) -> Option<tonic::metadata::MetadataMap> {
+        match tokio::time::timeout(STEP, self.inbound.trailers()).await {
+            Ok(Ok(trailers)) => trailers,
+            _ => None,
+        }
+    }
+
     /// Opens the stream on `channel`; `first` is queued before the call (the
     /// server answers the call only after its first message, so a stream with
     /// no first message stays pending: poll the returned future by hand).
@@ -723,9 +740,11 @@ impl OpenStream {
                     RawStreamCodec,
                 )
                 .await?;
+            let headers = response.metadata().clone();
             Ok(OpenStream {
                 to_server,
                 inbound: response.into_inner(),
+                headers,
             })
         }
     }

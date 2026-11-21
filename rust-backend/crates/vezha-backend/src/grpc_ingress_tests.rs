@@ -4884,6 +4884,406 @@ async fn the_real_cause_of_an_identity_refusal_is_logged_with_the_server_id_only
 /// The text of the one answer to a hello whose identity was not proven (VEZHA-176).
 const UNIFORM_IDENTITY_REFUSAL: &str = "[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)";
 
+/// Everything the peer can observe of a refused hello, as one string: the response headers, the
+/// Welcome's bytes, what ends the stream and the trailers (VEZHA-176 QA).
+async fn refusal_envelope(ingress: &Ingress, hello: grpc::Hello) -> String {
+    let mut stream = ingress
+        .open_stream(Some(hello_message(hello)), &[])
+        .await
+        .expect("a refused hello is a Welcome, not a status");
+    let mut headers: Vec<String> = stream
+        .headers()
+        .clone()
+        .into_headers()
+        .iter()
+        // (the Date header is the server's clock, not part of the answer)
+        .filter(|(k, _)| k.as_str() != "date")
+        .map(|(k, v)| format!("{}={:?}", k.as_str(), v))
+        .collect();
+    headers.sort();
+    let welcome = stream.welcome().await;
+    // a refused hello's stream stays open until the client hangs up (as before this ticket):
+    // nothing more arrives, and once the client half-closes the server ends it
+    let after_welcome = match stream.next(Duration::from_millis(300)).await {
+        Inbound::Silent => "silent".to_string(),
+        other => format!("{other:?}"),
+    };
+    stream.close_send();
+    let end = match stream.next(STEP).await {
+        Inbound::Closed => format!("{after_welcome}, then closed"),
+        Inbound::Failed(status) => format!("{after_welcome}, then failed {status:?}"),
+        other => format!("{after_welcome}, then {other:?}"),
+    };
+    let mut trailers: Vec<String> = stream
+        .trailers()
+        .await
+        .map(|t| {
+            t.into_headers()
+                .iter()
+                .map(|(k, v)| format!("{}={:?}", k.as_str(), v))
+                .collect()
+        })
+        .unwrap_or_default();
+    trailers.sort();
+    format!(
+        "headers {headers:?}\nwelcome {:02x?}\nend {end}\ntrailers {trailers:?}",
+        prost::Message::encode_to_vec(&welcome)
+    )
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values[values.len() / 2]
+}
+
+/// VEZHA-176 QA: not just the Welcome: the headers, the end of the stream and the trailers are
+/// the same for every identity refusal too, including hellos with huge fields and timestamps at
+/// the ends of the range; and the median latency of an unknown id is in the same class as that of
+/// a wrong proof (the real wire: database round trip included; a loose band, not a benchmark).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_whole_wire_envelope_of_every_identity_refusal_is_the_same_and_as_fast() {
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let now = datetime::unix_now();
+    let huge = |hello: grpc::Hello| {
+        let mut hello = hello;
+        hello.identity_hmac_hex = "ab".repeat(1 << 19);
+        hello.identity_nonce_hex = "cd".repeat(1 << 19);
+        hello.session_id = "s".repeat(1 << 20);
+        hello.hostname = "h".repeat(1 << 19);
+        hello
+    };
+    let mut max_ts = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, i64::MAX);
+    max_ts.identity_timestamp = i64::MAX;
+    let cases: Vec<(&str, grpc::Hello)> = vec![
+        ("unknown", default_hello(Uuid::new_v4())),
+        (
+            "unknown, signed",
+            sign_hello(default_hello(Uuid::new_v4()), SECRET_HEX, NONCE, now),
+        ),
+        ("unknown, huge fields", huge(default_hello(Uuid::new_v4()))),
+        ("unknown, i64::MAX", {
+            let mut h = default_hello(Uuid::new_v4());
+            h.identity_hmac_hex = "ab".repeat(32);
+            h.identity_nonce_hex = NONCE.to_string();
+            h.identity_timestamp = i64::MAX;
+            h
+        }),
+        ("no proof", hello_for(&world, "s_secret")),
+        (
+            "wrong proof",
+            signed_hello(&world, "s_secret", &"ab".repeat(32), NONCE, now),
+        ),
+        (
+            "stale",
+            signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now - 3600),
+        ),
+        ("i64::MAX", max_ts),
+        (
+            "i64::MIN",
+            signed_hello(&world, "s_secret", SECRET_HEX, NONCE, i64::MIN),
+        ),
+        ("huge fields", huge(hello_for(&world, "s_secret"))),
+    ];
+    let mut envelopes: Vec<(&str, String)> = Vec::new();
+    for (label, hello) in &cases {
+        envelopes.push((label, refusal_envelope(&ingress, hello.clone()).await));
+    }
+    let (first_label, first) = &envelopes[0];
+    assert!(first.contains("silent, then closed"), "{first}");
+    for (label, envelope) in &envelopes {
+        assert_eq!(
+            envelope, first,
+            "`{label}` differs on the wire from `{first_label}`"
+        );
+    }
+
+    // the latency class: the median of 25 interleaved rounds per case
+    let timed: Vec<&str> = vec!["unknown", "wrong proof", "stale", "no proof"];
+    let mut samples: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for _ in 0..25 {
+        for wanted in &timed {
+            let hello = cases.iter().find(|(l, _)| l == wanted).unwrap().1.clone();
+            let begun = std::time::Instant::now();
+            let mut stream = ingress
+                .open_stream(Some(hello_message(hello)), &[])
+                .await
+                .expect("open");
+            let _ = stream.welcome().await;
+            samples
+                .entry(wanted)
+                .or_default()
+                .push(begun.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let wrong = median(samples["wrong proof"].clone());
+    for wanted in &timed {
+        let m = median(samples[wanted].clone());
+        eprintln!(
+            "identity refusal latency, `{wanted}`: median {m:.2} ms ({:.2}x a wrong proof)",
+            m / wrong
+        );
+        assert!(
+            (0.33..=3.0).contains(&(m / wrong)),
+            "`{wanted}`: {m:.2} ms against {wrong:.2} ms"
+        );
+    }
+}
+
+/// VEZHA-176 QA: the lookup decides the KEY, and the key is what makes an unknown id spend the
+/// work of a known one. Against the real database, for each state of a server: an id that is not
+/// a server and a server with a secret each compute the proof's MAC once under a real key (the
+/// fixed dummy key for the first, the stored secret for the second) and make one comparison;
+/// only a server WITHOUT a secret (the legacy rule) computes nothing. A lookup that sent an
+/// unknown id straight to its refusal would show as a zero here, which the source scan of
+/// `verify_hello_identity` (the dummy key is named in it) cannot tell.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_lookup_computes_the_proof_under_the_right_key_for_every_state_of_a_server() {
+    use crate::grpc_modes::{HelloIdentity, IdentityCause, proof_work, verify_hello_identity};
+    let world = World::create().await;
+    let now = datetime::unix_now();
+    let secret = hex::decode(SECRET_HEX).unwrap();
+    let unknown = Uuid::new_v4();
+    let bad = |server: Uuid| {
+        let mut hello = default_hello(server);
+        hello.identity_hmac_hex = "ab".repeat(32);
+        hello.identity_nonce_hex = NONCE.to_string();
+        hello.identity_timestamp = now;
+        hello
+    };
+    proof_work::take();
+    let outcome = verify_hello_identity(&world.db, unknown, &bad(unknown))
+        .await
+        .unwrap();
+    let work = proof_work::take();
+    assert!(matches!(
+        outcome,
+        HelloIdentity::Refused(IdentityCause::UnknownServer)
+    ));
+    assert_eq!((work.macs, work.compares), (1, 1), "{work:?}");
+    assert_eq!(work.last_key, crate::grpc_modes::UNKNOWN_SERVER_PROOF_KEY);
+
+    let enrolled = world.id("s_secret");
+    let outcome = verify_hello_identity(&world.db, enrolled, &bad(enrolled))
+        .await
+        .unwrap();
+    let work = proof_work::take();
+    assert!(matches!(
+        outcome,
+        HelloIdentity::Refused(IdentityCause::ProofMismatch)
+    ));
+    assert_eq!((work.macs, work.compares), (1, 1), "{work:?}");
+    assert_eq!(work.last_key, secret);
+
+    let proven = signed_hello(&world, "s_secret", SECRET_HEX, NONCE, now);
+    let outcome = verify_hello_identity(&world.db, enrolled, &proven)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, HelloIdentity::Proven));
+    assert_eq!(proof_work::take().macs, 1);
+
+    let legacy = world.id("s_total");
+    let outcome = verify_hello_identity(&world.db, legacy, &default_hello(legacy))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, HelloIdentity::Legacy));
+    assert_eq!(
+        proof_work::take().macs,
+        0,
+        "no secret, no proof is looked at"
+    );
+}
+
+/// VEZHA-176 QA, the enrolment RPCs (leak audit): the texts our own handlers answer are NOT
+/// touched by the layer that replaces tonic's decoder text (the answers to an unknown code, an id
+/// that is not a UUID and a token that was never issued stay what they were), and an
+/// undecodable request is told apart from them by the fixed text only.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_decode_text_layer_leaves_the_texts_of_the_handlers_alone() {
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let status = client
+        .join_with_otp(grpc::JoinWithOtpRequest {
+            otp: "000000".to_string(),
+            cluster_id: Uuid::new_v4().to_string(),
+            hostname: "h".to_string(),
+            os: "linux".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("no such code");
+    assert_eq!(status.message(), "[0x000C0002] Invalid or expired OTP");
+    let status = client
+        .join_with_otp(grpc::JoinWithOtpRequest {
+            otp: "000000".to_string(),
+            cluster_id: "not-a-uuid".to_string(),
+            hostname: "h".to_string(),
+            os: "linux".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("not a uuid");
+    assert_eq!(status.message(), "[0x000C000C] invalid cluster_id");
+    let status = client
+        .mint_cert(grpc::MintCertRequest {
+            bootstrap_token: "never-issued".to_string(),
+        })
+        .await
+        .expect_err("no such token");
+    assert_eq!(status.message(), "[0x000C0004] Invalid bootstrap token");
+    let status = client
+        .raw("/vezha.v1.Enrollment/JoinWithOtp", vec![0xff; 5])
+        .await
+        .expect_err("not a request");
+    assert_eq!(status.message(), "[0x000C0017] request could not be read");
+}
+
+/// VEZHA-176 QA: a server id that is not a UUID (NUL, non-ASCII, an ANSI escape, a forged log
+/// line, a megabyte) gets ONE answer, and none of its bytes reach the server log; an id that is a
+/// UUID in another spelling is the same server as its hyphenated form.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_id_that_is_not_a_uuid_gets_one_answer_and_never_reaches_the_log() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let secret_server = world.id("s_secret");
+    let hostile: Vec<String> = vec![
+        String::new(),
+        "\0".to_string(),
+        format!("{secret_server}\0"),
+        format!("\0{secret_server}"),
+        "caf\u{e9}-\u{fc}n\u{ef}c\u{f6}d\u{e9}-\u{2713}-QAMARK1".to_string(),
+        "\u{1b}[31mQAMARK2\u{1b}[0m\n2026-01-01T00:00:00Z ERROR forged: QAMARK2".to_string(),
+        format!("{secret_server}\nQAMARK3"),
+        "A".repeat(1 << 20),
+        "not-a-uuid-QAMARK4".to_string(),
+    ];
+    let mut answers = Vec::new();
+    for id in &hostile {
+        let mut hello = default_hello(Uuid::nil());
+        hello.server_id = id.clone();
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("a refused hello is a Welcome");
+        answers.push(prost::Message::encode_to_vec(&stream.welcome().await));
+    }
+    for (id, answer) in hostile.iter().zip(&answers) {
+        assert_eq!(
+            answer,
+            &answers[0],
+            "the id {:?} is answered differently",
+            id.chars().take(20).collect::<String>()
+        );
+    }
+    let welcome = <grpc::Welcome as prost::Message>::decode(&answers[0][..]).unwrap();
+    assert_eq!(welcome.rejection_message, "Invalid server_id");
+    let text = log.text();
+    for marker in ["QAMARK", "forged", "\u{2713}", "caf\u{e9}"] {
+        assert!(!text.contains(marker), "`{marker}` reached the server log");
+    }
+    // the same server in the other spellings of a UUID that the parser accepts: for a server
+    // with a secret that is the uniform refusal (nothing new is learned)
+    for spelling in [
+        secret_server.simple().to_string(),
+        format!("{{{secret_server}}}"),
+        secret_server.urn().to_string(),
+        secret_server.hyphenated().to_string().to_uppercase(),
+    ] {
+        let mut hello = default_hello(Uuid::nil());
+        hello.server_id = spelling.clone();
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello)), &[])
+            .await
+            .expect("open");
+        assert_eq!(
+            stream.welcome().await.rejection_message,
+            UNIFORM_IDENTITY_REFUSAL,
+            "{spelling}"
+        );
+    }
+}
+
+/// VEZHA-176 QA (the mid-stream read error of `run_agent_loop` for an AUTHENTICATED peer, log
+/// only): whatever bytes a connected agent sends after its hello, the log line about the failed
+/// read is one line, holds no control character (no newline, no ANSI escape) and none of the
+/// bytes the peer sent.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mid_stream_read_failure_is_one_clean_log_line() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let mut garbage: Vec<Vec<u8>> = vec![
+        vec![0xff, 0xff, 0xff, 0xff, 0x0f],
+        b"\x1b[31mQAMARK-ANSI\x1b[0m\n2026-01-01T00:00:00Z ERROR forged line QAMARK-FORGED"
+            .to_vec(),
+        // a hostname field (tag 0x12 of Hello is not the point): a length-delimited field that is
+        // not valid UTF-8 inside a telemetry-shaped message, then a cut-off field
+        vec![0x0a, 0x7f, 0xc3, 0x28, 0xa0, 0xa1, 0xff],
+        vec![0x0a, 80, b'Q', b'A', b'M', b'A', b'R', b'K'],
+    ];
+    let mut oversized = vec![0x0a, 0x80, 0x80, 0x80, 0x03];
+    oversized.extend(vec![b'x'; 5 * 1024 * 1024]);
+    garbage.push(oversized);
+    let mut ids = Vec::new();
+    for (at, bytes) in garbage.into_iter().enumerate() {
+        // a legacy server per round, so that the lines about it are told apart
+        let name = ["s_total", "s_360", "s_720", "s_bogus", "s_nolic"][at];
+        let server = world.id(name);
+        ids.push(server);
+        let mut stream = ingress
+            .open_stream(Some(hello_message(hello_for(&world, name))), &[])
+            .await
+            .expect("open");
+        assert_eq!(
+            stream.welcome().await.admission,
+            grpc::AdmissionStatus::Admitted as i32,
+            "{name}"
+        );
+        stream.send_raw(bytes).await;
+        // the server ends the stream after the failed read
+        let ended = tokio::time::timeout(STEP, async {
+            loop {
+                match stream.next(Duration::from_millis(200)).await {
+                    Inbound::Message(_) | Inbound::Silent => continue,
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "{name}: the stream ended");
+        drop(stream);
+    }
+    // the log is written by the server's tasks: give the last of them a moment
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let text = log.text();
+    for (at, server) in ids.iter().enumerate() {
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(&server.to_string()) && l.contains("read failed"))
+            .collect();
+        eprintln!("mid-stream failure {at}: {lines:?}");
+        assert_eq!(lines.len(), 1, "round {at}: {lines:?}");
+        assert!(
+            !lines[0].chars().any(|c| c.is_control()),
+            "round {at}: a control character in {:?}",
+            lines[0]
+        );
+        for marker in ["QAMARK", "forged"] {
+            assert!(!lines[0].contains(marker), "round {at}: {}", lines[0]);
+        }
+    }
+    assert!(!text.contains("QAMARK"), "a byte of the peer in the log");
+    // and no line of the log is a forged one
+    assert!(!text.lines().any(|l| l.contains("forged line")));
+}
+
 fn geo_entries() -> Vec<(&'static str, GeoRecord)> {
     let rec = |continent, country, subdivision, city| GeoRecord {
         continent,

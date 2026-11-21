@@ -2548,11 +2548,52 @@ where
     info!(%bind_addr, "enrollment mode started");
 
     tonic::transport::Server::builder()
+        .layer(tower::ServiceBuilder::new().map_response(scrub_decode_status))
         .add_service(grpc::enrollment_server::EnrollmentServer::new(service))
         .serve_with_shutdown(bind_addr, shutdown)
         .await
         .context("enrollment gRPC server terminated with error")
 }
+
+/// The one text an unauthenticated caller of a unary Enrollment method is told when its request
+/// cannot be read (VEZHA-176 QA).
+const UNREADABLE_REQUEST_TEXT: &str = "[0x000C0017] request could not be read";
+
+/// tonic decodes the request of a unary method BEFORE the handler runs, and answers a request it
+/// cannot decode with its own status: `failed to decode Protobuf message: JoinWithOtpRequest.otp:
+/// invalid string value ...` (the message type, the field, the decoder's words) or `decoded
+/// message length too large: found N bytes, the limit is: 4194304 bytes`. The Enrollment methods
+/// are called before any identity exists, so that text is the same class of leak as the first
+/// message of the agent stream ([`read_first_message`]): it says nothing to an agent and
+/// describes the build. This layer keeps the gRPC code of such an answer and replaces its text
+/// with [`UNREADABLE_REQUEST_TEXT`]. A refusal our own handlers make is never touched: none of
+/// their texts starts with tonic's words.
+fn scrub_decode_status<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers_mut();
+    let is_decode_failure = match (
+        headers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        headers.get("grpc-message").and_then(|v| v.to_str().ok()),
+    ) {
+        (Some("13"), Some(message)) => message
+            .replace("%20", " ")
+            .starts_with("failed to decode Protobuf message"),
+        (Some("11"), Some(message)) => message
+            .replace("%20", " ")
+            .contains("decoded message length too large"),
+        _ => false,
+    };
+    if is_decode_failure {
+        warn!("enrolment: a request could not be read (undecodable or over the size limit)");
+        headers.insert(
+            "grpc-message",
+            axum::http::HeaderValue::from_static(UNREADABLE_REQUEST_TEXT_ENCODED),
+        );
+    }
+    response
+}
+
+/// [`UNREADABLE_REQUEST_TEXT`] as it travels in `grpc-message` (spaces percent-encoded).
+const UNREADABLE_REQUEST_TEXT_ENCODED: &str = "[0x000C0017]%20request%20could%20not%20be%20read";
 
 pub async fn run_ingress_server<F>(
     bind_addr: SocketAddr,
@@ -4249,7 +4290,7 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 /// for the server log only.
 ///
 /// Bubbles `Err(Status)` only on DB-access failures.
-async fn verify_hello_identity(
+pub(crate) async fn verify_hello_identity(
     db: &Client,
     server_id: Uuid,
     hello: &grpc::Hello,
@@ -4283,7 +4324,7 @@ async fn verify_hello_identity(
 
 /// The key the proof of a hello for an id that is not a server is computed against (VEZHA-176).
 /// Fixed, not secret: it only has to make that branch spend the time of the others.
-const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-proof-key-1";
+pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-proof-key-1";
 
 /// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
 /// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
@@ -4292,7 +4333,7 @@ const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-proof-key-1";
 const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
 
 /// What the identity check of a hello came to.
-enum HelloIdentity {
+pub(crate) enum HelloIdentity {
     /// The server has a secret and the hello proved it.
     Proven,
     /// The server has no secret (a legacy agent): admitted without a proof.
@@ -4304,7 +4345,7 @@ enum HelloIdentity {
 /// Why a hello did not prove an identity. NEVER put on the wire: [`identity_refusal`] is the one
 /// answer for all of them (VEZHA-176).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdentityCause {
+pub(crate) enum IdentityCause {
     UnknownServer,
     ProofMissing,
     TimestampOutsideWindow,
@@ -4347,18 +4388,16 @@ fn check_identity_proof(
         "identity_v1|{server_id}|{}|{}|{}",
         hello.session_id, hello.identity_nonce_hex, hello.identity_timestamp,
     );
-    use hmac::{Hmac, Mac};
-    let expected = Hmac::<sha2::Sha256>::new_from_slice(key)
-        .ok()
-        .map(|mut mac| {
-            mac.update(payload.as_bytes());
-            mac.finalize().into_bytes()
-        });
+    let expected = identity_mac(key, payload.as_bytes());
     let provided = hex::decode(&hello.identity_hmac_hex);
-    let matches = match (&expected, &provided) {
-        (Some(expected), Ok(provided)) => crate::constant_time_eq(&expected[..], provided),
-        _ => false,
-    };
+    // the comparison is made on EVERY branch (an empty slice stands in for a proof that is not
+    // hex, for a key the HMAC refused), and its result is combined with `&`, not `&&`: nothing
+    // short-circuits it away (the structural guard of `hello_refusal_tests` counts the calls)
+    let equal = identity_compare(
+        expected.as_deref().unwrap_or_default(),
+        provided.as_deref().unwrap_or_default(),
+    );
+    let matches = equal & expected.is_some() & provided.is_ok();
 
     if !known {
         Err(IdentityCause::UnknownServer)
@@ -4372,6 +4411,62 @@ fn check_identity_proof(
         Err(IdentityCause::ProofMismatch)
     } else {
         Ok(())
+    }
+}
+
+/// The HMAC of the proof's payload under `key` (None only for a key the HMAC refuses, which
+/// HMAC-SHA256 does not do for any length). The ONE place the proof's MAC is computed: every
+/// branch of [`check_identity_proof`] calls it exactly once.
+fn identity_mac(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    proof_work::record_mac(key);
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).ok()?;
+    mac.update(payload);
+    Some(mac.finalize().into_bytes().to_vec())
+}
+
+/// The ONE comparison of a computed proof with the one the peer sent (constant time in the
+/// content); every branch of [`check_identity_proof`] calls it exactly once.
+fn identity_compare(expected: &[u8], provided: &[u8]) -> bool {
+    #[cfg(test)]
+    proof_work::record_compare();
+    crate::constant_time_eq(expected, provided)
+}
+
+/// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
+/// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
+/// assert that every refusal branch did the work and used a key, instead of reading the source.
+#[cfg(test)]
+pub(crate) mod proof_work {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct ProofWork {
+        pub(crate) macs: u32,
+        pub(crate) compares: u32,
+        pub(crate) last_key: Vec<u8>,
+    }
+
+    thread_local! {
+        static WORK: RefCell<ProofWork> = RefCell::new(ProofWork::default());
+    }
+
+    pub(super) fn record_mac(key: &[u8]) {
+        WORK.with(|w| {
+            let mut w = w.borrow_mut();
+            w.macs += 1;
+            w.last_key = key.to_vec();
+        });
+    }
+
+    pub(super) fn record_compare() {
+        WORK.with(|w| w.borrow_mut().compares += 1);
+    }
+
+    /// The work done on this thread since the last call (and resets it).
+    pub(crate) fn take() -> ProofWork {
+        WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
     }
 }
 
