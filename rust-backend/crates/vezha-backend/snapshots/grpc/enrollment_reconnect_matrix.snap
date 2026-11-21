@@ -46,16 +46,16 @@ server id is not a UUID
   db: no change
 
 valid OTP, owner BLOCKED
-  -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
 
 valid OTP, owner DELETED
-  -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
 
 valid OTP, server of a paused platform owner
-  -> OK bootstrap=<server>:<32 hex>
-  db: reconnect otp rows 1 -> 0
+  -> NotFound [0x000C0003] Invalid or expired OTP
+  db: no change
 
 valid OTP, platform-paused server
   -> OK bootstrap=<server>:<32 hex>

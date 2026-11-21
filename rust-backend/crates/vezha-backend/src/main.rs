@@ -96,6 +96,9 @@ mod notify;
 #[cfg(test)]
 mod oidc_stub;
 #[cfg(test)]
+mod owner_gate_tests;
+mod owner_standing;
+#[cfg(test)]
 mod pg_test_harness;
 #[cfg(test)]
 mod pool_backoff_tests;
@@ -4850,11 +4853,10 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
         account_status_unavailable()
     })?;
     let client: &tokio_postgres::Client = &*guard;
-    let row = client
-        .query_opt(
-            "SELECT blocked_at, deleted_at, is_admin FROM app_users WHERE id = $1",
-            &[user_id],
-        )
+    // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
+    // the agent side asks the same question about the owner of a cluster. This side refuses
+    // deleted and blocked accounts; it has never refused a platform-paused one.
+    let standing = owner_standing::read_user(client, user_id)
         .await
         .map_err(|err| {
             warn!(
@@ -4864,20 +4866,20 @@ async fn read_account_standing(state: &AppState, user_id: &Uuid) -> Result<Accou
             );
             account_status_unavailable()
         })?;
-    let Some(row) = row else {
-        return Ok(AccountRow::Missing);
-    };
-    let blocked: Option<Timestamp> = row.get("blocked_at");
-    let deleted: Option<Timestamp> = row.get("deleted_at");
-    if deleted.is_some() {
-        return Err(ApiError::forbidden(0x00010016, "account has been deleted"));
+    match standing.state {
+        owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
+        owner_standing::OwnerState::Deleted => {
+            Err(ApiError::forbidden(0x00010016, "account has been deleted"))
+        }
+        owner_standing::OwnerState::Blocked => {
+            Err(ApiError::forbidden(0x00010017, "account has been blocked"))
+        }
+        owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
+            Ok(AccountRow::Stored {
+                is_admin: standing.is_admin,
+            })
+        }
     }
-    if blocked.is_some() {
-        return Err(ApiError::forbidden(0x00010017, "account has been blocked"));
-    }
-    Ok(AccountRow::Stored {
-        is_admin: row.get("is_admin"),
-    })
 }
 
 async fn exchange_oidc_token(
