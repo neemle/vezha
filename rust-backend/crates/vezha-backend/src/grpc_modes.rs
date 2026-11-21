@@ -3544,16 +3544,21 @@ async fn run_agent_loop(
             Ok(None) => break,
             Err(err) => {
                 // A message that cannot be read in the middle of the stream (not protobuf, cut
-                // off, over the size limit, or the connection failing): the agent is told one
-                // fixed status instead of an end with no reason (VEZHA-173, the style of
-                // VEZHA-176). The cause goes to the log as the gRPC code only: the decoder's
-                // text carries values the peer chose. `try_send`: an agent that stopped reading
-                // (a full channel) is not waited for.
-                hub.agent_frames
-                    .note_unreadable(server_id, generation, err.code());
-                let _ = to_agent.try_send(Err(Status::internal(
-                    "[0x000C0018] agent message could not be read",
-                )));
+                // off, over the size limit): the agent is told one fixed status instead of an
+                // end with no reason (VEZHA-173, the style of VEZHA-176). The cause goes to the
+                // log as the gRPC code only: the decoder's text carries values the peer chose.
+                // A connection that FAILED (a reset, a broken pipe) is not a message that cannot
+                // be read: it is counted apart and the stream ends as it always did, with no
+                // status. `try_send`: an agent that stopped reading (a full channel) is not
+                // waited for.
+                if hub
+                    .agent_frames
+                    .note_read_failure(server_id, generation, &err)
+                {
+                    let _ = to_agent.try_send(Err(Status::internal(
+                        "[0x000C0018] agent message could not be read",
+                    )));
+                }
                 break;
             }
         }

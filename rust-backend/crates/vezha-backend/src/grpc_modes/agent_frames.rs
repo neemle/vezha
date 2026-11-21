@@ -21,6 +21,7 @@
 //! `servers.last_seen_at` ([`LastSeenRefresher`]).
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// The least time between two refreshes of `servers.last_seen_at` by ONE stream. The online
 /// count of the cluster statistics falls back to `last_seen_at` against the cluster's offline
@@ -30,6 +31,15 @@ pub(super) const LAST_SEEN_REFRESH_INTERVAL: StdDuration = StdDuration::from_sec
 /// The longest a refresh statement may take. A refresh that is not answered by then is given up
 /// (counted and logged); it never holds the stream's read loop, which does not wait for it at all.
 pub(super) const LAST_SEEN_UPDATE_BOUND: StdDuration = StdDuration::from_secs(1);
+
+/// The most refresh statements of the whole process that may be in flight at once, whatever the
+/// number of streams. Every refresh is a statement on the ONE connection the business pool holds
+/// (the same one the hello, the policy loops and the telemetry persistence use), and every stream
+/// asks once per window: after a restart of the backend thousands of agents reconnect together and
+/// all of their windows end together. A stream that finds the slots taken is not refused its
+/// refresh: its window is not started, so the next frame asks again (a heartbeat comes every
+/// 10 s, a sample every second, against a 120 s default threshold).
+pub(super) const LAST_SEEN_MAX_IN_FLIGHT: usize = 8;
 
 /// A frame of the agent stream that nothing consumes (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +96,17 @@ pub(crate) struct AgentFrameCounters {
     /// Refreshes not tried: the pool holds no usable connection (its reconnect belongs to the
     /// callers that need an answer, such as the policy loop of the stream, never to a refresh).
     last_seen_skipped_unavailable: AtomicU64,
-    /// Streams that ended because a message could not be read.
+    /// Refreshes put off: [`LAST_SEEN_MAX_IN_FLIGHT`] statements of the process were in flight.
+    last_seen_deferred_busy: AtomicU64,
+    /// Refresh statements in flight now, and the most there ever were at once.
+    last_seen_in_flight: AtomicUsize,
+    last_seen_peak_in_flight: AtomicUsize,
+    /// Streams that ended because a message could not be read (not protobuf, cut off, over the
+    /// size limit): the agent was told the fixed status.
     unreadable_frames: AtomicU64,
+    /// Streams that ended because the connection under them failed (a reset, a broken pipe, an
+    /// unanswered keep-alive): nothing was wrong with a message, nobody is told anything.
+    connection_failures: AtomicU64,
     log_frames: RefusalLogGate,
     log_unexpected: RefusalLogGate,
     log_last_seen: RefusalLogGate,
@@ -108,7 +127,11 @@ pub(crate) struct AgentFrameStats {
     pub last_seen_failed: u64,
     pub last_seen_skipped_cooling: u64,
     pub last_seen_skipped_unavailable: u64,
+    pub last_seen_deferred_busy: u64,
+    pub last_seen_in_flight: usize,
+    pub last_seen_peak_in_flight: usize,
     pub unreadable_frames: u64,
+    pub connection_failures: u64,
 }
 
 impl AgentFrameCounters {
@@ -149,22 +172,66 @@ impl AgentFrameCounters {
         self.unrouted_tunnel_frames.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A message of a stream could not be read: counted, and logged as the gRPC code only (the
-    /// decoder's text carries values the peer chose).
-    pub(super) fn note_unreadable(
+    /// The read of the next message of a stream failed. Two different things end up here and are
+    /// kept apart, in the counters, in the log and in what the agent is told:
+    ///
+    /// * the MESSAGE cannot be read (not protobuf, cut off by the agent's own end of the call,
+    ///   over the size limit): counted as `unreadable_frames`, logged as the gRPC code only (the
+    ///   decoder's text carries values the peer chose); returns `true`: the agent is told the
+    ///   fixed status;
+    /// * the CONNECTION failed (a reset, a broken pipe, an unanswered keep-alive): the agent that
+    ///   went away sent nothing wrong; counted as `connection_failures`, returns `false`: the
+    ///   stream just ends, as it always did.
+    pub(super) fn note_read_failure(
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
-        code: Code,
-    ) {
-        self.unreadable_frames.fetch_add(1, Ordering::Relaxed);
-        warn!(
-            %server_id,
-            generation,
-            grpc_code = ?code,
-            "agent stream: a message could not be read (undecodable, over the size limit or the \
-             connection failed); the stream ends and the agent is told the fixed status"
-        );
+        err: &Status,
+    ) -> bool {
+        let code = err.code();
+        if read_failed_in_transport(err) {
+            self.connection_failures.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                %server_id,
+                generation,
+                grpc_code = ?code,
+                "agent stream: the connection failed; the stream ends"
+            );
+            false
+        } else {
+            self.unreadable_frames.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                %server_id,
+                generation,
+                grpc_code = ?code,
+                "agent stream: a message could not be read (undecodable, cut off or over the size \
+                 limit); the stream ends and the agent is told the fixed status"
+            );
+            true
+        }
+    }
+
+    /// Takes one of the [`LAST_SEEN_MAX_IN_FLIGHT`] slots of the process, if one is free.
+    fn begin_refresh(self: &Arc<Self>) -> Option<RefreshSlot> {
+        let mut now = self.last_seen_in_flight.load(Ordering::Acquire);
+        loop {
+            if now >= LAST_SEEN_MAX_IN_FLIGHT {
+                return None;
+            }
+            match self.last_seen_in_flight.compare_exchange_weak(
+                now,
+                now + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.last_seen_peak_in_flight
+                        .fetch_max(now + 1, Ordering::Relaxed);
+                    return Some(RefreshSlot(self.clone()));
+                }
+                Err(seen) => now = seen,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -182,9 +249,36 @@ impl AgentFrameCounters {
             last_seen_failed: get(&self.last_seen_failed),
             last_seen_skipped_cooling: get(&self.last_seen_skipped_cooling),
             last_seen_skipped_unavailable: get(&self.last_seen_skipped_unavailable),
+            last_seen_deferred_busy: get(&self.last_seen_deferred_busy),
+            last_seen_in_flight: self.last_seen_in_flight.load(Ordering::Relaxed),
+            last_seen_peak_in_flight: self.last_seen_peak_in_flight.load(Ordering::Relaxed),
             unreadable_frames: get(&self.unreadable_frames),
+            connection_failures: get(&self.connection_failures),
         }
     }
+}
+
+/// A slot of the process's in-flight refreshes; held by the refresh task, given back when it ends
+/// by any road (answered, given up at its bound, dropped with the runtime).
+struct RefreshSlot(Arc<AgentFrameCounters>);
+
+impl Drop for RefreshSlot {
+    fn drop(&mut self) {
+        self.0.last_seen_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Did the connection under a stream fail (as opposed to a message that cannot be read)? A status
+/// that tonic built from the transport (an h2 reset or error, a hyper or an I/O error) carries
+/// that error as its source; the statuses of the message decoder (a protobuf that does not parse,
+/// a message over the size limit, a stream that ends inside a message) are made from nothing but
+/// their text and carry none. A cancel, an unavailable and an unknown are never the decoder's.
+fn read_failed_in_transport(err: &Status) -> bool {
+    std::error::Error::source(err).is_some()
+        || matches!(
+            err.code(),
+            Code::Cancelled | Code::Unavailable | Code::DeadlineExceeded | Code::Unknown
+        )
 }
 
 impl AgentHub {
@@ -205,6 +299,9 @@ impl AgentHub {
 /// * NEVER INLINE: the read loop only decides and spawns; the statement runs in a detached task
 ///   under [`LAST_SEEN_UPDATE_BOUND`], so a database that does not answer cannot hold the loop
 ///   (VEZHA-171).
+/// * BOUNDED FOR THE PROCESS: at most [`LAST_SEEN_MAX_IN_FLIGHT`] refresh statements are in flight
+///   at once for all the streams together (see there); a stream that finds no free slot asks again
+///   with its next frame.
 /// * RESPECTS THE POOL (VEZHA-214): nothing is tried while the pool is in its hold-off after a
 ///   failed reconnect, and a refresh never reconnects (it uses the connection the pool holds if it
 ///   is usable; the stream's policy loop, every 30 s, is what reconnects a pool for the stream).
@@ -239,17 +336,26 @@ impl LastSeenRefresher {
         if now < self.due {
             return;
         }
-        self.due = now + LAST_SEEN_REFRESH_INTERVAL;
         if self.pool.cooling_down() {
+            self.due = now + LAST_SEEN_REFRESH_INTERVAL;
             self.counters
                 .last_seen_skipped_cooling
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let Some(slot) = self.counters.begin_refresh() else {
+            // the window is not started: the next frame asks again
+            self.counters
+                .last_seen_deferred_busy
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        self.due = now + LAST_SEEN_REFRESH_INTERVAL;
         let pool = self.pool.clone();
         let counters = self.counters.clone();
         let server_id = self.server_id;
         tokio::spawn(async move {
+            let _slot = slot;
             let statement = async {
                 let conn = pool.usable_connection().await?;
                 Some(

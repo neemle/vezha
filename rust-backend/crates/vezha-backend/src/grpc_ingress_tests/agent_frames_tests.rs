@@ -262,3 +262,5 @@ async fn a_frame_that_cannot_be_read_ends_the_stream_with_the_fixed_status() {
         wait_offline(&hub, world.id(name)).await;
     }
 }
+
+mod qa;

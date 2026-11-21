@@ -381,3 +381,5 @@ async fn a_refresh_does_not_reconnect_a_pool_whose_connection_is_gone() {
     let stats = rig.hub.agent_frame_stats();
     assert_eq!((stats.last_seen_failed, stats.last_seen_written), (0, 0));
 }
+
+mod qa;
