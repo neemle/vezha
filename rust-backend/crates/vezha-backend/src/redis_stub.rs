@@ -30,6 +30,10 @@ struct Data {
     /// When set, a `SET` is received (and recorded) but never answered (VEZHA-171: a Redis that
     /// accepted the command and hangs; the real connection manager has no response timeout).
     stall_sets: bool,
+    /// When set, a `SET` is recorded and answered with an error (VEZHA-159).
+    error_sets: bool,
+    /// Keys written by `SET .. NX` and the `EX` they were given (VEZHA-159).
+    nx_keys: HashMap<String, Option<u64>>,
 }
 
 pub(crate) struct RedisStub {
@@ -82,6 +86,23 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
         }
         "SET" if args.len() >= 3 => {
             data.sets.push(args[1].clone());
+            if data.error_sets {
+                return b"-ERR simulated failure\r\n".to_vec();
+            }
+            // `SET key value NX [EX n]` (VEZHA-159, the hello nonce memory): a key that exists
+            // is answered with nil and left as it is; the stub never expires anything
+            let nx = args[3..].iter().any(|a| a.eq_ignore_ascii_case("NX"));
+            if nx {
+                if data.nx_keys.contains_key(&args[1]) {
+                    return bulk(None);
+                }
+                let ttl = args
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case("EX"))
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|n| n.parse().ok());
+                data.nx_keys.insert(args[1].clone(), ttl);
+            }
             b"+OK\r\n".to_vec()
         }
         // `redis::cmd("GET")` of a telemetry key: what a test put there, else nothing stored.
@@ -198,6 +219,25 @@ impl RedisStub {
     /// are matched to commands in order, so use a stalled stub for that test only.
     pub(crate) fn stall_sets(&self) {
         self.data.lock().unwrap().stall_sets = true;
+    }
+
+    /// From now on every `SET` is answered with an error (VEZHA-159).
+    pub(crate) fn error_sets(&self) {
+        self.data.lock().unwrap().error_sets = true;
+    }
+
+    /// The keys `SET .. NX` wrote, with the `EX` each was given, sorted (VEZHA-159).
+    pub(crate) fn nx_keys(&self) -> Vec<(String, Option<u64>)> {
+        let mut keys: Vec<_> = self
+            .data
+            .lock()
+            .unwrap()
+            .nx_keys
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        keys.sort();
+        keys
     }
 
     /// Makes `GET key` answer `bytes`.

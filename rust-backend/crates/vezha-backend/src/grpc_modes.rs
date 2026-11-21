@@ -23,6 +23,9 @@ use crate::hello_text::{
 };
 use crate::ingress_guard::StreamPermit;
 pub(crate) use crate::ingress_guard::{IngressGuard, IngressLimits};
+use crate::licence_resolver::{
+    Assignment, EffectiveLicence, nearest_expiry, resolve_effective_licence, unknown_level_count,
+};
 use crate::proto::v1 as grpc;
 #[cfg(test)]
 use crate::telemetry_ingest::TelemetryIngestStats;
@@ -2658,7 +2661,34 @@ pub struct GrpcRuntimeState {
     /// The hello deadline and the per-peer stream limits of the agent ingress (VEZHA-170). The
     /// defaults until `with_ingress_guard`.
     ingress_guard: Arc<IngressGuard>,
+    /// How long the database part of an unauthenticated enrolment call may take in all
+    /// (`ENROLMENT_DB_CALL_TIMEOUT`, VEZHA-251).
+    db_call_limit: StdDuration,
+    /// The nonces of the hellos whose identity proof verified (VEZHA-159): per process, like the
+    /// hub; one hello is admitted once per window.
+    hello_replay: Arc<crate::nonce_cache::ReplayGuard>,
 }
+
+/// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
+/// QA): a connection that is up and was answered at startup but whose every statement stalls (a
+/// database or network that drops packets: the socket stays open, `is_closed()` stays false)
+/// used to hold such a call for as long as the caller waited (10-40 s and more were seen), the
+/// pool's connect bounds being of no help once a connection exists. Every statement of these
+/// calls is one keyed statement answered in milliseconds (the CA's first seeding is the
+/// longest); 15 s is far above that (the agent has no bound of its own on these calls). A server-side
+/// `SET statement_timeout` was NOT used: the connection is the one shared request connection of
+/// the whole backend (audit exports, reports and aggregates run on it, and a bound for those is
+/// not this ticket's to choose), and a server that has stopped answering never enforces it. When
+/// the bound runs out the call ends with the same fixed `Internal` text as any other database
+/// failure, and the connection it was waiting on is not handed out again (`PgPool::mark_stalled`),
+/// so the next call reconnects. The owner may change it here (one place).
+#[cfg(not(test))]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+/// No shorter than the connect bound in a test process (CPU load of the database tier); the
+/// bound is tested with its own value (`GrpcRuntimeState::with_db_call_limit`) and the production
+/// value is pinned by a source check.
+#[cfg(test)]
+const ENROLMENT_DB_CALL_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Clone)]
 struct BootstrapSession {
@@ -2674,6 +2704,7 @@ impl GrpcRuntimeState {
         redis_conn: Option<redis::aio::ConnectionManager>,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
         Self {
             business_db,
             bootstrap_tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -2684,6 +2715,50 @@ impl GrpcRuntimeState {
             ca: Arc::new(tokio::sync::OnceCell::new()),
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
             ingress_guard: Arc::new(IngressGuard::new(IngressLimits::default(), 0)),
+            db_call_limit: ENROLMENT_DB_CALL_TIMEOUT,
+            hello_replay,
+        }
+    }
+
+    /// TEST-ONLY: this runtime with a bound of its own for the database part of an
+    /// unauthenticated enrolment call (VEZHA-251).
+    #[cfg(test)]
+    pub(crate) fn with_db_call_limit(mut self, limit: StdDuration) -> Self {
+        self.db_call_limit = limit;
+        self
+    }
+
+    /// Runs the database part of an unauthenticated enrolment call (`step`) for at most
+    /// `ENROLMENT_DB_CALL_TIMEOUT` (VEZHA-251 QA). Out of time, the call ends with the fixed
+    /// `Internal` text of every database failure, the step's future is dropped (every statement
+    /// of these calls is one atomic statement, none leaves a transaction open on the shared
+    /// connection) and the connection the step last used is not handed out again
+    /// (`PgPool::mark_stalled`; nothing is condemned when the step never got one, and a
+    /// connection that has been replaced since is not blamed). One `ERROR` per stalled
+    /// connection, not one per call.
+    async fn within_db_bound<T>(
+        &self,
+        step: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bounded = crate::TICK_CONNECTION.scope(asked.clone(), step);
+        match tokio::time::timeout(self.db_call_limit, bounded).await {
+            Ok(answer) => answer,
+            Err(_elapsed) => {
+                let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+                if asked != 0 && self.business_db.mark_stalled(asked) {
+                    error!(
+                        bound = ?self.db_call_limit,
+                        "grpc: the database did not answer an enrolment statement within its bound; the connection is replaced"
+                    );
+                } else {
+                    debug!(
+                        bound = ?self.db_call_limit,
+                        "grpc: enrolment database step out of time (connection already condemned or none handed out)"
+                    );
+                }
+                Err(Status::internal("[0x000C0001] database unavailable"))
+            }
         }
     }
 
@@ -2692,6 +2767,12 @@ impl GrpcRuntimeState {
     pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {
         self.ingress_guard = guard;
         self
+    }
+
+    /// The memory of the hello nonces (VEZHA-159).
+    #[cfg(test)]
+    pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {
+        &self.hello_replay
     }
 
     /// This runtime with the given enrolment lock-out protection (`MODE=enrollment` builds it
@@ -2725,10 +2806,21 @@ impl GrpcRuntimeState {
     /// gets a FIXED text: the pool's error is logged here and never put in the status (VEZHA-182;
     /// the `Debug` of the error used to be the answer). Same pattern as `db_status`.
     async fn db(&self) -> Result<crate::PgConn, Status> {
-        self.business_db.get().await.map_err(|err| {
-            error!(?err, "grpc: business database unavailable");
-            Status::internal("[0x000C0001] database unavailable")
-        })
+        self.business_db
+            .get_as(crate::CallerClass::Unauthenticated)
+            .await
+            .map_err(|err| {
+                // One line per hold-off window with the count of those held back (VEZHA-251): a
+                // database that does not answer turns every call away, and each used to log.
+                match self.business_db.admit_unavailable_log() {
+                    Some(0) => error!(?err, "grpc: business database unavailable"),
+                    Some(held_back) => {
+                        error!(?err, held_back, "grpc: business database unavailable");
+                    }
+                    None => {}
+                }
+                Status::internal("[0x000C0001] database unavailable")
+            })
     }
 
     async fn issue_bootstrap_token(&self, server_id: Uuid) -> String {
@@ -3049,7 +3141,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // check only (VEZHA-231); a whole-request retry made a second server.
         let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_join_with_otp(&payload, peer.as_deref()).await
+        self.state
+            .within_db_bound(self.do_join_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn reconnect_with_otp(
@@ -3058,7 +3152,9 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
     ) -> Result<Response<grpc::ReconnectWithOtpResponse>, Status> {
         let peer = self.peer_key(&request);
         let payload = request.into_inner();
-        self.do_reconnect_with_otp(&payload, peer.as_deref()).await
+        self.state
+            .within_db_bound(self.do_reconnect_with_otp(&payload, peer.as_deref()))
+            .await
     }
 
     async fn mint_cert(
@@ -3080,24 +3176,27 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // outlive an admin-side delete). Holding the DB guard across
         // the CA path is fine — `ensure_ca_credentials` uses its own
         // connection.
-        {
-            let db = self.state.db().await?;
-            // the owner gate (VEZHA-163): a token issued while the owner was in good standing
-            // (it lives 30 minutes) mints nothing once the owner is out. The caller is told what
-            // it is told for any token that cannot be used (the token is spent either way), never
-            // the owner's state; a failing lookup fails closed.
-            if !server_owner_may_run_agents(&db, server_id).await? {
-                return Err(Status::unauthenticated(
-                    "[0x000C0004] Invalid bootstrap token",
-                ));
-            }
-            ensure_server_exists(&db, server_id).await?;
-        }
+        // (each database step of this call is bounded, `within_db_bound`: VEZHA-251 QA)
+        self.state
+            .within_db_bound(async {
+                let db = self.state.db().await?;
+                // the owner gate (VEZHA-163): a token issued while the owner was in good standing
+                // (it lives 30 minutes) mints nothing once the owner is out. The caller is told
+                // what it is told for any token that cannot be used (the token is spent either
+                // way), never the owner's state; a failing lookup fails closed.
+                if !server_owner_may_run_agents(&db, server_id).await? {
+                    return Err(Status::unauthenticated(
+                        "[0x000C0004] Invalid bootstrap token",
+                    ));
+                }
+                ensure_server_exists(&db, server_id).await
+            })
+            .await?;
 
         // TASK-039-A — sign with the internal CA stored in DB,
         // replacing the previous DEV constants. `ca()` is cached
         // process-wide; first call seeds the row.
-        let ca = self.state.ca().await?;
+        let ca = self.state.within_db_bound(self.state.ca()).await?;
         let minted = crate::ca::mint_agent_cert(&ca, server_id).map_err(|e| {
             error!(%server_id, ?e, "agent cert mint failed");
             Status::internal("[0x000C0011] cert minting failed")
@@ -3112,18 +3211,21 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
             rand::rng().fill_bytes(&mut buf);
             buf
         };
-        {
-            let db = self.state.db().await?;
-            db.execute(
-                "UPDATE servers SET identity_secret = $2 WHERE id = $1",
-                &[&server_id, &(&identity_secret[..])],
-            )
-            .await
-            .map_err(|err| {
-                error!(%server_id, ?err, "persist identity secret");
-                Status::internal("[0x000C0012] persist identity secret")
-            })?;
-        }
+        self.state
+            .within_db_bound(async {
+                let db = self.state.db().await?;
+                db.execute(
+                    "UPDATE servers SET identity_secret = $2 WHERE id = $1",
+                    &[&server_id, &(&identity_secret[..])],
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    error!(%server_id, ?err, "persist identity secret");
+                    Status::internal("[0x000C0012] persist identity secret")
+                })
+            })
+            .await?;
         let identity_secret_hex = identity_secret
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -3237,6 +3339,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 peer_ip,
                 forwarded_ip,
                 self.state.geoip_reader.as_deref(),
+                &self.state.hello_replay,
             )
             .await
         };
@@ -3423,6 +3526,7 @@ async fn resolve_admission(
     peer_ip: Option<IpAddr>,
     forwarded_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
+    replay: &crate::nonce_cache::ReplayGuard,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
         return Ok((None, rejected_welcome("Invalid server_id")));
@@ -3438,13 +3542,38 @@ async fn resolve_admission(
     // VEZHA-176: this is ALSO the lookup of the server (one query, whether the id exists or
     // not), and every way of failing it is one answer: the peer is not told whether the id
     // exists or which part of the proof was wrong. The real cause is logged, with the id only.
-    if let HelloIdentity::Refused(cause) = verify_hello_identity(db, server_id, hello).await? {
+    let identity = verify_hello_identity(db, server_id, hello).await?;
+    if let HelloIdentity::Refused(cause) = identity {
         log_identity_refusal(
             &UNKNOWN_SERVER_HELLO_WARN,
             std::time::Instant::now(),
             UNKNOWN_SERVER_HELLO_WARN_WINDOW,
             server_id,
             cause,
+        );
+        return Ok((None, identity_refusal()));
+    }
+    // VEZHA-159: a proof is good ONCE. The nonce of a proof that verified is remembered, and a
+    // second hello with the same (server, nonce) is refused with the answer of a wrong proof
+    // (it must not be told apart). A legacy hello proved nothing and remembers nothing. This
+    // comes BEFORE the owner gate below: a replayed capture must not learn "cluster disabled"
+    // (that answer is only for a hello whose proof is still fresh).
+    if matches!(identity, HelloIdentity::Proven)
+        && replay
+            .admit(
+                server_id,
+                &hello.identity_nonce_hex,
+                hello.identity_timestamp,
+            )
+            .await
+            .is_err()
+    {
+        log_identity_refusal(
+            &UNKNOWN_SERVER_HELLO_WARN,
+            std::time::Instant::now(),
+            UNKNOWN_SERVER_HELLO_WARN_WINDOW,
+            server_id,
+            IdentityCause::Replayed,
         );
         return Ok((None, identity_refusal()));
     }
@@ -4146,7 +4275,15 @@ async fn resolve_server_policy(
     let mut mode = 1i32; // Active
     let mut reasons: Vec<i32> = Vec::new();
 
-    let (eff_license, expires) = resolve_license(db, server_id).await?;
+    // The licence is resolved only for an owner who may run agents (VEZHA-163 + VEZHA-162): the
+    // hello has refused an owner who is out before it gets here, and the 30 s refresh ends the
+    // stream for one right after this call, sending and caching nothing; so for an owner who is
+    // out the licence is not read at all (no query, no unknown-level warning for that owner).
+    let (eff_license, expires) = if owner.state.may_run_agents() {
+        resolve_license(db, server_id, owner_id).await?
+    } else {
+        (0, None)
+    };
     if eff_license == 0 {
         mode = 2;
         reasons.push(1); // LicenseExpired
@@ -4191,37 +4328,126 @@ async fn resolve_server_policy(
     })
 }
 
-async fn resolve_license(
+/// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
+/// resolved again every 30 s per server, and one bad row must not fill the log.
+static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::OnceLock::new();
+
+/// An upper bound on the owners remembered, so that the set cannot grow without limit.
+const UNKNOWN_LEVEL_WARNED_MAX: usize = 4096;
+
+/// True the first time `owner_id` is seen (and while there is room to remember it).
+fn first_unknown_level_warning(owner_id: Uuid) -> bool {
+    let mut seen = UNKNOWN_LEVEL_WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    seen.len() < UNKNOWN_LEVEL_WARNED_MAX && seen.insert(owner_id)
+}
+
+/// The licence a server holds today, as the ONE loader every licence answer uses (VEZHA-162):
+/// the handshake and the 30 s refresh (`resolve_license`), the licence-days metrics
+/// (`compute_license_days`, the alert evaluator's `license.days_until_expiry`) and the HTTP
+/// side's effective level (`try_effective_license_level`: the displayed level and the Total
+/// gate). All the assignments of the server come in one statement, in a deterministic order,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180).
+pub(crate) struct LicenceOfServer {
+    /// The database's today (the date the licence was judged by); `None` when the server has no
+    /// assignment at all.
+    pub(crate) judged_on: Option<Day>,
+    pub(crate) licence: Option<EffectiveLicence>,
+    /// The nearest last day among the licences that count (see `nearest_expiry`).
+    pub(crate) nearest_end: Option<Day>,
+    /// Assignments that would licence but for a level nobody knows (see `unknown_level_count`).
+    pub(crate) unknown_levels: usize,
+}
+
+impl LicenceOfServer {
+    /// Days to the nearest last day among the licences that count, `-1` when none (the
+    /// licence-days metrics: as before VEZHA-162 the nearest end counts, not the winner's, but
+    /// only licences that licence the server today are counted).
+    pub(crate) fn days_for_metric(&self) -> f64 {
+        match (self.judged_on, self.nearest_end) {
+            (Some(db_date), Some(end)) => datetime::days_between(end, db_date) as f64,
+            _ => -1.0,
+        }
+    }
+}
+
+pub(crate) async fn load_licence_of_server(
     db: &Client,
     server_id: Uuid,
-) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
-    let row = db
-        .query_opt(
-            "SELECT l.level, l.end_date \
+) -> Result<LicenceOfServer, tokio_postgres::Error> {
+    let rows = db
+        .query(
+            "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
+                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
+                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
              FROM server_license_assignments sla \
              JOIN licenses l ON l.id = sla.license_id \
              WHERE sla.server_id = $1 \
-               AND sla.deactivated_at IS NULL \
-               AND l.is_active = true \
-               AND l.deleted_at IS NULL \
-               AND l.start_date <= CURRENT_DATE \
-               AND l.end_date >= CURRENT_DATE \
-             ORDER BY sla.activates_at DESC LIMIT 1",
+             ORDER BY sla.activates_at DESC, sla.created_at DESC, sla.id",
             &[&server_id],
         )
+        .await?;
+    let Some(first) = rows.first() else {
+        return Ok(LicenceOfServer {
+            judged_on: None,
+            nearest_end: None,
+            licence: None,
+            unknown_levels: 0,
+        });
+    };
+    let db_date: Day = first.get("db_date");
+    let assignments: Vec<Assignment> = rows
+        .iter()
+        .map(|r| Assignment {
+            level: r.get("level"),
+            start_date: r.get("start_date"),
+            end_date: r.get("end_date"),
+            is_active: r.get("is_active"),
+            paused: r.get("paused"),
+            deleted: r.get("deleted"),
+            activates_at: r.get("activates_at"),
+            deactivated: r.get("deactivated"),
+        })
+        .collect();
+    Ok(LicenceOfServer {
+        judged_on: Some(db_date),
+        licence: resolve_effective_licence(&assignments, db_date),
+        nearest_end: nearest_expiry(&assignments, db_date),
+        unknown_levels: unknown_level_count(&assignments, db_date),
+    })
+}
+
+/// The licence the Welcome and the policy refresh tell the agent: `(level, expiry)`, `(0, None)`
+/// when the server holds none. ALL the assignments of the server are loaded in one statement,
+/// together with the database's own `CURRENT_DATE` (VEZHA-180), and judged by
+/// `resolve_effective_licence`: paused, not-yet-active and expired licences do not licence, the
+/// highest level wins, an unknown level licenses nothing (VEZHA-162).
+async fn resolve_license(
+    db: &Client,
+    server_id: Uuid,
+    owner_id: Uuid,
+) -> Result<(i32, Option<prost_types::Timestamp>), Status> {
+    let held = load_licence_of_server(db, server_id)
         .await
         .map_err(db_status)?;
-    let Some(r) = row else { return Ok((0, None)) };
-    let level: String = r.get("level");
-    let end: Day = r.get("end_date");
-    let eff = match level.as_str() {
-        "360" => 1,
-        "720" => 2,
-        "Total" => 3,
-        _ => 0,
-    };
-    let ts = datetime::end_of_day(end);
-    Ok((eff, Some(to_prost_timestamp(ts))))
+    if held.unknown_levels > 0 && first_unknown_level_warning(owner_id) {
+        warn!(
+            %server_id,
+            %owner_id,
+            unknown = held.unknown_levels,
+            "licence assignment with a level the platform does not know licenses nothing",
+        );
+    }
+    Ok(match held.licence {
+        Some(licence) => (
+            licence.level.proto(),
+            Some(to_prost_timestamp(datetime::end_of_day(licence.expires_on))),
+        ),
+        None => (0, None),
+    })
 }
 
 async fn check_geo_blocks(
@@ -4410,31 +4636,17 @@ async fn run_policy_loop(
     }
 }
 
-/// Days from the database's today to the nearest end date of the server's open licences,
-/// -1 when it has none (or the query fails). The day count is made BY THE DATABASE in the same
-/// statement that filters on `CURRENT_DATE` (VEZHA-180): `resolve_license` and every other
-/// licence check compare dates with the database's `CURRENT_DATE`, so counting from the
-/// application's UTC date made the count disagree with them by a day for hours every day
-/// whenever the database's time zone is not UTC.
+/// Days from the database's today to the last day of the licence the server holds (the one the
+/// handshake tells: `resolve_license`), -1 when it holds none (or the query fails). Since
+/// VEZHA-162 the count goes through the same loader and the same resolver as the handshake, so
+/// a paused, not-yet-active, deleted or unknown-level licence is no longer counted, and the
+/// expiry is the winner's, not the nearest of all. The date is the database's `CURRENT_DATE`
+/// of the same statement (VEZHA-180), so the count cannot disagree with the licence check by a
+/// day when the database's time zone is not UTC.
 pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
-    match db
-        .query_opt(
-            "SELECT (MIN(l.end_date) - CURRENT_DATE) AS days \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             AND sla.deactivated_at IS NULL \
-             AND l.is_active = TRUE \
-             AND l.end_date >= CURRENT_DATE",
-            &[&server_id],
-        )
-        .await
-    {
-        Ok(Some(row)) => {
-            let days: Option<i32> = row.get("days");
-            days.map_or(-1.0, f64::from)
-        }
-        _ => -1.0,
+    match load_licence_of_server(db, server_id).await {
+        Ok(held) => held.days_for_metric(),
+        Err(_) => -1.0,
     }
 }
 
@@ -4879,7 +5091,8 @@ async fn server_exists(client: &Client, server_id: Uuid) -> Result<bool, Status>
 ///   * Secret stored, no HMAC fields on the Hello → refused.
 ///   * Secret stored, HMAC mismatches → refused.
 ///   * Secret stored, timestamp outside ±120 s of now → refused.
-///   * All present and matching → [`HelloIdentity::Proven`].
+///   * All present and matching → [`HelloIdentity::Proven`] (the one case whose nonce is
+///     remembered by the caller, VEZHA-159: a proof is good once).
 ///
 /// The caller answers every refusal with [`identity_refusal`], whatever the cause: the cause is
 /// for the server log only.
@@ -4911,6 +5124,14 @@ pub(crate) async fn verify_hello_identity(
             }
         },
     };
+    // VEZHA-159 TL: the proof's MAC runs over the session id and the nonce BEFORE anything is
+    // verified, and both are the peer's strings (up to the 4 MiB message limit: ~166 ms of HMAC
+    // in a debug build, per unauthenticated hello). A real agent sends a UUID, 32 hex characters
+    // and 64 hex characters, so a field over the cap is not one: refused like every other
+    // unproven hello, whether or not the id is a server (the cap does not depend on `known`).
+    if identity_fields_too_long(hello) {
+        return Ok(HelloIdentity::Refused(IdentityCause::FieldTooLong));
+    }
     match check_identity_proof(&key, known, server_id, hello, datetime::unix_now()) {
         Ok(()) => Ok(HelloIdentity::Proven),
         Err(cause) => Ok(HelloIdentity::Refused(cause)),
@@ -4966,9 +5187,24 @@ pub(crate) const UNKNOWN_SERVER_PROOF_KEY: [u8; 32] = *b"vezha-unknown-server-pr
 
 /// The window of the proof's timestamp around the server's clock, in seconds. Agent and backend
 /// should be NTP-synced; 2 minutes is generous for clock skew without giving attackers a useful
-/// window for capture-and-replay (the nonce is not remembered: a hello replayed inside the window
-/// is admitted, pinned by `handshake_identity_matrix`).
+/// window for capture-and-replay: the nonce of a proof that verified is remembered for this window
+/// plus a margin (VEZHA-159, `nonce_cache`), so a hello replayed inside the window is refused with
+/// the answer of a wrong proof (pinned by `handshake_identity_matrix`). The memory is per process
+/// unless Redis is configured.
 const IDENTITY_PROOF_WINDOW_SECS: u64 = 120;
+
+/// The longest session id, nonce or proof (in bytes) a hello may carry for its identity proof to
+/// be looked at at all (VEZHA-159 TL). The agent sends a UUID (36), 32 hex characters (the 16
+/// random bytes of the nonce) and 64 hex characters (the HMAC-SHA256); this is eight times the
+/// longest of them. The reason it exists: the MAC is computed over these strings before the proof
+/// is verified, and they may be megabytes.
+pub(crate) const IDENTITY_FIELD_MAX_BYTES: usize = 256;
+
+fn identity_fields_too_long(hello: &grpc::Hello) -> bool {
+    hello.session_id.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_nonce_hex.len() > IDENTITY_FIELD_MAX_BYTES
+        || hello.identity_hmac_hex.len() > IDENTITY_FIELD_MAX_BYTES
+}
 
 /// What the identity check of a hello came to.
 pub(crate) enum HelloIdentity {
@@ -4984,6 +5220,10 @@ pub(crate) enum HelloIdentity {
 /// answer for all of them (VEZHA-176).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityCause {
+    /// The proof verified, but its nonce was already used inside the window (VEZHA-159).
+    Replayed,
+    /// The session id, the nonce or the proof is longer than [`IDENTITY_FIELD_MAX_BYTES`].
+    FieldTooLong,
     UnknownServer,
     ProofMissing,
     TimestampOutsideWindow,
@@ -4995,6 +5235,8 @@ impl IdentityCause {
     /// A fixed word for the server log (no value of the peer).
     fn as_log(self) -> &'static str {
         match self {
+            Self::Replayed => "nonce already used (replay)",
+            Self::FieldTooLong => "session id, nonce or proof too long",
             Self::UnknownServer => "unknown server",
             Self::ProofMissing => "proof fields missing",
             Self::TimestampOutsideWindow => "timestamp outside the window",
@@ -5260,7 +5502,8 @@ where
                 what,
                 "database connection was closed, retrying this step once"
             );
-            pool.force_reconnect().await;
+            pool.force_reconnect_as(crate::CallerClass::Unauthenticated)
+                .await;
             step().await
         }
         other => other,
@@ -5396,6 +5639,9 @@ mod db_outage_tests;
 
 #[cfg(test)]
 mod enrolment_retry_tests;
+
+#[cfg(test)]
+mod pool_cooldown_tests;
 
 #[cfg(test)]
 mod tunnel_consumer_tests;
