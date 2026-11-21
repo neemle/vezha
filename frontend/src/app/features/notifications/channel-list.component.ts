@@ -26,7 +26,13 @@ import {
   getApiErrorMessage,
   parseRetryAfterSeconds,
 } from '../../core/utils/type-guards';
-import { VERIFICATION_LIMITS, VERIFICATION_LOCK_MS, VerificationLimit } from './verification-limits';
+import {
+  CODE_USED_UP_CODE,
+  RESEND_GUARD_CODE,
+  VERIFICATION_LIMITS,
+  VERIFICATION_LOCK_MS,
+  VerificationLimit,
+} from './verification-limits';
 
 @Component({
   selector: 'app-channel-list',
@@ -71,6 +77,14 @@ export class ChannelListComponent implements OnInit, OnDestroy {
    * it (the next 0x0006001B teaches it again).
    */
   readonly lockedChannelIds = signal<ReadonlyMap<string, number>>(new Map());
+  /**
+   * Channels whose current code the backend refused to compare any more (429 0x00060018, the
+   * code's 5 attempts used up). A NEW code clears this, so these channels get a "send a new
+   * code" button; the 24 h lock above does not get one (a resend is refused with the same 429,
+   * see `CODE_USED_UP_CODE`). A successful send removes the entry; a reload forgets it (the plain
+   * send button is shown again, which does the same thing).
+   */
+  readonly codeUsedUpChannelIds = signal<ReadonlySet<string>>(new Set());
 
   private linkPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -163,10 +177,17 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   }
 
   sendOtp(channel: NotificationChannel): void {
+    // One send at a time: the buttons are disabled while it runs, and a second call that gets
+    // here anyway (a double click before the disabled state renders) mails nobody twice.
+    if (this.sendingOtp()) {
+      return;
+    }
     this.sendingOtp.set(true);
     this.notificationService.sendVerifyOtp(channel.id).subscribe({
       next: () => {
         this.sendingOtp.set(false);
+        // A code was sent, so neither lockout stands for this channel any more.
+        this.unlockChannel(channel.id);
         this.verifyingChannelId = channel.id;
         this.otpCode = '';
         this.message.success('Verification code sent');
@@ -180,6 +201,7 @@ export class ChannelListComponent implements OnInit, OnDestroy {
           }
           this.message.error(
             this.verificationLimitText(err, limit) ??
+              this.resendGuardText(err) ??
               getApiErrorMessage(err.error, 'Failed to send code'),
           );
         }
@@ -211,8 +233,14 @@ export class ChannelListComponent implements OnInit, OnDestroy {
               // of leaving it open for an answer that cannot change.
               this.lockChannel(channelId);
             }
+            const usedUp = this.isCodeUsedUpError(err);
+            if (usedUp) {
+              // The code can not be compared any more, but a new one can be asked for.
+              this.markCodeUsedUp(channelId);
+            }
             this.message.error(
               this.verificationLimitText(err, limit) ??
+                (usedUp ? this.translate.instant('notifications.limit.attempts') : null) ??
                 getApiErrorMessage(err.error, 'Verification failed'),
             );
           }
@@ -225,10 +253,59 @@ export class ChannelListComponent implements OnInit, OnDestroy {
     return until !== undefined && Date.now() < until;
   }
 
+  /** True while this page knows the channel's code is used up (a new code clears it). */
+  needsNewCode(channelId: string): boolean {
+    return this.codeUsedUpChannelIds().has(channelId);
+  }
+
+  /** True when the error is the 429 `0x00060018` "code used up" answer of verify-otp. */
+  private isCodeUsedUpError(err: HttpErrorResponse): boolean {
+    return err.status === 429 && getApiErrorCode(err.error) === CODE_USED_UP_CODE;
+  }
+
+  private markCodeUsedUp(channelId: string): void {
+    this.codeUsedUpChannelIds.update((ids) => new Set(ids).add(channelId));
+    if (this.verifyingChannelId === channelId) {
+      this.verifyingChannelId = '';
+      this.otpCode = '';
+    }
+  }
+
+  /** A send succeeded: forget the 24 h lock and the used-up code of this channel. */
+  private unlockChannel(channelId: string): void {
+    this.lockedChannelIds.update((ids) => {
+      const next = new Map(ids);
+      next.delete(channelId);
+      return next;
+    });
+    this.codeUsedUpChannelIds.update((ids) => {
+      const next = new Set(ids);
+      next.delete(channelId);
+      return next;
+    });
+  }
+
+  /**
+   * The "please wait" text for the 400 `0x0006000F` resend guard of send-otp, else null. Only a
+   * 400 counts: the code on another status is not this answer.
+   */
+  private resendGuardText(err: HttpErrorResponse): string | null {
+    if (err.status !== 400 || getApiErrorCode(err.error) !== RESEND_GUARD_CODE) {
+      return null;
+    }
+    return this.translate.instant('notifications.limit.resendWait');
+  }
+
   private lockChannel(channelId: string): void {
     this.lockedChannelIds.update((ids) =>
       new Map(ids).set(channelId, Date.now() + VERIFICATION_LOCK_MS),
     );
+    // The lock supersedes a used-up code: no code, new or old, helps while it runs.
+    this.codeUsedUpChannelIds.update((ids) => {
+      const next = new Set(ids);
+      next.delete(channelId);
+      return next;
+    });
     // Only this channel's box is closed and its code dropped: a code typed for another
     // channel stays.
     if (this.verifyingChannelId === channelId) {

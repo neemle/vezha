@@ -116,13 +116,26 @@
           </div>
           @if (!channel.verified && channel.type === 'Email') {
             <div class="verify-section">
-              <!-- A locked channel shows this note instead of the code box and the send button.
-                   Seam for the resend-after-lockout button (VEZHA-202): put it inside this branch. -->
+              <!-- Two lockouts, only one of which a new code clears (VEZHA-202):
+                   - the 24 h lock (429 0x0006001B): note only, NO button: send-otp refuses a locked
+                     channel with the same 429, so a button here would always fail;
+                   - a used-up code (429 0x00060018): note AND a "send a new code" button: send-otp
+                     stores a fresh code and resets the count. -->
               @if (isLocked(channel.id)) {
                 <p class="verify-locked" role="status">
                   <span nz-icon nzType="lock" aria-hidden="true"></span>
                   {{ 'notifications.limit.lockedNote' | translate }}
                 </p>
+              } @else if (needsNewCode(channel.id)) {
+                <p class="verify-used-up" role="status">
+                  {{ 'notifications.limit.attemptsNote' | translate }}
+                </p>
+                <button nz-button nzType="primary" nzSize="small" class="resend-code"
+                        [disabled]="sendingOtp()"
+                        (click)="sendOtp(channel)">
+                  <span nz-icon nzType="mail"></span>
+                  {{ 'notifications.sendNewCode' | translate }}
+                </button>
               } @else if (verifyingChannelId === channel.id) {
                 <div class="otp-row">
                   <input nz-input
