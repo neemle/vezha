@@ -2,7 +2,7 @@
 //!
 //! `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request again whenever it failed with
 //! `is_transient_closed`, which matched the fixed text of `db_status`, i.e. ANY database error. A
-//! failure after `create_server_record` (the redeem's DELETE refused, a statement that errors) made
+//! failure after the server record was created (the redeem's DELETE refused, a statement that errors) made
 //! the retry validate the same code again and create a SECOND server, and a retry after a counted
 //! right code took a second attempt. Now the class is decided at the source (`db_status`, where the
 //! driver's error is typed: a closed or reset connection or not), travels as the marker
@@ -369,20 +369,24 @@ fn the_retry_wraps_the_code_check_and_nothing_that_writes() {
     );
     assert_eq!(join.matches("retry_once_if_closed(").count(), 1, "{join}");
     let retry = position(join, "retry_once_if_closed(");
-    for later in [
-        "fetch_cluster_info(",
-        "create_server_record(",
-        "consume_join_otp(",
-    ] {
+    for later in ["fetch_cluster_info(", "redeem_join_otp("] {
         assert!(
             retry < position(join, later),
             "the retry is before `{later}`, never around or after it"
         );
     }
-    assert!(
-        position(join, "create_server_record(") < position(join, "consume_join_otp("),
-        "the order of the redeem"
-    );
+    // VEZHA-166: the code is spent and the server and its licence are created by the ONE
+    // statement of `redeem_join_otp`; the separate steps are gone and must not come back
+    for gone in [
+        "create_server_record(",
+        "consume_join_otp(",
+        "issue_trial_license(",
+    ] {
+        assert!(
+            !source.contains(gone),
+            "`{gone}` was split into steps that the race could interleave (VEZHA-166)"
+        );
+    }
 
     let reconnect = between(
         &source,

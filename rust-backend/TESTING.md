@@ -1286,7 +1286,7 @@ an agent that is really connected to the hub.
   and only in the code check (`retry_once_if_closed` around the attempt statement, VEZHA-231): the
   statement that died took no attempt, so the retry counts the request once. Nothing after a counted
   right code is run again, whatever the error (a retry of the whole request used to take a second
-  attempt and, after `create_server_record`, made a SECOND server). A connection that dies after the
+  attempt and, after the server row was created, made a SECOND server). A connection that dies after the
   database applied the attempt statement but before the answer arrived cannot be told from one that died
   before it: its retry takes a second attempt (a known, accepted cost). Rolling deploy: an OLD business-api replica that
   mints over a locked row does not reset the count, so a code it mints stays locked until every replica
@@ -1624,7 +1624,7 @@ contains a certificate, a key, the test identity secret or a port.
   (the real agent's HMAC), `default_hello`. No production file changed (see the cfg(test) seam below).
 - **Time zone and time-dependent rows**: the ingress compares licence dates with the
   database's `CURRENT_DATE` (its session time zone) and, since VEZHA-180, the trial
-  licence (`issue_trial_license`: ONE statement, start `CURRENT_DATE`, end `CURRENT_DATE + 30`,
+  licence (made by the join's one redeem statement, `redeem_join_otp`, VEZHA-166: start `CURRENT_DATE`, end `CURRENT_DATE + 30`,
   assignment `CURRENT_DATE`) and the licence-days metric (`compute_license_days`, and the
   evaluator's `inject_license_metric`: `MIN(end_date) - CURRENT_DATE` in SQL) are made by the
   database too, so the licence results no longer depend on the database's zone. Before it the
@@ -1807,12 +1807,36 @@ non-joiner in a Persian or Indic name is dropped too, and a subdivision flag sho
 black flag. Not covered: other blank-looking code points (U+2800 braille blank, the spaces of
 U+2000..U+200A inside a name are kept), and confusable letters of other scripts.
 
+### Join redeem: one statement spends the code and makes the server (VEZHA-166)
+
+`JoinWithOtp` used to check the code, insert the server, delete the code and issue the trial licence as
+separate statements, so two joins with one code could both pass the check and both make a server.
+`redeem_join_otp` (grpc_modes.rs) is ONE statement: a CTE whose `DELETE ... RETURNING` claims the stored code
+(cluster, code text, the expiry the check used), then the server, its trial licence and the licence's
+assignment are inserted FROM the claim. Concurrent redeems queue on the code's row and the later ones find it
+gone and write nothing (one connection, several, several replicas); no transaction is opened (the pool's one
+connection is shared by every task). All or nothing by construction: an error or a killed connection at any
+step undoes the claim too (no server, no licence, the code unspent), and nothing is retried after a closed
+connection (VEZHA-231). A join that lost the race, or whose code was replaced or expired since the check, gets
+the refusal of a used code and counts as a failure of its peer (VEZHA-165/230). The statement locks the
+cluster's row (`FOR KEY SHARE`) before the code's, the order of a cluster deletion, so the two never form a
+lock cycle (the first version took the code first and Postgres ended the cycle after 1 s by aborting the
+join). The statement has a variant without the five `servers` columns the schema script adds (a hand-altered
+database only), atomic and race-proof as well. The server's `hostname` and `os` are the VEZHA-169 sanitised
+values. Known and recorded: the owner is read before the code check, not inside the statement (a window of
+milliseconds); a commit whose answer is lost leaves the server with its licence unreachable, and the retry is
+refused as a used code (as before). Tests: DB tier in `grpc_ingress_tests.rs` (deterministic interleaving with
+a table lock, five replicas, eight concurrent joins, lost race counted, replaced or expired code, failure
+injected at each insert, QA stress tests with `VEZHA166_QA_ROUNDS`, killed connection, unique violation,
+legacy columns, the cluster-deletion lock order) and `grpc_ingress_tests/hello_text_db_tests.rs` (the
+sanitised os and hostname reach the redeem).
+
 ### Enrolment retry: only after a closed connection, only in the code check (VEZHA-231)
 
 `JoinWithOtp` and `ReconnectWithOtp` used to run the WHOLE request a second time whenever it failed
 with `is_transient_closed`, which compared the text of `db_status`: one fixed text for EVERY database
 failure (VEZHA-182), so it matched any of them. A join whose DELETE of the code failed after
-`create_server_record` (a constraint, a statement error, a dying connection) therefore validated the
+the server row was created (a constraint, a statement error, a dying connection) therefore validated the
 same code again and created a SECOND server (reproduced on `e41b61e` with a trigger on the redeem's
 table: 2 servers, the DELETE ran twice, 2 attempts on a reconnect code); a retry after a counted right
 code always took a second attempt.
@@ -1828,7 +1852,7 @@ code, never the text. (2) `retry_once_if_closed` runs a step again once, after o
 only after such a failure. The pool's own refusal (the database is down: `0x000C0001`), a refused
 connect, a constraint, a statement error and the second failure of a closed connection are answered
 as they are. (3) Only the code check is wrapped (one statement that takes the attempt, so a statement
-that never ran took none): nothing after a counted right code, `create_server_record` included, is ever
+that never ran took none): nothing after a counted right code, the redeem included, is ever
 run again, whatever the error was. That makes "one error and one server" true by construction and keeps
 the atomic per-code counters of VEZHA-165/201 exact: a retry takes at most the attempt the killed
 statement did not.
@@ -1840,9 +1864,10 @@ one retry, one reconnect, no third run and no retry for any other failure; a sou
 before everything that writes and `force_reconnect` in one place). DB tier `grpc_ingress_tests.rs`, faults
 planted in the real database with a trigger on the redeem's table that counts its firings in a
 sequence (a sequence is not rolled back, so the count is how often the statement ran) and raises, or
-terminates its own backend: a statement error and a foreign-key violation on the DELETE after
-`create_server_record` give one error and one server; a backend terminated in the DELETE gives one
-server and the pool recovers for the next request; a statement error in the check runs it once; a check
+terminates its own backend (since VEZHA-166 the redeem is ONE statement, so a failure leaves no server and the
+code unspent; before it left the server): a statement error and a foreign-key violation on the DELETE
+give one error and run the redeem once; a backend terminated in the DELETE gives one error and the code stays stored,
+and the pool recovers for the next request; a statement error in the check runs it once; a check
 whose connection dies twice runs twice, not three times; a failing reconnect redeem takes one attempt.
 The two killed-connection tests of VEZHA-165 are unchanged and stay green (the retry of the check). A
 backend killed with `pg_terminate_backend` reaches the driver as a server error with SQLSTATE `57P01`,

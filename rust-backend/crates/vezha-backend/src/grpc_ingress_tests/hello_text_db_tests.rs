@@ -76,6 +76,56 @@ async fn said(
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_one_statement_redeem_of_a_join_stores_the_sanitised_os_and_hostname_together() {
+    // VEZHA-166 merged with VEZHA-169: the join's server is now created by `redeem_join_otp`
+    // (one statement that also spends the code and issues the licence). It must be handed the
+    // sanitised `os` and `hostname`, not the request's text: a dirty os and a dirty hostname in
+    // ONE join, each oversized and full of control characters. With the raw os the NUL alone
+    // fails the statement (the join, its licence and the code spend are one unit), and an
+    // oversized raw os would be stored whole.
+    let world = World::create().await;
+    let enrollment = Enrollment::start(&world.app.state).await;
+    let client = enrollment.client().await;
+    let main = world.id("c_main");
+    let owner = world.id("owner");
+    let before = probe(&world, main, owner).await;
+    let dirty_hostname = format!("we\nb\u{0}-01\u{202e}{}", "h".repeat(OVERSIZED));
+    let dirty_os = format!("Win\u{0}dows\n\u{202e}11{}", "o".repeat(OVERSIZED));
+    let (name, hostname, os) = joined(&world, &client, &dirty_hostname, &dirty_os).await;
+    let expected_hostname: String = format!("web-01{}", "h".repeat(OVERSIZED))
+        .chars()
+        .take(253)
+        .collect();
+    let expected_os: String = format!("Windows11{}", "o".repeat(OVERSIZED))
+        .chars()
+        .take(128)
+        .collect();
+    assert_eq!(name, expected_hostname, "servers.name");
+    assert_eq!(hostname, expected_hostname, "servers.hostname");
+    assert_eq!(os, expected_os, "servers.os");
+    assert_eq!(os.len(), 128);
+    // the whole join is there: one licence and assignment for the one server, the code spent
+    let after = probe(&world, main, owner).await;
+    assert_eq!(after.join_otps, 0, "the code is spent");
+    assert_eq!(after.servers - before.servers, 1);
+    assert_eq!(after.licences - before.licences, 1);
+    assert_eq!(after.assignments - before.assignments, 1);
+    // and the call site passes the sanitised value (a source pin next to the behaviour)
+    let source = include_str!("../grpc_modes.rs");
+    let call = source
+        .split("let redeemed = redeem_join_otp(")
+        .nth(1)
+        .and_then(|rest| rest.split(".await?;").next())
+        .expect("the redeem call");
+    assert!(
+        call.contains("os: &os,") && call.contains("hostname: &hostname,"),
+        "the redeem must take the sanitised values: {call}"
+    );
+    assert!(!call.contains("payload."), "no raw request text: {call}");
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_join_with_an_oversized_or_dirty_hostname_or_os_stores_a_bounded_clean_name() {
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
