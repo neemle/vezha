@@ -171,10 +171,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY MEDIUM. The licence the ingress honours differs from what the API shows: a licence an admin PAUSED (`paused_at` set, `is_active` left true) still licenses the agent at full level; `activates_at` of an assignment is never compared, so an assignment scheduled for the future counts now; with two active assignments the NEWEST activation wins whatever its level (a later 360 lowers a Total); a level the ingress does not know (`Bogus`) is Ignore with reason LicenseExpired while the Welcome still carries a future expiry. Proof: snapshot rows (VEZHA-162)",
     ),
     (
-        "enrollment_join_matrix / handshake_matrix",
-        "SEVERITY MEDIUM. JoinWithOtp and the Hello never look at the owner: a cluster whose owner is BLOCKED, DELETED or platform-paused still takes new servers (each with a 30-day Total trial licence), reconnects them and admits their agents as Active. An OTP made before the block works for its 10 minutes. Proof: snapshot rows (VEZHA-163)",
-    ),
-    (
         "every_join_issues_a_free_thirty_day_total_licence_and_nothing_limits_the_servers",
         "SEVERITY HIGH (a business rule to confirm). Every JoinWithOtp mints a new 30-day Total licence for the cluster owner and assigns it: there is no limit on servers per cluster or licences per owner, and deleting the server leaves its licence behind, so enrolling, deleting and enrolling again is an unlimited supply of free Total licences (13 in the test). Proof: test (VEZHA-164)",
     ),
@@ -2109,17 +2105,31 @@ async fn enrollment_mint_matrix() {
         refused.join(" / ")
     ));
 
-    // owner blocked: nothing looks at the owner
+    // owner blocked AFTER the join: MintCert refuses it as it refuses any token that cannot be
+    // used (VEZHA-163 QA; JoinWithOtp refuses a blocked owner, so the token is issued while the
+    // owner is still in good standing and the owner is blocked before it is used)
     world.seed_join_otp("c_blocked", "565656", FUTURE).await;
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NULL WHERE id = '{}'",
+            world.id("owner_blocked")
+        ))
+        .await;
     let join4 = client
         .join_with_otp(join_request(world.id("c_blocked"), "565656"))
         .await
         .expect("join");
+    world
+        .exec(&format!(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = '{}'",
+            world.id("owner_blocked")
+        ))
+        .await;
     rows.push(
         mint_row(
             &world,
             &client,
-            "token of a server whose owner is BLOCKED",
+            "token of a server whose owner was BLOCKED after the join",
             Some(join4.server_id.parse().unwrap()),
             &join4.bootstrap_token,
         )

@@ -2859,6 +2859,10 @@ impl EnrollmentGrpcService {
         let cooldown = guard.limits().lock_cooldown_seconds;
         let valid = retry_once_if_closed(&self.state.business_db, "join_with_otp", || async move {
             let db = this.state.db().await?;
+            // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+            if !cluster_owner_may_run_agents(&db, cluster_id).await? {
+                return Ok(false);
+            }
             validate_join_otp(&db, cluster_id, otp, now, cooldown).await
         })
         .await?;
@@ -2934,6 +2938,10 @@ impl EnrollmentGrpcService {
             "reconnect_with_otp",
             || async move {
                 let db = this.state.db().await?;
+                // the owner gate (VEZHA-163): before the code is touched; false answers as a wrong code
+                if !server_owner_may_run_agents(&db, server_id).await? {
+                    return Ok(false);
+                }
                 validate_reconnect_otp(&db, server_id, otp, now, cooldown).await
             },
         )
@@ -2998,6 +3006,15 @@ impl grpc::enrollment_server::Enrollment for EnrollmentGrpcService {
         // connection.
         {
             let db = self.state.db().await?;
+            // the owner gate (VEZHA-163): a token issued while the owner was in good standing
+            // (it lives 30 minutes) mints nothing once the owner is out. The caller is told what
+            // it is told for any token that cannot be used (the token is spent either way), never
+            // the owner's state; a failing lookup fails closed.
+            if !server_owner_may_run_agents(&db, server_id).await? {
+                return Err(Status::unauthenticated(
+                    "[0x000C0004] Invalid bootstrap token",
+                ));
+            }
             ensure_server_exists(&db, server_id).await?;
         }
 
@@ -3185,6 +3202,8 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let generation = registration.generation;
                 // ends this stream's read loop when a newer stream evicts it (VEZHA-175)
                 let evicted = registration.cancel;
+                // the policy refresh ends the stream through the same token when the owner is out
+                let owner_out = evicted.clone();
                 // Ensure a long-lived NATS relay exists for this server
                 // (survives agent reconnects)
                 hub.ensure_nats_relay(sid, nats.clone()).await;
@@ -3204,6 +3223,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                         geo.as_deref(),
                         &policy_tx,
                         cancel_clone,
+                        owner_out,
                     )
                     .await;
                 });
@@ -3338,6 +3358,10 @@ async fn resolve_admission(
         warn!(%server_id, "rejecting Hello: identity HMAC missing or invalid");
         return Ok((None, rejected_welcome("Identity proof required")));
     }
+    // the owner gate (VEZHA-163): before anything is written for this hello
+    if !server_owner_may_run_agents(db, server_id).await? {
+        return Ok((None, cluster_disabled_welcome()));
+    }
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
     //
@@ -3463,7 +3487,7 @@ async fn run_agent_loop(
         let message = tokio::select! {
             biased;
             _ = evicted.cancelled() => {
-                info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                 break;
             }
             message = inbound.message() => message,
@@ -3481,7 +3505,7 @@ async fn run_agent_loop(
                 tokio::select! {
                     biased;
                     _ = evicted.cancelled() => {
-                        info!(%server_id, generation, "agent stream evicted by a newer stream: read loop ends");
+                        info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                         break;
                     }
                     _ = handle_agent_message(hub, server_id, generation, msg, &redis, &nats) => {}
@@ -3987,6 +4011,10 @@ struct ServerPolicy {
     effective_ip: String,
     pinned_ip: String,
     enabled_collectors: Vec<String>,
+    /// The standing of the server's owner, read by the same statement (VEZHA-163: the 30 s
+    /// refresh of a live stream judges the owner with the row it reads anyway, not with a second
+    /// query per stream).
+    owner: crate::owner_standing::OwnerStanding,
 }
 
 async fn resolve_server_policy(
@@ -3997,18 +4025,23 @@ async fn resolve_server_policy(
 ) -> Result<ServerPolicy, Status> {
     let row = db
         .query_opt(
-            "SELECT s.cluster_id, s.platform_paused, \
-                    COALESCE(s.pinned_ip, '') AS pinned_ip, \
-                    s.ingest_mode, c.owner_id, \
-                    c.enabled_collectors_json \
-             FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id \
-             WHERE s.id = $1",
+            &format!(
+                "SELECT s.cluster_id, s.platform_paused, \
+                        COALESCE(s.pinned_ip, '') AS pinned_ip, \
+                        s.ingest_mode, c.owner_id, \
+                        c.enabled_collectors_json, {} \
+                 FROM servers s \
+                 JOIN clusters c ON c.id = s.cluster_id \
+                 LEFT JOIN app_users u ON u.id = c.owner_id \
+                 WHERE s.id = $1",
+                crate::owner_standing::COLUMNS
+            ),
             &[&server_id],
         )
         .await
         .map_err(db_status)?
         .ok_or_else(|| Status::not_found("[0x000C0009] Server not found"))?;
+    let owner = crate::owner_standing::standing_of(&row);
 
     let owner_id: Uuid = row.get("owner_id");
     let platform_paused: bool = row.get("platform_paused");
@@ -4064,6 +4097,7 @@ async fn resolve_server_policy(
         effective_ip,
         pinned_ip,
         enabled_collectors,
+        owner,
     })
 }
 
@@ -4210,6 +4244,7 @@ async fn resolve_ip_policy(db: &Client, owner_id: Uuid) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_policy_loop(
     pool: &crate::PgPool,
     hub: &AgentHub,
@@ -4218,6 +4253,7 @@ async fn run_policy_loop(
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     tx: &AgentTx,
     cancel: tokio_util::sync::CancellationToken,
+    owner_out: tokio_util::sync::CancellationToken,
 ) {
     let mut interval = tokio::time::interval(StdDuration::from_secs(30));
     interval.tick().await; // skip first immediate tick
@@ -4233,6 +4269,7 @@ async fn run_policy_loop(
                 continue;
             }
         };
+        // (the policy statement also reads the owner's standing: no second query per stream)
         let policy = match resolve_server_policy(&db, server_id, peer_ip, geoip).await {
             Ok(p) => p,
             Err(e) => {
@@ -4240,6 +4277,16 @@ async fn run_policy_loop(
                 continue;
             }
         };
+        // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
+        // paused since the hello ends this stream at its next refresh (the agent reconnects and
+        // its hello is refused until the owner is restored). Only a read that says the owner is
+        // out ends it; a refresh that fails (above) keeps the stream, as it always did (a blip
+        // of the database must not drop every connected agent: a NEW stream, which needs the
+        // answer, fails closed in the hello). Nothing is sent or cached for an owner who is out.
+        if !owner_gate(Some(policy.owner), "server", server_id) {
+            owner_out.cancel();
+            break;
+        }
 
         // Cache license days for live-view injection
         let days = compute_license_days(&db, server_id).await;
@@ -4299,6 +4346,62 @@ pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
         }
         _ => -1.0,
     }
+}
+
+/// The owner gate of the agent side (VEZHA-163): ONE question, asked by every way in (the join,
+/// the reconnect, the hello) and by the 30 s refresh of a live stream. `None` means the id names
+/// no cluster or server: there is no owner to judge, and the caller's own check answers as it
+/// always did. Only an `Active` owner (`owner_standing::OwnerState::may_run_agents`) lets an
+/// agent through; the state is read from the database every time (nothing is cached), so an
+/// owner who is restored is let through by the next call.
+///
+/// The reason a caller sees is never the state: join and reconnect answer like a wrong code (the
+/// caller is not authenticated as the owner, so the answer must not tell a blocked owner from a
+/// mistyped code), the hello answers `CLUSTER_DISABLED` without the cause. The state goes to the
+/// log only.
+fn owner_gate(
+    standing: Option<crate::owner_standing::OwnerStanding>,
+    what: &str,
+    id: Uuid,
+) -> bool {
+    match standing {
+        None => true,
+        Some(standing) if standing.state.may_run_agents() => true,
+        Some(standing) => {
+            warn!(
+                %id,
+                what,
+                owner_state = standing.state.label(),
+                "owner may not run agents: refused"
+            );
+            false
+        }
+    }
+}
+
+/// [`owner_gate`] for a cluster (join). A failing lookup is the database failure of every other
+/// failing statement (fail closed: the caller stops, nothing is created).
+async fn cluster_owner_may_run_agents(db: &Client, cluster_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_cluster(db, cluster_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "cluster", cluster_id))
+}
+
+/// [`owner_gate`] for a server (reconnect, hello, and the refresh of a live stream).
+async fn server_owner_may_run_agents(db: &Client, server_id: Uuid) -> Result<bool, Status> {
+    let standing = crate::owner_standing::read_owner_of_server(db, server_id)
+        .await
+        .map_err(db_status)?;
+    Ok(owner_gate(standing, "server", server_id))
+}
+
+/// The hello of a server whose owner may not run agents: the existing `CLUSTER_DISABLED` reason,
+/// and a text that does not say which state the owner is in.
+fn cluster_disabled_welcome() -> grpc::Welcome {
+    let mut welcome = rejected_welcome("Cluster disabled");
+    welcome.rejection_reason = grpc::RejectionReason::ClusterDisabled as i32;
+    welcome
 }
 
 fn rejected_welcome(message: &str) -> grpc::Welcome {
