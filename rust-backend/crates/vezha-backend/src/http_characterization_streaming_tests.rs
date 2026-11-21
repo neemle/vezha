@@ -6636,6 +6636,96 @@ async fn tunnel_terminal_audit_stores_one_row_per_line_of_a_pasted_block() {
     assert_eq!(typed_commands(&built).await, expected.join("|"));
 }
 
+/// VEZHA-156 QA: what a reader of the audit log (`GET /api/clusters/{id}/audit`, what the audit
+/// view of the frontend lists) sees of a pasted block: one `TerminalCommand` row per line, each
+/// with the SAME shape as before (`resourceType` Server, metadata `{command, user_email}`, no new
+/// field), newest first like every row, so a prefix search (`^rm`) finds the second line, which
+/// the merged row `lsrm -rf /tmp/x` hid.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn tunnel_terminal_audit_the_audit_api_lists_one_row_per_pasted_line_in_the_known_shape() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let (mut ws, _session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
+    ws.send_binary(b"ls\rrm -rf /tmp/x\r").await;
+    ws.send_close(1000, "bye").await;
+    wait_for_count(
+        &built,
+        "SELECT count(*)::text FROM audit_log WHERE action = 'TerminalClose'",
+        "1",
+    )
+    .await;
+    let response = call(
+        &built,
+        Some(Who::Owner),
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json();
+    let items = body["items"].as_array().expect("items");
+    // (the fixture has audit rows of its own: only the terminal ones are looked at)
+    let actions: Vec<&str> = items
+        .iter()
+        .map(|i| i["action"].as_str().unwrap())
+        .filter(|a| a.starts_with("Terminal"))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "TerminalClose",
+            "TerminalCommand",
+            "TerminalCommand",
+            "TerminalOpen"
+        ]
+    );
+    let commands: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| i["action"] == "TerminalCommand")
+        .collect();
+    assert_eq!(commands[0]["metadata"]["command"], "rm -rf /tmp/x");
+    assert_eq!(commands[1]["metadata"]["command"], "ls");
+    for row in &commands {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action",
+                "actorId",
+                "actorType",
+                "createdAt",
+                "id",
+                "ip",
+                "metadata",
+                "resourceId",
+                "resourceType"
+            ]
+        );
+        assert_eq!(row["resourceType"], "Server");
+        let mut meta: Vec<&str> = row["metadata"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        meta.sort_unstable();
+        assert_eq!(meta, ["command", "user_email"]);
+    }
+    // a prefix search, as the audit view's reader would run it, finds the hidden line
+    let by_prefix = commands
+        .iter()
+        .filter(|r| r["metadata"]["command"].as_str().unwrap().starts_with("rm"))
+        .count();
+    assert_eq!(by_prefix, 1);
+}
+
 /// The TerminalCommand rows, oldest first, as a list (the separator is a control byte the
 /// parser can never store).
 async fn typed_rows(built: &Built) -> Vec<String> {
