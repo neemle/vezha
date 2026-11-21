@@ -1554,3 +1554,48 @@ async fn a_poller_that_cannot_connect_logs_without_the_token_and_keeps_polling()
         "the bot token reached the log: {text}"
     );
 }
+
+/// Shutdown: when the NATS subscription ends (here the client is drained) the worker waits for
+/// the deliveries in flight, but for one delivery bound at most, then returns; a delivery that
+/// is still hung is cut and counted, never waited for beyond that.
+#[tokio::test]
+async fn when_the_subscription_ends_the_worker_waits_one_delivery_bound_at_most() {
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::Hang);
+    let nats = NatsStub::start().await;
+    let client = async_nats::connect(nats.url())
+        .await
+        .expect("connect to the NATS stub");
+    let stats = Arc::new(DeliveryStats::default());
+    let bound = Duration::from_millis(800);
+    let task = tokio::spawn(run_with(
+        short_limits(5000, 800, 8),
+        stats.clone(),
+        client.clone(),
+        Some(smtp_config(&mail)),
+        None,
+    ));
+    wait_until("the worker to subscribe", || {
+        nats.subscriptions().iter().any(|s| s == SUBJECT)
+    })
+    .await;
+    nats.inject(SUBJECT, &email_request("hung@vezha.test", "s"));
+    wait_until("the relay to be reached", || mail.connections().len() == 1).await;
+    let started = Instant::now();
+    client.drain().await.expect("drain the client");
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the worker returns when its subscription has ended")
+        .expect("the worker did not panic");
+    let waited = started.elapsed();
+    assert!(
+        waited < bound * 2,
+        "the worker waited longer than one delivery bound: {waited:?}"
+    );
+    assert_eq!(
+        count(&stats.timed_out),
+        1,
+        "the hung delivery hit its own bound while the worker drained"
+    );
+    wait_until("the connection to close", || mail.open_connections() == 0).await;
+}
