@@ -15,7 +15,15 @@ import { ClusterService } from '../../core/api/cluster.service';
  * Restart and Prune need Manager (0x000B000A); a platform admin passes all of them. A 403
  * from the server is shown with the server's own text, not a blanket "Failed to load logs".
  */
-describe('ContainerListComponent role gating (VEZHA-217)', () => {
+// Every case mounts the whole container table: ~0.2 s warm, but the FIRST mount in a worker pays
+// the lazy-load and JIT cost, 3-10x a warm one, and under CPU load (cargo beside containers, load
+// average 20+) that crossed the 5 s default. So (1) the first mount is done once in beforeAll,
+// outside the budget of any assertion, and (2) the cases get a ceiling that a loaded host cannot
+// reach. Neither changes what is asserted. A hung case still fails, at 20 s.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+
+describe('ContainerListComponent role gating (VEZHA-217)', { timeout: CASE_TIMEOUT_MS }, () => {
   class FakeEventSource {
     static instances: FakeEventSource[] = [];
     static readonly CLOSED = 2;
@@ -81,6 +89,13 @@ describe('ContainerListComponent role gating (VEZHA-217)', () => {
     await fixture.whenStable();
     fixture.detectChanges();
   }
+
+  beforeAll(async () => {
+    await openAs(of({ role: 'Owner', isPlatformAdmin: false }));
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    vi.unstubAllGlobals();
+  }, WARM_UP_TIMEOUT_MS);
 
   afterEach(() => {
     vi.unstubAllGlobals();

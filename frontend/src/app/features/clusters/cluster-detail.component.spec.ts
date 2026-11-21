@@ -12,7 +12,15 @@ import { ClusterDetailComponent } from './cluster-detail.component';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Cluster } from '../../core/models/cluster.model';
 
-describe('ClusterDetailComponent', () => {
+// The FIRST render of this page in a worker pays the lazy-load and JIT cost, 3-10x a warm one,
+// and under CPU load (cargo beside containers, load average 20+) the first rendering case
+// ('shows a Web Stats checkbox on the page') crossed the 5 s default. The first render is done
+// once in beforeAll, outside the budget of any assertion; the cases keep a ceiling a loaded host
+// cannot reach. Neither changes what is asserted.
+const CASE_TIMEOUT_MS = 20_000;
+const WARM_UP_TIMEOUT_MS = 60_000;
+
+describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
   let component: ClusterDetailComponent;
   let fixture: ComponentFixture<ClusterDetailComponent>;
   let componentRef: ComponentRef<ClusterDetailComponent>;
@@ -31,7 +39,18 @@ describe('ClusterDetailComponent', () => {
     enabledCollectors: null,
   };
 
-  beforeEach(async () => {
+  beforeAll(async () => {
+    await setUp();
+    component.ngOnInit();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+  }, WARM_UP_TIMEOUT_MS);
+
+  beforeEach(setUp);
+
+  async function setUp(): Promise<void> {
     clusterServiceSpy = {
       getById: vi.fn(),
       update: vi.fn(),
@@ -63,7 +82,7 @@ describe('ClusterDetailComponent', () => {
     router = TestBed.inject(Router);
 
     componentRef.setInput('id', 'cluster-1');
-  });
+  }
 
   it('should create', () => {
     expect(component).toBeTruthy();
