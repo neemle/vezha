@@ -99,10 +99,7 @@ pub async fn join_with_otp(
             arch: std::env::consts::ARCH.to_string(),
         })
         .await
-        .map_err(|e| {
-            report_enrollment_failure("JoinWithOtp RPC failed", &e);
-            e
-        })?;
+        .inspect_err(|e| report_enrollment_failure("JoinWithOtp RPC failed", e))?;
 
     Ok(response.into_inner())
 }
@@ -123,10 +120,7 @@ pub async fn reconnect_with_otp(
             reconnect_otp: otp.to_string(),
         })
         .await
-        .map_err(|e| {
-            report_enrollment_failure("ReconnectWithOtp RPC failed", &e);
-            e
-        })?;
+        .inspect_err(|e| report_enrollment_failure("ReconnectWithOtp RPC failed", e))?;
 
     Ok(response.into_inner())
 }
@@ -279,7 +273,10 @@ mod tests {
             )
         });
         assert!(log.contains("JoinWithOtp RPC failed: code="), "{log}");
-        assert!(log.contains("message=[0x000C0002] Invalid or expired OTP"), "{log}");
+        assert!(
+            log.contains("message=[0x000C0002] Invalid or expired OTP"),
+            "{log}"
+        );
         assert!(log.contains(&format!("{HINT} [0x000C0002]")), "{log}");
     }
 
@@ -291,18 +288,30 @@ mod tests {
                 &tonic::Status::not_found("[0x000C0003] Invalid or expired OTP"),
             )
         });
-        assert!(log.contains("message=[0x000C0003] Invalid or expired OTP"), "{log}");
+        assert!(
+            log.contains("message=[0x000C0003] Invalid or expired OTP"),
+            "{log}"
+        );
         assert!(log.contains(&format!("{HINT} [0x000C0003]")), "{log}");
         assert!(!log.contains("0x000C0002"), "{log}");
     }
 
     #[test]
     fn hint_mapping_only_for_the_otp_refusal() {
-        let join = otp_refusal_hint(&tonic::Status::not_found("[0x000C0002] Invalid or expired OTP"));
-        assert_eq!(join.as_deref(), Some("Invalid or expired code: ask an Admin for a new one [0x000C0002]"));
-        let reconnect =
-            otp_refusal_hint(&tonic::Status::not_found("[0x000C0003] Invalid or expired OTP"));
-        assert_eq!(reconnect.as_deref(), Some("Invalid or expired code: ask an Admin for a new one [0x000C0003]"));
+        let join = otp_refusal_hint(&tonic::Status::not_found(
+            "[0x000C0002] Invalid or expired OTP",
+        ));
+        assert_eq!(
+            join.as_deref(),
+            Some("Invalid or expired code: ask an Admin for a new one [0x000C0002]")
+        );
+        let reconnect = otp_refusal_hint(&tonic::Status::not_found(
+            "[0x000C0003] Invalid or expired OTP",
+        ));
+        assert_eq!(
+            reconnect.as_deref(),
+            Some("Invalid or expired code: ask an Admin for a new one [0x000C0003]")
+        );
         // other failures get no hint (and no retry advice): the server being down, a bad
         // request, another reason code, the same code under another gRPC status
         for s in [
@@ -323,11 +332,22 @@ mod tests {
     /// code or an expiry), is ASCII, and does not promise that the lock goes away or stays.
     #[test]
     fn hint_is_uniform_ascii_and_says_nothing_about_the_lock() {
-        let hint = otp_refusal_hint(&tonic::Status::not_found("[0x000C0002] Invalid or expired OTP"))
-            .unwrap()
-            .to_lowercase();
+        let hint = otp_refusal_hint(&tonic::Status::not_found(
+            "[0x000C0002] Invalid or expired OTP",
+        ))
+        .unwrap()
+        .to_lowercase();
         assert!(hint.is_ascii());
-        for word in ["lock", "wrong", "attempt", "retry", "try again", "wait", "minute"] {
+        let banned = [
+            "lock",
+            "wrong",
+            "attempt",
+            "retry",
+            "try again",
+            "wait",
+            "minute",
+        ];
+        for word in banned {
             assert!(!hint.contains(word), "{hint}");
         }
     }

@@ -286,6 +286,11 @@ The general flow is:
      --endpoint https://<VEZHA_GRPC_HOST> \
      --ingress-endpoint https://<VEZHA_GRPC_HOST>
    ```
+   A code lives 10 minutes. A wrong, expired and locked code are refused alike (`NotFound`,
+   `[0x000C0002] Invalid or expired OTP` for a join, `[0x000C0003]` for a reconnect; the server
+   never says which). The agent adds the line `Invalid or expired code: ask an Admin for a new
+   one [0x000C0002]` (the reason code stays in it, for support): get a new code from the Servers
+   page (an Admin or Owner), do not retry the old one.
 3. **Install as a system service** and start:
    ```bash
    sudo vezha-agent install

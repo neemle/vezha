@@ -144,7 +144,8 @@ The agent binary is distributed through GitHub Releases for each platform:
 ```bash
 # 1. Download the agent binary for your platform
 
-# 2. Join a cluster (generates OTP from the UI first)
+# 2. Join a cluster (generates OTP from the UI first; a code lives 10 minutes, and if the
+#    agent says "Invalid or expired code", ask an Admin for a new one)
 ./vezha-agent join --server <grpc-host>:443 --otp <otp-code> --cluster <cluster-id>
 
 # 3. Install as a system service

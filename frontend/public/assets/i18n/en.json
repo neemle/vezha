@@ -121,6 +121,7 @@
     "expires": "Expires:",
     "dismiss": "Dismiss",
     "runOnServer": "Run this on the server you are enrolling:",
+    "otpHelp": "A code is valid for 10 minutes. A wrong, expired or locked code all look the same to the agent (\"Invalid or expired code\"): if that happens, ask an Admin for a new one.",
     "copy": "Copy",
     "searchServers": "Search servers",
     "noServers": "No servers",
