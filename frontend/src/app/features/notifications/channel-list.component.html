@@ -116,9 +116,11 @@
           </div>
           @if (!channel.verified && channel.type === 'Email') {
             <div class="verify-section">
+              <!-- A locked channel shows this note instead of the code box and the send button.
+                   Seam for the resend-after-lockout button (VEZHA-202): put it inside this branch. -->
               @if (isLocked(channel.id)) {
                 <p class="verify-locked" role="status">
-                  <span nz-icon nzType="lock"></span>
+                  <span nz-icon nzType="lock" aria-hidden="true"></span>
                   {{ 'notifications.limit.lockedNote' | translate }}
                 </p>
               } @else if (verifyingChannelId === channel.id) {

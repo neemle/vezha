@@ -16,6 +16,11 @@ export interface VerificationLimit {
  * How long the backend's 25-failure lock runs (24 h from the failure that started it). The
  * backend sends no end time, so the page keeps a lock note for this long at most: a page left
  * open past it offers the send button again instead of a lock that has ended.
+ *
+ * MIRRORS the backend constant `EMAIL_VERIFY_LOCK_SECONDS` (24 h, `rust-backend/crates/vezha-backend/
+ * src/main.rs`; the backend pins it with a test in `http_characterization_alerts_tests.rs`). The two
+ * cannot share a source across Rust and TypeScript: if the backend lock length changes, change this.
+ * Only an estimate: an unlock that comes early is simply re-locked by the backend's next 0x0006001B.
  */
 export const VERIFICATION_LOCK_MS = 24 * 60 * 60 * 1000;
 
