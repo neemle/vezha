@@ -692,8 +692,14 @@ How the runner behaves (details in the `characterization.rs` header):
   read first and wrote after, or wrote unconditionally, fails it); an unknown id, a deleted
   licence and a never-cancelled licence answer as before; and the VEZHA-162 resolver still reads
   a cancelled licence as not licensing the server (after one, a repeated and four concurrent
-  cancels). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a separate
-  ticket and is untouched.
+  cancels). The same lock-held method proves the delete race (a cancel waiting at the row lock
+  while another session soft-deletes the licence answers the 404 and neither cancels the licence
+  nor deactivates its assignment), and a licence that was cancelled and then deleted answers the
+  404, not the 409. A NUL byte in the reason or comment (Postgres refuses it when the UPDATE is
+  bound, before the WHERE) keeps the 404 / 409 that the lookup before the write gave for an
+  unknown, deleted or cancelled licence (a small lookup runs first on that input only; a licence
+  still to be cancelled stays the 500 it always was). VEZHA-86 (the licence lifecycle columns that no route keeps consistent) is a
+  separate ticket and is untouched.
 - Suite 4 (`alerts`, VEZHA-47): see the next section.
 
 - A missing snapshot FAILS (it never records itself); files are rewritten only

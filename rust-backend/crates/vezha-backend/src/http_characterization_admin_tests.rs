@@ -3237,3 +3237,189 @@ async fn the_licence_resolver_still_treats_a_cancelled_licence_as_not_licensing(
         "db-01 still not licensed"
     );
 }
+
+// ---- VEZHA-98 QA: a cancel that races a delete, and a licence that is cancelled AND deleted ----
+
+/// The other half of the race: a cancel's UPDATE is held at the licence row's lock while another
+/// session SOFT-DELETES the licence and commits. The held statement re-evaluates its WHERE against
+/// the committed row, finds the licence deleted, writes nothing, and the follow-up lookup answers
+/// the 404 of a deleted licence (not a 200 that cancels a deleted licence, not a 409, not a 500).
+/// The licence stays uncancelled and its assignment active: a cancel that lost does not deactivate.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cancel_held_at_the_row_lock_while_the_licence_is_deleted_answers_404_and_writes_nothing()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let licence = built.fixture.as_ref().unwrap().id("license_id");
+    let url = built.app.db.as_ref().unwrap().url().to_string();
+    let rival = connect_postgres(&url, "admin-suite-deleter").await.unwrap();
+    let watcher = connect_postgres(&url, "admin-suite-watcher").await.unwrap();
+
+    rival
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM licenses WHERE id = '{licence}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+
+    let latecomer = cancel_body("latecomer");
+    let cancel = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(&latecomer),
+    );
+    let rival_deletes = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE licenses SET cancelled_at%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if n == 1 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // always release the lock, so that a failed wait cannot hang the cancel
+        rival
+            .batch_execute(&format!(
+                "UPDATE licenses SET deleted_at = NOW() WHERE id = '{licence}'; COMMIT;"
+            ))
+            .await
+            .unwrap();
+        assert!(
+            waiting,
+            "the cancel's UPDATE never queued behind the row lock"
+        );
+    };
+    let (answer, ()) = tokio::join!(cancel, rival_deletes);
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.text());
+    assert_eq!(answer.text(), NOT_FOUND_BODY);
+    assert_eq!(
+        cancellation_of(&built, "license_id").await,
+        "- | - | - | true",
+        "the licence the other session deleted was not cancelled"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (deleted_at IS NOT NULL)::text FROM licenses WHERE id = '{license_id}'"
+        )
+        .await,
+        "true"
+    );
+    assert_eq!(
+        active_assignments_of(&built, "license_id").await,
+        "1",
+        "the cancel that found the licence deleted deactivated nothing"
+    );
+}
+
+/// A licence that was cancelled and then deleted is, for a cancel, a deleted licence: the 404 of
+/// the base (its lookup filtered `deleted_at IS NULL` first), never the 409 of a cancelled one.
+/// The cancellation it carries is left as it was.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn cancel_of_a_licence_that_is_cancelled_and_then_deleted_answers_404_not_409() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let first = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(&cancel_body("first")),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let deleted = call(&built, Some(Who::Admin), "DELETE", LICENSE, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    let kept = cancellation_of(&built, "license_id").await;
+    assert!(
+        kept.ends_with(" | first | comment of first | false"),
+        "{kept}"
+    );
+
+    let again = call(
+        &built,
+        Some(Who::Admin),
+        "PUT",
+        LICENSE_CANCEL,
+        Some(&cancel_body("after the delete")),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text());
+    assert_eq!(again.text(), NOT_FOUND_BODY);
+    assert_eq!(cancellation_of(&built, "license_id").await, kept);
+}
+
+/// A NUL byte in the reason or the comment makes Postgres refuse the cancel's UPDATE before its
+/// WHERE is looked at. The code before VEZHA-98 read the licence first, so it answered the 404 for
+/// an unknown or a deleted licence and the 409 for a cancelled one whatever the text; a licence
+/// still to be cancelled answered the 500 of the failed write (pinned here as today's behaviour,
+/// not endorsed) and stayed uncancelled. The conditional UPDATE alone would answer 500 to all of
+/// them.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_nul_byte_in_the_reason_or_comment_keeps_the_404_and_409_of_the_lookup_before_the_write()
+{
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let nul_bodies = [r#"{"reason":"a\u0000b"}"#, r#"{"comment":"a\u0000b"}"#];
+    for body in nul_bodies {
+        for (what, path, status, expected) in [
+            (
+                "unknown id",
+                UNKNOWN_LICENSE_CANCEL,
+                StatusCode::NOT_FOUND,
+                NOT_FOUND_BODY,
+            ),
+            (
+                "deleted licence",
+                "/api/platform-admin/licenses/{deleted_license_id}/cancel",
+                StatusCode::NOT_FOUND,
+                NOT_FOUND_BODY,
+            ),
+            (
+                "cancelled licence",
+                CANCELLED_LICENSE_CANCEL,
+                StatusCode::CONFLICT,
+                ALREADY_CANCELLED_BODY,
+            ),
+            (
+                "active licence",
+                LICENSE_CANCEL,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"code":"0x00FF0002","error":"failed to cancel license"}"#,
+            ),
+        ] {
+            let answer = call(&built, Some(Who::Admin), "PUT", path, Some(body)).await;
+            assert_eq!(answer.status, status, "{what} / {body}: {}", answer.text());
+            assert_eq!(answer.text(), expected, "{what} / {body}");
+        }
+    }
+    assert_eq!(
+        cancellation_of(&built, "license_id").await,
+        "- | - | - | true",
+        "the refused write left the active licence uncancelled"
+    );
+    assert_eq!(active_assignments_of(&built, "license_id").await, "1");
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM licenses WHERE cancelled_at IS NOT NULL"
+        )
+        .await,
+        "1",
+        "only the fixture's cancelled licence"
+    );
+}
