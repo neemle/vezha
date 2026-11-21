@@ -37,10 +37,9 @@ impl Agent {
             match tokio::time::timeout(Duration::from_secs(20), self.commands.recv()).await {
                 Ok(Some(Ok(message))) => {
                     if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload
+                        && command.command_type == command_type
                     {
-                        if command.command_type == command_type {
-                            return;
-                        }
+                        return;
                     }
                 }
                 other => panic!("no command {command_type} reached the agent: {other:?}"),
