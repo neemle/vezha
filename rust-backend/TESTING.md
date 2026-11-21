@@ -2617,6 +2617,25 @@ in, a captcha and registration rate limits, or turn self-registration off where 
 sending limits); one account can still hold the whole ceiling for a day (a denial of verification mail to everybody else until
 00:00 UTC; the per-source budget and the per-user cap bound how fast), which is the price of a ceiling.
 
+QA of VEZHA-235 (read this before relying on the per-source budget). (1) OWNER ACTION, the per-source budget is INERT in
+the production stack as it is checked in: `stack/stack.env` has `VEZHA_TRUSTED_PROXY_COUNT` commented out and the
+`TRUSTED_PROXY_COUNT` line of the business-api service in `stack/stack.yml` is commented out, so behind Traefik every
+request carries `X-Forwarded-For` while the count is 0; `ClientIpPolicy::limit_key` then says the caller cannot be told
+apart and the budget is skipped (one warning per ten minutes names it). The same holds for a deployment that really is
+direct: a caller that adds an `X-Forwarded-For` header of its own is not limited per source (the rule of the enrolment limit,
+VEZHA-230, taken over on purpose). Until the owner sets `VEZHA_TRUSTED_PROXY_COUNT=1` (one proxy, Traefik) in both places the
+protection in production is the per-domain budget, the per-user cap and the global ceiling. (2) Fixed in the QA: an entry
+that a refused request took and gave back stayed in the table at zero, so a caller whose requests were all refused later
+(its per-user cap used up, the address cap, the ceiling) could fill a table of 10,000 keys at no cost and evict a victim
+domain's window; an emptied window is now dropped (`WindowTable::give_back`), and only requests that are let through add
+entries. What is left, bounded: with the ceiling off, a caller can still evict the oldest windows with 10,000 mails really
+sent (the per-user cap of 30 a day per account and the other limits bound the rate; with the default ceiling of 2000 a day
+it cannot fill the table in a day). (3) Pinned decisions: a mail the SMTP server refuses or that times out KEEPS its slot in
+the ceiling, the source and the domain budget (an attempt counts, like the VEZHA-201 caps); when the database cannot answer
+the ceiling's statement the request is REFUSED with the ordinary `0x00FF0002` and what the in-memory limits took is given
+back (fail closed, no hang). (4) Not folded, owner note: an internationalised domain written in Unicode and in punycode are
+two keys of the domain budget, as is a sub-domain of a victim domain; the ceiling and the user cap bound those.
+
 ## 3. Writing a test that needs a database
 
 The harness is `crates/vezha-backend/src/pg_test_harness.rs` (test-only):

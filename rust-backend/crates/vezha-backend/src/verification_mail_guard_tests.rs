@@ -593,3 +593,331 @@ fn the_guard_clock_can_be_moved() {
         "moved by {moved} s"
     );
 }
+
+// ---- QA of VEZHA-235: churn, given-back entries, parser edges, keys, Retry-After, logs ----------
+
+/// A request that a later check refuses (the per-user cap, the address cap, the ceiling) takes
+/// and gives back; the entry it made for its own key must go with it, or refused requests would
+/// add entries at no cost (see the churn test below).
+#[test]
+fn what_is_given_back_leaves_no_entry_behind() {
+    let g = guard(limits(0, 5, 5));
+    let user = Uuid::new_v4();
+    let now = utc(2026, 11, 21, 12, 0, 0);
+    for n in 0..20 {
+        let permit = g
+            .admit_sources(
+                Some(&format!("src-{n}")),
+                Some(&format!("d{n}.test")),
+                user,
+                now,
+            )
+            .unwrap();
+        g.release_sources(permit);
+    }
+    assert_eq!(g.tracked(), (0, 0), "every request gave its slot back");
+    // a key that has other events keeps its entry, with one event fewer
+    let keep = g
+        .admit_sources(Some("src"), Some("d.test"), user, now)
+        .unwrap();
+    let second = g
+        .admit_sources(Some("src"), Some("d.test"), user, now)
+        .unwrap();
+    g.release_sources(second);
+    assert_eq!(g.tracked(), (1, 1));
+    drop(keep);
+}
+
+/// THE CHURN: a caller whose requests are all refused later (its user cap is used up, say) must
+/// not be able to fill a table with throwaway keys and push a victim's window out. Small caps
+/// through the constructor; the victim's domain and source are at their limits.
+#[test]
+fn a_caller_whose_requests_are_refused_later_cannot_push_a_victims_window_out() {
+    let cap = 8;
+    let g = VerificationMailGuard::with_table_cap(limits(0, 2, 2), cap);
+    let user = Uuid::new_v4();
+    let now = utc(2026, 11, 21, 12, 0, 0);
+    for _ in 0..2 {
+        g.admit_sources(Some("victim-src"), Some("victim.test"), user, now)
+            .unwrap();
+    }
+    for n in 0..(cap * 40) {
+        let later = super::datetime::plus_seconds(now, 1 + n as i64);
+        let permit = g
+            .admit_sources(
+                Some(&format!("churn-src-{n}")),
+                Some(&format!("churn-{n}.test")),
+                user,
+                later,
+            )
+            .unwrap();
+        g.release_sources(permit);
+    }
+    let later = super::datetime::plus_seconds(now, 600);
+    assert_eq!(
+        g.admit_sources(Some("victim-src"), None, user, later)
+            .unwrap_err(),
+        Refusal::PerSource,
+        "the victim source's window is still there"
+    );
+    assert_eq!(
+        g.admit_sources(None, Some("victim.test"), user, later)
+            .unwrap_err(),
+        Refusal::PerDomain,
+        "the victim domain's window is still there"
+    );
+    assert_eq!(g.tracked(), (1, 1));
+}
+
+/// The same flood but of requests that are LET THROUGH (nothing is given back): the table stays at
+/// its cap and the oldest windows go, so a caller that really sends `cap` mails to other keys
+/// pushes the oldest window out (a caller's own counter at its limit included). That is what the
+/// ceiling (2000 a day by default, against a table of 10,000) and the per-user cap bound; this
+/// pins it so a change of the eviction is a decision, not an accident. A refused request in the
+/// middle of the flood takes nothing and so evicts nothing.
+#[test]
+fn only_requests_that_are_let_through_can_evict_and_the_oldest_window_goes_first() {
+    let cap = 8;
+    let g = VerificationMailGuard::with_table_cap(limits(0, 0, 1), cap);
+    let user = Uuid::new_v4();
+    let now = utc(2026, 11, 21, 12, 0, 0);
+    g.admit_sources(None, Some("victim.test"), user, now)
+        .unwrap();
+    for _ in 0..50 {
+        assert_eq!(
+            g.admit_sources(None, Some("victim.test"), user, now)
+                .unwrap_err(),
+            Refusal::PerDomain
+        );
+    }
+    assert_eq!(g.tracked().1, 1, "refused requests add nothing");
+    for n in 0..(cap - 1) {
+        let later = super::datetime::plus_seconds(now, 1 + n as i64);
+        g.admit_sources(None, Some(&format!("other-{n}.test")), user, later)
+            .unwrap();
+    }
+    assert_eq!(g.tracked().1, cap, "full, nothing evicted yet");
+    assert!(
+        g.admit_sources(None, Some("victim.test"), user, now)
+            .is_err(),
+        "the victim window is still counted while the table is not over its cap"
+    );
+    let later = super::datetime::plus_seconds(now, 100);
+    g.admit_sources(None, Some("one-more.test"), user, later)
+        .unwrap();
+    assert!(g.tracked().1 <= cap);
+    g.admit_sources(None, Some("victim.test"), user, later)
+        .expect("the oldest window was evicted by the insert over the cap (known, bounded)");
+}
+
+/// The environment parser: what a typo, a sign, a huge number or odd whitespace does.
+#[test]
+fn a_limit_setting_rejects_signs_overflow_and_odd_numbers_and_trims_every_whitespace() {
+    let name = "VERIFICATION_MAIL_PER_IP_PER_HOUR";
+    for bad in [
+        "-0",
+        "-5",
+        "4294967296",
+        "18446744073709551616",
+        "99999999999999999999999999",
+        "1_000",
+        "1e3",
+        "1,000",
+        "0x1F",
+        "\u{661}\u{662}",
+        "NaN",
+        "20 20",
+        "20\t20",
+        "1000001",
+    ] {
+        let err = parse_limit(name, Some(bad), 7).expect_err(bad);
+        assert!(err.contains(name), "{bad}: {err}");
+    }
+    // whitespace of every kind around a number or around nothing
+    assert_eq!(parse_limit(name, Some("\t 15 \r\n"), 7), Ok(15));
+    assert_eq!(parse_limit(name, Some("\n"), 7), Ok(7));
+    assert_eq!(parse_limit(name, Some("\u{a0}"), 7), Ok(7));
+    // leading zeros are the number; the maximum is accepted, one more is not
+    assert_eq!(parse_limit(name, Some("007"), 9), Ok(7));
+    assert_eq!(parse_limit(name, Some("000"), 9), Ok(0));
+    assert_eq!(parse_limit(name, Some("1000000"), 9), Ok(1_000_000));
+    assert!(parse_limit(name, Some("1000001"), 9).is_err());
+}
+
+/// One bad setting stops the start whichever of the three it is, whatever the other two say.
+#[test]
+fn each_of_the_three_settings_alone_stops_the_start() {
+    for name in [
+        "VERIFICATION_MAIL_DAILY_CEILING",
+        "VERIFICATION_MAIL_PER_IP_PER_HOUR",
+        "VERIFICATION_MAIL_PER_DOMAIN_PER_DAY",
+    ] {
+        let lookup = |key: &str| (key == name).then(|| "-3".to_string());
+        let err = VerificationMailLimits::from_lookup(&lookup).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+    let lookup = |key: &str| match key {
+        "VERIFICATION_MAIL_DAILY_CEILING" => Some(" 0 ".to_string()),
+        "VERIFICATION_MAIL_PER_DOMAIN_PER_DAY" => Some("".to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        VerificationMailLimits::from_lookup(&lookup),
+        Ok(limits(
+            0,
+            DEFAULT_PER_IP_PER_HOUR,
+            DEFAULT_PER_DOMAIN_PER_DAY
+        )),
+        "0 is off, blank is the default, unset is the default"
+    );
+}
+
+/// A client written as an IPv4-mapped IPv6 address is the IPv4 address (the policy canonicalises
+/// it), and every spelling of one IPv6 /64 is one key; an IPv4-mapped entry must not collapse
+/// into one shared `::/64` bucket.
+#[test]
+fn ipv4_mapped_and_differently_spelled_ipv6_clients_get_the_keys_they_should() {
+    let g = guard(VerificationMailLimits::default());
+    let now = utc(2026, 11, 21, 12, 0, 0);
+    // a trusted proxy that writes the mapped form
+    let proxy = client_ip::ClientIpPolicy::new(1);
+    let key = |header: &str| g.source_key(&proxy, &stamped(forwarded(header), "10.0.0.2"), now);
+    assert_eq!(key("::ffff:203.0.113.9"), Some("203.0.113.9".to_string()));
+    assert_eq!(key("203.0.113.9"), key("::ffff:203.0.113.9"));
+    assert_ne!(key("::ffff:203.0.113.9"), key("::ffff:203.0.113.10"));
+    assert_eq!(key("2001:DB8:0:0:1:0:0:1"), key("2001:db8::1:0:0:1"));
+    assert_eq!(key("[2001:db8::1]"), key("2001:db8::ffff"));
+    assert_ne!(key("2001:db8:0:1::1"), key("2001:db8:0:2::1"));
+    // the direct case: the peer the layer stamped
+    let direct = client_ip::ClientIpPolicy::new(0);
+    let peer = |ip: &str| g.source_key(&direct, &stamped(HeaderMap::new(), ip), now);
+    assert_eq!(peer("::ffff:192.0.2.77"), Some("192.0.2.77".to_string()));
+    assert_ne!(peer("::ffff:192.0.2.77"), peer("::ffff:192.0.2.78"));
+    // a header the caller wrote that is not an address, or a name, is never a key
+    assert_eq!(key("localhost"), None);
+    assert_eq!(key("203.0.113.9:80x"), None);
+}
+
+/// What does the destination-domain key do with the odd spellings an attacker would try? Trailing
+/// dot, whitespace, Unicode: each is pinned as it behaves (a spelling that is not a mailbox has no
+/// key and is never mailed: `send_email` parses with the same parser).
+#[test]
+fn the_domain_key_of_odd_spellings_is_pinned() {
+    // whitespace of every kind around the address
+    assert_eq!(
+        recipient_domain_key("\t a@victim.test\r\n").as_deref(),
+        Some("victim.test")
+    );
+    // the key and the sender agree on what a mailbox is, trailing dot included
+    for address in [
+        "a@victim.test.",
+        "a@VICTIM.TEST",
+        "<a@victim.test>",
+        "N <a@victim.test>",
+        "\"x y\"@victim.test",
+        "a+b+c@victim.test",
+        "a@[192.0.2.1]",
+        "a@victim..test",
+        "a@-victim.test",
+        "a@victim.test,b@other.test",
+    ] {
+        match address.trim().parse::<lettre::message::Mailbox>() {
+            Ok(_) => {
+                let key = recipient_domain_key(address).expect(address);
+                assert_eq!(key, key.to_lowercase(), "{address}");
+            }
+            Err(_) => assert_eq!(recipient_domain_key(address), None, "{address}"),
+        }
+    }
+    // OWNER NOTE (not folded): a Unicode domain and its punycode spelling, and a sub-domain of a
+    // victim domain, are other keys; the global ceiling and the per-user cap bound those.
+    assert_ne!(
+        recipient_domain_key("a@victim.test"),
+        recipient_domain_key("a@sub.victim.test")
+    );
+    if let (Some(unicode), Some(punycode)) = (
+        recipient_domain_key("a@b\u{fc}cher.example"),
+        recipient_domain_key("a@xn--bcher-kva.example"),
+    ) {
+        assert_eq!(punycode, "xn--bcher-kva.example");
+        assert!(unicode == punycode || unicode == "b\u{fc}cher.example");
+    }
+}
+
+/// Retry-After is on the three refusals ONLY: not on another 429 (the VEZHA-201 caps, the auth
+/// rate limit), not on a 400 or 500 that happens to carry one of the codes, and a transient 503
+/// keeps its own.
+#[test]
+fn retry_after_is_on_the_three_refusals_and_nowhere_else() {
+    use axum::http::header::RETRY_AFTER;
+    let has = |error: ApiError| {
+        error
+            .into_response()
+            .headers()
+            .get(RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    for code in [CODE_PER_SOURCE, CODE_PER_DOMAIN, CODE_CEILING] {
+        assert_eq!(
+            has(ApiError::too_many_requests(code, "x")).as_deref(),
+            Some("3600")
+        );
+        assert_eq!(has(ApiError::bad_request(code, "x")), None, "{code:#x}");
+        assert_eq!(has(ApiError::internal(code, "x")), None);
+    }
+    for code in [
+        0x0006_0019,
+        0x0006_001A,
+        0x0006_001B,
+        0x0006_001C,
+        0x0006_0020,
+    ] {
+        assert_eq!(
+            has(ApiError::too_many_requests(code, "x")),
+            None,
+            "{code:#x}"
+        );
+    }
+    // a transient 503 still has its own hint
+    assert!(has(ApiError::service_unavailable(0x0009_0001, "x")).is_some());
+}
+
+/// The warning of an unusable source key names no header value the caller wrote and no address.
+#[test]
+fn the_warning_lines_never_carry_what_the_caller_wrote() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let g = guard(VerificationMailLimits::default());
+    let forged = format!("198.51.100.{}", 100 + (Uuid::new_v4().as_u128() % 100));
+    let secret_local = format!("qa235-{}", Uuid::new_v4().simple());
+    let now = utc(2026, 11, 21, 12, 0, 0);
+    let policy = client_ip::ClientIpPolicy::new(0);
+    let mut headers = stamped(forwarded(&forged), "192.0.2.77");
+    headers.insert(
+        "x-note",
+        HeaderValue::from_str(&format!("{secret_local}@victim.test")).unwrap(),
+    );
+    assert_eq!(g.source_key(&policy, &headers, now), None);
+    // and the refusal lines, for a domain refusal and a source refusal
+    let user = Uuid::new_v4();
+    let g = guard(limits(0, 1, 1));
+    g.admit_sources(Some("192.0.2.77"), Some("qa235-warn.test"), user, now)
+        .unwrap();
+    assert!(
+        g.admit_sources(Some("192.0.2.77"), Some("qa235-warn.test"), user, now)
+            .is_err()
+    );
+    let text = logs.text();
+    let mut seen = 0;
+    for line in text
+        .lines()
+        .filter(|l| l.contains("could not be told apart") || l.contains(&user.to_string()))
+    {
+        seen += 1;
+        assert!(
+            !line.contains(&forged) && !line.contains(&secret_local) && !line.contains('@'),
+            "{line}"
+        );
+        assert!(!line.contains("192.0.2.77"), "{line}");
+    }
+    assert!(seen >= 1, "the refusal of this user was logged: {text}");
+}

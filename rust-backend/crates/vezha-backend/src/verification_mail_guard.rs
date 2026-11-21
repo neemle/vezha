@@ -31,8 +31,11 @@
 //!
 //! The two tables of the in-memory limits are bounded: at most [`MAX_TRACKED_SOURCES`] entries
 //! each (expired entries are purged first; when the table is still full the oldest windows go).
-//! With the default ceiling (2000 a day) an attacker cannot churn a table of that size in a
-//! day, so a victim domain's entry cannot be pushed out by one. The in-memory limits are per
+//! A request that is refused after it took a slot gives it back and the entry goes with it when
+//! it is empty again, so only requests that are really let through add entries. With the default
+//! ceiling (2000 a day) an attacker cannot churn a table of that size in a day, so a victim
+//! domain's entry cannot be pushed out by one (with the ceiling off, the per-user cap of 30 a
+//! day per account is the only bound on that). The in-memory limits are per
 //! process: with R replicas an attacker can get R times the budget (the global ceiling in the
 //! database is shared).
 //!
@@ -263,12 +266,20 @@ impl WindowTable {
     }
 
     /// Gives back one event taken in the window that started at `start` (a no-op when that window
-    /// is gone).
+    /// is gone). A window that is empty again is DROPPED, not kept at zero: a request that a later
+    /// check refuses takes and gives back an entry of its own key, and kept entries would let a
+    /// caller whose requests are all refused (the per-user cap, the address cap, the ceiling) fill
+    /// the table with keys at no cost and push a victim's window out (QA of VEZHA-235).
     pub(crate) fn give_back(&mut self, key: &str, start: i64) {
-        if let Some(window) = self.entries.get_mut(key)
-            && window.start == start
-        {
-            window.count = window.count.saturating_sub(1);
+        let Some(window) = self.entries.get_mut(key) else {
+            return;
+        };
+        if window.start != start {
+            return;
+        }
+        window.count = window.count.saturating_sub(1);
+        if window.count == 0 {
+            self.entries.remove(key);
         }
     }
 
@@ -332,11 +343,17 @@ pub(crate) struct VerificationMailGuard {
 
 impl VerificationMailGuard {
     pub(crate) fn new(limits: VerificationMailLimits) -> Self {
+        Self::with_table_cap(limits, MAX_TRACKED_SOURCES)
+    }
+
+    /// [`Self::new`] with another cap on the entries of each in-memory table, so a test can churn
+    /// a table in a few requests.
+    pub(crate) fn with_table_cap(limits: VerificationMailLimits, cap: usize) -> Self {
         Self {
             limits: Mutex::new(limits),
             sources: Mutex::new(Sources {
-                by_source: WindowTable::new(HOUR_SECS, MAX_TRACKED_SOURCES),
-                by_domain: WindowTable::new(DAY_SECS, MAX_TRACKED_SOURCES),
+                by_source: WindowTable::new(HOUR_SECS, cap),
+                by_domain: WindowTable::new(DAY_SECS, cap),
             }),
             clock_skew_secs: AtomicI64::new(0),
             last_warned: Mutex::new([i64::MIN; 3]),
