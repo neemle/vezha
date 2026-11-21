@@ -4091,6 +4091,109 @@ async fn a_live_relayed_tunnel_stays_open_when_another_agents_stream_ends() {
     ws.send_close(1000, "bye").await;
 }
 
+/// VEZHA-240 QA: an idle LIVE relayed terminal and VNC tunnel stay open across three agent
+/// heartbeats (zero-length frames, about every 6 s in production) with nothing closing them: the
+/// heartbeat is an empty frame on the data subject, the `closed` message is told apart by its
+/// subject, never by an empty body. Each heartbeat reaches the browser as an empty binary frame
+/// (the SPA terminal skips it, the VNC component returns on it).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_idle_live_relayed_tunnel_stays_open_across_three_heartbeats() {
+    use crate::grpc_modes::tunnel_out_qa_tests::IngressNode;
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    for (path, start_kind, start_command, vnc) in [
+        (TERMINAL_PATH, "start-terminal", 8, false),
+        (VNC, "start-vnc", 3, true),
+    ] {
+        let ingress = IngressNode::start(nats.url()).await;
+        let mut agent = ingress.connect_agent(server).await;
+        let tunnel_relay = format!("vezha.tunnel.{server}.>");
+        within("the ingress relay of the agent", STEP, async {
+            while !nats.subscriptions().contains(&tunnel_relay) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        agent.wait_command(start_command).await;
+        for beat in 1..=3 {
+            ingress.frame(&agent, &session, vnc, b"").await;
+            assert_eq!(
+                expect_binary(&mut ws, &format!("{start_kind}: heartbeat {beat}")).await,
+                Vec::<u8>::new(),
+                "{start_kind}: a heartbeat is an empty frame"
+            );
+            assert!(
+                ping_barrier(&mut ws).await.is_empty(),
+                "{start_kind}: still open after heartbeat {beat}"
+            );
+        }
+        assert!(
+            nats.published_on(&format!("vezha.tunnel-out.{session}.closed."))
+                .is_empty(),
+            "{start_kind}: nothing told the browser node that the stream ended"
+        );
+        ws.send_close(1000, "bye").await;
+        ingress.end_agent(&agent).await;
+    }
+}
+
+/// VEZHA-240 QA, the consequence of a `closed` message, pinned: the browser node leaves its loop
+/// and runs the cleanup it runs when the user closes the socket, so the stop message for the
+/// session goes to the agent (once, whatever a second `closed` does). For a genuine `closed` the
+/// agent's stream is already gone and the stop reaches nobody. A FORGED `closed` with the owner's
+/// token (anything that can publish on the unauthenticated NATS, VEZHA-210) closes a victim's
+/// tunnel and, through that stop, stops the agent's shell: the same capability as forging the stop
+/// message itself, which the same publisher already has.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn after_a_closed_message_the_browser_node_stops_the_session_once_and_a_second_closed_is_harmless()
+ {
+    let dirs = TestDirs::create();
+    let built = build_database_app(
+        &SUITE,
+        Env::Nats(super::characterization::AgentReply::Json),
+        &dirs,
+    )
+    .await;
+    let nats = built.nats.as_ref().unwrap();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    for (path, start_kind, stop_kind) in [
+        (TERMINAL_PATH, "start-terminal", "stop-terminal"),
+        (VNC, "start-vnc", "stop-vnc"),
+    ] {
+        let (mut ws, session, _) = open_nats_tunnel(&built, path, start_kind).await;
+        let closed = format!("vezha.tunnel-out.{session}.closed.{server}");
+        let stops = || {
+            nats.published_on(&format!("vezha.tunnel.{server}.to-agent.{session}."))
+                .into_iter()
+                .filter(|p| p.subject.ends_with(&format!(".{stop_kind}")))
+                .count()
+        };
+        assert_eq!(stops(), 0, "{start_kind}: not stopped while it is live");
+        nats.inject(&closed, b"");
+        nats.inject(&closed, b"a second one, with a body");
+        let (code, _) = expect_agent_gone_close(&mut ws, start_kind).await;
+        assert_eq!(code, 1000);
+        within(&format!("the {stop_kind} message"), STEP, async {
+            while stops() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+        assert_eq!(stops(), 1, "{start_kind}: stopped once");
+    }
+}
+
 // ---- the token in the query string ------------------------------------------
 
 #[tokio::test]

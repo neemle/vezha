@@ -7361,6 +7361,117 @@ async fn the_ingress_tells_the_browser_node_when_the_stream_of_a_relayed_session
     .await;
 }
 
+/// VEZHA-240 QA, the case the replace test above cannot reach: the cleanup of the OLD stream runs
+/// AFTER the new stream registered a session. There the old stream is evicted at once, so its
+/// cleanup is over before any session of the new stream starts. Here the flap breaker (three
+/// evictions per minute) refuses the fourth eviction: the older stream stays open, the new stream
+/// starts its session, and only THEN the older stream ends (its cleanup is the late one, through
+/// the real service). It must close nothing of the newer stream, which is closed by its own end.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_late_end_of_an_unevicted_older_stream_closes_no_session_of_the_newer_stream() {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client),
+            redis: None,
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let hub = world.app.state.agent_hub.clone();
+    let server = world.id("s_total");
+    let closed_of = |session: &str| {
+        nats.published_on(&format!("vezha.tunnel-out.{session}.closed."))
+            .len()
+    };
+    async fn start(
+        business: &async_nats::Client,
+        server: Uuid,
+        agent: &FakeAgent,
+        session: &'static str,
+    ) {
+        let mark = agent.mark();
+        business
+            .publish(
+                format!("vezha.tunnel.{server}.to-agent.{session}.start-terminal"),
+                Vec::new().into(),
+            )
+            .await
+            .expect("publish");
+        agent
+            .wait_for("the start of the session", mark, STEP, |r| match r {
+                Received::Command {
+                    command_type: 8,
+                    params,
+                    ..
+                } if params.get("session_id").map(String::as_str) == Some(session) => Some(()),
+                _ => None,
+            })
+            .await;
+    }
+
+    // three evictions use up the breaker
+    let mut current = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_online(&hub, server).await;
+    let mut generation = hub.current_generation(server).await.expect("registered");
+    for n in 1..=3 {
+        let next = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+        generation = wait_generation_after(&hub, server, generation).await;
+        wait_stream_ended(&format!("eviction {n}"), &current).await;
+        current = next;
+    }
+    // a session on the stream that is about to be replaced WITHOUT being evicted
+    start(&business, server, &current, "on-the-older-stream").await;
+    let newer = FakeAgent::connect(&ingress, server, AgentScript::Obliging).await;
+    wait_generation_after(&hub, server, generation).await;
+    within("the closed message of the replaced stream", STEP, async {
+        while closed_of("on-the-older-stream") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        !current.stream_ended(),
+        "the breaker must have refused the eviction (the older stream stays open)"
+    );
+    // the NEW stream starts its session while the older one is still open ...
+    start(&business, server, &newer, "on-the-newer-stream").await;
+    // ... and only now does the older stream end: its cleanup is the late one
+    let cleanups = hub.stream_cleanups();
+    drop(current);
+    within("the cleanup of the older stream", STEP, async {
+        while hub.stream_cleanups() == cleanups {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // (absence, bounded)
+    assert_eq!(closed_of("on-the-older-stream"), 1, "told once");
+    assert_eq!(
+        closed_of("on-the-newer-stream"),
+        0,
+        "the late end of the older stream closed a session of the newer stream"
+    );
+    assert!(hub.is_online(server).await, "the newer stream still owns the server");
+    // the newer stream's own end closes its session
+    drop(newer);
+    within("the closed message of the newer stream", STEP, async {
+        while closed_of("on-the-newer-stream") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 /// A TCP forwarder in front of the ingress that can be told to swallow every
 /// byte (a network that silently stops delivering): the peers never see a reset.
 struct Blackhole {
