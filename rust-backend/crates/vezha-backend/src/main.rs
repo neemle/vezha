@@ -44,6 +44,7 @@ mod auth_admin_sync_tests;
 mod auth_db_outage_tests;
 #[cfg(test)]
 mod auth_tests;
+mod browser_socket;
 mod ca;
 #[cfg(test)]
 mod characterization;
@@ -101,6 +102,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod telegram_stub;
+#[cfg(test)]
+mod tunnel_relay_tests;
 #[cfg(test)]
 mod ws_session_recheck_tests;
 
@@ -3044,7 +3047,8 @@ async fn run_business_api() -> Result<()> {
     info!(%bind_addr, trusted_proxy_count, "business-api mode started");
     // With connect info, so the TCP peer is known to the client-address layer (VEZHA-209).
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service)
+    // the browsers' WebSockets (terminal, VNC, docker exec) run on these connections: see browser_socket.rs
+    axum::serve(browser_socket::browser_listener(listener), service)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("business-api server terminated with error")
@@ -16371,13 +16375,20 @@ async fn run_terminal_local_with_audit(
                 data = tunnel_rx.recv() => {
                     match data {
                         Some(bytes) => {
-                            if let Err(e) = socket.send(Message::Binary(bytes.into())).await {
-                                tracing::debug!(
-                                    %server_id, %session_id, error = %e,
-                                    "ws_terminal: socket.send to client failed",
-                                );
-                                break_reason = "socket.send-failed";
-                                break;
+                            match relay_send(socket, Message::Binary(bytes.into()), &tunnel_guard).await {
+                                RelaySend::Sent => {}
+                                RelaySend::Failed(e) => {
+                                    tracing::debug!(
+                                        %server_id, %session_id, error = %e,
+                                        "ws_terminal: socket.send to client failed",
+                                    );
+                                    break_reason = "socket.send-failed";
+                                    break;
+                                }
+                                RelaySend::Stalled => {
+                                    break_reason = "tunnel-stalled";
+                                    break;
+                                }
                             }
                         }
                         None => {
@@ -16443,13 +16454,20 @@ async fn run_terminal_local_with_audit(
                     }
                 }
                 _ = ping_interval.tick() => {
-                    if let Err(e) = socket.send(Message::Ping(Vec::new().into())).await {
-                        tracing::debug!(
-                            %server_id, %session_id, error = %e,
-                            "ws_terminal: ping send failed",
-                        );
-                        break_reason = "ping-send-failed";
-                        break;
+                    match relay_send(socket, Message::Ping(Vec::new().into()), &tunnel_guard).await {
+                        RelaySend::Sent => {}
+                        RelaySend::Failed(e) => {
+                            tracing::debug!(
+                                %server_id, %session_id, error = %e,
+                                "ws_terminal: ping send failed",
+                            );
+                            break_reason = "ping-send-failed";
+                            break;
+                        }
+                        RelaySend::Stalled => {
+                            break_reason = "tunnel-stalled";
+                            break;
+                        }
                     }
                 }
             }
@@ -16458,6 +16476,10 @@ async fn run_terminal_local_with_audit(
             %server_id, %session_id, reason = break_reason,
             "ws_terminal: relay loop exited",
         );
+        // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
+        if tunnel_guard.closed_for_stall() {
+            tell_stalled_browser(socket).await;
+        }
     }
     // The stream that owned the session ended (the hub closed the tunnel, VEZHA-199): the
     // agent stopped its sessions with it, and a stop sent now would go to a newer stream
@@ -16682,7 +16704,16 @@ async fn run_tunnel_local(
     {
         let _ = socket.close().await;
     } else {
-        relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, kind).await;
+        relay_local_loop(
+            hub,
+            server_id,
+            &session_id,
+            socket,
+            tunnel_rx,
+            kind,
+            &tunnel_guard,
+        )
+        .await;
     }
     // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
     if !tunnel_guard.agent_stream_ended() {
@@ -16700,6 +16731,7 @@ async fn relay_local_loop(
     socket: &mut WebSocket,
     mut tunnel_rx: mpsc::Receiver<Vec<u8>>,
     kind: &str,
+    tunnel_guard: &grpc_modes::TunnelGuard,
 ) {
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -16709,7 +16741,12 @@ async fn relay_local_loop(
             data = tunnel_rx.recv() => {
                 match data {
                     Some(bytes) => {
-                        if socket.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                        if !matches!(
+                            relay_send(socket, Message::Binary(bytes.into()), tunnel_guard).await,
+                            RelaySend::Sent
+                        ) {
+                            break;
+                        }
                     }
                     None => break,
                 }
@@ -16718,10 +16755,74 @@ async fn relay_local_loop(
                 if !handle_ws_to_local(hub, server_id, session_id, msg, kind).await { break; }
             }
             _ = ping_interval.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                if !matches!(
+                    relay_send(socket, Message::Ping(Vec::new().into()), tunnel_guard).await,
+                    RelaySend::Sent
+                ) {
+                    break;
+                }
             }
         }
     }
+    // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
+    if tunnel_guard.closed_for_stall() {
+        tell_stalled_browser(socket).await;
+    }
+}
+
+/// How a send to the browser ended (see [`relay_send`]).
+enum RelaySend {
+    Sent,
+    /// The socket is gone or broken.
+    Failed(axum::Error),
+    /// The hub closed the tunnel because the browser stopped reading while this send was
+    /// waiting for it (VEZHA-241); the message was not sent.
+    Stalled,
+}
+
+/// Sends `message` to the browser, or gives up when the hub closes the tunnel for a stall
+/// (VEZHA-241). A browser that has stopped reading holds `socket.send` for good once the kernel
+/// buffers are full, and the dropped sender of the channel cannot interrupt a send that is
+/// already in progress: without this the relay task and the socket stayed until the browser read
+/// again (the QA of VEZHA-241 saw no exit for 70 s). A send that is dropped half way leaves its
+/// frame whole in the WebSocket's write buffer, so a close frame can still follow it.
+async fn relay_send(
+    socket: &mut WebSocket,
+    message: Message,
+    tunnel_guard: &grpc_modes::TunnelGuard,
+) -> RelaySend {
+    tokio::select! {
+        sent = socket.send(message) => match sent {
+            Ok(()) => RelaySend::Sent,
+            Err(error) => RelaySend::Failed(error),
+        },
+        () = tunnel_guard.stalled() => RelaySend::Stalled,
+    }
+}
+
+/// The close code the browser of a stalled tunnel is told (RFC 6455 1013, "try again later"): the
+/// session was closed because its output was not read, and a new one may be opened.
+const STALLED_TUNNEL_CLOSE_CODE: u16 = 1013;
+/// The reason of that close frame.
+const STALLED_TUNNEL_CLOSE_REASON: &str = "the session was closed: its output was not being read";
+/// How long the relay of a stalled tunnel waits for the socket to take that close frame. A browser
+/// that really stopped reading has a full socket, so the frame mostly does not fit and the
+/// socket is dropped after this (the browser then sees the end of the connection); a browser
+/// that was cut off while still reading, or that reads again at once, gets the frame.
+const STALLED_TUNNEL_CLOSE_WAIT: StdDuration = StdDuration::from_secs(1);
+
+/// Tells the browser of a tunnel the hub closed for a stall that the session ended, then lets the
+/// socket go (the caller returns and drops it): bounded, never waits for the browser.
+async fn tell_stalled_browser(socket: &mut WebSocket) {
+    let frame = axum::extract::ws::CloseFrame {
+        code: STALLED_TUNNEL_CLOSE_CODE,
+        reason: STALLED_TUNNEL_CLOSE_REASON.into(),
+    };
+    let _ = tokio::time::timeout(
+        STALLED_TUNNEL_CLOSE_WAIT,
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
 }
 
 async fn handle_ws_to_local(
@@ -17012,7 +17113,16 @@ async fn run_docker_exec_local(
     {
         let _ = socket.close().await;
     } else {
-        relay_local_loop(hub, server_id, &session_id, socket, tunnel_rx, "terminal").await;
+        relay_local_loop(
+            hub,
+            server_id,
+            &session_id,
+            socket,
+            tunnel_rx,
+            "terminal",
+            &tunnel_guard,
+        )
+        .await;
     }
     // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
     if !tunnel_guard.agent_stream_ended() {

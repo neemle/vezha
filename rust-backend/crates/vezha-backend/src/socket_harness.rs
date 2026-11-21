@@ -58,8 +58,9 @@ pub(crate) struct SocketServer {
 
 impl SocketServer {
     /// Binds `127.0.0.1:0` and serves `router` the way `run_business_api` does
-    /// (`axum::serve(listener, router.into_make_service_with_connect_info())`: the
-    /// TCP peer is known to the router, VEZHA-209).
+    /// (`axum::serve(browser_listener(listener), router.into_make_service_with_connect_info())`:
+    /// the browser sockets carry `TCP_NOTSENT_LOWAT`, VEZHA-241, and the TCP peer is known to the
+    /// router, VEZHA-209).
     pub(crate) async fn start(router: Router) -> SocketServer {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -67,7 +68,7 @@ impl SocketServer {
         let addr = listener.local_addr().expect("the bound address");
         let task = tokio::spawn(async move {
             let _ = axum::serve(
-                listener,
+                crate::browser_socket::browser_listener(listener),
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await;
