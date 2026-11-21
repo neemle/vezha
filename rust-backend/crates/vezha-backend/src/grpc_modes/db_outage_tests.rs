@@ -631,14 +631,11 @@ fn dynamic_status_arguments(source: &str) -> Vec<String> {
 /// Answers whose text is built from a value on purpose, EXACTLY as the call is written (whitespace
 /// ignored: a longer or different text is not allowed), and why that is safe or not this ticket's:
 /// * `0x000C000C` (`parse_uuid`): interpolates the NAME of a request field, a constant of the code,
-///   never a value of the request or an error;
-/// * `0x000C0007` (`read_first_message`): the decode error of the first message, a nested `Debug`
-///   of the tonic status. It is VEZHA-176's (error leaks in the hello path), not fixed here; delete
-///   this entry when that ticket lands.
-const ALLOWED_DYNAMIC: &[&str] = &[
-    r#"format!("[0x000C000C] invalid {field_name}")"#,
-    r#"format!("[0x000C0007] failed to read first message: {e}")"#,
-];
+///   never a value of the request or an error.
+///
+/// (`0x000C0007`, the decode error of the first message, a nested `Debug` of the tonic status, was
+/// the second entry until VEZHA-176: it is now one fixed text, see `hello_refusal_tests`.)
+const ALLOWED_DYNAMIC: &[&str] = &[r#"format!("[0x000C000C] invalid {field_name}")"#];
 
 fn without_whitespace(text: &str) -> String {
     text.split_whitespace().collect()
@@ -678,7 +675,7 @@ fn no_status_of_the_grpc_paths_carries_an_error_or_a_value() {
         all.iter().any(|argument| argument.contains("0x000C000C")),
         "the scan finds parse_uuid: {all:#?}"
     );
-    // an entry whose call is gone is stale (VEZHA-176 removes the `0x000C0007` one): the test
+    // an entry whose call is gone is stale (VEZHA-176 removed the `0x000C0007` one): the test
     // fails until the entry is deleted, so an allowance never outlives the code it was for
     for allowed in ALLOWED_DYNAMIC {
         assert!(
@@ -690,7 +687,7 @@ fn no_status_of_the_grpc_paths_carries_an_error_or_a_value() {
     }
     assert_eq!(
         ALLOWED_DYNAMIC.len(),
-        2,
+        1,
         "a new entry needs a review: what can reach the text, and who is the caller (the count \
          is raised in the same commit that adds the entry)"
     );
@@ -792,14 +789,16 @@ fn the_scan_catches_what_it_is_for() {
             "must pass: {text}"
         );
     }
-    // the allow-list is the two calls as they are written, nothing around them
+    // the allow-list is the one call as it is written, nothing around it
     assert!(
         offending_arguments(
-            r#"Status::internal(format!("[0x000C0007] failed to read first message: {e}"))"#
+            r#"Status::invalid_argument(format!("[0x000C000C] invalid {field_name}"))"#
         )
         .is_empty()
     );
     for widened in [
+        // the call VEZHA-176 removed (the decode error of the first message) is caught again
+        r#"Status::internal(format!("[0x000C0007] failed to read first message: {e}"))"#,
         r#"Status::internal(format!("[0x000C0007] failed to read first message: {e:?} {dsn}"))"#,
         r#"Status::invalid_argument(format!("[0x000C000C] invalid {field_name}: {e}"))"#,
         r#"Status::internal(format!("[0x000C0007] x {e}"))"#,

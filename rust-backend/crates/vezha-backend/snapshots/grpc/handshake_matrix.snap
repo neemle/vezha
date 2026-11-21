@@ -25,11 +25,11 @@ server_id with surrounding spaces
       hub: not registered
 
 server_id is the nil UUID
-  -> REJECTED reason=ServerNotFound message="Server not found"
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
       hub: not registered
 
 server_id unknown (random UUID)
-  -> REJECTED reason=ServerNotFound message="Server not found"
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
       hub: not registered
 
 server_id in upper case
