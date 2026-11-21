@@ -807,6 +807,9 @@ fn wire(status: &tonic::Status) -> String {
         .clone()
         .into_headers()
         .iter()
+        // (`date` is the server's clock at the second the answer was written: two refusals a
+        // second apart differ in it and in nothing the refusal decides)
+        .filter(|(name, _)| name.as_str() != "date")
         .map(|(name, value)| format!("{}={:?}", name.as_str(), value))
         .collect();
     metadata.sort();
