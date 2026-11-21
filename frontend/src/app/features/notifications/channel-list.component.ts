@@ -26,7 +26,7 @@ import {
   getApiErrorMessage,
   parseRetryAfterSeconds,
 } from '../../core/utils/type-guards';
-import { VERIFICATION_LIMITS, VerificationLimit } from './verification-limits';
+import { VERIFICATION_LIMITS, VERIFICATION_LOCK_MS, VerificationLimit } from './verification-limits';
 
 @Component({
   selector: 'app-channel-list',
@@ -65,8 +65,12 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   readonly errorMessage = signal('');
   readonly showCreateForm = signal(false);
   readonly telegramLink = signal<TelegramLinkResponse | null>(null);
-  /** Channels whose verification the backend locked (429 0x0006001B): no code box, no send. */
-  readonly lockedChannelIds = signal<ReadonlySet<string>>(new Set());
+  /**
+   * Channels whose verification the backend locked (429 0x0006001B): no code box, no send.
+   * Channel id to the time (ms) this page stops treating the lock as running; a reload forgets
+   * it (the next 0x0006001B teaches it again).
+   */
+  readonly lockedChannelIds = signal<ReadonlyMap<string, number>>(new Map());
 
   private linkPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -217,15 +221,20 @@ export class ChannelListComponent implements OnInit, OnDestroy {
   }
 
   isLocked(channelId: string): boolean {
-    return this.lockedChannelIds().has(channelId);
+    const until = this.lockedChannelIds().get(channelId);
+    return until !== undefined && Date.now() < until;
   }
 
   private lockChannel(channelId: string): void {
-    this.lockedChannelIds.update((ids) => new Set(ids).add(channelId));
+    this.lockedChannelIds.update((ids) =>
+      new Map(ids).set(channelId, Date.now() + VERIFICATION_LOCK_MS),
+    );
+    // Only this channel's box is closed and its code dropped: a code typed for another
+    // channel stays.
     if (this.verifyingChannelId === channelId) {
       this.verifyingChannelId = '';
+      this.otpCode = '';
     }
-    this.otpCode = '';
   }
 
   /** The mapped limit for a 429 carrying one of the four verification codes, else null. */

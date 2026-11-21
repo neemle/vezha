@@ -22,6 +22,71 @@ describe('getApiErrorCode', () => {
   });
 });
 
+describe('getApiErrorCode hostile values (VEZHA-237 QA)', () => {
+  it('ignores a code that is not a string', () => {
+    for (const code of [{}, [], ['0x0006001B'], true, 0, NaN, null, () => '0x0006001B']) {
+      expect(getApiErrorCode({ code })).toBeNull();
+    }
+    expect(getApiErrorCode([])).toBeNull();
+    expect(getApiErrorCode(42)).toBeNull();
+  });
+
+  it('ignores an oversized code instead of passing it on', () => {
+    expect(getApiErrorCode({ code: '0x' + 'A'.repeat(1_000_000) })).toBeNull();
+    expect(getApiErrorCode({ code: '0x0006001B' + ' '.repeat(40) })).toBeNull();
+    // the limit is not tight on a real code
+    expect(getApiErrorCode({ code: '0x0006001B' })).toBe('0x0006001B');
+  });
+
+  it('returns markup unchanged as a plain string (it is only ever a lookup key)', () => {
+    expect(getApiErrorCode({ code: '<img src=x onerror=alert(1)>' })).toBe(
+      '<IMG SRC=X ONERROR=ALERT(1)>',
+    );
+  });
+});
+
+describe('parseRetryAfterSeconds edge cases (VEZHA-237 QA)', () => {
+  const NOW = Date.parse('2026-11-21T10:00:00Z');
+  const YEAR = 365 * 24 * 3600;
+
+  it('trims whitespace around either form, tabs and newlines included', () => {
+    expect(parseRetryAfterSeconds('\t 90 \r\n', NOW)).toBe(90);
+    expect(parseRetryAfterSeconds('  Sat, 21 Nov 2026 10:01:00 GMT ', NOW)).toBe(60);
+    expect(parseRetryAfterSeconds(' \t ', NOW)).toBeNull();
+  });
+
+  it('rejects signs, exponents, hex, separators and non-ASCII digits as seconds', () => {
+    for (const bad of ['+5', '-0', '1e3', '0x10', '1_000', '1,5', '٣٠', '5s', 'Infinity', 'NaN']) {
+      expect(parseRetryAfterSeconds(bad, NOW), bad).toBeNull();
+    }
+  });
+
+  it('reads leading zeros as decimal seconds', () => {
+    expect(parseRetryAfterSeconds('0030', NOW)).toBe(30);
+    expect(parseRetryAfterSeconds('000', NOW)).toBeNull();
+  });
+
+  it('a comma-joined list of seconds is not read (the first value would be a guess)', () => {
+    expect(parseRetryAfterSeconds('120, 60', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('60,120', NOW)).toBeNull();
+  });
+
+  it('a date exactly now or one second ahead', () => {
+    expect(parseRetryAfterSeconds('Sat, 21 Nov 2026 10:00:00 GMT', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('Sat, 21 Nov 2026 10:00:01 GMT', NOW)).toBe(1);
+  });
+
+  it('a wait beyond a year is no retry time (safe integers and far dates alike)', () => {
+    expect(parseRetryAfterSeconds(String(YEAR), NOW)).toBe(YEAR);
+    expect(parseRetryAfterSeconds(String(YEAR + 1), NOW)).toBeNull();
+    // safe integer, but now + wait is not a valid Date
+    expect(parseRetryAfterSeconds('9007199254740991', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('9999999999', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('Sat, 13 Sep 275760 00:00:00 GMT', NOW)).toBeNull();
+    expect(parseRetryAfterSeconds('Wed, 21 Oct 2099 07:28:00 GMT', NOW)).toBeNull();
+  });
+});
+
 describe('parseRetryAfterSeconds', () => {
   const NOW = Date.parse('2026-11-21T10:00:00Z');
 

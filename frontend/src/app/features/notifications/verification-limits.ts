@@ -12,6 +12,13 @@ export interface VerificationLimit {
   readonly locksChannel: boolean;
 }
 
+/**
+ * How long the backend's 25-failure lock runs (24 h from the failure that started it). The
+ * backend sends no end time, so the page keeps a lock note for this long at most: a page left
+ * open past it offers the send button again instead of a lock that has ended.
+ */
+export const VERIFICATION_LOCK_MS = 24 * 60 * 60 * 1000;
+
 export const VERIFICATION_LIMITS: Readonly<Record<string, VerificationLimit>> = {
   // per destination address (3 mails an hour, 10 a day), sent on send-otp
   '0x00060019': { messageKey: 'notifications.limit.address', locksChannel: false },
