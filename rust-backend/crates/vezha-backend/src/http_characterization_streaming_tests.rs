@@ -206,8 +206,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "SEVERITY LOW-MEDIUM. The chunk grid starts at the first raw sample's exact time but the chunk query keeps buckets with `bucket >= chunk_start`, and a 1-minute bucket starts at the minute: the bucket that CONTAINS a first sample taken 30 s into a minute is left out (the snapshot shows 9.0 at :05 and no 7.0 at :00). A server with a single sample streams one chunk whose range is empty (`bucket >= t AND bucket < t`) and so can never show that sample. Proof: snapshots (VEZHA-154)",
     ),
     (
-        "sse_web_stats_flags_register_no_viewer_and_push_no_collector_config / live_telemetry_with_the_other_optional_sections_asked_for",
-        "SEVERITY LOW-MEDIUM. `includeWebStats` and `includeStreamWeb` push the feature name `web_stats` into the viewer list, but `AgentHub::increment_viewers` knows only processes, containers and services: it returns at once for `web_stats`, so no collector config is pushed and the agent's web-log collector is on only when the cluster's configuration enables it, whatever the viewer asked for. Proof: test (VEZHA-155)",
+        "sse_web_stats_and_stream_web_flags_together_register_a_viewer_and_release_it_on_drop / sse_include_web_stats_alone_registers_a_viewer_and_releases_it_on_drop / sse_include_stream_web_alone_registers_a_viewer_and_releases_it_on_drop / sse_web_collectors_stay_on_until_the_last_of_two_web_viewers_leaves / sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer / live_telemetry_with_the_other_optional_sections_asked_for",
+        "SEVERITY LOW now (the defect, SEVERITY LOW-MEDIUM, is FIXED by VEZHA-155: `includeWebStats` and `includeStreamWeb` pushed the feature name `web_stats` into the viewer list, but `AgentHub::increment_viewers` knew only processes, containers and services and returned at once for `web_stats`, so no collector config was pushed and the agent's web collectors ran only when the cluster's policy listed them; the cluster page cannot list them, so a cluster that had saved its collectors never got web data however many viewers asked, while a comment said the flags enabled them). Now both flags register ONE `web_stats` viewer (the agent runs the access-log tailer and the Stream Web collector behind its one `WebStats` switch, `CollectorManager::apply_active_collectors`): the first viewer makes the hub push a config that lists the web collectors, the last one leaving (the stream's `ViewerGuard`: client drop, watchdog end, or a response never polled) switches them off after the 5 s debounce, a refused caller (401, 403, 404) registers nothing, and a cluster that runs them anyway keeps them. Across nodes the browser node sends the viewer in its own `web_stats_viewers` field of the NATS config message (its default list always names the web collectors, so the list cannot carry it). Who may read the stream is unchanged (membership only, no role or licence step), and the sections the flags copy are unchanged (`webStats` and `streamWeb` shapes are in the snapshot of `live_telemetry_with_the_other_optional_sections_asked_for`). Still open: a Viewer-role member can now start the web collectors on a host whose cluster policy left them out (the same as the other on-demand collectors), and the proto comment of `CollectionFeature::WEB_STATS` still calls it a system, always-on feature. Proof: tests (VEZHA-155)",
     ),
 ];
 
@@ -6492,57 +6492,168 @@ async fn a_terminal_opened_on_the_new_stream_while_the_old_one_is_ending_stays_o
     }
 }
 
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn sse_web_stats_flags_register_no_viewer_and_push_no_collector_config() {
+/// The path of the live-telemetry route with `query`.
+fn live_with(query: &str) -> String {
+    format!("/api/clusters/{{cluster_id}}/servers/{{server_id}}/live-telemetry?{query}")
+}
+
+/// The collector number the agent's config carries for the web collectors (`WebStats`).
+const WEB_COLLECTORS: i32 = 16;
+
+/// A config update that lists the web collectors (or, with `listed` false, one that does not).
+fn web_config(listed: bool) -> impl Fn(&Received) -> Option<()> {
+    move |r| match r {
+        Received::ConfigUpdate { active_collectors }
+            if active_collectors.contains(&WEB_COLLECTORS) == listed =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// VEZHA-155: a viewer with `query` is ONE viewer of the web collectors (`web_stats`). The cluster's
+/// policy lists the CPU collector only (the cluster page cannot list the web ones), so the first
+/// viewer is what makes the hub tell the agent to run them, and the end of its stream, after the
+/// 5 s debounce, what makes it stop. `web` and `stream_web` say which sections the first event
+/// carries (each flag copies its own section; the fake agent's sample holds both).
+async fn web_flags_drive_the_web_collectors(query: &str, web: bool, stream_web: bool) {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let agent = built.agent.as_ref().unwrap();
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    hub.set_cluster_collectors(server, vec!["cpu".to_string()])
+        .await;
     let mark = agent.mark();
-    // a viewer who asks for web stats and stream web: the feature name the route
-    // registers ("web_stats") is not one `increment_viewers` knows, so the hub
-    // pushes no config update for it
-    let mut web = open_sse(
-        &built,
-        Who::Viewer,
-        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeWebStats=true&includeStreamWeb=true",
-    )
-    .await;
-    // a viewer of containers does register: it is the marker
-    let _containers = open_sse(
-        &built,
-        Who::Viewer,
-        "/api/clusters/{cluster_id}/servers/{server_id}/live-telemetry?includeContainers=true",
-    )
-    .await;
+    let mut stream = open_sse(&built, Who::Viewer, &live_with(query)).await;
     agent_got(
         &built,
-        "the config update that enables containers",
+        "the config update that enables the web collectors",
         mark,
-        |r| match r {
-            Received::ConfigUpdate { active_collectors } if active_collectors.contains(&2) => {
-                Some(())
-            }
-            _ => None,
-        },
+        web_config(true),
     )
     .await;
-    let updates: Vec<Vec<i32>> = agent
-        .received_since(mark)
-        .into_iter()
-        .filter_map(|r| match r {
-            Received::ConfigUpdate { active_collectors } => Some(active_collectors),
-            _ => None,
-        })
-        .collect();
+    // the stream itself carries the sections the flags asked for, and no other
+    let event = data_json(&stream.expect_event("the first event", STEP).await);
+    assert_eq!(event.get("webStats").is_some(), web, "{query}: {event}");
     assert_eq!(
-        updates.len(),
-        1,
-        "only the containers viewer pushed a config: {updates:?}"
+        event.get("streamWeb").is_some(),
+        stream_web,
+        "{query}: {event}"
     );
-    // the stream itself works and carries the web sections
-    let event = data_json(&web.expect_event("the first event", STEP).await);
-    assert_eq!(event["webStats"][0]["vhost"], "shop.example.test");
-    assert_eq!(event["streamWeb"][0]["containerKey"], "shop-proxy");
+    // the stream goes: after the debounce the collectors are switched off again
+    let leave_mark = agent.mark();
+    let left_at = Instant::now();
+    drop(stream);
+    agent_got(
+        &built,
+        "the config update that disables the web collectors",
+        leave_mark,
+        web_config(false),
+    )
+    .await;
+    assert!(
+        left_at.elapsed() >= Duration::from_millis(4500),
+        "the collectors were stopped {:?} after the viewer left",
+        left_at.elapsed()
+    );
+    // and the viewer is really gone: the next one is the first again
+    assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_web_stats_and_stream_web_flags_together_register_a_viewer_and_release_it_on_drop() {
+    web_flags_drive_the_web_collectors("includeWebStats=true&includeStreamWeb=true", true, true)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_include_web_stats_alone_registers_a_viewer_and_releases_it_on_drop() {
+    web_flags_drive_the_web_collectors("includeWebStats=true", true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_include_stream_web_alone_registers_a_viewer_and_releases_it_on_drop() {
+    web_flags_drive_the_web_collectors("includeStreamWeb=true", false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_web_collectors_stay_on_until_the_last_of_two_web_viewers_leaves() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    hub.set_cluster_collectors(server, vec!["cpu".to_string()])
+        .await;
+    // the Web Stats page and the Stream Web page open at the same time
+    let mark = agent.mark();
+    let web = open_sse(&built, Who::Viewer, &live_with("includeWebStats=true")).await;
+    agent_got(&built, "the web collectors on", mark, web_config(true)).await;
+    let stream_web = open_sse(&built, Who::Viewer, &live_with("includeStreamWeb=true")).await;
+    // the second viewer pushed nothing new: the collectors are on already
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed = |listed: bool| {
+        agent
+            .received_since(mark)
+            .iter()
+            .filter(|r| web_config(listed)(r).is_some())
+            .count()
+    };
+    assert_eq!((listed(true), listed(false)), (1, 0));
+    // the first one leaves: the second still holds them, however long the debounce takes
+    drop(web);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        (listed(true), listed(false)),
+        (1, 0),
+        "stopped under a viewer"
+    );
+    // the last one leaves: now they stop
+    let leave_mark = agent.mark();
+    drop(stream_web);
+    agent_got(
+        &built,
+        "the web collectors off",
+        leave_mark,
+        web_config(false),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let agent = built.agent.as_ref().unwrap();
+    let hub = built.app.state.agent_hub.clone();
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    hub.set_cluster_collectors(server, vec!["cpu".to_string()])
+        .await;
+    let mark = agent.mark();
+    let addr = built.socket().await.addr();
+    // an outsider (403 before anything is registered) and no token at all (401)
+    let path = resolve(
+        &built,
+        &live_with("includeWebStats=true&includeStreamWeb=true"),
+    );
+    let outsider = sse_open(addr, &path, &auth(&built, Who::Outsider)).await;
+    assert_eq!(outsider.head.status, StatusCode::FORBIDDEN);
+    let anonymous = sse_open(addr, &path, &[]).await;
+    assert_eq!(anonymous.head.status, StatusCode::UNAUTHORIZED);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        agent
+            .received_since(mark)
+            .iter()
+            .all(|r| !matches!(r, Received::ConfigUpdate { .. })),
+        "a refused caller made the hub push a config"
+    );
+    // nothing is held: the next viewer is the first
+    assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
 }
 
 /// `(command, count)` of the TerminalCommand rows, oldest first.

@@ -4406,3 +4406,261 @@ async fn refused_streams_and_owner_ends_under_concurrency_neither_deadlock_nor_l
     )
     .await;
 }
+
+// ───── viewer presence per on-demand feature (VEZHA-155) ─────
+//
+// `increment_viewers` / `decrement_viewers` keep one count per server and feature, and the
+// collectors the agent is told to run follow them. The live-telemetry route registers `web_stats`
+// for `includeWebStats` and `includeStreamWeb` (the agent's one WebStats switch runs both the
+// access-log tailer and the Stream Web collector). Before VEZHA-155 the hub did not know that
+// feature: the call returned 0 and pushed no config, so a cluster whose policy lists no
+// `web_stats` collector (the cluster page cannot list it) never got the web collectors, however
+// many viewers asked.
+
+/// The collector number of the web collectors in a `ConfigUpdate`.
+const WEB_STATS_FEATURE: i32 = grpc::CollectionFeature::WebStats as i32;
+
+/// The on-demand features a viewer can register, with their collector numbers.
+const ON_DEMAND: [(&str, i32); 4] = [
+    ("processes", grpc::CollectionFeature::Processes as i32),
+    ("containers", grpc::CollectionFeature::Containers as i32),
+    ("services", grpc::CollectionFeature::Services as i32),
+    ("web_stats", WEB_STATS_FEATURE),
+];
+
+/// The `active_collectors` of every `ConfigUpdate` queued for the stream behind `rx`, in order.
+fn config_collectors(rx: &mut Rx) -> Vec<Vec<i32>> {
+    let mut updates = Vec::new();
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(grpc::server_to_agent::Payload::ConfigUpdate(update)) = message.payload {
+            updates.push(
+                update
+                    .metric_config
+                    .expect("a metric config")
+                    .active_collectors,
+            );
+        }
+    }
+    updates
+}
+
+/// A hub with a connected agent whose cluster policy lists the CPU collector only, so that the
+/// on-demand features are the whole difference between two configs.
+async fn hub_with_a_cpu_only_cluster() -> (Arc<AgentHub>, Uuid, Rx) {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    let (_generation, rx) = open_stream(&hub, server).await;
+    hub.set_cluster_collectors(server, vec!["cpu".to_string()])
+        .await;
+    (hub, server, rx)
+}
+
+/// Lets the 5 s stop debounce of the paused clock run out.
+async fn past_the_stop_debounce() {
+    tokio::time::sleep(Duration::from_secs(6)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_switches_the_web_collectors_on_with_the_first_and_off_after_the_last() {
+    bounded("a_web_stats_viewer_switches_the_web_collectors", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        let cpu = grpc::CollectionFeature::Cpu as i32;
+        // the first viewer registers (count 1) and the agent is told at once
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        assert_eq!(
+            config_collectors(&mut rx),
+            vec![vec![cpu, WEB_STATS_FEATURE]]
+        );
+        // a second one registers (count 2) and changes nothing for the agent
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 2);
+        assert!(config_collectors(&mut rx).is_empty());
+        // one leaves: one is left, the collectors stay on, however long that takes
+        hub.decrement_viewers(server, "web_stats").await;
+        past_the_stop_debounce().await;
+        assert!(
+            config_collectors(&mut rx).is_empty(),
+            "a viewer is still there"
+        );
+        // the last one leaves: nothing at once (the debounce), then the web collectors are off
+        hub.decrement_viewers(server, "web_stats").await;
+        assert!(
+            config_collectors(&mut rx).is_empty(),
+            "stopped without the debounce"
+        );
+        past_the_stop_debounce().await;
+        assert_eq!(config_collectors(&mut rx), vec![vec![cpu]]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_that_comes_back_within_the_debounce_keeps_the_collectors_on() {
+    bounded("a_web_stats_viewer_that_comes_back", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        hub.decrement_viewers(server, "web_stats").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // the new viewer cancels the pending stop
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        past_the_stop_debounce().await;
+        let pushed = config_collectors(&mut rx);
+        assert!(!pushed.is_empty(), "no config was pushed at all");
+        for update in pushed {
+            assert!(
+                update.contains(&WEB_STATS_FEATURE),
+                "a stop went out although a viewer was back: {update:?}"
+            );
+        }
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 2);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_on_demand_kind_counts_up_and_back_down_to_zero_and_the_kinds_are_independent() {
+    bounded("every_on_demand_kind_counts_up_and_back_down", async {
+        for (kind, feature) in ON_DEMAND {
+            let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+            for expected in 1..=3 {
+                assert_eq!(
+                    hub.increment_viewers(server, kind).await,
+                    expected,
+                    "{kind}"
+                );
+            }
+            // only the first viewer pushed a config, and it names this kind and no other
+            let pushed = config_collectors(&mut rx);
+            assert_eq!(pushed.len(), 1, "{kind}: {pushed:?}");
+            for (other, other_feature) in ON_DEMAND {
+                assert_eq!(
+                    pushed[0].contains(&other_feature),
+                    other == kind,
+                    "{kind} / {other}: {pushed:?}"
+                );
+            }
+            // the other kinds have no viewer: the first one of each is a first (count 1)
+            for (other, _) in ON_DEMAND.iter().filter(|(other, _)| *other != kind) {
+                assert_eq!(hub.increment_viewers(server, other).await, 1, "{other}");
+                hub.decrement_viewers(server, other).await;
+            }
+            // three leave: the count is back at zero, and the stop reaches the agent
+            for _ in 0..3 {
+                hub.decrement_viewers(server, kind).await;
+            }
+            past_the_stop_debounce().await;
+            let stopped = config_collectors(&mut rx);
+            assert!(
+                stopped.last().is_some_and(|last| !last.contains(&feature)),
+                "{kind}: the collector was not switched off: {stopped:?}"
+            );
+            // symmetric: the next viewer is the first again (a count left above zero would say 2)
+            assert_eq!(hub.increment_viewers(server, kind).await, 1, "{kind}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decrement_without_a_viewer_is_clamped_at_zero_for_every_kind() {
+    bounded("a_decrement_without_a_viewer_is_clamped", async {
+        for (kind, _) in ON_DEMAND {
+            let (hub, server, _rx) = hub_with_a_cpu_only_cluster().await;
+            hub.decrement_viewers(server, kind).await;
+            hub.decrement_viewers(server, kind).await;
+            // a count that wrapped (u32 below zero) would not answer 1
+            assert_eq!(hub.increment_viewers(server, kind).await, 1, "{kind}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kind_the_hub_does_not_know_registers_no_viewer_and_pushes_no_config() {
+    bounded("a_kind_the_hub_does_not_know", async {
+        let (hub, server, mut rx) = hub_with_a_cpu_only_cluster().await;
+        assert_eq!(hub.increment_viewers(server, "telepathy").await, 0);
+        hub.decrement_viewers(server, "telepathy").await;
+        past_the_stop_debounce().await;
+        assert!(config_collectors(&mut rx).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_web_stats_viewer_adds_the_web_collectors_once_to_a_cluster_that_already_runs_them() {
+    bounded("a_web_stats_viewer_adds_the_web_collectors_once", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (_generation, mut rx) = open_stream(&hub, server).await;
+        // no cluster policy: every system collector, the web ones included, is on already
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        let pushed = config_collectors(&mut rx);
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(
+            pushed[0]
+                .iter()
+                .filter(|f| **f == WEB_STATS_FEATURE)
+                .count(),
+            1,
+            "listed twice: {:?}",
+            pushed[0]
+        );
+        // and the last viewer leaving does not switch them off (the cluster runs them)
+        hub.decrement_viewers(server, "web_stats").await;
+        past_the_stop_debounce().await;
+        let stopped = config_collectors(&mut rx);
+        assert!(
+            stopped.iter().all(|u| u.contains(&WEB_STATS_FEATURE)),
+            "{stopped:?}"
+        );
+    })
+    .await;
+}
+
+/// VEZHA-155, the browser node's half: a hub that holds no stream of the agent (business-api
+/// mode) relays its config over NATS. The message names the web collectors in its default list
+/// whatever the viewers do, so the viewer travels in `web_stats_viewers`, true only while a
+/// `web_stats` viewer of this node holds them (a viewer of another feature does not set it).
+#[tokio::test]
+async fn a_browser_node_relays_its_web_stats_viewer_in_a_field_of_its_own() {
+    bounded("a_browser_node_relays_its_web_stats_viewer", async {
+        let nats = crate::nats_stub::NatsStub::start().await;
+        let client = async_nats::connect(nats.url()).await.expect("NATS client");
+        let hub = AgentHub::new();
+        hub.set_nats_for_config(client.clone()).await;
+        let server = Uuid::new_v4();
+        let subject = format!("vezha.config.{server}");
+        let relayed = |n: usize| {
+            let nats = &nats;
+            let subject = subject.clone();
+            async move {
+                for _ in 0..500 {
+                    let seen = nats.published_on(&subject);
+                    if seen.len() >= n {
+                        return seen[n - 1].json();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("message {n} on {subject} never reached the NATS server");
+            }
+        };
+        // a viewer of the process list: relayed, with no web viewer
+        assert_eq!(hub.increment_viewers(server, "processes").await, 1);
+        let first = relayed(1).await;
+        assert_eq!(first["web_stats_viewers"], false, "{first}");
+        // a viewer of the web collectors: the field turns true
+        assert_eq!(hub.increment_viewers(server, "web_stats").await, 1);
+        let second = relayed(2).await;
+        assert_eq!(second["web_stats_viewers"], true, "{second}");
+        // the default list names the web collectors either way (why the field exists)
+        for message in [&first, &second] {
+            let listed = message["active_collectors"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .any(|f| f.as_i64() == Some(i64::from(WEB_STATS_FEATURE)));
+            assert!(listed, "{message}");
+        }
+    })
+    .await;
+}

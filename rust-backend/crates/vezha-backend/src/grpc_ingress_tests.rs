@@ -7250,6 +7250,87 @@ async fn nats_relay() {
     record("nats_relay", &world.norm().text(&text));
 }
 
+/// VEZHA-155 through the real service: a browser node holding a viewer of the web collectors says
+/// so in the `web_stats_viewers` field of its `vezha.config.<server>` message. Its `active_collectors`
+/// list always names the web collectors (a browser node has no cluster policy, so it carries the
+/// default list), so the list alone must switch nothing on: the ingress node, whose cluster policy
+/// lists the CPU collector only here, runs the web collectors exactly while the field is true.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_web_collectors_follow_the_web_stats_viewer_field_of_a_relayed_config() {
+    let world = World::create().await;
+    let nats = crate::nats_stub::NatsStub::start().await;
+    let ingress_client = async_nats::connect(nats.url())
+        .await
+        .expect("ingress NATS client");
+    let ingress = Ingress::start_with(
+        &world.app.state,
+        IngressOptions {
+            geoip: None,
+            nats: Some(ingress_client),
+            redis: None,
+        },
+    )
+    .await;
+    let business = async_nats::connect(nats.url())
+        .await
+        .expect("business NATS client");
+    let hub = world.app.state.agent_hub.clone();
+    let a = world.id("s_total");
+    let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
+    wait_online(&hub, a).await;
+    within("the config relay subscription", STEP, async {
+        while !nats
+            .subscriptions()
+            .iter()
+            .any(|s| s == &format!("vezha.config.{a}"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    hub.set_cluster_collectors(a, vec!["cpu".to_string()]).await;
+    let web = grpc::CollectionFeature::WebStats as i32;
+    let cpu = grpc::CollectionFeature::Cpu as i32;
+    // (the message a browser node sends, the collectors the agent is then told to run)
+    let cases: [(&str, Vec<i32>); 4] = [
+        // the default list of a browser node with no web viewer: the web collectors stay off
+        (
+            r#"{"active_collectors":[10,11,12,13,14,15,16],"process_entry_limit":0}"#,
+            vec![cpu],
+        ),
+        // the same list with a web viewer: on
+        (
+            r#"{"active_collectors":[10,11,12,13,14,15,16],"process_entry_limit":0,"web_stats_viewers":true}"#,
+            vec![cpu, web],
+        ),
+        // the viewer left: off again
+        (
+            r#"{"active_collectors":[10,11,12,13,14,15,16],"process_entry_limit":0,"web_stats_viewers":false}"#,
+            vec![cpu],
+        ),
+        // a browser node of an older version sends no field: no viewer
+        (
+            r#"{"active_collectors":[10,16],"process_entry_limit":0}"#,
+            vec![cpu],
+        ),
+    ];
+    for (message, expected) in cases {
+        let mark = agent.mark();
+        business
+            .publish(format!("vezha.config.{a}"), message.into())
+            .await
+            .expect("publish");
+        let collectors = agent
+            .wait_for("the relayed config update", mark, STEP, |r| match r {
+                Received::ConfigUpdate { active_collectors } => Some(active_collectors.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(collectors, expected, "{message}");
+    }
+}
+
 /// VEZHA-240 through the real service: the stream task of the ingress tells the browser node, over
 /// NATS, when the stream that runs a relayed session ends or is replaced. A browser node (a second
 /// NATS client) starts sessions on the agent's stream; the end of the stream publishes
