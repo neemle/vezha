@@ -91,6 +91,7 @@ mod http_characterization_streaming_tests;
 mod http_characterization_tests;
 #[cfg(test)]
 mod http_harness;
+mod incident_visibility;
 mod ingress_guard;
 #[cfg(test)]
 mod ingress_guard_tests;
@@ -7822,80 +7823,40 @@ async fn list_incidents_by_cluster(
             .await?
             .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
-        // Role-based filtering:
+        // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
         // Viewer: only global incidents
-        // Manager: global + own server incidents
+        // Manager: global + incidents of the servers they are targeted on
         // Admin/Owner: all
-        let (total, rows) = match role.as_str() {
-            "Viewer" => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND is_global = TRUE \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            "Manager" => {
-                let user_id = auth.user_id;
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1))",
-                        &[&cluster_id, &user_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents \
-                         WHERE cluster_id = $1 AND (is_global = TRUE \
-                         OR server_id IN ( \
-                           SELECT DISTINCT s.id FROM servers s \
-                           JOIN alert_rules ar ON ar.cluster_id = s.cluster_id \
-                           WHERE ar.target_user_id = $2 AND s.cluster_id = $1)) \
-                         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-                        &[&cluster_id, &user_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-            _ => {
-                let t = client
-                    .query_one(
-                        "SELECT COUNT(*)::BIGINT AS total FROM incidents \
-                         WHERE cluster_id = $1",
-                        &[&cluster_id],
-                    )
-                    .await
-                    .map_err(|err| db_error("count incidents", err))?;
-                let r = client
-                    .query(
-                        "SELECT * FROM incidents WHERE cluster_id = $1 \
-                         ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                        &[&cluster_id, &page_size, &offset],
-                    )
-                    .await
-                    .map_err(|err| db_error("list incidents", err))?;
-                (t.get::<_, i64>("total"), r)
-            }
-        };
+        let visibility =
+            incident_visibility::IncidentVisibility::for_role(role.as_str(), auth.user_id);
+        let filter = visibility.condition(2);
+        let bound_user = visibility.bound_user();
+        let mut filter_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&cluster_id];
+        if let Some(ref user_id) = bound_user {
+            filter_params.push(user_id);
+        }
+        let count_sql = format!(
+            "SELECT COUNT(*)::BIGINT AS total FROM incidents \
+             WHERE cluster_id = $1 AND {filter}"
+        );
+        let t = client
+            .query_one(count_sql.as_str(), &filter_params)
+            .await
+            .map_err(|err| db_error("count incidents", err))?;
+        let total = t.get::<_, i64>("total");
+        let list_sql = format!(
+            "SELECT * FROM incidents WHERE cluster_id = $1 AND {filter} \
+             ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+            filter_params.len() + 1,
+            filter_params.len() + 2
+        );
+        let mut list_params = filter_params.clone();
+        list_params.push(&page_size);
+        list_params.push(&offset);
+        let rows = client
+            .query(list_sql.as_str(), &list_params)
+            .await
+            .map_err(|err| db_error("list incidents", err))?;
 
         let mut items: Vec<IncidentResponse> = rows
             .iter()
@@ -7990,7 +7951,7 @@ async fn get_incident(
             .await
             .map_err(|err| db_error("failed to load incident", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x00040005, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x00040005));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -8014,6 +7975,16 @@ async fn get_incident(
         if !has_access {
             return Err(ApiError::forbidden(0x00040007, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x00040005,
+            0x00040007,
+        )
+        .await?;
 
         let mut resp = incident_to_response(&incident);
         // Resolve server alias/name
@@ -8062,7 +8033,7 @@ async fn get_incident_events(
             .await
             .map_err(|err| db_error("failed to load incident for events", err))?;
         let Some(incident_row) = incident_row else {
-            return Err(ApiError::not_found(0x0004000B, "incident not found"));
+            return Err(incident_visibility::incident_not_found(0x0004000B));
         };
         let incident = incident_from_row(&incident_row);
 
@@ -8086,6 +8057,16 @@ async fn get_incident_events(
         if !has_access {
             return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
         }
+        // VEZHA-123: what the list hides from this caller does not exist for them either
+        incident_visibility::ensure_incident_visible(
+            client,
+            &incident,
+            cluster.owner_id,
+            &auth,
+            0x0004000B,
+            0x0004000D,
+        )
+        .await?;
 
         let event_rows = client
             .query(
@@ -8147,7 +8128,7 @@ async fn get_incident_metric_snapshots(
         .await
         .map_err(|e| db_error("load incident for metrics", e))?;
     let Some(incident_row) = incident_row else {
-        return Err(ApiError::not_found(0x00040012, "incident not found"));
+        return Err(incident_visibility::incident_not_found(0x00040012));
     };
     let incident = incident_from_row(&incident_row);
 
@@ -8168,6 +8149,16 @@ async fn get_incident_metric_snapshots(
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
+    // VEZHA-123: what the list hides from this caller does not exist for them either
+    incident_visibility::ensure_incident_visible(
+        client,
+        &incident,
+        cluster.owner_id,
+        &auth,
+        0x00040012,
+        0x00040014,
+    )
+    .await?;
 
     // Determine cooldown from the alert rule that triggered this incident
     let cooldown_seconds: i64 = {
