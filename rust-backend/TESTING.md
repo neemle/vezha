@@ -1754,30 +1754,6 @@ a piece of the string (`invalid connection string segment: <segment>`); it is de
 can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
 name the position of the segment, not its text).
 
-#### Caller classes of the pool and its cooldown (VEZHA-251)
-
-`PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
-(`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission) and the enrolment retry's
-forced reconnect go through `GrpcRuntimeState::db()` and `force_reconnect_as` with
-`CallerClass::Unauthenticated`, which is the only place a class other than the standard one is
-asked for (a source pin in `grpc_modes/pool_cooldown_tests.rs` keeps it so; every HTTP handler,
-`/api/health` included, stays standard). The class decides how long a caller waits for a
-reconnect, its own or another caller's: the standard class has `POSTGRES_CONNECT_TIMEOUT`, the
-unauthenticated one the shorter `UNAUTHENTICATED_CONNECT_TIMEOUT`. After a failed reconnect
-`RECONNECT_BACKOFF` turns callers away at once, without queueing and without an attempt, and the
-first caller after it tries for everybody; the pool and `db()` each log one `ERROR` per window,
-the next one with `held_back=N`, never a connection string. The failure of an attempt that
-stopped at the SHORT bound is held against the unauthenticated class only (a database that needs
-longer than that is slow, not gone, and an unauthenticated flood must not be able to keep the
-window open against authenticated requests); a failure that does not depend on the bound (a
-refusal, a closed connection, the standard class's own timeout) holds every class off. A
-forced reconnect that finds the connection already replaced by the caller it waited for makes no
-attempt of its own. The test builds keep a zero window and a 300 s bound; the tests that need
-the bounds make a pool with `with_reconnect_limits` and a clock they move by hand, and the
-production values are pinned by source checks. The tests are in `grpc_modes/pool_cooldown_tests.rs`
-(the dev's cases and the QA's: class isolation, queued waiters, cancellation, many waiters) and
-`pool_backoff_tests.rs`; none needs a database.
-
 ### Agent text is stored bounded and clean (VEZHA-169)
 
 The text an agent sends about itself is client-supplied. What is stored: the join request's
@@ -1912,6 +1888,30 @@ deployment sets `idle_session_timeout`; if it ever does, add `57P05` to `is_conn
 negative test. (3) A right code that is the LAST allowed attempt (the fifth) and whose answer is lost is
 locked on the retry (the retried check finds `attempts >= 5`): the same lock-out as before this change, bounded
 by one lost answer per code.
+
+#### Caller classes of the pool and its cooldown (VEZHA-251)
+
+`PgPool::get` is `get_as(CallerClass::Standard)`; the four unauthenticated gRPC entry points
+(`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission) and the enrolment retry's
+forced reconnect go through `GrpcRuntimeState::db()` and `force_reconnect_as` with
+`CallerClass::Unauthenticated`, which is the only place a class other than the standard one is
+asked for (a source pin in `grpc_modes/pool_cooldown_tests.rs` keeps it so; every HTTP handler,
+`/api/health` included, stays standard). The class decides how long a caller waits for a
+reconnect, its own or another caller's: the standard class has `POSTGRES_CONNECT_TIMEOUT`, the
+unauthenticated one the shorter `UNAUTHENTICATED_CONNECT_TIMEOUT`. After a failed reconnect
+`RECONNECT_BACKOFF` turns callers away at once, without queueing and without an attempt, and the
+first caller after it tries for everybody; the pool and `db()` each log one `ERROR` per window,
+the next one with `held_back=N`, never a connection string. The failure of an attempt that
+stopped at the SHORT bound is held against the unauthenticated class only (a database that needs
+longer than that is slow, not gone, and an unauthenticated flood must not be able to keep the
+window open against authenticated requests); a failure that does not depend on the bound (a
+refusal, a closed connection, the standard class's own timeout) holds every class off. A
+forced reconnect that finds the connection already replaced by the caller it waited for makes no
+attempt of its own. The test builds keep a zero window and a 300 s bound; the tests that need
+the bounds make a pool with `with_reconnect_limits` and a clock they move by hand, and the
+production values are pinned by source checks. The tests are in `grpc_modes/pool_cooldown_tests.rs`
+(the dev's cases and the QA's: class isolation, queued waiters, cancellation, many waiters) and
+`pool_backoff_tests.rs`; none needs a database.
 
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 

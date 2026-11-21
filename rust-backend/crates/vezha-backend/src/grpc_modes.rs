@@ -4574,6 +4574,9 @@ mod db_outage_tests;
 mod enrolment_retry_tests;
 
 #[cfg(test)]
+mod pool_cooldown_tests;
+
+#[cfg(test)]
 mod tunnel_consumer_tests;
 
 #[cfg(test)]
@@ -4584,6 +4587,3 @@ mod tunnel_out_ownership_tests;
 
 #[cfg(test)]
 pub(crate) mod tunnel_out_qa_tests;
-
-#[cfg(test)]
-mod pool_cooldown_tests;
