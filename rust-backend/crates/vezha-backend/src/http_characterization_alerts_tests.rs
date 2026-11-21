@@ -187,12 +187,8 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test (VEZHA-108)",
     ),
     (
-        "alert_eval::tests::one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown",
-        "the cooldown guard of fire_incident looks for ANY MetricAlert incident of the (cluster, server) started inside the window, not for one of the same rule: while a CPU incident is open for 300 s, a critical memory or disk rule of that server does not fire at all, and the window length is the cooldown of the rule that is about to fire. Proven by the evaluator test (VEZHA-110)",
-    ),
-    (
         "alert_eval::tests::a_group_incident_is_auto_resolved_after_the_default_cooldown_even_while_it_still_triggers / alert_eval::tests::a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_worst_severity",
-        "a group incident is created without metadata (no rule id, no metric key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests (VEZHA-111)",
+        "a group incident is created without a rule id or a metric key (since VEZHA-110 its metadata is only its group id, the cooldown key), so the auto-resolve query finds no rule (cooldown 300 s by default) and `still_triggering` is always false: 300 s after it started it is closed although every rule of the group still breaches, and the next telemetry opens a new incident (flapping every ~5 minutes). It also publishes no `vezha.incident.started` and names the server by id in its notification (proven by the test); that its metrics route therefore answers [] (no metric key to look up) is CODE READING. Proven by the evaluator tests (VEZHA-111)",
     ),
     (
         "alert_eval::tests::a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_the_worst",
@@ -6065,7 +6061,8 @@ async fn an_incident_starts_is_acknowledged_and_resolves_on_the_production_code_
         serde_json::from_str(incident["metadataJson"].as_str().unwrap()).unwrap();
     assert_eq!(
         metadata,
-        serde_json::json!({"rule_id": rule_id, "metric_key": "load.1m", "avg_value": 12.0, "threshold": 10})
+        // `dim_hash` since VEZHA-110 (the dimension is part of the cooldown key)
+        serde_json::json!({"rule_id": rule_id, "metric_key": "load.1m", "avg_value": 12.0, "threshold": 10, "dim_hash": "default"})
     );
     let incident_path = format!("/api/clusters/{{cluster_id}}/incidents/{incident_id}");
     let events = call(

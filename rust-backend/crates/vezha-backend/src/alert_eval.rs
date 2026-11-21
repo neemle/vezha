@@ -3,6 +3,17 @@
 //! Subscribes to `vezha.telemetry.accepted` on NATS, evaluates alert rules
 //! against windowed metric averages, and fires incidents when thresholds
 //! are breached.
+//!
+//! Cooldown (VEZHA-110): an incident silences only the SAME thing for the cooldown, never the
+//! other rules of its server. The key is `(cluster, server, rule id, dimension hash)` for a
+//! standalone rule (`compute_dim_hash` of the label set that breached, stored in the incident's
+//! `metadata_json`) and `(cluster, server, group id)` for an AND-group. The state is the
+//! `incidents` table itself (there is no in-memory map, so a restart changes nothing); the
+//! window stays the cooldown of the rule or group about to fire, at least 60 s. Consequence,
+//! intended: a server with several breaching rules now opens one incident per rule (and, over
+//! several messages, per dimension), so the alert volume for such servers rises.
+//! Per message only one dimension of a rule fires (`triggers` is keyed by rule id, the last
+//! breaching label set wins; see the test that pins it).
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
@@ -80,6 +91,9 @@ struct RuleTrigger {
     rule: AlertRule,
     severity: Severity,
     avg_value: f64,
+    /// `compute_dim_hash` of the label set that breached (the last breaching one when
+    /// several label sets of the same rule breach in one message).
+    dim_hash: String,
 }
 
 #[derive(Serialize)]
@@ -88,6 +102,77 @@ struct IncidentMetadata {
     metric_key: String,
     avg_value: f64,
     threshold: i32,
+    /// The dimension of the breach (VEZHA-110): part of the cooldown key.
+    dim_hash: String,
+}
+
+/// Stored on a group incident (VEZHA-110): the group id is the cooldown key of a group, whose
+/// incident has no single rule id. Nothing else is stored, so a group incident still has no
+/// `rule_id` (auto-resolve) and no `metric_key` (snapshots).
+#[derive(Serialize)]
+struct GroupIncidentMetadata {
+    group_id: String,
+}
+
+/// What an incident's cooldown is kept per (VEZHA-110). Always within one (cluster, server).
+///
+/// * a standalone rule: the rule and the dimension (label set) that breached;
+/// * a group: the group (its incident has no single rule, and the group is evaluated per
+///   rule trigger, not per dimension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CooldownKey<'a> {
+    Rule { rule_id: Uuid, dim_hash: &'a str },
+    Group { group_id: Uuid },
+}
+
+/// Whether an existing incident, by its `metadata_json`, holds the cooldown of `key`.
+///
+/// * a rule incident holds it for the same rule and the same dimension; an incident written
+///   before VEZHA-110 has no `dim_hash` and holds it for every dimension of its rule (it was
+///   per server before, so this never fires more than the old guard did);
+/// * a group incident holds it for its group only;
+/// * an incident with no metadata, or metadata that is not JSON, of another rule or another
+///   group, holds nothing.
+fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_>) -> bool {
+    let Some(meta) = metadata_json.and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+    else {
+        return false;
+    };
+    let text = |field: &str| meta.get(field).and_then(|v| v.as_str());
+    match key {
+        CooldownKey::Rule { rule_id, dim_hash } => {
+            text("rule_id") == Some(rule_id.to_string().as_str())
+                && text("dim_hash").is_none_or(|d| d == *dim_hash)
+        }
+        CooldownKey::Group { group_id } => text("group_id") == Some(group_id.to_string().as_str()),
+    }
+}
+
+/// Is there a MetricAlert incident of this (cluster, server) started inside the last
+/// `cooldown_secs` that holds the cooldown of `key`? A failed query counts as "no" (as before).
+async fn in_cooldown(
+    db: &PgClient,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    cooldown_secs: i32,
+    key: &CooldownKey<'_>,
+) -> bool {
+    let recent = db
+        .query(
+            "SELECT metadata_json FROM incidents \
+             WHERE cluster_id = $1 AND server_id = $2 \
+             AND type = 'MetricAlert' \
+             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL",
+            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
+        )
+        .await;
+    match recent {
+        Ok(rows) => rows.iter().any(|row| {
+            let meta: Option<String> = row.try_get("metadata_json").ok().flatten();
+            incident_holds_cooldown(meta.as_deref(), key)
+        }),
+        Err(_) => false,
+    }
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
@@ -480,6 +565,7 @@ async fn evaluate(
                         rule: rule.clone(),
                         severity,
                         avg_value: avg,
+                        dim_hash: dim_hash.clone(),
                     },
                 );
             }
@@ -501,6 +587,7 @@ async fn evaluate(
             cid,
             trigger.severity,
             trigger.avg_value,
+            &trigger.dim_hash,
         )
         .await;
     }
@@ -634,20 +721,16 @@ async fn fire_incident(
     cluster_id: Uuid,
     severity: Severity,
     avg_value: f64,
+    dim_hash: &str,
 ) {
-    // Cooldown check
+    // Cooldown check: per (server, rule, dimension), not per server (VEZHA-110). The window is
+    // the cooldown of the rule about to fire, at least 60 s (unchanged).
     let cooldown_secs = rule.cooldown_seconds.max(60);
-    let recent = db
-        .query_opt(
-            "SELECT 1 FROM incidents \
-             WHERE cluster_id = $1 AND server_id = $2 \
-             AND type = 'MetricAlert' \
-             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL \
-             LIMIT 1",
-            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
-        )
-        .await;
-    if recent.as_ref().map(|r| r.is_some()).unwrap_or(false) {
+    let key = CooldownKey::Rule {
+        rule_id: rule.id,
+        dim_hash,
+    };
+    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
         return;
     }
 
@@ -663,6 +746,7 @@ async fn fire_incident(
         metric_key: rule.metric_key.clone(),
         avg_value,
         threshold,
+        dim_hash: dim_hash.to_string(),
     })
     .unwrap_or_default();
 
@@ -892,32 +976,36 @@ async fn fire_group_incident(
     cluster_id: Uuid,
     severity: Severity,
 ) {
+    // Cooldown check per (server, group) (VEZHA-110); the window is the group's cooldown, at
+    // least 60 s (unchanged).
     let cooldown_secs = group.cooldown_seconds.max(60);
-    let recent = db
-        .query_opt(
-            "SELECT 1 FROM incidents \
-             WHERE cluster_id = $1 AND server_id = $2 \
-             AND type = 'MetricAlert' \
-             AND started_at > NOW() - ($3 || ' seconds')::INTERVAL \
-             LIMIT 1",
-            &[&cluster_id, &server_id, &cooldown_secs.to_string()],
-        )
-        .await;
-    if recent.as_ref().map(|r| r.is_some()).unwrap_or(false) {
+    let key = CooldownKey::Group { group_id: group.id };
+    if in_cooldown(db, cluster_id, server_id, cooldown_secs, &key).await {
         return;
     }
 
     let incident_id = Uuid::new_v4();
     let severity_str = severity.to_string();
     let title = format!("Alert group '{}' triggered", group.name);
+    let metadata = serde_json::to_string(&GroupIncidentMetadata {
+        group_id: group.id.to_string(),
+    })
+    .unwrap_or_default();
 
     let _ = db
         .execute(
             "INSERT INTO incidents \
              (id, cluster_id, server_id, title, type, severity, \
-              is_global, started_at) \
-             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW())",
-            &[&incident_id, &cluster_id, &server_id, &title, &severity_str],
+              is_global, started_at, metadata_json) \
+             VALUES ($1, $2, $3, $4, 'MetricAlert', $5, false, NOW(), $6)",
+            &[
+                &incident_id,
+                &cluster_id,
+                &server_id,
+                &title,
+                &severity_str,
+                &metadata,
+            ],
         )
         .await;
 
