@@ -2577,6 +2577,132 @@ async fn a_platform_admin_whose_token_cannot_be_verified_keeps_the_dashboard_and
     }
 }
 
+/// QA (VEZHA-219): the stored flag is written by the request of THAT user (VEZHA-213) and by
+/// the demotion route; when the write FAILS the request fails (`ensure_oidc_user_db` returns
+/// the error: a 5xx), nothing is elevated and nothing is demoted. The sessions already open go
+/// on (the stored flag did not change, so the tick has nothing to act on), a user whose
+/// promotion could not be written gets no dashboard, and once the database takes the write the
+/// same request demotes and the sockets end at the next tick.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_failed_write_of_the_stored_flag_ends_nothing_and_elevates_nobody() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let withdrawn_token = built
+        .app
+        .stub
+        .mint(&fixture.auth.platform_admin.token_spec());
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    let late = super::oidc_stub::SeedUser::new("late-admin@vezha.test");
+    let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "failed-flag-write")
+        .await
+        .expect("connect");
+    late.insert(&client).await;
+    let late_token = built.app.stub.mint(&late.token_spec().admin());
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse_flag_write() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'the write of the flag is refused'; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER refuse_flag_write BEFORE UPDATE OF is_admin ON app_users \
+             FOR EACH ROW EXECUTE FUNCTION refuse_flag_write()",
+        )
+        .await
+        .expect("a trigger that refuses every write of the flag");
+    let addr = built.socket().await.addr();
+
+    // a demotion that cannot be written: the request fails, the flag stays, the sessions stay
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert!(
+        me.status.is_server_error(),
+        "the request whose flag write failed must fail: {} {:?}",
+        me.status,
+        me.body
+    );
+    assert_eq!(stored_platform_flag(&built, victim).await, "true");
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+
+    // a promotion that cannot be written: the request fails and no dashboard opens
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&late_token), &[]).await;
+    assert!(me.status.is_server_error(), "{} {:?}", me.status, me.body);
+    assert_eq!(stored_platform_flag(&built, late.id).await, "false");
+    match ws_connect(addr, DASHBOARD, &bearer(&late_token)).await {
+        WsOutcome::Refused(response) => assert!(
+            !response.status.is_success(),
+            "refused with {}",
+            response.status
+        ),
+        WsOutcome::Open(..) => {
+            panic!("a user whose promotion could not be written got the dashboard")
+        }
+    }
+
+    // the database takes the write again: the same request demotes and the sockets end
+    client
+        .batch_execute("DROP TRIGGER refuse_flag_write ON app_users")
+        .await
+        .expect("drop the trigger");
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "the flag was written at last").await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
+/// QA (VEZHA-219): the route has no lasting effect while the user's token still carries the
+/// role (pinned in `http_characterization_admin_tests`): the demoted platform admin's next
+/// request, with the token that still says admin, writes the flag back. A demotion undone
+/// before the tick ends nothing (the tick reads the flag, not the history); one that stays
+/// ends everything at the first tick after it.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_demotion_undone_by_the_next_request_of_the_admin_before_the_tick_ends_nothing() {
+    let (built, _dirs) = agent_app(AgentScript::Obliging).await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let victim = fixture.id("platform_admin_user_id");
+    let victim_token = built.app.stub.mint(&token_spec(Who::Admin, Some(fixture)));
+    let (_second, second_token) = seed_platform_admin(&built, "root-five@vezha.test").await;
+    let mut sockets = open_all_tunnels(&built, Who::Admin).await;
+    let mut dashboard = open_dashboard(&built, &victim_token).await;
+    tick_and_settle().await;
+    assert_all_open(
+        &mut sockets,
+        "was closed by a tick that found it authorised",
+    )
+    .await;
+
+    demote_through_the_route(&built, &second_token, victim).await;
+    assert_eq!(stored_platform_flag(&built, victim).await, "false");
+    let addr = built.socket().await.addr();
+    let me = http_request(addr, "GET", "/api/auth/me", &bearer(&victim_token), &[]).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(
+        stored_platform_flag(&built, victim).await,
+        "true",
+        "the token still carries the role: the request promotes the user again"
+    );
+    for tick in 1..=2 {
+        tick_and_settle().await;
+        assert_all_open(&mut sockets, &format!("was closed at tick {tick}")).await;
+        ping_barrier(&mut dashboard).await;
+    }
+
+    // and a demotion nobody undoes ends them at the first tick after it
+    demote_through_the_route(&built, &second_token, victim).await;
+    let_the_watchdog_run().await;
+    assert_all_ended(&mut sockets, "the demotion stayed").await;
+    let end = dashboard.expect_end("the dashboard to end", STEP).await;
+    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn tunnel_terminal_audits_under_the_cluster_of_the_server_not_the_one_of_the_path() {

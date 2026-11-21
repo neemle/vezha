@@ -728,3 +728,201 @@ async fn db_a_blackhole_cannot_hold_a_demoted_platform_admins_sessions_past_the_
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// QA additions (VEZHA-219)
+// ---------------------------------------------------------------------------
+
+/// One watchdog of `kind` for `who`, run as the routes run them (the live-telemetry stream's
+/// is the bare `session_watchdog`), captured as a platform admin.
+fn spawn_session<W: World>(world: &W, who: Person, kind: Kind) -> tokio::task::JoinHandle<()> {
+    let state = world.state().clone();
+    let user = world.user(who);
+    let session = recheck(world, who, kind, true);
+    match kind {
+        Kind::Stream => tokio::spawn(session_watchdog(state, user, session)),
+        Kind::Dashboard | Kind::Tunnel => tokio::spawn(run_ws_with_session_watchdog(
+            state,
+            user,
+            session,
+            std::future::pending::<()>(),
+        )),
+    }
+}
+
+/// A demotion that is undone before a tick is not seen by it: the tick reads the flag, not the
+/// history. (The identity provider is the authority of the flag: a user demoted by the route whose
+/// token still carries the role is promoted again by their next request.)
+async fn run_demotion_undone_between_ticks<W: World>(world: W) {
+    for who in [Person::Platform, Person::OwnerAdmin, Person::ViewerAdmin] {
+        assert_verdicts(&world, who, true, (KEEP, KEEP, KEEP), "before").await;
+        world.set_flag(who, false).await;
+        world.set_flag(who, true).await;
+        assert_verdicts(
+            &world,
+            who,
+            true,
+            (KEEP, KEEP, KEEP),
+            "demoted and promoted again between two ticks",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn memory_a_demotion_undone_before_the_tick_ends_nothing() {
+    run_demotion_undone_between_ticks(MemoryWorld::new().await).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_demotion_undone_before_the_tick_ends_nothing() {
+    run_demotion_undone_between_ticks(DatabaseWorld::new().await).await;
+}
+
+/// `current_authority` can only ever take the platform flag away, never add it, and never
+/// changes whose authority it is: the whole truth table.
+#[test]
+fn current_authority_only_ever_takes_the_platform_flag_away() {
+    let user = Uuid::new_v4();
+    for (captured, stored, want) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let auth = AuthContext {
+            user_id: user,
+            is_admin: captured,
+        };
+        let now = current_authority(user, &auth, stored);
+        assert_eq!(now.user_id, user, "captured {captured}, stored {stored}");
+        assert_eq!(now.is_admin, want, "captured {captured}, stored {stored}");
+    }
+}
+
+/// How many sessions of each sort the crowd tests open for the demoted user.
+const CROWD: usize = 60;
+
+/// Many sessions of ONE demoted platform admin (every kind, many of each) all end at the same
+/// tick, with the sessions of the same user that a cluster holds (the Owner's tunnels) and of a
+/// platform admin nobody demoted going on through several more ticks. Paused clock.
+#[tokio::test]
+async fn memory_every_session_of_one_demoted_admin_ends_at_the_same_tick() {
+    let world = MemoryWorld::new().await;
+    let (mut doomed, mut kept) = (Vec::new(), Vec::new());
+    for i in 0..CROWD {
+        doomed.push(spawn_session(&world, Person::Platform, KINDS[i % 3]));
+        doomed.push(spawn_session(&world, Person::OwnerAdmin, Kind::Dashboard));
+        kept.push(spawn_session(&world, Person::OwnerAdmin, Kind::Tunnel));
+        kept.push(spawn_session(&world, Person::Bystander, KINDS[i % 3]));
+    }
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    let settle = || async {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    };
+    settle().await;
+    tokio::time::advance(StdDuration::from_secs(61)).await;
+    settle().await;
+    assert!(
+        doomed.iter().chain(kept.iter()).all(|t| !t.is_finished()),
+        "a tick that found everyone authorised closed a session"
+    );
+
+    world.set_flag(Person::Platform, false).await;
+    world.set_flag(Person::OwnerAdmin, false).await;
+    tokio::time::advance(StdDuration::from_secs(60)).await;
+    settle().await;
+    let still_open = doomed.iter().filter(|t| !t.is_finished()).count();
+    assert_eq!(
+        still_open, 0,
+        "sessions of the demoted admins outlived the tick"
+    );
+    for _ in 0..5 {
+        tokio::time::advance(StdDuration::from_secs(60)).await;
+        settle().await;
+    }
+    let closed = kept.iter().filter(|t| t.is_finished()).count();
+    assert_eq!(
+        closed, 0,
+        "sessions the cluster or the flag still holds were closed"
+    );
+}
+
+/// The same on Postgres, on the single shared connection of the pool: every session of the
+/// demoted admin ends within a few real seconds of the first tick that follows the demotion.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_every_session_of_one_demoted_admin_ends_at_the_same_tick() {
+    let world = DatabaseWorld::new().await;
+    let (mut doomed, mut kept) = (Vec::new(), Vec::new());
+    for i in 0..CROWD / 3 {
+        doomed.push(spawn_session(&world, Person::Platform, KINDS[i % 3]));
+        doomed.push(spawn_session(&world, Person::OwnerAdmin, Kind::Dashboard));
+        kept.push(spawn_session(&world, Person::OwnerAdmin, Kind::Tunnel));
+        kept.push(spawn_session(&world, Person::Bystander, KINDS[i % 3]));
+    }
+    // let the watchdogs create their intervals before the clock moves
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    let_the_watchdog_run().await;
+    tokio::time::sleep(StdDuration::from_millis(1500)).await;
+    assert!(
+        doomed.iter().chain(kept.iter()).all(|t| !t.is_finished()),
+        "a tick that found everyone authorised closed a session"
+    );
+
+    world.set_flag(Person::Platform, false).await;
+    world.set_flag(Person::OwnerAdmin, false).await;
+    let_the_watchdog_run().await;
+    wait_until(
+        || doomed.iter().all(|t| t.is_finished()),
+        "every session of the demoted admins to end at one tick",
+    )
+    .await;
+    let_the_watchdog_run().await;
+    tokio::time::sleep(StdDuration::from_millis(1500)).await;
+    assert!(
+        kept.iter().all(|t| !t.is_finished()),
+        "sessions the cluster or the flag still holds were closed"
+    );
+}
+
+/// A grant holder (`cluster_access_grants`, an older deployment's table: the tests create it) is
+/// a cluster authority too: a platform admin who holds a grant on the cluster of the server keeps
+/// the tunnel and the stream when the flag goes (a grant counts as Owner) and loses the dashboard.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_demoted_platform_admin_holding_a_grant_keeps_the_tunnel_and_the_stream() {
+    let world = DatabaseWorld::new().await;
+    world
+        .client
+        .batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
+             INSERT INTO cluster_access_grants (cluster_id, user_id) \
+               SELECT cluster_id, '{user}' FROM servers WHERE id = '{server}'",
+            user = world.user(Person::Platform),
+            server = world.server,
+        ))
+        .await
+        .unwrap();
+    assert_verdicts(
+        &world,
+        Person::Platform,
+        true,
+        (KEEP, KEEP, KEEP),
+        "with the flag and a grant",
+    )
+    .await;
+    world.set_flag(Person::Platform, false).await;
+    assert_verdicts(
+        &world,
+        Person::Platform,
+        true,
+        (END, KEEP, KEEP),
+        "demoted, holding a grant",
+    )
+    .await;
+}
