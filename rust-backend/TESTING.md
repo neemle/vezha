@@ -2652,6 +2652,30 @@ accident). Now:
   its old behaviour and is listed in `PINNED_QUESTIONABLE` of suite 5 with the follow-up. The explicit
   eviction of an old stream (VEZHA-175) and the full-channel send timeouts (VEZHA-171, VEZHA-200) are not
   part of this change.
+- **The ordering seam of the tunnel steps (VEZHA-247):** the 200-round race test above meets the orderings of the
+  generation/start logic by chance (CPU load) and did not notice a planted `==` -> `>=` in the generation filter of
+  `fire_command_on_tunnel`. `AgentHub::gate_tunnel_step(TunnelStep)` (`cfg(test)`, compiled out of every other build:
+  the field, the gate type and the three call sites are all `#[cfg(test)]`, there is no `cfg(not(test))` branch) parks
+  the hub once at `BeforeGenerationRead` or `AfterGenerationRead` (in `register_tunnel_with_stop`, under the registry's
+  write lock) or at `BeforeStartSend` (in `fire_command_on_tunnel`, after the generation matched and the sender was
+  taken, nothing sent). 4 tests in `agent_hub_tests.rs` run the steps of each race one at a time with no sleep (a
+  newer stream registering between the generation read and the insert; a start in flight when a newer stream
+  registers; a tunnel recorded on the newer generation before the sweep; the old stream's cleanup against the newer
+  registration, in both orders). The late arrivals the race test logs (`VEZHA-247 late:` lines, a count with
+  p50/p90/p99/max at the end) were all tunnels of the NEW generation registering late, never a leftover of the old one.
+- **Open point, the agent side of a start that lands behind the stop (VEZHA-247 TL):** a start in flight when a newer
+  stream registers is sent with a clone of the OLD stream's sender, so it is queued on the old stream after that
+  stream's stops and after `SessionEvicted` (never on the newer stream: tested). The real agent
+  (`agent/src/grpc/stream.rs`) handles one message at a time and returns at `SessionEvicted` (`stop_all`), so in the
+  normal replacement it never reads that start: no shell. It would start one only when the replacement was NOT an
+  eviction (the flap breaker refused it: more than 3 evictions of one server in 60 s, i.e. two live processes with one
+  server id): the old stream stays open, `TerminalStart` runs `TerminalManager::start_session` after the stop was a
+  no-op, and the `AgentStopOnDrop` of the relay sends its stop with `fire_command` to the CURRENT stream, never the
+  old one. The shell then has no tunnel and no reader (nothing can type into it or see it) and lives until the 30 min
+  idle reaper or the end of that stream. A hub-side guard would be a compensating stop sent on the same sender after a
+  start that was sent to a tunnel closed meanwhile (the guard would need its own stop command); it was not added
+  (a change of the hot send path for a misconfigured-fleet edge, no product change in this ticket). Owner/follow-up note,
+  not covered by a test.
 - **Tests:** 12 in `agent_hub_tests.rs` (every end order of three streams, the reference model over random
   lives of streams and tunnels, two stress tests: tunnels opened while streams register and end, and stale
   cleanups against a newer stream's tunnel) and 6 in suite 5 (all three kinds on the old stream, on the new

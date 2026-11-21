@@ -827,6 +827,47 @@ pub struct AgentHub {
     /// parks here until the test notifies it (see [`AgentHub::gate_stores`]).
     #[cfg(test)]
     store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// TEST ONLY (VEZHA-247): the armed gates of the tunnel steps ([`AgentHub::gate_tunnel_step`]).
+    #[cfg(test)]
+    tunnel_gates: Mutex<Vec<(TunnelStep, Arc<TunnelGate>)>>,
+}
+
+/// TEST ONLY (VEZHA-247): the await points of a tunnel's life where a test can park the hub to
+/// run the steps of a race one at a time ([`AgentHub::gate_tunnel_step`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelStep {
+    /// `register_tunnel_with_stop`: the `tunnel_senders` write lock is held, the generation is
+    /// not read yet.
+    BeforeGenerationRead,
+    /// `register_tunnel_with_stop`: the generation is read (`connections` released), the entry
+    /// is not inserted yet.
+    AfterGenerationRead,
+    /// `fire_command_on_tunnel`: the generation matched and the sender is taken, nothing is
+    /// sent yet (no lock is held).
+    BeforeStartSend,
+}
+
+/// TEST ONLY (VEZHA-247): a one-shot gate. The hub parks at the armed step until `release`;
+/// `reached` completes once it is parked (both are permits, so the order of the calls is free).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TunnelGate {
+    reached: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+impl TunnelGate {
+    /// Completes when the hub is parked at the gate.
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the parked hub (or the next one to arrive) go on.
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// On-demand collection settings received from business-api via NATS.
@@ -871,6 +912,8 @@ impl AgentHub {
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
             store_gate: Mutex::new(None),
+            #[cfg(test)]
+            tunnel_gates: Mutex::new(Vec::new()),
         })
     }
 
@@ -1607,6 +1650,19 @@ impl AgentHub {
         self.tunnel_senders.read().await.len()
     }
 
+    /// TEST ONLY (VEZHA-247): the session id and the recorded generation of every tunnel the hub
+    /// holds (the same registry [`AgentHub::tunnel_count`] counts), so that a test can name the
+    /// tunnel that is late or left behind instead of only counting.
+    #[cfg(test)]
+    pub(crate) async fn tunnel_sessions(&self) -> Vec<(String, StreamGeneration)> {
+        self.tunnel_senders
+            .read()
+            .await
+            .iter()
+            .map(|(session, entry)| (session.clone(), entry.generation))
+            .collect()
+    }
+
     /// TEST ONLY (VEZHA-199): the generation `server_id` is registered with right now.
     #[cfg(test)]
     pub(crate) async fn current_generation(&self, server_id: Uuid) -> Option<StreamGeneration> {
@@ -1709,6 +1765,37 @@ impl AgentHub {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// TEST ONLY (VEZHA-247): arms a one-shot gate at `step`: the next tunnel step that gets there
+    /// parks until the returned gate is released (that step consumes the arming).
+    #[cfg(test)]
+    pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {
+        let gate = Arc::new(TunnelGate::default());
+        self.tunnel_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((step, gate.clone()));
+        gate
+    }
+
+    /// TEST ONLY (VEZHA-247): the park of [`AgentHub::gate_tunnel_step`] (no lock is held across it).
+    #[cfg(test)]
+    async fn pass_tunnel_gate(&self, step: TunnelStep) {
+        let gate = {
+            let mut gates = self
+                .tunnel_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates
+                .iter()
+                .position(|(armed, _)| *armed == step)
+                .map(|at| gates.remove(at).1)
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {
         self.latest_telemetry.read().await.get(&sid).cloned()
     }
@@ -1782,6 +1869,8 @@ impl AgentHub {
             .filter(|registration| registration.generation == generation)
             .map(|registration| registration.tx.clone())
             .ok_or_else(|| "The agent stream that owns the tunnel has ended".to_string())?;
+        #[cfg(test)]
+        self.pass_tunnel_gate(TunnelStep::BeforeStartSend).await;
         let payload = grpc::server_to_agent::Payload::Command(grpc::Command {
             command_id: Uuid::new_v4().to_string(),
             command_type: cmd_type,
@@ -1879,6 +1968,9 @@ impl AgentHub {
         {
             // order: tunnel_senders, then connections
             let mut tunnels = self.tunnel_senders.write().await;
+            #[cfg(test)]
+            self.pass_tunnel_gate(TunnelStep::BeforeGenerationRead)
+                .await;
             let generation = self
                 .connections
                 .read()
@@ -1890,7 +1982,10 @@ impl AgentHub {
             // nothing can run between the two). It gives the stress test of VEZHA-199 a window
             // to hit if the read and the insert were ever split across two lock holds.
             #[cfg(test)]
-            tokio::task::yield_now().await;
+            {
+                tokio::task::yield_now().await;
+                self.pass_tunnel_gate(TunnelStep::AfterGenerationRead).await;
+            }
             recorded = generation;
             match generation {
                 Some(generation) => {
