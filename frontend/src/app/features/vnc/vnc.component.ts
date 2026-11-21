@@ -19,6 +19,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { LoadingSpinnerComponent } from '../../shared/components';
 import { ServerService } from '../../core/api/server.service';
+import { serverAccessProbeUrl } from '../../core/services/access-probe';
 import { WebSocketService, ReconnectingConnection } from '../../core/services/websocket.service';
 import { Server } from '../../core/models/server.model';
 
@@ -96,6 +97,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly connected = signal(false);
+  /** VEZHA-221: access to this server was revoked; the socket stopped retrying. */
+  readonly revoked = signal(false);
 
   /** Windows agents use the RDP bridge; everything else the legacy stream. */
   readonly isWindows = computed(() => (this.server()?.os ?? '').toLowerCase().includes('win'));
@@ -272,6 +275,13 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.wsConn = this.wsService.connectReconnecting(
       `/api/clusters/${this.clusterId()}/servers/${this.serverId()}/vnc`,
       {
+        // VEZHA-221: after a disconnect ask the server's detail route why;
+        // a 403/404 means access was revoked and the socket stops retrying.
+        accessProbeUrl: serverAccessProbeUrl(this.clusterId(), this.serverId()),
+        onRevoked: () => {
+          this.connected.set(false);
+          this.revoked.set(true);
+        },
         // VNC frames arrive ~10 fps, so anything past 10 s of silence
         // is almost certainly a stall. Be more aggressive than the
         // terminal's 75 s here. (An idle RDP desktop sends no frames,
