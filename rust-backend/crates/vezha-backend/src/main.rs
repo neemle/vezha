@@ -6451,6 +6451,20 @@ async fn generate_reconnect_otp(
     }))
 }
 
+/// Reject a malformed `dimensionFilterJson` with a 400 (VEZHA-109), for the create and the
+/// update route alike. A filter that does not parse used to be stored and then matched every
+/// label set. The message is a fixed reason and never echoes the filter. Runs before any lookup, so
+/// the in-memory and the database stores answer alike.
+fn reject_malformed_dimension_filter(filter: Option<&str>) -> Result<(), ApiError> {
+    match filter.map(alert_eval::validate_dimension_filter) {
+        Some(Err(reason)) => Err(ApiError::bad_request(
+            0x0005001F,
+            format!("invalid dimensionFilterJson: it {reason}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn create_alert_rule(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -6459,6 +6473,7 @@ async fn create_alert_rule(
 ) -> Result<(StatusCode, Json<AlertRuleResponse>), ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;
@@ -6630,6 +6645,7 @@ async fn update_alert_rule(
 ) -> Result<Json<AlertRuleResponse>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
+    reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
 
     if let Some(ref pool) = state.business_db {
         let _pool_guard = pool.get().await?;

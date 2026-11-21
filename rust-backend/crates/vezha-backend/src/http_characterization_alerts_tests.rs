@@ -187,10 +187,6 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
         "a rule's groupId is not checked against the cluster (a group of ANOTHER cluster is accepted: the other cluster's group listing then nests this rule) or against existence (no foreign key on alert_rules.group_id), and targetUserId is not checked to be a member. The evaluator skips every rule that has a group_id on its standalone path, so a rule whose group row does not exist is dead: it never fires and nothing reports it. Proven by the snapshots and the evaluator test (VEZHA-108)",
     ),
     (
-        "alert_eval::tests::a_filter_that_is_not_a_string_map_matches_everything / alert_eval::tests::a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all",
-        "the dimension filter fails OPEN: dimensionFilterJson is stored as free text, and invalid JSON, a non-object, or an object with a non-string value ({\"core\": 1}) is treated as 'no filter', so a rule meant for one mount or core fires for every label set. Proven by the evaluator tests (VEZHA-109)",
-    ),
-    (
         "alert_eval::tests::one_incident_of_any_rule_silences_every_rule_of_that_server_for_the_cooldown",
         "the cooldown guard of fire_incident looks for ANY MetricAlert incident of the (cluster, server) started inside the window, not for one of the same rule: while a CPU incident is open for 300 s, a critical memory or disk rule of that server does not fire at all, and the window length is the cooldown of the rule that is about to fire. Proven by the evaluator test (VEZHA-110)",
     ),
@@ -630,6 +626,10 @@ const DIFF_REPORT: &str =
 const DIFF_CHUNK: &str = "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches/{watch_id}/diff/{report_id}/chunk";
 
 const RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","dimensionFilterJson":"{\"core\":\"all\"}","comparator":"Above","warnEnabled":true,"warnThreshold":70,"critEnabled":true,"critThreshold":90,"cooldownSeconds":600,"channelsJson":"[\"email\"]"}"#;
+/// VEZHA-109: a filter that is not a JSON object of strings (the `key=value` spelling).
+const MALFORMED_FILTER_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"disk.used_pct","dimensionFilterJson":"mount=/","comparator":"Above","warnEnabled":true,"warnThreshold":80,"critEnabled":false}"#;
+const MALFORMED_FILTER_UPDATE_BODY: &str = r#"{"dimensionFilterJson":"mount=/"}"#;
+const VALID_FILTER_UPDATE_BODY: &str = r#"{"dimensionFilterJson":"{\"mount\":\"/data\"}"}"#;
 const MINIMAL_RULE_BODY: &str = r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"critEnabled":false}"#;
 const UPDATE_RULE_BODY: &str =
     r#"{"warnThreshold":65,"critEnabled":false,"cooldownSeconds":900,"comparator":"Below"}"#;
@@ -657,6 +657,14 @@ const P_GROUPS: (&str, &str) = (
 const P_GROUPED_RULES: (&str, &str) = (
     "rules attached to a group",
     "SELECT count(*) FROM alert_rules WHERE group_id IS NOT NULL",
+);
+const P_MALFORMED_FILTER_RULES: (&str, &str) = (
+    "rules with the malformed filter `mount=/`",
+    "SELECT count(*) FROM alert_rules WHERE dimension_filter_json = 'mount=/'",
+);
+const P_VALID_FILTER_RULES: (&str, &str) = (
+    "rules with the filter {\"mount\":\"/data\"}",
+    "SELECT count(*) FROM alert_rules WHERE dimension_filter_json = '{\"mount\":\"/data\"}'",
 );
 const P_FAVORITES: (&str, &str) = (
     "process favorites",
@@ -785,6 +793,14 @@ fn memory_cases() -> Vec<Case> {
         case("create_alert_rule_in_memory_unknown_cluster", "POST", RULES)
             .bearer_of(user)
             .json(RULE_BODY),
+        // VEZHA-109: the filter is checked before any lookup, so the answer is 400 even here
+        case(
+            "create_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
+            "POST",
+            RULES,
+        )
+        .bearer_of(user)
+        .json(MALFORMED_FILTER_RULE_BODY),
         case(
             "list_cluster_alert_rules_in_memory_unknown_cluster",
             "GET",
@@ -794,6 +810,13 @@ fn memory_cases() -> Vec<Case> {
         case("update_alert_rule_in_memory_unknown_rule", "PUT", RULE)
             .bearer_of(user)
             .json(UPDATE_RULE_BODY),
+        case(
+            "update_alert_rule_in_memory_malformed_dimension_filter_is_rejected",
+            "PUT",
+            RULE,
+        )
+        .bearer_of(user)
+        .json(MALFORMED_FILTER_UPDATE_BODY),
         case("delete_alert_rule_in_memory_unknown_rule", "DELETE", RULE).bearer_of(user),
         case("list_groups_in_memory_is_empty", "GET", GROUPS).bearer_of(user),
         case("get_group_in_memory_is_not_found", "GET", GROUP).bearer_of(user),
@@ -988,6 +1011,11 @@ fn rule_cases() -> Vec<Case> {
                 "alert rules of cluster B",
                 "SELECT count(*) FROM alert_rules WHERE cluster_id = '{other_cluster_id}'",
             )]),
+        case("create_alert_rule_malformed_dimension_filter_is_rejected", "POST", RULES)
+            .bearer_of(Owner)
+            .json(MALFORMED_FILTER_RULE_BODY)
+            .own_db()
+            .probes(&[P_RULES_A, P_AUDIT, P_MALFORMED_FILTER_RULES]),
         case("create_alert_rule_invalid_target_user_id", "POST", RULES)
             .bearer_of(Owner)
             .json(r#"{"clusterId":"{cluster_id}","metricKey":"cpu.total","comparator":"Above","warnEnabled":true,"critEnabled":false,"targetUserId":"nobody"}"#)
@@ -1010,6 +1038,16 @@ fn rule_cases() -> Vec<Case> {
             .json(UPDATE_RULE_BODY)
             .own_db()
             .probes(&[P_RULES]),
+        case("update_alert_rule_malformed_dimension_filter_is_rejected", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(MALFORMED_FILTER_UPDATE_BODY)
+            .own_db()
+            .probes(&[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES]),
+        case("update_alert_rule_valid_dimension_filter_is_accepted", "PUT", RULE)
+            .bearer_of(Owner)
+            .json(VALID_FILTER_UPDATE_BODY)
+            .own_db()
+            .probes(&[P_MALFORMED_FILTER_RULES, P_VALID_FILTER_RULES]),
         case("update_alert_rule_empty_body_changes_nothing", "PUT", RULE)
             .bearer_of(Owner)
             .json("{}")

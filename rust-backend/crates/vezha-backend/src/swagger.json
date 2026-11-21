@@ -943,7 +943,8 @@
         "tags": ["Alert Rules"],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleRequest"}}}},
         "responses": {
-          "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}
+          "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
+          "400": {"description": "Invalid dimensionFilterJson (not a JSON object of string keys to string values, or an empty or repeated key, an empty value, a control character, or over the size limits): code 0x0005001F", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -954,7 +955,8 @@
         "parameters": [{"$ref": "#/components/parameters/ruleId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleRequest"}}}},
         "responses": {
-          "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}}
+          "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
+          "400": {"description": "Invalid dimensionFilterJson (not a JSON object of string keys to string values, or an empty or repeated key, an empty value, a control character, or over the size limits): code 0x0005001F", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {

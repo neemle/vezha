@@ -234,35 +234,35 @@ fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn without_a_filter_every_label_set_matches() {
-    assert!(matches_dimension_filter(None, &labels(&[])));
-    assert!(matches_dimension_filter(None, &labels(&[("mount", "/")])));
+    assert!(matches(None, &labels(&[])));
+    assert!(matches(None, &labels(&[("mount", "/")])));
 }
 
 #[test]
 fn a_filter_needs_every_one_of_its_keys_to_match_exactly() {
     let both = Some(r#"{"mount":"/","fstype":"ext4"}"#);
-    assert!(matches_dimension_filter(
+    assert!(matches(
         both,
         &labels(&[("mount", "/"), ("fstype", "ext4")])
     ));
     // extra labels on the metric are ignored
-    assert!(matches_dimension_filter(
+    assert!(matches(
         both,
         &labels(&[("mount", "/"), ("fstype", "ext4"), ("device", "sda1")])
     ));
     // a missing key, a different value, or no labels at all do not match
-    assert!(!matches_dimension_filter(both, &labels(&[("mount", "/")])));
-    assert!(!matches_dimension_filter(
+    assert!(!matches(both, &labels(&[("mount", "/")])));
+    assert!(!matches(
         both,
         &labels(&[("mount", "/data"), ("fstype", "ext4")])
     ));
-    assert!(!matches_dimension_filter(both, &labels(&[])));
+    assert!(!matches(both, &labels(&[])));
     // exact, case-sensitive, no wildcard
-    assert!(!matches_dimension_filter(
+    assert!(!matches(
         Some(r#"{"mount":"/"}"#),
         &labels(&[("Mount", "/")])
     ));
-    assert!(!matches_dimension_filter(
+    assert!(!matches(
         Some(r#"{"mount":"/da*"}"#),
         &labels(&[("mount", "/data")])
     ));
@@ -270,29 +270,384 @@ fn a_filter_needs_every_one_of_its_keys_to_match_exactly() {
 
 #[test]
 fn an_empty_filter_object_matches_everything() {
-    assert!(matches_dimension_filter(Some("{}"), &labels(&[])));
-    assert!(matches_dimension_filter(Some("{}"), &labels(&[("a", "b")])));
+    assert!(matches(Some("{}"), &labels(&[])));
+    assert!(matches(Some("{}"), &labels(&[("a", "b")])));
 }
 
+/// The filter call of the tests: one fixed rule id, so that the pure tables do
+/// not care about the once-per-rule log.
+fn matches(filter: Option<&str>, labels: &HashMap<String, String>) -> bool {
+    matches_dimension_filter(Uuid::new_v4(), filter, labels)
+}
+
+/// VEZHA-109 regression table: every VALID spelling of a filter, with the answer it
+/// had before the fail-closed change. It ran against the unfixed tip first and must
+/// stay green unchanged: the fix touches only what does not parse.
 #[test]
-fn a_filter_that_is_not_a_string_map_matches_everything() {
-    // PINNED: the filter fails OPEN. Invalid JSON, a non-object, and an object
-    // with a non-string value all deserialize to an error and the rule then
-    // applies to every label set instead of none.
+fn valid_filters_are_parsed_exactly_as_before() {
+    // (filter, labels, expected)
+    let table: &[(&str, &[(&str, &str)], bool)] = &[
+        // exact match, one key
+        (r#"{"mount":"/"}"#, &[("mount", "/")], true),
+        (r#"{"mount":"/"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/"}"#, &[("device", "/")], false),
+        (r#"{"mount":"/"}"#, &[], false),
+        (r#"{"mount":"/"}"#, &[("Mount", "/")], false),
+        (r#"{"mount":"/"}"#, &[("mount", "/ ")], false),
+        // several keys: all must match, extra labels are ignored
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "ext4")],
+            true,
+        ),
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "ext4"), ("device", "sda1")],
+            true,
+        ),
+        (r#"{"mount":"/","fstype":"ext4"}"#, &[("mount", "/")], false),
+        (
+            r#"{"mount":"/","fstype":"ext4"}"#,
+            &[("mount", "/"), ("fstype", "xfs")],
+            false,
+        ),
+        // the empty object is the contract for "no restriction"
+        ("{}", &[], true),
+        ("{}", &[("a", "b")], true),
+        (" { } ", &[("a", "b")], true),
+        // whitespace around and inside the JSON text is JSON whitespace
+        (" {\"mount\" : \"/\"}\n", &[("mount", "/")], true),
+        ("{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}", &[("mount", "/"), ("fstype", "ext4")], true),
+        // no wildcard, no prefix, no case folding
+        (r#"{"mount":"/da*"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/da"}"#, &[("mount", "/data")], false),
+        (r#"{"mount":"/DATA"}"#, &[("mount", "/data")], false),
+        // spaces inside a value are part of it
+        (r#"{"mount":"/mnt/my disk"}"#, &[("mount", "/mnt/my disk")], true),
+        (r#"{"mount":"/mnt/my disk"}"#, &[("mount", "/mnt/my_disk")], false),
+        // unicode, escapes
+        (r#"{"точка":"/дані"}"#, &[("точка", "/дані")], true),
+        (r#"{"точка":"/дані"}"#, &[("точка", "/data")], false),
+        (r#"{"mount":"C:\\data"}"#, &[("mount", "C:\\data")], true),
+        (r#"{"a":"x\u0041"}"#, &[("a", "xA")], true),
+        // an empty value and an empty key parse; they match only a label that has them
+        (r#"{"mount":""}"#, &[("mount", "")], true),
+        (r#"{"mount":""}"#, &[("mount", "/")], false),
+        (r#"{"":"x"}"#, &[("", "x")], true),
+        (r#"{"":"x"}"#, &[("mount", "x")], false),
+        // a repeated key parses: the LAST one wins
+        (r#"{"a":"1","a":"2"}"#, &[("a", "2")], true),
+        (r#"{"a":"1","a":"2"}"#, &[("a", "1")], false),
+        // the SSL form the UI builds
+        (
+            r#"{"subject":"example.com"}"#,
+            &[("subject", "example.com"), ("port", "443")],
+            true,
+        ),
+    ];
+    for (filter, pairs, expected) in table {
+        assert_eq!(
+            matches(Some(filter), &labels(pairs)),
+            *expected,
+            "{filter:?} against {pairs:?}"
+        );
+    }
+}
+
+/// VEZHA-109: an unparsable filter matches NOTHING (it used to match everything).
+#[test]
+fn a_filter_that_does_not_parse_matches_no_label_set() {
     for broken in [
         "not json",
         "",
+        " ",
         "[]",
         r#"["mount","/"]"#,
         "null",
+        "true",
+        "1",
+        r#""mount=/""#,
+        "mount=/",
         r#"{"core": 1}"#,
         r#"{"core": null}"#,
         r#"{"core": ["a"]}"#,
+        r#"{"core": {"a":"b"}}"#,
+        r#"{"core": true}"#,
         r#"{"mount":"/"#,
+        "{broken",
+        "{\"mount\":\"/\"}}",
+        "{\"mount\":\"/\"} trailing",
+        "{'mount':'/'}",
+        "{\"mount\":\"/\",}",
+        "\0",
+        "{\"mount\":\"/\0",
     ] {
+        for set in [
+            labels(&[]),
+            labels(&[("mount", "/data")]),
+            labels(&[("mount", "/")]),
+        ] {
+            assert!(
+                !matches(Some(broken), &set),
+                "{broken:?} must fail closed, matched {set:?}"
+            );
+        }
+    }
+}
+
+/// Collects what is logged at warn level or above on THIS thread (the tests that use it run
+/// on a current-thread runtime or none, so the whole call is on it).
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> LogBuffer {
+        self.clone()
+    }
+}
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+    /// Lines about a malformed dimension filter.
+    fn malformed_filter_lines(&self) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|line| line.contains("malformed dimension filter"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (buffer, tracing::subscriber::set_default(subscriber))
+}
+
+/// VEZHA-109: a rule whose filter does not parse is logged ONCE per rule id however many
+/// samples it sees, a second rule gets its own line, and nothing user-supplied (the filter
+/// text, a label value) is in the line.
+#[test]
+fn a_malformed_filter_is_logged_once_per_rule_id_and_without_values() {
+    let (log, _guard) = capture_warnings();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let secret_labels = labels(&[("mount", "label-value-secret")]);
+    for _ in 0..500 {
+        assert!(!matches_dimension_filter(
+            first,
+            Some("{broken filter-text-secret"),
+            &secret_labels
+        ));
+    }
+    assert_eq!(log.malformed_filter_lines().len(), 1, "{}", log.text());
+    assert!(log.text().contains(&first.to_string()));
+
+    assert!(!matches_dimension_filter(second, Some("[]"), &secret_labels));
+    assert!(!matches_dimension_filter(second, Some("[]"), &secret_labels));
+    assert_eq!(log.malformed_filter_lines().len(), 2, "{}", log.text());
+    assert!(log.text().contains(&second.to_string()));
+
+    let text = log.text();
+    assert!(!text.contains("label-value-secret"), "{text}");
+    assert!(!text.contains("filter-text-secret"), "{text}");
+}
+
+/// A valid filter, a missing one and the empty object never log.
+#[test]
+fn valid_filters_are_never_logged() {
+    let (log, _guard) = capture_warnings();
+    let id = Uuid::new_v4();
+    for filter in [None, Some("{}"), Some(r#"{"mount":"/"}"#), Some(r#"{"mount":""}"#)] {
+        matches_dimension_filter(id, filter, &labels(&[("mount", "/")]));
+    }
+    assert_eq!(log.text(), "");
+}
+
+/// The once-per-rule memory is bounded: past the cap a new rule id is not remembered, one
+/// overflow line is allowed, and an id remembered before still counts as seen.
+#[test]
+fn the_memory_of_logged_filters_is_bounded() {
+    let mut reported = std::collections::HashSet::new();
+    let mut overflowed = false;
+    let ids: Vec<Uuid> = (0..MAX_REPORTED_MALFORMED_FILTERS + 5)
+        .map(|_| Uuid::new_v4())
+        .collect();
+    for id in &ids[..MAX_REPORTED_MALFORMED_FILTERS] {
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::First
+        );
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::Seen
+        );
+    }
+    assert_eq!(
+        track_malformed_filter(&mut reported, &mut overflowed, ids[MAX_REPORTED_MALFORMED_FILTERS]),
+        MalformedFilterReport::Overflow
+    );
+    for id in &ids[MAX_REPORTED_MALFORMED_FILTERS..] {
+        assert_eq!(
+            track_malformed_filter(&mut reported, &mut overflowed, *id),
+            MalformedFilterReport::OverflowSeen
+        );
+    }
+    assert_eq!(
+        track_malformed_filter(&mut reported, &mut overflowed, ids[0]),
+        MalformedFilterReport::Seen
+    );
+    assert_eq!(reported.len(), MAX_REPORTED_MALFORMED_FILTERS);
+}
+
+/// The filters the routes accept. Each also parses in the evaluator, and an accepted filter
+/// that selects something does so exactly as the regression table above says.
+#[test]
+fn validate_dimension_filter_accepts_the_valid_forms() {
+    let long_value = format!(r#"{{"cmdline":"{}"}}"#, "x".repeat(MAX_FILTER_VALUE_BYTES));
+    let long_key = format!(r#"{{"{}":"v"}}"#, "k".repeat(MAX_FILTER_KEY_BYTES));
+    let sixteen = format!(
+        "{{{}}}",
+        (0..MAX_FILTER_KEYS)
+            .map(|i| format!(r#""k{i}":"v{i}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for ok in [
+        "{}",
+        " {} ",
+        r#"{"mount":"/"}"#,
+        r#"{"mount":"/","fstype":"ext4"}"#,
+        " {\"mount\" : \"/\"}\n",
+        "{\n  \"mount\": \"/\",\n  \"fstype\": \"ext4\"\n}",
+        r#"{"mount":"/mnt/my disk"}"#,
+        r#"{"mount":" padded value "}"#,
+        r#"{"точка":"/дані"}"#,
+        r#"{"subject":"例え.jp"}"#,
+        r#"{"mount":"C:\\data"}"#,
+        r#"{"a":"x\u0041"}"#,
+        r#"{"cmdline":"/usr/sbin/mysqld"}"#,
+        r#"{"subject":"example.com"}"#,
+        long_value.as_str(),
+        long_key.as_str(),
+        sixteen.as_str(),
+    ] {
+        assert_eq!(validate_dimension_filter(ok), Ok(()), "{ok:?}");
         assert!(
-            matches_dimension_filter(Some(broken), &labels(&[("mount", "/data")])),
-            "{broken:?} must fail open"
+            serde_json::from_str::<HashMap<String, String>>(ok).is_ok(),
+            "{ok:?} must parse in the evaluator"
+        );
+    }
+}
+
+#[test]
+fn validate_dimension_filter_rejects_the_malformed_forms() {
+    let too_long_value = format!(r#"{{"cmdline":"{}"}}"#, "x".repeat(MAX_FILTER_VALUE_BYTES + 1));
+    let too_long_key = format!(r#"{{"{}":"v"}}"#, "k".repeat(MAX_FILTER_KEY_BYTES + 1));
+    let too_many = format!(
+        "{{{}}}",
+        (0..=MAX_FILTER_KEYS)
+            .map(|i| format!(r#""k{i}":"v{i}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let very_long = format!(r#"{{"mount":"{}"}}"#, "a".repeat(MAX_FILTER_JSON_BYTES));
+    let table: Vec<(&str, &str)> = vec![
+        // not a string map
+        ("", "must be a JSON object"),
+        (" ", "must be a JSON object"),
+        ("not json", "must be a JSON object"),
+        ("mount=/", "must be a JSON object"),
+        ("mount=/,fstype=ext4", "must be a JSON object"),
+        ("[]", "must be a JSON object"),
+        (r#"["mount","/"]"#, "must be a JSON object"),
+        ("null", "must be a JSON object"),
+        ("true", "must be a JSON object"),
+        ("1", "must be a JSON object"),
+        (r#""mount=/""#, "must be a JSON object"),
+        (r#"{"core": 1}"#, "must be a JSON object"),
+        (r#"{"core": null}"#, "must be a JSON object"),
+        (r#"{"core": ["a"]}"#, "must be a JSON object"),
+        (r#"{"core": {"a":"b"}}"#, "must be a JSON object"),
+        (r#"{"mount":"/"#, "must be a JSON object"),
+        ("{broken", "must be a JSON object"),
+        (r#"{"mount":"/"} trailing"#, "must be a JSON object"),
+        (r#"{"mount":"/",}"#, "must be a JSON object"),
+        ("{'mount':'/'}", "must be a JSON object"),
+        ("\0", "must be a JSON object"),
+        // empty key, empty value, whitespace
+        (r#"{"":"x"}"#, "empty key"),
+        (r#"{" ":"x"}"#, "empty key"),
+        (r#"{"\t":"x"}"#, "empty key"),
+        (r#"{"mount":""}"#, "empty value"),
+        (r#"{"mount":"   "}"#, "empty value"),
+        (r#"{"mount":"\n"}"#, "empty value"),
+        (r#"{" mount":"/"}"#, "leading or trailing whitespace"),
+        (r#"{"mount ":"/"}"#, "leading or trailing whitespace"),
+        // repeated key, even with the same value
+        (r#"{"a":"1","a":"2"}"#, "repeats a key"),
+        (r#"{"a":"1","a":"1"}"#, "repeats a key"),
+        // NUL and other control characters, in a key or a value
+        (r#"{"mount":"/\u0000"}"#, "control character"),
+        (r#"{"mo\u0000unt":"/"}"#, "control character"),
+        (r#"{"mount":"/\u001b[31m"}"#, "control character"),
+        (r#"{"mount":"a\nb"}"#, "control character"),
+        // size
+        (too_long_value.as_str(), "too long"),
+        (too_long_key.as_str(), "too long"),
+        (too_many.as_str(), "too many keys"),
+        (very_long.as_str(), "too long"),
+    ];
+    for (bad, reason) in table {
+        let err = validate_dimension_filter(bad)
+            .expect_err(&format!("{:?} must be rejected", &bad[..bad.len().min(60)]));
+        assert!(
+            err.contains(reason),
+            "{:?}: expected {reason:?}, got {err:?}",
+            &bad[..bad.len().min(60)]
+        );
+    }
+}
+
+/// What the routes reject the evaluator never selects with: a rejected filter is either
+/// unparsable (matches nothing) or, when it parses (empty key and so on), can match only a
+/// label set that spells the same odd key and value, never "everything".
+#[test]
+fn a_filter_the_routes_reject_never_selects_an_unrelated_label_set() {
+    let unrelated = labels(&[("mount", "/data"), ("device", "sda1")]);
+    for bad in [
+        r#"{"":"x"}"#,
+        r#"{" ":"x"}"#,
+        r#"{"mount":""}"#,
+        r#"{"mount":"   "}"#,
+        r#"{" mount":"/data"}"#,
+        r#"{"a":"1","a":"2"}"#,
+        r#"{"mount":"/\u0000"}"#,
+        "",
+        "mount=/",
+        "[]",
+    ] {
+        assert!(validate_dimension_filter(bad).is_err(), "{bad:?}");
+        assert!(
+            !matches(Some(bad), &unrelated),
+            "{bad:?} selected an unrelated label set"
         );
     }
 }
@@ -1325,7 +1680,8 @@ async fn a_rule_matching_several_label_sets_reports_the_last_breaching_one_not_t
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_all() {
+async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_none() {
+    let (log, _guard) = capture_warnings();
     let w = world().await;
     let mut filtered = w
         .rule("disk.used_pct", "Above", Some(80), None, 300, None)
@@ -1356,13 +1712,50 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_al
         "`/` is not `/data`"
     );
 
-    // the same data against a filter that does not parse: the rule fires
+    assert_eq!(log.malformed_filter_lines().len(), 0);
+
+    // the same data against a STORED filter that does not parse (VEZHA-109: fail closed): no
+    // label set fires, and the rule is reported once however many samples it sees
     filtered.dimension_filter_json = Some("{broken".to_string());
-    for seq in 4..=6u64 {
+    for seq in 4..=9u64 {
         let telemetry = w.telemetry(
             "server_id",
             seq,
-            &[("disk.used_pct", &[("mount", "/")], 99.0)],
+            &[
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+            ],
+        );
+        evaluate(
+            &w.biz,
+            &w.met,
+            &mut redis,
+            &w.client,
+            &telemetry,
+            std::slice::from_ref(&filtered),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        0,
+        "a malformed filter matches no label set"
+    );
+    let lines = log.malformed_filter_lines();
+    assert_eq!(lines.len(), 1, "once per rule id, not per sample: {lines:?}");
+    assert!(lines[0].contains(&filtered.id.to_string()), "{lines:?}");
+
+    // the same rule with a valid filter fires on the label set it names
+    filtered.dimension_filter_json = Some(r#"{"mount":"/data"}"#.to_string());
+    for seq in 10..=12u64 {
+        let telemetry = w.telemetry(
+            "server_id",
+            seq,
+            &[
+                ("disk.used_pct", &[("mount", "/")], 99.0),
+                ("disk.used_pct", &[("mount", "/data")], 99.0),
+            ],
         );
         evaluate(
             &w.biz,
@@ -1376,6 +1769,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_al
         .unwrap();
     }
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    assert_eq!(log.malformed_filter_lines().len(), 1);
 }
 
 #[tokio::test]
