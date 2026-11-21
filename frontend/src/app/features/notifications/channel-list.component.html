@@ -116,7 +116,12 @@
           </div>
           @if (!channel.verified && channel.type === 'Email') {
             <div class="verify-section">
-              @if (verifyingChannelId === channel.id) {
+              @if (isLocked(channel.id)) {
+                <p class="verify-locked" role="status">
+                  <span nz-icon nzType="lock"></span>
+                  {{ 'notifications.limit.lockedNote' | translate }}
+                </p>
+              } @else if (verifyingChannelId === channel.id) {
                 <div class="otp-row">
                   <input nz-input
                          [(ngModel)]="otpCode"
