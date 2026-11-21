@@ -64,6 +64,8 @@ mod docker_input_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
 #[cfg(test)]
+mod fail_silent_tests;
+#[cfg(test)]
 mod fake_agent;
 #[cfg(test)]
 mod grpc_ingress_tests;
@@ -4365,28 +4367,7 @@ async fn serve_metrics(
     let agent_count = state.agent_hub.connected_count().await;
     state.metrics.connected_agents.set(agent_count as i64);
 
-    // Update DB-derived gauges
-    if let Some(ref pool) = state.business_db {
-        if let Ok(client) = pool.get().await {
-            if let Ok(row) = client
-                .query_one(
-                    "SELECT \
-                     (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
-                     (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
-                     (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
-                    &[],
-                )
-                .await
-            {
-                let servers: i64 = row.get("servers");
-                let clusters: i64 = row.get("clusters");
-                let users: i64 = row.get("users");
-                state.metrics.total_servers.set(servers);
-                state.metrics.total_clusters.set(clusters);
-                state.metrics.total_users.set(users);
-            }
-        }
-    }
+    refresh_db_gauges(&state).await;
 
     let body = state.metrics.encode();
     Ok((
@@ -4397,6 +4378,50 @@ async fn serve_metrics(
         )],
         body,
     ))
+}
+
+/// Update the DB-derived gauges of `/metrics` from the business database (no database, no
+/// update). A scrape that cannot read them (VEZHA-214: the pool has no connection or the
+/// statement fails) keeps serving, as before, the LAST values of the gauges, and now says so:
+/// `vezha_db_up` is 0 while they are stale and 1 when the last scrape could read them. The
+/// existing gauges keep their names and values. The first failure after a good scrape is
+/// logged once at warn, and the recovery at info, not one line per scrape of an outage.
+async fn refresh_db_gauges(state: &AppState) {
+    let Some(ref pool) = state.business_db else {
+        return;
+    };
+    let read = async {
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| format!("pool: 0x{:08X}", e.code))?;
+        let row = client
+            .query_one(
+                "SELECT \
+                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
+                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
+                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("query: {e}"))?;
+        Ok::<(i64, i64, i64), String>((row.get("servers"), row.get("clusters"), row.get("users")))
+    };
+    match read.await {
+        Ok((servers, clusters, users)) => {
+            state.metrics.total_servers.set(servers);
+            state.metrics.total_clusters.set(clusters);
+            state.metrics.total_users.set(users);
+            if state.metrics.db_up.set(1) == 0 {
+                info!("metrics: the database answers again; the gauges are fresh");
+            }
+        }
+        Err(cause) => {
+            if state.metrics.db_up.set(0) != 0 {
+                warn!(%cause, "metrics: the database could not be read; serving the last gauges (vezha_db_up 0)");
+            }
+        }
+    }
 }
 
 async fn metrics_empty() -> (StatusCode, &'static str) {
@@ -10832,6 +10857,13 @@ fn default_prometheus_minutes() -> i64 {
     5
 }
 
+/// Is `presented` the configured static scrape token? An empty configured token never matches
+/// (an unset-looking variable must not let an empty bearer in), and the comparison has no early
+/// exit on the first differing byte (`constant_time_eq`, VEZHA-214: it was a plain `==`).
+fn is_static_prometheus_token(configured: &str, presented: &str) -> bool {
+    !configured.is_empty() && constant_time_eq(configured.as_bytes(), presented.as_bytes())
+}
+
 /// Authenticate for Prometheus endpoints.
 /// Supports both OIDC tokens and static Prometheus bearer tokens.
 /// For static tokens, the user_id in the URL path is trusted (the token just proves the
@@ -10846,7 +10878,7 @@ async fn require_prometheus_auth(
 
     // Check if this is a static Prometheus token
     if let Ok(static_token) = std::env::var("PROMETHEUS_BEARER_TOKEN") {
-        if !static_token.is_empty() && token == static_token {
+        if is_static_prometheus_token(&static_token, token) {
             // Static token matches — return a synthetic admin auth context
             // The caller is responsible for scoping by user_id / server_id in the URL
             return Ok(AuthContext {
@@ -13194,7 +13226,53 @@ async fn write_audit_log(
     .await;
 
     if let Err(e) = result {
-        warn!(%e, %action, "audit_log write failed on primary connection");
+        record_audit_write_failure(action, &format!("insert failed: {e}"));
+    }
+}
+
+/// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,
+/// the running total is in the line) and logged at ERROR, so a gap in the audit trail is
+/// visible to an operator instead of silent. Never fails the request or the session that asked
+/// for the row, and never carries the row's content (the metadata of a terminal row is the
+/// typed command line): only the action, the cause and the count. `cause` must not hold
+/// content either: it is the pool's message or the database's own error text.
+fn record_audit_write_failure(action: &str, cause: &str) {
+    let total = metrics::audit_write_failures().inc() + 1;
+    error!(%action, %cause, failures_total = total, "audit row NOT written");
+}
+
+/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
+/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
+/// not connect dropped them without a trace. Now that failure is recorded like a failed
+/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+async fn write_audit_log_on_pool(
+    pool: &PgPool,
+    cluster_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<Uuid>,
+    metadata_json: Option<&str>,
+    ip: Option<&str>,
+) {
+    match pool.get().await {
+        Ok(db) => {
+            write_audit_log(
+                &db,
+                cluster_id,
+                actor_id,
+                action,
+                resource_type,
+                resource_id,
+                metadata_json,
+                ip,
+            )
+            .await;
+        }
+        Err(e) => record_audit_write_failure(
+            action,
+            &format!("no database connection (code 0x{:08X})", e.code),
+        ),
     }
 }
 
@@ -14209,10 +14287,25 @@ fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
+/// The effective license level of a server for DISPLAY: `None` for "no active license" and, as
+/// before, for a lookup that failed (an absent value is shown as "no data"). A gate that
+/// decides on the level must tell the two apart: [`try_effective_license_level`].
 async fn resolve_effective_license_level(
     client: &tokio_postgres::Client,
     server_id: Uuid,
 ) -> Option<String> {
+    try_effective_license_level(client, server_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The effective license level of a server: `Ok(None)` when no license is active (the server
+/// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
+async fn try_effective_license_level(
+    client: &tokio_postgres::Client,
+    server_id: Uuid,
+) -> Result<Option<String>, tokio_postgres::Error> {
     let row = client
         .query_opt(
             "SELECT l.level FROM server_license_assignments sla \
@@ -14226,9 +14319,8 @@ async fn resolve_effective_license_level(
              ORDER BY sla.activates_at DESC LIMIT 1",
             &[&server_id],
         )
-        .await
-        .ok()?;
-    row.map(|r| r.get::<_, String>("level"))
+        .await?;
+    Ok(row.map(|r| r.get::<_, String>("level")))
 }
 
 fn server_to_response(server: &Server) -> ServerResponse {
@@ -15869,6 +15961,10 @@ fn validate_report_id(s: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Code of the 503 `require_total_license` answers when it cannot read the license level
+/// (VEZHA-214); the next free code of the 0x000D family.
+const ERR_LICENSE_LEVEL_UNAVAILABLE: u64 = 0x000D0047;
+
 async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), ApiError> {
     let Some(ref pool) = state.business_db else {
         // In-memory store is used in dev/tests only; skip enforcement.
@@ -15876,9 +15972,18 @@ async fn require_total_license(state: &AppState, server_id: Uuid) -> Result<(), 
     };
     let client_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*client_guard;
-    let level = resolve_effective_license_level(client, server_id)
-        .await
-        .unwrap_or_else(|| "Free".to_string());
+    // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
+    // the outage contract, not a 403 that tells a licensed user the license is missing
+    let level = match try_effective_license_level(client, server_id).await {
+        Ok(level) => level.unwrap_or_else(|| "Free".to_string()),
+        Err(err) => {
+            warn!(%server_id, error = %err, "license level lookup failed; answering 503");
+            return Err(ApiError::service_unavailable(
+                ERR_LICENSE_LEVEL_UNAVAILABLE,
+                "license level temporarily unavailable",
+            ));
+        }
+    };
     if level == "Total" {
         Ok(())
     } else {
@@ -16315,19 +16420,17 @@ async fn ws_terminal(
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalOpen",
-                        "Server",
-                        Some(server_id),
-                        Some(&open_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalOpen",
+                    "Server",
+                    Some(server_id),
+                    Some(&open_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
             run_ws_with_session_watchdog(
                 watchdog_state,
@@ -16338,19 +16441,17 @@ async fn ws_terminal(
             .await;
             let close_meta = serde_json::json!({"user_email": &user_email}).to_string();
             if let Some(ref pool) = biz_pool {
-                if let Ok(db) = pool.get().await {
-                    write_audit_log(
-                        &db,
-                        cluster_uuid,
-                        user_id,
-                        "TerminalClose",
-                        "Server",
-                        Some(server_id),
-                        Some(&close_meta),
-                        ip.as_deref(),
-                    )
-                    .await;
-                }
+                write_audit_log_on_pool(
+                    pool,
+                    cluster_uuid,
+                    user_id,
+                    "TerminalClose",
+                    "Server",
+                    Some(server_id),
+                    Some(&close_meta),
+                    ip.as_deref(),
+                )
+                .await;
             }
         }
     }))
@@ -16456,19 +16557,17 @@ impl TerminalAuditCtx {
             })
             .to_string();
 
-            if let Ok(db) = pool.get().await {
-                write_audit_log(
-                    &db,
-                    cluster_id,
-                    user_id,
-                    "TerminalCommand",
-                    "Server",
-                    Some(server_id),
-                    Some(&metadata),
-                    ip.as_deref(),
-                )
-                .await;
-            }
+            write_audit_log_on_pool(
+                &pool,
+                cluster_id,
+                user_id,
+                "TerminalCommand",
+                "Server",
+                Some(server_id),
+                Some(&metadata),
+                ip.as_deref(),
+            )
+            .await;
         });
     }
 
@@ -18272,8 +18371,9 @@ fn agent_reply_accepted(reply: &serde_json::Value) -> bool {
 /// shape of the terminal rows: `resource_type` "Server", `resource_id` the
 /// server, the client IP, small JSON metadata. Written under the cluster of
 /// the server (the value `verify_server_*` returned), never the path's. A
-/// failed write is only logged (like every other audit row of this API), so the
-/// action the user asked for is never failed by it; with no business database
+/// failed write is counted and logged at ERROR (like every other audit row of this API,
+/// `record_audit_write_failure`), so the action the user asked for is never failed by it
+/// and the gap is not silent; with no business database
 /// (the in-memory store) nothing is written.
 async fn audit_server_write(
     state: &AppState,
@@ -18287,16 +18387,9 @@ async fn audit_server_write(
     let Some(ref pool) = state.business_db else {
         return;
     };
-    let db = match pool.get().await {
-        Ok(db) => db,
-        Err(e) => {
-            warn!(code = e.code, error = %e.message, %action, "audit_log write skipped: no database connection");
-            return;
-        }
-    };
     let ip = extract_client_ip(headers);
-    write_audit_log(
-        &db,
+    write_audit_log_on_pool(
+        pool,
         cluster_id,
         auth.user_id,
         action,

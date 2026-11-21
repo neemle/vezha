@@ -635,6 +635,136 @@ async fn db_one_outage_answers_503_with_retry_after_whichever_lookup_meets_it() 
     }
 }
 
+/// VEZHA-214: `/metrics` keeps serving when the gauge statement fails and says the gauges are
+/// stale (`vezha_db_up 0`) with the last values still under their own names; the next good
+/// scrape says `vezha_db_up 1` again. (The statement fails by a lock on `servers` plus the
+/// pool's 500 ms `statement_timeout`: the lookups of the authentication use `app_users`, so the
+/// request itself is still authenticated.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_metrics_keep_serving_and_say_so_while_the_gauges_cannot_be_read() {
+    let world = World::new().await;
+    let token = world.token(&world.fx.platform_admin);
+    let fresh = world.get(METRICS_ROUTE, &token).await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text());
+    assert!(fresh.text().contains("vezha_db_up 1"), "{}", fresh.text());
+    let users_line = fresh
+        .text()
+        .lines()
+        .find(|line| line.starts_with("vezha_total_users "))
+        .expect("the users gauge")
+        .to_string();
+
+    world
+        .pool()
+        .get()
+        .await
+        .expect("healthy pool")
+        .batch_execute("SET statement_timeout = '500ms'")
+        .await
+        .expect("set the statement timeout");
+    world
+        .direct
+        .batch_execute("BEGIN; LOCK TABLE servers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock servers");
+    let stale = world.get(METRICS_ROUTE, &token).await;
+    world
+        .direct
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("release the lock");
+    assert_eq!(
+        stale.status,
+        StatusCode::OK,
+        "still served: {}",
+        stale.text()
+    );
+    let text = stale.text();
+    assert!(text.contains("vezha_db_up 0"), "{text}");
+    for gauge in [
+        "vezha_connected_agents",
+        "vezha_total_servers",
+        "vezha_total_clusters",
+    ] {
+        assert!(text.contains(gauge), "{gauge} keeps its name: {text}");
+    }
+    assert!(
+        text.contains(&users_line),
+        "the last value is served: {text}"
+    );
+
+    let healed = world.get(METRICS_ROUTE, &token).await;
+    assert_eq!(healed.status, StatusCode::OK, "{}", healed.text());
+    assert!(healed.text().contains("vezha_db_up 1"), "{}", healed.text());
+}
+
+/// VEZHA-214: the Total-license gate against the real database. No active license is still Free
+/// (a 403, `0x000D0032`); a level lookup that FAILS (the table is locked, the statement times
+/// out) and a connection that is lost are 503s of the outage contract, never that 403; the gate
+/// decides as before once the database answers.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_license_that_cannot_be_read_is_503_and_no_license_is_still_free() {
+    let world = World::new().await;
+    let state = &world.app.state;
+    let server = Uuid::new_v4();
+    let shape = |err: ApiError| (err.status, err.code);
+    let decided = (StatusCode::FORBIDDEN, 0x000D_0032);
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("Free")
+        ),
+        decided
+    );
+
+    world
+        .pool()
+        .get()
+        .await
+        .expect("healthy pool")
+        .batch_execute("SET statement_timeout = '500ms'")
+        .await
+        .expect("set the statement timeout");
+    world
+        .direct
+        .batch_execute("BEGIN; LOCK TABLE server_license_assignments IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock the assignments");
+    let failed = require_total_license(state, server).await;
+    world
+        .direct
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("release the lock");
+    assert_eq!(
+        shape(failed.expect_err("a failed lookup is not Free")),
+        (StatusCode::SERVICE_UNAVAILABLE, 0x000D_0047)
+    );
+
+    world.endpoint.cut();
+    wait_until_closed(&world.pool()).await;
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("no connection")
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001)
+    );
+    world.endpoint.restore();
+    assert_eq!(
+        shape(
+            require_total_license(state, server)
+                .await
+                .expect_err("Free again")
+        ),
+        decided
+    );
+}
+
 /// A user the database does not know yet is created by the first lookup, which
 /// is a write; a database that fails in the middle of that request fails the
 /// write, the request is refused (500 from the first lookup) and nothing is

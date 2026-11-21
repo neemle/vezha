@@ -1,0 +1,351 @@
+//! The fail-silent paths of the auth family (VEZHA-214), in the plain tier (a fake database, no
+//! server, every `cargo test`):
+//!
+//! * the terminal audit rows (open, close, typed command) used to be written only
+//!   `if let Ok(db) = pool.get().await`: a pool that could not connect dropped them without a
+//!   trace, and a failed insert only warned. Both are now COUNTED and logged at ERROR, never
+//!   fail the session, and never carry the row's content (the typed command line);
+//! * `require_total_license` turned a failed level lookup into "Free" and answered a 403 that
+//!   says the license is missing: it answers a 503 now;
+//! * `/metrics` keeps serving the last gauges on a database error and says so (`vezha_db_up`);
+//! * the static scrape token is compared in constant time.
+//!
+//! The database tier (the same paths against the real Postgres through the fault endpoint, and
+//! the `/metrics` route) is in `auth_db_outage_tests`.
+
+use super::auth_db_outage_tests::capture_warnings;
+use super::db_fault_harness::FaultyPostgres;
+use super::http_harness::TestApp;
+use super::*;
+
+/// A line of a typed command that must never reach a log: it stands for a secret typed at a
+/// prompt (the terminal audit stores whatever is typed, see VEZHA-138).
+const SECRET: &str = "hunter2-typed-at-a-sudo-prompt";
+
+fn failures() -> u64 {
+    metrics::audit_write_failures().get()
+}
+
+async fn wait_until_closed(pool: &PgPool) {
+    for _ in 0..500 {
+        if pool.client.read().await.is_closed() {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    panic!("the pool's connection did not close");
+}
+
+async fn cut_pool(fake: &FaultyPostgres) -> PgPool {
+    let pool = PgPool::new(fake.url(), "fail-silent-test").await.unwrap();
+    fake.cut();
+    wait_until_closed(&pool).await;
+    assert!(
+        pool.get().await.is_err(),
+        "premise: the pool cannot get a client"
+    );
+    pool
+}
+
+/// The terminal rows used to vanish when the pool had no connection. Now each is counted and
+/// logged at ERROR with the action, the cause and the running total, and the caller just
+/// returns (the session goes on); the metadata (the typed line) is nowhere in the log.
+#[tokio::test]
+async fn a_terminal_row_that_cannot_get_a_connection_is_counted_and_logged_without_content() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = cut_pool(&fake).await;
+    let (log, _guard) = capture_warnings();
+    let before = failures();
+    for action in ["TerminalOpen", "TerminalCommand", "TerminalClose"] {
+        let metadata = serde_json::json!({"command": SECRET, "user_email": "op@vezha.test"});
+        write_audit_log_on_pool(
+            &pool,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            action,
+            "Server",
+            Some(Uuid::new_v4()),
+            Some(&metadata.to_string()),
+            Some("192.0.2.1"),
+        )
+        .await;
+    }
+    assert!(
+        failures() >= before + 3,
+        "each of the three rows was counted ({before} -> {})",
+        failures()
+    );
+    let log = log.text();
+    for action in ["TerminalOpen", "TerminalCommand", "TerminalClose"] {
+        assert!(
+            log.lines().any(|line| line.contains("ERROR")
+                && line.contains(action)
+                && line.contains("audit row NOT written")
+                && line.contains("no database connection")
+                && line.contains("0x00090001")
+                && line.contains("failures_total=")),
+            "{action} is logged at ERROR with its cause and the count: {log}"
+        );
+    }
+    assert!(
+        !log.contains(SECRET) && !log.contains("op@vezha.test") && !log.contains("192.0.2.1"),
+        "no content of the row in the log: {log}"
+    );
+}
+
+/// A connected pool whose INSERT fails (the fake database fails every statement): counted and
+/// logged at ERROR as well, no content, nothing raised.
+#[tokio::test]
+async fn a_terminal_row_whose_insert_fails_is_counted_and_logged_without_content() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "fail-silent-test").await.unwrap();
+    let (log, _guard) = capture_warnings();
+    let before = failures();
+    let metadata = serde_json::json!({"command": SECRET}).to_string();
+    write_audit_log_on_pool(
+        &pool,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "TerminalCommand",
+        "Server",
+        Some(Uuid::new_v4()),
+        Some(&metadata),
+        None,
+    )
+    .await;
+    assert!(failures() > before, "the failed insert is counted");
+    let log = log.text();
+    assert!(
+        log.lines().any(|line| line.contains("ERROR")
+            && line.contains("TerminalCommand")
+            && line.contains("insert failed")
+            && line.contains("failures_total=")),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "no content in the log: {log}");
+}
+
+/// The typed-command writer is a spawned task: with a pool that cannot connect it counts and
+/// logs, the terminal's state is untouched and keeps taking lines (the session is not failed).
+#[tokio::test]
+async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = cut_pool(&fake).await;
+    let (log, _guard) = capture_warnings();
+    let before = failures();
+    let mut audit = TerminalAuditCtx {
+        pool: Some(pool),
+        cluster_id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        server_id: Uuid::new_v4(),
+        ip: None,
+        user_email: "op@vezha.test".to_string(),
+        cmd_buf: String::new(),
+        in_escape: false,
+    };
+    for _ in 0..2 {
+        audit.ingest(format!("echo {SECRET}\r").as_bytes());
+        audit.flush_command();
+    }
+    for _ in 0..500 {
+        if failures() >= before + 2 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert!(failures() >= before + 2, "both lines were counted");
+    assert!(audit.cmd_buf.is_empty(), "the terminal's buffer is its own");
+    audit.ingest(b"ls\r");
+    assert_eq!(audit.cmd_buf.trim(), "ls", "the session keeps taking lines");
+    assert!(!log.text().contains(SECRET), "no content in the log");
+}
+
+/// The three terminal rows and the server-write rows all go through the counting helper; a
+/// source check, because nothing in a run would notice one of them going back to
+/// `if let Ok(db) = pool.get()`.
+#[test]
+fn every_terminal_audit_site_uses_the_counting_helper() {
+    let main = include_str!("main.rs").replace("\r\n", "\n");
+    for action in [
+        "\"TerminalOpen\"",
+        "\"TerminalClose\"",
+        "\"TerminalCommand\"",
+    ] {
+        let at = main
+            .find(&format!("{action},\n"))
+            .unwrap_or_else(|| panic!("{action} is written somewhere"));
+        let before = &main[at.saturating_sub(260)..at];
+        assert!(
+            before.contains("write_audit_log_on_pool("),
+            "{action} must be written through write_audit_log_on_pool: {before}"
+        );
+    }
+    assert!(
+        !main.contains("if let Ok(db) = pool.get().await {\n                write_audit_log("),
+        "no `if let Ok(db) = pool.get()` around write_audit_log any more"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// require_total_license
+// ---------------------------------------------------------------------------
+
+fn state_with(pool: PgPool, base: &AppState) -> AppState {
+    let mut state = base.clone();
+    state.business_db = Some(pool);
+    state
+}
+
+/// A license level that cannot be READ is not Free: a pool that cannot connect and a lookup that
+/// fails both answer the 503 of the outage contract (the first with the pool's code, the second
+/// with the license code), never the 403 `0x000D0032` that tells a licensed user the license is
+/// missing. The body says nothing of the database.
+#[tokio::test]
+async fn a_license_level_that_cannot_be_read_answers_503_not_free() {
+    let app = TestApp::in_memory().await;
+    let server = Uuid::new_v4();
+
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "license-test").await.unwrap();
+    let state = state_with(pool, &app.state);
+    let err = require_total_license(&state, server)
+        .await
+        .expect_err("a failing lookup must not pass, nor be Free");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, 0x000D_0047);
+    assert_eq!(err.message, "license level temporarily unavailable");
+    assert_ne!(
+        err.code, 0x000D_0032,
+        "not the Free / missing-license answer"
+    );
+    let response = err.into_response();
+    assert_eq!(
+        response.headers().get("retry-after").map(|v| v.as_bytes()),
+        Some(&b"5"[..])
+    );
+
+    let cut = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = cut_pool(&cut).await;
+    let state = state_with(pool, &app.state);
+    let err = require_total_license(&state, server)
+        .await
+        .expect_err("no connection");
+    assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, 0x0009_0001);
+}
+
+// ---------------------------------------------------------------------------
+// the static scrape token
+// ---------------------------------------------------------------------------
+
+/// The comparison of the static `PROMETHEUS_BEARER_TOKEN`: equal passes; an empty configured
+/// token matches nothing (not even an empty presented one); a token that differs in the first
+/// byte, the last byte, or length does not. (`constant_time_eq` itself is tested in
+/// `enrolment_otp_tests`; that `require_prometheus_auth` goes through this function is pinned
+/// below.)
+#[test]
+fn the_static_scrape_token_is_compared_with_the_helper() {
+    assert!(is_static_prometheus_token("s3cr3t-scrape", "s3cr3t-scrape"));
+    assert!(
+        !is_static_prometheus_token("", ""),
+        "an empty token matches nothing"
+    );
+    assert!(!is_static_prometheus_token("", "anything"));
+    assert!(!is_static_prometheus_token("s3cr3t-scrape", ""));
+    assert!(
+        !is_static_prometheus_token("s3cr3t-scrape", "s3cr3t-scrapE"),
+        "last byte"
+    );
+    assert!(
+        !is_static_prometheus_token("s3cr3t-scrape", "x3cr3t-scrape"),
+        "first byte"
+    );
+    assert!(
+        !is_static_prometheus_token("s3cr3t-scrape", "s3cr3t-scrap"),
+        "shorter"
+    );
+    assert!(
+        !is_static_prometheus_token("s3cr3t-scrape", "s3cr3t-scrape!"),
+        "longer"
+    );
+}
+
+/// The route's auth goes through that function, and the helper it uses is `constant_time_eq`:
+/// the plain `==` on the token is gone. A source check (a timing difference could not be
+/// observed on a loopback test, as for the enrolment code).
+#[test]
+fn the_scrape_auth_does_not_compare_the_token_with_a_plain_equals() {
+    let main = include_str!("main.rs").replace("\r\n", "\n");
+    let start = main
+        .find("async fn require_prometheus_auth(")
+        .expect("require_prometheus_auth exists");
+    let end = start + main[start..].find("\n}\n").expect("end of the function");
+    let body = &main[start..end];
+    assert!(
+        body.contains("is_static_prometheus_token(&static_token, token)"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("token == static_token") && !body.contains("static_token =="),
+        "no plain == on the token: {body}"
+    );
+    let helper_start = main
+        .find("fn is_static_prometheus_token(")
+        .expect("the helper exists");
+    let helper = &main[helper_start..helper_start + 300];
+    assert!(helper.contains("constant_time_eq("), "{helper}");
+}
+
+// ---------------------------------------------------------------------------
+// /metrics staleness
+// ---------------------------------------------------------------------------
+
+/// A scrape that cannot read the database (the pool cannot connect, or the statement fails)
+/// keeps the last gauges under their own names and says `vezha_db_up 0`; the first failure is
+/// logged once and a second scrape of the same outage is not logged again.
+#[tokio::test]
+async fn a_scrape_that_cannot_read_the_database_serves_the_last_gauges_and_says_so() {
+    for cut in [true, false] {
+        let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+        let pool = if cut {
+            cut_pool(&fake).await
+        } else {
+            PgPool::new(fake.url(), "metrics-test").await.unwrap()
+        };
+        let app = TestApp::in_memory().await;
+        let state = state_with(pool, &app.state);
+        // the values of an earlier, healthy scrape
+        state.metrics.total_servers.set(7);
+        state.metrics.total_clusters.set(3);
+        state.metrics.total_users.set(11);
+        assert!(
+            state.metrics.encode().contains("vezha_db_up 1"),
+            "no failure seen yet"
+        );
+        let (log, _guard) = capture_warnings();
+        refresh_db_gauges(&state).await;
+        refresh_db_gauges(&state).await;
+        let body = state.metrics.encode();
+        assert!(body.contains("vezha_db_up 0"), "cut={cut}: stale: {body}");
+        for kept in [
+            "vezha_total_servers 7",
+            "vezha_total_clusters 3",
+            "vezha_total_users 11",
+            "vezha_connected_agents",
+        ] {
+            assert!(
+                body.contains(kept),
+                "cut={cut}: {kept} is still served: {body}"
+            );
+        }
+        assert_eq!(
+            log.text()
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains("vezha_db_up 0"))
+                .count(),
+            1,
+            "cut={cut}: one warning for the outage, not one per scrape: {}",
+            log.text()
+        );
+    }
+}
