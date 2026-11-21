@@ -259,7 +259,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "integrity_diff_start_refuses_a_malformed_stamp_made_of_the_allowed_letters / integrity_watch_create_refuses_the_filesystem_root / integrity_diff_fetch_refuses_an_invalid_watch_id / integrity_watch_create_pattern_with_a_newline_is_refused / a_watch_path_of_4096_bytes_is_accepted_and_one_more_byte_is_not (dedicated test) / integrity_watch_create_accepts_a_windows_path",
-        "FIXED by VEZHA-128 (the first four cases were re-recorded as refusals: 200 with a relayed command -> 400 and no command): validation of what is forwarded to the agent was shape-only, and is now exact before anything is published. A snapshot stamp was any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`); it is now `baseline` or `YYYYMMDDTHHMMSSZ` of a date and time that exist (0x000D0045; wrong length stays 0x000D0044). The watch root `/` was accepted; `/` and what normalises to it (`//`, `/./`, `/a/..`) answer 400 0x000D0048, every other root is passed on as written. The diff status / fetch / delete routes did not validate the watch id (only the report id); they now answer 0x000D0035 / 0x000D0036 like the other watch routes. An include / exclude pattern containing a newline was silently split in two on the agent (patterns travel newline-joined); a newline, CR, tab or any other control character now answers 400 0x000D0049 (NUL keeps 0x000D0046). STILL OPEN, by design of this ticket: the first path byte is the only absoluteness test (`C:` anything is a Windows path, a drive root included), and the agent also splits a pattern at a comma. Proof: the snapshots and the tests `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` / `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates` (VEZHA-128)",
+        "FIXED by VEZHA-128 (the first four cases were re-recorded as refusals: 200 with a relayed command -> 400 and no command): validation of what is forwarded to the agent was shape-only, and is now exact before anything is published. A snapshot stamp was any 16 characters of digits, T and Z (`TTTTTTTTTTTTTTTT`); it is now `baseline` or `YYYYMMDDTHHMMSSZ` of a date and time that exist (0x000D0045; wrong length stays 0x000D0044). The watch root `/` was accepted; `/` and what normalises to it (`//`, `/./`, `/a/..`) answer 400 0x000D0048, every other root is passed on as written. The diff status / fetch / delete routes did not validate the watch id (only the report id); they now answer 0x000D0035 / 0x000D0036 like the other watch routes. An include / exclude pattern containing a newline was silently split in two on the agent (patterns travel newline-joined); a newline, CR, tab or any other control character now answers 400 0x000D0049 (NUL keeps 0x000D0046). QA: the root of a Windows drive (`C:\\`, `c:/`) is refused like `/` (0x000D0048), and a control character in the path (0x000D0042) or in the name (0x000D004A) is refused. STILL OPEN: the first path byte is the only absoluteness test (`C:` anything is a Windows path), and the agent also splits a pattern at a comma. Proof: the snapshots and the tests `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` / `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates` (VEZHA-128)",
     ),
     (
         "integrity_watch_list_on_a_server_without_a_total_licence_talks_about_web_logs / forensic_start_as_a_platform_admin_still_needs_the_total_licence",
@@ -6335,6 +6335,170 @@ async fn the_integrity_input_checks_run_after_the_authentication_the_role_and_th
         agent_commands(&built)
     );
     assert_eq!(integrity_audit_rows(&built).await, audit_before);
+}
+
+/// VEZHA-128 QA: sends every body to create, to update and (as a Viewer) to create again, and
+/// checks that the Owner's answers are the 400 with the code of the row, the Viewer's the 403 of
+/// the role gate (it comes first), and that nothing reached the agent or the audit log.
+async fn refuse_integrity_bodies_and_publish_nothing(rows: &[(String, String, &str)]) {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    let audit_before = integrity_audit_rows(&built).await;
+    for (label, body, code) in rows {
+        for (method, path) in [("POST", WATCHES), ("PUT", WATCH)] {
+            let response = call(&built, Some(Who::Owner), method, path, Some(body.as_str())).await;
+            assert_eq!(
+                (response.status, code_of(&response).as_deref()),
+                (StatusCode::BAD_REQUEST, Some(*code)),
+                "{method} {label}: {}",
+                response.text()
+            );
+        }
+        let response = call(
+            &built,
+            Some(Who::Viewer),
+            "POST",
+            WATCHES,
+            Some(body.as_str()),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{label}");
+    }
+    assert!(
+        agent_commands(&built).is_empty(),
+        "a refused request reached the agent: {:?}",
+        agent_commands(&built)
+    );
+    assert_eq!(integrity_audit_rows(&built).await, audit_before);
+}
+
+/// VEZHA-128 QA: the root of a Windows drive is refused like `/`, in every spelling (the agent
+/// also runs on Windows, where `C:\` is an absolute watch root); a drive path that is not a root
+/// still reaches the agent exactly as written.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_integrity_proxies_refuse_the_root_of_a_windows_drive_and_publish_nothing() {
+    let rows: Vec<(String, String, &str)> = [
+        r"C:\\",
+        r"c:\\",
+        "C:/",
+        "c:/",
+        r"Z:\\",
+        r"C:\\\\",
+        "C://",
+        r"C:\\.",
+        r"C:\\..",
+        r"C:\\a\\..",
+        "C:/a/../",
+        r"C:\\Windows\\..\\..",
+    ]
+    .iter()
+    .map(|root| {
+        (
+            format!("drive root {root}"),
+            format!(r#"{{"path":"{root}"}}"#),
+            "0x000D0048",
+        )
+    })
+    .collect();
+    assert_eq!(rows.len(), 12, "the table changed size");
+    refuse_integrity_bodies_and_publish_nothing(&rows).await;
+
+    // the neighbours of a root are not roots: relayed as written
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    for (body, sent_path) in [
+        (r#"{"path":"C:\\inetpub"}"#, r"C:\inetpub"),
+        (r#"{"path":"c:/data/"}"#, "c:/data/"),
+        (r#"{"path":"C:\\a\\..\\b"}"#, r"C:\a\..\b"),
+        (r#"{"path":"C:\\a\\b\\.."}"#, r"C:\a\b\.."),
+    ] {
+        let response = call(&built, Some(Who::Owner), "POST", WATCHES, Some(body)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{body}: {}",
+            response.text()
+        );
+        let commands = agent_commands(&built);
+        assert_eq!(commands.last().unwrap()["params"]["path"], sent_path);
+    }
+}
+
+/// VEZHA-128 QA: a path holding any control character is refused with the code a NUL or a newline
+/// always had (`0x000D0042`), nothing is published.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_integrity_proxies_refuse_a_control_character_in_the_path_and_publish_nothing() {
+    let rows: Vec<(String, String, &str)> = [
+        ("a tab", r"/etc\tx"),
+        ("a carriage return", r"/etc\rx"),
+        ("an escape", r"/etc\u001bx"),
+        ("a DEL", r"/etc\u007fx"),
+        ("a C1 control", r"/etc\u0085x"),
+        ("a newline (as before)", r"/etc\nx"),
+        ("a NUL (as before)", r"/etc\u0000x"),
+        ("a tab in a drive path", r"C:\\inetpub\tx"),
+    ]
+    .iter()
+    .map(|(label, path)| {
+        (
+            format!("path with {label}"),
+            format!(r#"{{"path":"{path}"}}"#),
+            "0x000D0042",
+        )
+    })
+    .collect();
+    assert_eq!(rows.len(), 8, "the table changed size");
+    refuse_integrity_bodies_and_publish_nothing(&rows).await;
+}
+
+/// VEZHA-128 QA: a display name holding a control character is refused (`0x000D004A`), nothing
+/// is published; a plain name (blanks, accents, CJK, empty) is relayed as written.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_integrity_proxies_refuse_a_control_character_in_the_name_and_publish_nothing() {
+    let rows: Vec<(String, String, &str)> = [
+        ("a newline", r"a\nb"),
+        ("a carriage return", r"a\rb"),
+        ("a tab", r"a\tb"),
+        ("a NUL", r"a\u0000b"),
+        ("an escape", r"\u001b[31mred"),
+        ("a DEL", r"a\u007f"),
+        ("a C1 control", r"a\u0085b"),
+        ("a newline at the end", r"web\n"),
+    ]
+    .iter()
+    .map(|(label, name)| {
+        (
+            format!("name with {label}"),
+            format!(r#"{{"path":"/etc","name":"{name}"}}"#),
+            "0x000D004A",
+        )
+    })
+    .collect();
+    assert_eq!(rows.len(), 8, "the table changed size");
+    refuse_integrity_bodies_and_publish_nothing(&rows).await;
+
+    let built = build_database_app(&SUITE, Env::Nats(AgentReply::Json), &TestDirs::create()).await;
+    for (body, name) in [
+        (
+            r#"{"path":"/etc","name":"Web server ünï 日本語 - 1"}"#,
+            "Web server ünï 日本語 - 1",
+        ),
+        (r#"{"path":"/etc","name":""}"#, ""),
+        (r#"{"path":"/etc"}"#, ""),
+        (r#"{"path":"/etc","name":null}"#, ""),
+    ] {
+        let response = call(&built, Some(Who::Owner), "POST", WATCHES, Some(body)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{body}: {}",
+            response.text()
+        );
+        let commands = agent_commands(&built);
+        assert_eq!(commands.last().unwrap()["params"]["name"], name, "{body}");
+    }
 }
 
 /// VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used to

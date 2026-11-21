@@ -780,8 +780,23 @@ outsider / blocked / deleted, the route-coverage and success-and-denial guards,
   `integrity_watch_create_pattern_with_a_newline_is_refused`); the database tests are
   `the_integrity_proxies_refuse_malformed_input_and_publish_nothing` and
   `the_integrity_input_checks_run_after_the_authentication_the_role_and_the_licence_gates`.
-  Not covered: a Windows drive root (`C:\`) is still accepted, and the agent also splits a
-  pattern at a comma.
+  QA of the ticket added: the root of a Windows drive (`C:\`, `c:/`, `C:\a\..`, both
+  separators; the agent runs on Windows hosts, where such a path is an absolute watch root) is
+  the filesystem root too (`0x000D0048`; `C:\inetpub` still passes); a path holding any
+  control character is refused with the code a NUL or newline always had (`0x000D0042`); a
+  display name holding one is refused (400 `0x000D004A`, the next free code); the database
+  tests are `the_integrity_proxies_refuse_the_root_of_a_windows_drive_and_publish_nothing`,
+  `the_integrity_proxies_refuse_a_control_character_in_the_path_and_publish_nothing` and
+  `the_integrity_proxies_refuse_a_control_character_in_the_name_and_publish_nothing`.
+  Known and left as they are (record, not fixed here): the agent also splits a pattern at a
+  comma (`parse_pattern_list`: `a,b` becomes two patterns and `{a,b}` becomes two broken ones
+  that the agent refuses as an invalid pattern), drops a pattern that starts with `#` and trims
+  blanks around each, so the backend cannot make a comma safe without refusing patterns it
+  accepts today (the fix belongs to the agent); `validate_report_id` answers `invalid
+  report_id` for a watch id too (the other watch routes' snapshots pin that text) and is
+  looser than the agent's `is_safe_uuid` (a watch id of the diff routes is never sent to the
+  agent); the display name has no length limit; a percent-encoded spelling of a root (`%2F`) is
+  a plain name for the backend and the agent alike (neither decodes), so it is not a root.
 - **Mail.** `Env::Mail(mode)` configures `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` /
   `SMTP_PASS` / `SMTP_FROM` (the production configuration) for the SMTP stub in
   `Accept`, `RefuseRecipient`, `RefuseMessage`, `RefuseLogin` or `Drop` mode; the

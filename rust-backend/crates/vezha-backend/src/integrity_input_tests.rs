@@ -4,7 +4,8 @@
 //! in `http_characterization_alerts_tests`.
 
 use super::integrity_input::{
-    PatternRefusal, StampRefusal, is_filesystem_root, pattern, snapshot_stamp,
+    PatternRefusal, StampRefusal, has_control_character, is_filesystem_root, pattern,
+    snapshot_stamp,
 };
 
 // ---- the stamp -----------------------------------------------------------------------------
@@ -196,11 +197,98 @@ fn every_other_directory_is_not_the_root() {
         "etc",
         "..",
         ".",
-        "C:\\",
-        "C:/",
         "C:\\inetpub",
+        "C:/inetpub/",
+        "C:\\a\\..\\b",
+        "C:\\a\\b\\..",
+        "c:/..a",
+        "C:\\...",
+        // no separator after the colon: relative to the working directory of the drive
+        "C:",
+        "C:.",
+        "C:x",
+        "C:..",
+        // not a drive letter, UNC and device paths: not roots of a drive
+        "1:\\",
+        ":\\",
+        "::/",
+        "\\\\server\\share",
+        "\\\\?\\C:\\",
+        // a backslash does not separate the segments of a Unix-form path
+        "/a\\..",
     ] {
         assert!(!is_filesystem_root(path), "{path}");
+    }
+}
+
+#[test]
+fn the_root_of_a_windows_drive_is_the_filesystem_root_in_every_spelling() {
+    // VEZHA-128 QA: the agent also runs on Windows, where `C:\` is an absolute watch root
+    for path in [
+        "C:\\",
+        "C:/",
+        "c:\\",
+        "c:/",
+        "Z:\\",
+        "C:\\\\",
+        "C://",
+        "C:\\.",
+        "C:\\.\\",
+        "C:/./",
+        "C:\\..",
+        "C:\\..\\..",
+        "C:/../",
+        "C:\\a\\..",
+        "C:/a/../",
+        "C:\\a/..\\",
+        "C:\\a\\b\\..\\..",
+        "C:\\\\a\\\\..\\\\",
+        "C:\\Windows\\..\\..",
+    ] {
+        assert!(is_filesystem_root(path), "{path}");
+    }
+}
+
+#[test]
+fn a_drive_path_with_a_deep_walk_is_judged_without_panic() {
+    let there_and_back = format!("C:\\{}{}", "a\\".repeat(5000), "..\\".repeat(5000));
+    assert!(is_filesystem_root(&there_and_back));
+    let one_short = format!("C:\\{}{}", "a\\".repeat(5000), "..\\".repeat(4999));
+    assert!(!is_filesystem_root(&one_short));
+    // multi-byte text after the colon is not a drive letter nor a separator
+    assert!(!is_filesystem_root("é:\\"));
+    assert!(!is_filesystem_root("C:é"));
+}
+
+#[test]
+fn control_characters_are_found_wherever_they_sit() {
+    for text in [
+        "\0",
+        "a\nb",
+        "a\rb",
+        "a\tb",
+        "\u{7f}",
+        "\u{85}",
+        "\u{9f}",
+        "x\u{1b}[31m",
+        "\u{8}",
+        "tail\n",
+    ] {
+        assert!(has_control_character(text), "{text:?}");
+    }
+    for text in [
+        "",
+        "plain",
+        "a b",
+        "with spaces and ünï",
+        "日本語",
+        "emoji-\u{1F600}",
+        "a,b",
+        "back\\slash",
+        "\u{a0}",
+        "\u{2028}",
+    ] {
+        assert!(!has_control_character(text), "{text:?}");
     }
 }
 

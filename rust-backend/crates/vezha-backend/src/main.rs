@@ -17419,6 +17419,17 @@ fn build_watch_set_params(
     body: &IntegrityWatchBody,
 ) -> Result<HashMap<String, String>, ApiError> {
     validate_watch_path(&body.path)?;
+    // the display name is stored and shown as one line (VEZHA-128 QA)
+    if body
+        .name
+        .as_deref()
+        .is_some_and(integrity_input::has_control_character)
+    {
+        return Err(ApiError::bad_request(
+            ERR_WATCH_NAME_CONTROL_CHARACTER,
+            "name contains a control character",
+        ));
+    }
     // a pattern is ONE pattern (VEZHA-128): the agent splits what it receives at every newline,
     // so a newline (or any other control character) inside one would make two
     for p in body.includes.iter().chain(body.excludes.iter()) {
@@ -17456,7 +17467,9 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
     if path.len() > 4096 {
         return Err(ApiError::bad_request(0x000D0041, "path too long"));
     }
-    if path.contains('\0') || path.contains('\n') {
+    // NUL and newline always were refused; every other control character is too (VEZHA-128 QA):
+    // the agent writes the path to its log lines and its store
+    if integrity_input::has_control_character(path) {
         return Err(ApiError::bad_request(
             0x000D0042,
             "path contains illegal byte",
@@ -17480,6 +17493,8 @@ fn validate_watch_path(path: &str) -> Result<(), ApiError> {
 const ERR_WATCH_ROOT_IS_FILESYSTEM_ROOT: u64 = 0x000D0048;
 /// Code of the 400 for a pattern holding a control character other than NUL (VEZHA-128).
 const ERR_PATTERN_CONTROL_CHARACTER: u64 = 0x000D0049;
+/// Code of the 400 for a watch display name holding a control character (VEZHA-128 QA).
+const ERR_WATCH_NAME_CONTROL_CHARACTER: u64 = 0x000D004A;
 
 /// Snapshot timestamps are either the literal `"baseline"` or an ISO-8601
 /// basic-UTC stamp like `20260422T040000Z`, exactly as the agent writes it

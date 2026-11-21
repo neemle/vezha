@@ -17,7 +17,8 @@
 //! * a stamp is the literal `baseline` or exactly what `clock::format_snapshot` writes,
 //!   `YYYYMMDDTHHMMSSZ`, with a month, day, hour, minute and second that exist;
 //! * a watched directory is not the filesystem root, however it is spelled (`/`, `//`, `/./`,
-//!   `/a/..`); every other directory is passed on exactly as written;
+//!   `/a/..`, or the root of a Windows drive, `C:\`, `c:/`); every other directory is passed on
+//!   exactly as written;
 //! * a pattern holds no control character (NUL, newline, carriage return, tab, DEL, the C1
 //!   range), because the agent treats a newline as the end of a pattern and a NUL cannot be part
 //!   of a file name.
@@ -96,14 +97,30 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 /// True when `path` is the filesystem root or only another way of writing it: separators and
 /// `.` segments that add nothing, and `..` segments that climb back to it (`/a/..`; `..` of the
 /// root is the root). The test is lexical: it never looks at the disk, and the path itself is
-/// not rewritten. A path that does not start with `/` (a relative one, a Windows drive path) is
-/// not a Unix root here; the other checks of the handler decide about it.
+/// not rewritten.
+///
+/// The root of a Windows drive (`C:\`, `c:/`, `C:\a\..`) is a root too: the agent also runs on
+/// Windows hosts, where such a path is an absolute watch root and both `\` and `/` separate its
+/// segments (the handler accepts the form, `validate_watch_path`). On a Unix-form path (`/...`)
+/// only `/` separates, as on the hosts that use it. A path that is neither (a relative one,
+/// `C:x`, a UNC path) is not a root here; the other checks of the handler decide about it.
 pub(crate) fn is_filesystem_root(path: &str) -> bool {
-    if !path.starts_with('/') {
-        return false;
+    let bytes = path.as_bytes();
+    if path.starts_with('/') {
+        return leaves_no_directory(path, |c| c == '/');
     }
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    drive && leaves_no_directory(&path[2..], |c| c == '/' || c == '\\')
+}
+
+/// True when the segments of `path` (split where `separator` says) climb back to where they
+/// started: nothing but empty and `.` segments, and `..` segments that undo the others.
+fn leaves_no_directory(path: &str, separator: impl Fn(char) -> bool) -> bool {
     let mut depth: usize = 0;
-    for segment in path.split('/') {
+    for segment in path.split(separator) {
         match segment {
             "" | "." => {}
             ".." => depth = depth.saturating_sub(1),
@@ -113,12 +130,18 @@ pub(crate) fn is_filesystem_root(path: &str) -> bool {
     depth == 0
 }
 
+/// True when `text` holds a control character (NUL, newline, carriage return, tab, DEL, the C1
+/// range): what the path and the display name of a watch are checked for.
+pub(crate) fn has_control_character(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
 /// Accepts a pattern that is one pattern: no control character in it.
 pub(crate) fn pattern(p: &str) -> Result<(), PatternRefusal> {
     if p.contains('\0') {
         return Err(PatternRefusal::Nul);
     }
-    if p.chars().any(char::is_control) {
+    if has_control_character(p) {
         return Err(PatternRefusal::ControlCharacter);
     }
     Ok(())
