@@ -4782,3 +4782,332 @@ async fn a_browser_node_relays_its_web_stats_viewer_in_a_field_of_its_own() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// VEZHA-247: the generation/start logic of a tunnel, one ordering at a time.
+//
+// The streaming characterization test of VEZHA-199 meets these orderings by chance (a real agent,
+// real sockets, CPU load) and it did not notice a planted `==` -> `>=` in the generation filter of
+// `fire_command_on_tunnel`. These tests park the hub at the await points of the race with the
+// gates of `AgentHub::gate_tunnel_step` (no sleeps, no load dependence: every step of the race is
+// ordered by a gate or by awaiting the state the previous step leaves) and assert, for each
+// ordering, the invariants of VEZHA-199: the start command of generation N never reaches a stream
+// of generation N+1, a tunnel of generation N that the newer stream never started is not left
+// open, and a tunnel recorded on the newer generation is started on the newer stream and survives
+// every sweep.
+// ---------------------------------------------------------------------------------------------
+
+use crate::grpc_modes::TunnelStep;
+
+/// Every (command type, session id) waiting in the channel of a stream.
+fn all_commands(rx: &mut Rx) -> Vec<(i32, String)> {
+    let mut found = Vec::new();
+    while let Ok(Ok(message)) = rx.try_recv() {
+        if let Some(grpc::server_to_agent::Payload::Command(command)) = message.payload {
+            let session = command
+                .params
+                .get("session_id")
+                .cloned()
+                .unwrap_or_default();
+            found.push((command.command_type, session));
+        }
+    }
+    found
+}
+
+/// The commands of `rx` that start `session` (type 8, the terminal's).
+fn starts_of(rx: &mut Rx, session: &str) -> usize {
+    all_commands(rx)
+        .into_iter()
+        .filter(|command| *command == (8, session.to_string()))
+        .count()
+}
+
+/// Waits (by yielding, not by time) until `server` is registered with `want`: it tells that a
+/// spawned registration or cleanup has made its change to `connections`. The bound only turns a
+/// step that never happens into a failure.
+async fn wait_for_generation(hub: &AgentHub, server: Uuid, want: Option<StreamGeneration>) {
+    for _ in 0..100_000 {
+        if hub.current_generation(server).await == want {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the registration of the server never became {want:?}");
+}
+
+/// A tunnel with the stop command 9 (the terminal's), registered from a task of its own.
+fn spawn_tunnel(
+    hub: &Arc<AgentHub>,
+    server: Uuid,
+    session: &'static str,
+) -> tokio::task::JoinHandle<(TunnelGuard, TunnelRx)> {
+    let hub = hub.clone();
+    tokio::spawn(async move { open_tunnel_with_stop(&hub, server, session, 9).await })
+}
+
+/// A new stream of `server`, registered from a task of its own.
+fn spawn_stream(
+    hub: &Arc<AgentHub>,
+    server: Uuid,
+) -> tokio::task::JoinHandle<(StreamGeneration, Rx)> {
+    let hub = hub.clone();
+    tokio::spawn(async move { open_stream(&hub, server).await })
+}
+
+/// A newer stream registers AFTER a tunnel read its generation and BEFORE it inserted its entry
+/// (the tunnel holds the registry's write lock, so the newer registration's sweep waits for it).
+/// The tunnel is recorded with the older generation, so that sweep must find it: it is closed, no
+/// start reaches the newer stream, and a tunnel opened on the newer stream afterwards is started
+/// there.
+#[tokio::test]
+async fn a_newer_stream_registering_between_the_generation_read_and_the_insert_closes_that_tunnel()
+{
+    bounded("generation read to insert", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, mut first_rx) = open_stream(&hub, server).await;
+        let gate = hub.gate_tunnel_step(TunnelStep::AfterGenerationRead);
+        let registering = spawn_tunnel(&hub, server, "old");
+        gate.reached().await; // the tunnel has read `first` and holds the registry's write lock
+        let newer = spawn_stream(&hub, server);
+        wait_for_generation(&hub, server, Some(first + 1)).await;
+        assert!(
+            !newer.is_finished(),
+            "the sweep ran although the tunnel holds the registry"
+        );
+        gate.release();
+        let (guard, mut tunnel_rx) = registering.await.expect("tunnel task");
+        let (second, mut second_rx) = newer.await.expect("stream task");
+        assert_eq!(second, first + 1);
+
+        assert_eq!(
+            guard.generation(),
+            Some(first),
+            "recorded on the older stream"
+        );
+        assert!(
+            guard.agent_stream_ended() && is_closed(&mut tunnel_rx),
+            "a tunnel of the replaced generation is left open"
+        );
+        assert_eq!(
+            hub.tunnel_count().await,
+            0,
+            "the registry keeps a dead tunnel"
+        );
+        assert!(
+            hub.fire_command_on_tunnel(&guard, 8, session_params("old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            all_commands(&mut second_rx),
+            vec![],
+            "a start reached the newer stream for the tunnel of the older one"
+        );
+
+        let (fresh, _fresh_rx) = open_tunnel(&hub, server, "new").await;
+        assert_eq!(fresh.generation(), Some(second));
+        hub.fire_command_on_tunnel(&fresh, 8, session_params("new"))
+            .await
+            .expect("the newer stream owns the tunnel");
+        assert_eq!(all_commands(&mut second_rx), vec![(8, "new".to_string())]);
+        assert_eq!(
+            starts_of(&mut first_rx, "new"),
+            0,
+            "the start of the newer tunnel went to the older stream"
+        );
+    })
+    .await;
+}
+
+/// A start command is in flight (the generation matched, nothing sent yet) when a newer stream
+/// registers and sweeps the tunnel. The command must not reach the newer stream, and the tunnel
+/// is not left open.
+#[tokio::test]
+async fn a_start_in_flight_when_a_newer_stream_registers_never_reaches_the_newer_stream() {
+    bounded("start in flight", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, _first_rx) = open_stream(&hub, server).await;
+        let (guard, mut tunnel_rx) = open_tunnel_with_stop(&hub, server, "term", 9).await;
+        assert_eq!(guard.generation(), Some(first));
+        let gate = hub.gate_tunnel_step(TunnelStep::BeforeStartSend);
+        let guard = Arc::new(guard);
+        let mut firing = {
+            let (hub, guard) = (hub.clone(), guard.clone());
+            tokio::spawn(async move {
+                hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+                    .await
+            })
+        };
+        // the generation matched, the sender is taken (a start that is refused before the gate fails
+        // the test at once instead of waiting for it)
+        tokio::select! {
+            () = gate.reached() => {}
+            refused = &mut firing => panic!("the start of the current stream was refused: {refused:?}"),
+        }
+        let (second, mut second_rx) = open_stream(&hub, server).await; // replaces and sweeps
+        assert_eq!(second, first + 1);
+        gate.release();
+        let _ = firing.await.expect("start task");
+
+        assert_eq!(
+            all_commands(&mut second_rx),
+            vec![],
+            "a start of generation {first} reached the stream of generation {second}"
+        );
+        assert!(guard.agent_stream_ended() && is_closed(&mut tunnel_rx));
+        assert_eq!(hub.tunnel_count().await, 0);
+        // a start sent after the replacement is refused outright
+        assert!(
+            hub.fire_command_on_tunnel(&guard, 8, session_params("term"))
+                .await
+                .is_err()
+        );
+        assert_eq!(all_commands(&mut second_rx), vec![]);
+    })
+    .await;
+}
+
+/// A tunnel opened on the NEWER stream: it takes the write lock of the registry first (the
+/// generation not read yet), the newer stream registers (its sweep waits for the registry), then
+/// the tunnel reads the newer generation. The sweep that follows (it closes the OLDER generations
+/// only) must keep it, and its start must go to the newer stream and to nobody else.
+#[tokio::test]
+async fn a_tunnel_recorded_on_the_newer_generation_before_the_sweep_survives_and_is_started_there()
+{
+    bounded("tunnel on the newer generation", async {
+        let hub = AgentHub::new();
+        let server = Uuid::new_v4();
+        let (first, mut first_rx) = open_stream(&hub, server).await;
+        let (old, mut old_rx) = open_tunnel_with_stop(&hub, server, "old", 9).await;
+        let gate = hub.gate_tunnel_step(TunnelStep::BeforeGenerationRead);
+        let registering = spawn_tunnel(&hub, server, "young");
+        gate.reached().await; // holds the registry's write lock, has not read the generation
+        let newer = spawn_stream(&hub, server);
+        wait_for_generation(&hub, server, Some(first + 1)).await;
+        assert!(
+            !newer.is_finished(),
+            "the sweep ran although the tunnel holds the registry"
+        );
+        gate.release();
+        let (young, mut young_rx) = registering.await.expect("tunnel task");
+        let (second, mut second_rx) = newer.await.expect("stream task");
+
+        assert_eq!(
+            young.generation(),
+            Some(second),
+            "recorded on the newer stream"
+        );
+        assert!(
+            !young.agent_stream_ended() && is_open(&mut young_rx),
+            "the sweep of the registration closed the tunnel of the stream it created"
+        );
+        assert!(old.agent_stream_ended() && is_closed(&mut old_rx));
+        assert_eq!(
+            hub.tunnel_sessions().await,
+            vec![("young".to_string(), second)]
+        );
+        hub.fire_command_on_tunnel(&young, 8, session_params("young"))
+            .await
+            .expect("the newer stream owns the tunnel");
+        assert_eq!(all_commands(&mut second_rx), vec![(8, "young".to_string())]);
+        assert_eq!(
+            starts_of(&mut first_rx, "young"),
+            0,
+            "the start of the newer tunnel went to the older stream"
+        );
+        // and the old tunnel's start still reaches nobody
+        assert!(
+            hub.fire_command_on_tunnel(&old, 8, session_params("old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(all_commands(&mut second_rx), vec![]);
+    })
+    .await;
+}
+
+/// The cleanup of the old stream and the registration of the newer one run while a tunnel is
+/// being opened, in both orders (the cleanup first: it removes the registration it owned; the
+/// registration first: the cleanup is stale and removes nothing). Both sweeps wait for the
+/// registry, which the new tunnel holds after it took the lock and before it read the generation.
+/// The tunnel then reads the newer generation: neither sweep (`older than the newer stream`,
+/// `equal to the old stream`) may close it, both must have closed the tunnel of the old stream,
+/// and the new tunnel is started on the newer stream.
+#[tokio::test]
+async fn the_cleanup_of_the_old_stream_and_the_registration_of_the_newer_one_keep_the_newer_tunnel()
+{
+    for cleanup_first in [true, false] {
+        bounded("cleanup and registration", async move {
+            let hub = AgentHub::new();
+            let server = Uuid::new_v4();
+            let (first, _first_rx) = open_stream(&hub, server).await;
+            let (old, mut old_rx) = open_tunnel_with_stop(&hub, server, "old", 9).await;
+            let gate = hub.gate_tunnel_step(TunnelStep::BeforeGenerationRead);
+            let registering = spawn_tunnel(&hub, server, "young");
+            gate.reached().await;
+
+            let spawn_cleanup = |hub: &Arc<AgentHub>| {
+                let hub = hub.clone();
+                tokio::spawn(async move { hub.deregister_if_current(server, first).await })
+            };
+            let (cleaned, newer);
+            if cleanup_first {
+                cleaned = spawn_cleanup(&hub);
+                wait_for_generation(&hub, server, None).await; // removed, parked at its sweep
+                newer = spawn_stream(&hub, server);
+                wait_for_generation(&hub, server, Some(first + 1)).await;
+            } else {
+                newer = spawn_stream(&hub, server);
+                wait_for_generation(&hub, server, Some(first + 1)).await;
+                cleaned = spawn_cleanup(&hub); // stale: the registration is the newer one's
+                tokio::task::yield_now().await; // it checked `connections` and parked at its sweep
+            }
+            assert!(
+                !newer.is_finished() && !cleaned.is_finished(),
+                "cleanup_first={cleanup_first}: a sweep ran although the tunnel holds the registry"
+            );
+            gate.release();
+            let (young, mut young_rx) = registering.await.expect("tunnel task");
+            let (second, mut second_rx) = newer.await.expect("stream task");
+            let owned = cleaned.await.expect("cleanup task");
+            assert_eq!(owned, cleanup_first, "cleanup_first={cleanup_first}");
+
+            assert_eq!(
+                young.generation(),
+                Some(second),
+                "cleanup_first={cleanup_first}"
+            );
+            assert!(
+                !young.agent_stream_ended() && is_open(&mut young_rx),
+                "cleanup_first={cleanup_first}: a sweep closed the tunnel of the newer stream"
+            );
+            assert!(
+                old.agent_stream_ended() && is_closed(&mut old_rx),
+                "cleanup_first={cleanup_first}: the old tunnel is left open"
+            );
+            assert_eq!(
+                hub.tunnel_sessions().await,
+                vec![("young".to_string(), second)],
+                "cleanup_first={cleanup_first}"
+            );
+            assert_eq!(hub.current_generation(server).await, Some(second));
+            assert!(
+                hub.fire_command_on_tunnel(&old, 8, session_params("old"))
+                    .await
+                    .is_err()
+            );
+            hub.fire_command_on_tunnel(&young, 8, session_params("young"))
+                .await
+                .expect("the newer stream owns the tunnel");
+            assert_eq!(
+                all_commands(&mut second_rx),
+                vec![(8, "young".to_string())],
+                "cleanup_first={cleanup_first}"
+            );
+        })
+        .await;
+    }
+}

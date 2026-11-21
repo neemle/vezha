@@ -578,6 +578,60 @@ async fn the_hello_of_a_blocked_deleted_paused_or_unknown_owners_server_is_rejec
     }
 }
 
+/// VEZHA-159 TL: the order of the checks of a hello is proof -> replay memory -> owner gate. A
+/// server with an identity secret whose owner may not connect: the first hello with a good proof
+/// meets the owner gate ("Cluster disabled", the proof is spent), and the SAME hello again is
+/// refused as a replay with the answer of a wrong proof, NOT with "Cluster disabled": a captured
+/// hello must not tell its holder anything the proof of a fresh hello would not.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_replayed_hello_of_a_refused_owner_is_not_told_cluster_disabled() {
+    const SECRET_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let world = World::create().await;
+    let ingress = Ingress::start(&world.app.state).await;
+    let case = world.case(Standing::Blocked);
+    world
+        .exec(&format!(
+            "UPDATE servers SET identity_secret = decode('{SECRET_HEX}', 'hex') WHERE id = '{}'",
+            case.server
+        ))
+        .await;
+    let now = crate::datetime::unix_now();
+    let hello = |nonce: &str| {
+        crate::fake_agent::sign_hello(default_hello(case.server), SECRET_HEX, nonce, now)
+    };
+    let answer = |hello: grpc::Hello| {
+        let ingress = &ingress;
+        async move {
+            let mut stream = ingress
+                .open_stream(Some(hello_message(hello)), &[])
+                .await
+                .expect("open the stream");
+            let welcome = stream.welcome().await;
+            (welcome.rejection_reason, welcome.rejection_message)
+        }
+    };
+    let first = hello(&"ab".repeat(16));
+    let fresh = answer(first.clone()).await;
+    assert_eq!(
+        fresh,
+        (
+            grpc::RejectionReason::ClusterDisabled as i32,
+            "Cluster disabled".to_string()
+        ),
+        "a fresh proof of a refused owner meets the owner gate"
+    );
+    let mut wrong = hello(&"cd".repeat(16));
+    wrong.identity_hmac_hex = "ab".repeat(32);
+    let wrong = answer(wrong).await;
+    assert_ne!(wrong, fresh);
+    assert_eq!(
+        answer(first).await,
+        wrong,
+        "the replay is answered like a wrong proof, not with the owner gate's text"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_hello_of_an_active_owner_is_admitted_and_a_restored_owner_is_admitted_again() {

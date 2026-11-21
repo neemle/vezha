@@ -1845,6 +1845,149 @@ a piece of the string (`invalid connection string segment: <segment>`); it is de
 can fail only on a string that was never accepted (start-up), never on a reconnect (follow-up item:
 name the position of the segment, not its text).
 
+### Hello replay memory (VEZHA-159)
+
+The agent's hello proves its identity with `HMAC(secret, identity_v1|server|session|nonce|timestamp)`
+and the server accepts the timestamp within +-120 s of its clock. Before VEZHA-159 the nonce was
+never remembered: a captured hello was a valid credential for the whole window, after the agent's
+connection ended and on a second connection while the first was live. Now `resolve_admission`
+calls `ReplayGuard::admit(server, nonce, timestamp)` right after the proof VERIFIED
+(`HelloIdentity::Proven`; a server with no secret has no proof and remembers nothing), and a
+second hello with the same `(server id, nonce)` is refused with the answer of a wrong proof (the
+refusal of `resolve_admission`, whatever text it has at the time: a replay must not be
+distinguishable from a wrong proof).
+
+* The local cache (`src/nonce_cache.rs`, `NonceCache`): one `Mutex`, check and insert in one step, so
+  of two identical hellos at the same moment exactly one is admitted. An entry lives until
+  `timestamp + 120 s + 30 s` (not `arrival + 150 s`: a proof dated 100 s ahead is accepted for 220 s).
+  Bounds: 200 000 entries in all (MEASURED with a counting allocator, VEZHA-159 QA: 136 bytes an
+  entry over 1 000 servers, about 27 MB; 326 bytes an entry in the worst shape, one nonce for each of
+  200 000 servers, about 65 MB), 512 per server (an agent that reconnects every 5 s
+  holds about 30); the nonce is stored as a 16 byte digest whatever its length; entries are ordered
+  by expiry too, so a purge costs what it removes and an eviction O(log n) (only a server at its own
+  cap scans its own 512); expired entries are purged at every insert, a full cache drops the entry that
+  expires first and counts it (`evicted_live`, one log line per doubling): that nonce can be
+  replayed once more inside its own window, nothing else is weakened. Only VERIFIED proofs are
+  remembered: a flood of invalid hellos cannot fill it or burn a nonce before its owner uses it.
+  The clock is injected (`NonceCache::with_clock`), the window edges are unit tests with no sleeping.
+  The clock is the wall clock of the proof's window (`datetime::unix_now`): an entry is kept until an
+  ABSOLUTE second, so a clock stepped back neither frees an entry early nor makes it immortal; a clock
+  stepped forward and back again (a glitch of more than 150 s) forgets entries that a replay could
+  then use inside the window (not defended: it needs a wall-clock glitch and a held capture).
+  RESTART: the local memory is per process and empty after a restart, so a capture inside the window
+  is admitted once more by a restarted ingress unless Redis holds it (pinned by
+  `after_a_restart_only_the_redis_layer_still_refuses_the_capture`). The production stack gives
+  `MODE=ingress` a Redis (`REDIS_CONNECTION`), so there the shared layer is the one that covers
+  replicas and restarts, as long as Redis keeps its keys (a Redis that is flushed or restarted
+  without its data loses them: the same window).
+* The shared layer (same file, `ReplayGuard`): when the ingress has a Redis connection the pair is
+  also written with `SET vezha:hello-nonce:<server>:<digest> 1 NX EX <seconds left>`, bounded to
+  500 ms; a `nil` answer is a replay MADE ON ANOTHER REPLICA and is refused. It FAILS OPEN: an
+  error or a timeout admits the hello (the local cache still holds for this replica), counts
+  `redis_fail_open`, logs (one line per doubling) and pauses the Redis layer for 5 s, so a dead
+  Redis costs one bound, not one per hello. Without Redis (`redis_conn` is `None`) the protection
+  is per process: a capture replayed to a different replica of the ingress inside the window is
+  admitted once there.
+* What a legitimate agent does: `run_stream` (agent `grpc/stream.rs`) builds a new session id and
+  calls `sign_hello_identity`, which draws 16 random bytes, for EVERY attempt, and sends the hello
+  once per stream; the retry loop `run_agent_loop` calls `run_stream` again, so a reconnect after a
+  transport failure is a new hello with a new nonce, never the same one. A hello that was remembered
+  and then lost (the answer never arrived) is not retried as it was.
+* A captured hello of a LIVE connection cannot be used even once: the second connection is refused
+  and the first keeps its registration and its commands (`a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live`).
+
+Tests: `nonce_cache_tests` (pure cache, every `cargo test`: replay at once and at the window edges,
+different nonce, same nonce on another server, the nonce compared as sent, the memory measured from
+the hello's timestamp, 100 000 distinct verified nonces held at the per-server cap, 300 000 over
+600 servers held at the global cap, 32 threads on one pair: one wins), and in the database tier
+`a_captured_hello_is_refused_after_the_first_connection_ended`,
+`a_captured_hello_cannot_open_a_second_connection_while_the_first_is_live`,
+`of_two_identical_hellos_at_the_same_moment_exactly_one_is_admitted`,
+`a_flood_of_hellos_with_an_invalid_proof_leaves_the_nonce_memory_empty`, the Redis layer
+(`a_replay_made_on_another_replica_is_refused_through_redis`,
+`a_redis_that_fails_or_hangs_does_not_stop_a_hello`), and the `handshake_identity_matrix` /
+`handshake_matrix` rows. QA (VEZHA-159) added: the cost of an insert at a full cache against a small
+one, the measured memory (counting allocator), a megabyte nonce kept as a digest (the cache itself; the ingress now caps the field, see the TL note below), clock steps, nonce
+texts that differ in case, whitespace or Unicode form, 100 rounds of 16 threads on one pair, the Redis
+key, the TTL (the seconds left, never 0), local-new/Redis-seen and local-seen/Redis-untouched, a Redis
+error and the pause (`nonce_cache_tests`); and in the database tier `a_replay_in_another_spelling_of_the_same_hello_is_still_refused`
+(upper-case HMAC, upper-case/simple/braced/URN server id),
+`of_four_identical_hellos_in_flight_exactly_one_is_admitted_in_a_hundred_rounds`,
+`after_a_restart_only_the_redis_layer_still_refuses_the_capture`,
+`a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace` (TL: replaced the QA test of a remembered megabyte nonce); in the agent
+`two_signings_of_the_same_inputs_have_different_nonces_and_proofs` (two real signings differ).
+
+#### Owner / protocol decision, NOT implemented here: the MAC does not cover the other fields
+
+The proof covers server id, session id, nonce and timestamp. `agent_public_ip` (which decides the
+geo check and the recorded `last_ip`), `agent_version`, `hostname`, `os`, `os_version`, `arch`,
+`proxy_*`, `local_ips` and `has_gui` are asserted by the client and not signed: whoever can alter a
+hello on its way can change them and the proof still verifies. With the replay memory a CAPTURED hello
+can no longer be used to carry other values (its nonce is spent), so what is left is an on-path
+attacker who holds the original back and sends an altered copy first. Closing it needs the agent and
+the proto, so it is an owner decision. Proposal (versioned MAC, v1 stays until the fleet moved):
+
+1. Proto: one new field in `Hello`, `uint32 identity_mac_version` (absent / 0 = v1, today's format).
+2. v2 input: `HMAC-SHA256(k2, "identity_v2" || lp(server_id) || lp(session_id) || lp(nonce_hex) ||
+   be64(timestamp) || lp(agent_version) || lp(hostname) || lp(os) || lp(os_version) || lp(arch) ||
+   u8(proxy_in_use) || lp(proxy_type) || lp(agent_public_ip) || u32(len(local_ips)) || lp(each ip) ||
+   u8(has_gui))`, `lp(x) = be32(len(x)) || x` (length-prefixed, so no two different field lists make
+   the same bytes), `k2 = HMAC-SHA256(identity_secret, "vezha-hello-mac-v2")` (a key of its own: the
+   v1 and v2 formats never share a key).
+3. Order: (a) the server learns v2 and accepts both, counting every v1 acceptance per server (log
+   and counter), (b) the agent release that sends v2, (c) when the counter shows no v1 from agents
+   that are still in use, the owner sets a minimum (`VEZHA_HELLO_MAC_MIN_VERSION=2`) and v1 is
+   refused. Downgrade protection meanwhile: once a server has been seen sending v2 (a column
+   `servers.identity_mac_version_seen`, written by a migration, never by hand) a v1 hello for it is
+   refused, so an attacker cannot strip the new field.
+4. The nonce memory stays and is the same for both versions (the key is the nonce).
+
+QA review of the proposal (VEZHA-159): the construction is sound (a key of its own, a tag, length
+prefixes, a count before the repeated field). What it still needs before it is built:
+
+* The order of step 3 is right and the ticket text ("agent update first") is wrong: an agent that
+  sends v2 to a server that does not know it is refused, so the server goes first. During the
+  server rollout a replica that is still old refuses a v2 hello: the agent must learn that the server
+  understands v2 (a `supported_mac_versions` in `Welcome`, kept per endpoint) and send v1 until it
+  has seen it, or fall back to v1 once after an identity refusal; the proposal has neither.
+* The sticky `identity_mac_version_seen` has no way back: an agent rolled back to an old binary, or
+  reinstalled from an old installer, is refused for ever. Say who resets it and how (an audited owner
+  action; no direct database edit is allowed). Write it once per server (compare before writing), not
+  per hello.
+* `VEZHA_HELLO_MAC_MIN_VERSION` is a per-process environment value: two replicas with different values
+  disagree; read it from one place and fail closed when it is unparsable.
+* Signing the public IP protects it in transit only. A compromised agent holds the secret and can
+  still sign any address, so the geo decision should rest on the peer address the ingress observed,
+  not on the field.
+* A field added to `Hello` later is unsigned again unless something fails: build the MAC input by
+  destructuring `grpc::Hello` without `..` (a new field does not compile until it is covered), and keep
+  one golden vector file that the agent (prost 0.14) and the backend (prost 0.13) both check, because
+  the two implement the format separately.
+* The v1 payload joins its fields with `|` and does not escape them (a session id containing `|`
+  could be re-split into another nonce with the same proof). The agent's session id is a UUID, so it
+  cannot be used against a real agent, and v2's length prefixes remove it; until then do not accept a
+  `|` in `session_id` or the nonce (a one line check, after VEZHA-176 has landed). TL decision:
+  recorded only, not added here (it changes which hellos a holder of the secret may send, and v2
+  removes it for good).
+
+TL review (VEZHA-159): the order of the checks of a hello on the merged tree is the identity proof
+(`verify_hello_identity`, one query, the same work for an unknown id) -> the replay memory
+(`ReplayGuard::admit`, only for `HelloIdentity::Proven`, refused with `identity_refusal()` and the log
+cause `Replayed`) -> the owner gate (VEZHA-163) -> the writes. The replay check is BEFORE the owner
+gate, so a replayed capture is told what a wrong proof is told and never learns "cluster disabled";
+an unproven hello never touches the memory. The 500 ms Redis step runs inside the hello deadline
+(VEZHA-170) and uses only the Redis connection (not the Postgres pool of VEZHA-251; the pooled
+connection the admission already holds is kept for at most that bound). One addition to QA's leftovers:
+the MAC runs over the session id and the nonce BEFORE the proof is verified, both strings of the peer
+(up to the 4 MiB message limit, 166 ms of HMAC in a debug build for each unauthenticated hello).
+`IDENTITY_FIELD_MAX_BYTES` (256 bytes; a real agent sends a 36 byte UUID, 32 hex characters of nonce
+and 64 of HMAC, so the margin is 4x to 8x) caps the session id, the nonce and the proof: a hello over
+it is refused without the MAC, with the uniform identity refusal (cause `FieldTooLong` in the log),
+for a known and for an unknown id alike, and never reaches the memory. A holder of the secret that
+sent a longer nonce (no agent does) is refused. Tests:
+`a_hello_field_over_the_cap_is_refused_like_a_wrong_proof_and_leaves_no_trace` (database tier) and
+`the_cap_on_the_identity_fields_leaves_every_real_agent_far_below_it` (every `cargo test`).
+
 ### Agent text is stored bounded and clean (VEZHA-169)
 
 The text an agent sends about itself is client-supplied. What is stored: the join request's
@@ -2250,6 +2393,125 @@ that is online (the agent reconnecting over its own stale stream replaces it, `A
   the clients directly = 1; a CDN in front that Traefik trusts = 2. Until the owner does this only the 10 s hello deadline and
   the 3 s linger apply.
 
+### Role refusals: logged, not audited (VEZHA-226)
+
+No role gate used to leave a trace of a refusal (VEZHA-137, 138, 141, 104, 197, 211, 217): a Viewer
+probing the routes above its role got a 403 and nothing else was recorded; only the licence-owner check
+(`require_license_of_cluster_owner_db`) logged a `warn!`. Now every ROLE refusal of a cluster or server
+gate goes through ONE helper, `log_role_refusal` (built into `refuse_role`, which returns the unchanged
+`ApiError::forbidden(code, text)`): a `warn!` with the stable text `role gate refused the request` and the
+fields `user_id`, `resource_kind` (`cluster` or `server`), `resource_id`, `required_role`, `caller_role`
+(`Owner`, `Admin`, `Manager`, `Viewer`, `none`, `none_or_unrecognised` where the gate folds a caller
+with no role into the lowest rank, or `unknown` where the gate never looked it up), `code` (`0x000B0009`)
+and `suppressed_since_last_line`. The ids are the ones the gate holds (the cluster of the route, the
+server of the route); NEVER a body, a query, a header, an e-mail, a token or any free text of the caller,
+and since the licence-owner refusal went through the helper its line no longer carries the licence id,
+which is a request input. No response changed: status, code and text of every refusal are the ones
+before, and every snapshot is unchanged.
+
+**Suppression.** A probing user makes one line per request. The helper caps identical lines at
+`ROLE_REFUSAL_LOG_BURST` (10) per (user, resource id, code) per `ROLE_REFUSAL_LOG_WINDOW` (60 s) and
+counts the rest; the first line of the next window carries the count in `suppressed_since_last_line`.
+The table holds at most `ROLE_REFUSAL_LOG_MAX_KEYS` (4096) keys, drops expired ones when full, and when
+it is full of live keys it logs without counting: the limiter is never the reason a refusal is lost.
+Not proven / accepted: the counter of a key that sees no further refusal is never reported, and the table
+is per process (several backend processes each cap on their own).
+
+**Inventory** (the table in the sweep, `ROLE_SITES` in `role_refusal_log_tests.rs`, is the same list by
+code and handler). `Twin` is the code of the in-memory path (no business database), the second code of
+a pair.
+
+| Gate | Route group | Minimum role | Refusal code (database / in memory) |
+| --- | --- | --- | --- |
+| `verify_server_admin_access` | terminal, VNC and docker exec tunnels (and the watchdog's re-check) | Admin | 403 `0x000B0009` |
+| `verify_server_container_logs_access` | container logs read | Admin | 403 `0x000B000C` |
+| `verify_server_manager_access` | service and container control, image prune | Manager | 403 `0x000B000A` |
+| `verify_server_forensics_write_access` | integrity watch create, snapshot run, diff start / delete, forensic report start / delete | Manager | 403 `0x000B000B` |
+| `verify_server_integrity_admin_access` | integrity watch update / delete, baseline reset | Admin | 403 `0x000B000E` |
+| `verify_server_forensics_read_access` | the seven integrity / forensic reads | Manager | 403 `0x000B000D` |
+| the same six, outsider branch | every route above, caller with no access to the server's cluster | member | 403 `0x00030022` (logged with `caller_role=none`) |
+| `generate_join_otp` | `POST .../servers/generate-otp` | Admin (`OTP_MINT_MIN_ROLE`) | 403 `0x0003002A` / `0x0003002B` |
+| `generate_reconnect_otp` | `POST .../servers/{id}/reconnect-otp` | Admin | 403 `0x0003002C` / `0x0003002D` |
+| `get_audit_by_cluster` | `GET /api/clusters/{id}/audit` | Admin | 403 `0x00070005` / `0x00070006` |
+| `acknowledge_incident` | `POST .../incidents/{id}/acknowledge` (database only) | Manager (Admin for a global incident) | 403 `0x00040019`, `0x0004001A` |
+| `update_cluster` | `PUT /api/clusters/{id}` | Admin (database), Owner (memory) | 403 `0x00020008` / `0x0002000A` |
+| `delete_cluster` | `DELETE /api/clusters/{id}` | Owner | 403 `0x0002000C` / `0x0002000F` |
+| `add_cluster_member` | `POST .../members` | Admin; a role above the caller's own | 403 `0x00020013`, `0x00020014` / `0x00020018`, `0x00020019` |
+| `remove_cluster_member` | `DELETE .../members/{user}` | Admin; not the owner; not an equal or higher role | 403 `0x0002001D`, `0x0002001E`, `0x00020020` / `0x00020022`, `0x00020024`, `0x00020026` |
+| `update_member_role` | `PUT .../members/{user}` | Admin; not the owner's role; not above the caller's own | 403 `0x00020029`, `0x0002002A`, `0x0002002B` / `0x0002002F`, `0x00020031`, `0x00020032` |
+| `list_cluster_invitations`, `update_cluster_invitation`, `cancel_cluster_invitation` | `.../invitations` | Admin; not above the caller's own | 403 `0x0002003E`; `0x00020042`, `0x00020043`; `0x00020047` (database only) |
+| `require_server_cluster_admin_db` (and the in-memory copies in `update_server`, `pause_server`, `delete_server`, `upgrade_agent`) | server update, pause, delete, upgrade, licence assign / list, the Prometheus server route | Admin | 403 `0x00FF0004` (no role), `0x00FF0005` / `0x00030017`..`0x00030018`, `0x0003001A`..`0x0003001B`, `0x0003001D`..`0x0003001E`, `0x000D0003`..`0x000D0004` |
+| `require_license_of_cluster_owner_db` | licence attach (an Admin who passed the role) | the licence is the cluster owner's | 404 `0x00080039` (logged through `log_role_refusal`, `required_role=rule:license_of_cluster_owner`) |
+
+`required_role` is a role name, or `rule:<name>` for a hierarchy rule that is not a minimum role
+(`grant_not_above_own`, `owner_is_not_removable`, `target_below_caller`, `owner_role_is_fixed`,
+`license_of_cluster_owner`). The grant-holder paths are not separate gates: a grant holder ranks as Owner
+in `get_caller_cluster_role_db` and `server_role_rank_with`, so it never refuses; a Viewer member who
+also holds a grant stays a Viewer and is logged as one. There is no `verify_cluster_role` function; the
+cluster-level gates are the inline comparisons above.
+
+**Not a role gate, therefore not logged here** (the sweep lists every such code with its reason,
+`NOT_A_ROLE_GATE`): the membership refusals (`cluster access denied`, `server access denied`,
+`incident access denied`, ... of a caller with no access: about 40 codes), the ownership of an alert
+rule, a rule group, a channel or a favorite, the platform-administrator role (`require_admin`,
+`0x00080038`, and the dashboard stream, `0x0008000B`), the account state, the licence plan and the
+refusal to control the agent's own service. Follow-ups for the owner: the platform-admin and the
+membership refusals are the same probe signal and can use the same helper; they were left out because
+the ticket scopes the helper to cluster and server ROLES and the membership routes are about 40 sites.
+
+**Audit rows: the decision.** A refusal is a log line and never an `audit_log` row: a row per refusal
+would let a user who probes in a loop fill the audit table of a cluster that others read (it is paged,
+and the cluster Admin reads it). A SUCCESSFUL OTP mint was not audited by VEZHA-211 or VEZHA-217 (they
+cover the integrity / forensic writes, container actions, VNC, exec and the terminal), so it is now,
+by the same convention: `JoinOtpGenerate` (resource type `Cluster`, the cluster) and
+`ReconnectOtpGenerate` (resource type `Server`, the server, under the cluster of the server), the
+actor, the client IP, NO metadata and never the code, written after the code is stored and never
+failing the mint (a failed write is counted and logged at ERROR like every audit row); nothing with no
+business database. The swagger entries of the two OTP routes do not mention the rows yet (a documented
+change that the owner decides).
+
+**Tests** (`src/role_refusal_log_tests.rs`). Database tier: the six server gates called directly as
+Viewer, Manager, an outsider, an owner, an Admin and a platform admin (one line per refusal, none for a
+pass or an unknown server); every cluster-level gate the database path can reach, over the router, with
+a sentinel in each body that must not reach the log, and the answer of each probe checked; the audit rows
+of an OTP mint and none for a refusal. Plain tier: the line and the burst cap, the limiter with an
+injectable clock, and the sweep, which scans `main.rs` for any `ApiError::forbidden` that is neither
+classified nor the helper's own, any inventory code that is not refused through the helper in the named
+handler, any handler that asks for the caller's cluster role and neither refuses through the helper nor is
+listed as reading it only, and a 403 built by hand. The in-memory twins (the second code of each pair) are
+proved by the sweep only, not by a run.
+
+**QA of the ticket** (`src/role_refusal_corpus_tests.rs`, `src/role_refusal_qa_tests.rs`). The corpus
+replays about 450 requests (every role gate of the inventory as no token, an outsider, Viewer, Manager,
+cluster Admin, Owner and platform admin, plus the same routes on a cluster and a server that do not exist)
+and, with `VEZHA_QA_DUMP=<file>`, writes status, ALL headers and body of each answer with ids numbered by
+first appearance; the file compiles on the commit before VEZHA-226, and a `diff` of the two dumps (with the
+two things that are random per run, timestamps and OTP codes, replaced) is empty: logging a refusal changes
+no byte. The QA tests then pin: exactly one line per role refusal of the corpus and none for any other
+answer (the burst cap excepted), no part of a request (query, body, headers, user agent, referer, cookie,
+e-mail, client address) in any log line, 32 threads on one key counting exactly (the burst logged, every
+other refusal counted), a table that never grows past its cap nor loses a line for 100 000 distinct keys,
+10 000 probes of one route logging at most the burst per window with lines + reported + pending equal to the
+probes, a failing audit table never stopping an OTP mint (the convention of `write_audit_log`, VEZHA-214: the
+row is counted and logged at ERROR, the code is stored and returned; there is no audit-or-refuse rule for the
+mints, the sensitive allowed actions of VEZHA-211 and VEZHA-217 follow the same one), the audit API listing the
+mint rows (newest first, actor as an e-mail, client address, no metadata, never the code), and a second
+sweep for a 403 spelled in a way the first cannot see (`(StatusCode::FORBIDDEN, Json(..))`,
+`from_u16(403)`, `.status(403)`): every such line of `main.rs` is listed with its reason. Known, accepted: a
+table full of live keys scans its 4096 entries once per new key (about 140 microseconds in a debug build); a
+refusal of a membership gate (the outsider of a cluster route) is not logged, a server route's outsider is.
+
+**TL review of the ticket.** The terminal-audit order test of VEZHA-156
+(`tunnel_terminal_audit_rows_keep_typing_order_across_frames_and_precede_the_close_row`) failed twice in 21 solo
+runs of the QA branch and once in 16 alternating solo runs of the integration tip WITHOUT this branch (the branch:
+0 of 16 in the same alternation), each time at the 30 s `TERMINAL_AUDIT_DRAIN_LIMIT` on a machine shared with other
+builds: it is load-sensitive and the change touches nothing on its path (a passing gate runs the same queries as before,
+the OTP mint is not part of it). Recorded, not fixed here (the VEZHA-156 order test belongs to its own slice).
+`ten_thousand_probes_of_one_route_log_a_bounded_number_of_lines` makes 10 000 sequential requests and takes minutes on
+a loaded machine (its burst bound scales with the elapsed windows); it is short on an idle runner. Follow-up for the
+owner, not implemented: the membership refusals and `require_admin` (about 40 sites) can use `log_role_refusal` with
+the same sweep classification.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
@@ -2439,6 +2701,30 @@ accident). Now:
   its old behaviour and is listed in `PINNED_QUESTIONABLE` of suite 5 with the follow-up. The explicit
   eviction of an old stream (VEZHA-175) and the full-channel send timeouts (VEZHA-171, VEZHA-200) are not
   part of this change.
+- **The ordering seam of the tunnel steps (VEZHA-247):** the 200-round race test above meets the orderings of the
+  generation/start logic by chance (CPU load) and did not notice a planted `==` -> `>=` in the generation filter of
+  `fire_command_on_tunnel`. `AgentHub::gate_tunnel_step(TunnelStep)` (`cfg(test)`, compiled out of every other build:
+  the field, the gate type and the three call sites are all `#[cfg(test)]`, there is no `cfg(not(test))` branch) parks
+  the hub once at `BeforeGenerationRead` or `AfterGenerationRead` (in `register_tunnel_with_stop`, under the registry's
+  write lock) or at `BeforeStartSend` (in `fire_command_on_tunnel`, after the generation matched and the sender was
+  taken, nothing sent). 4 tests in `agent_hub_tests.rs` run the steps of each race one at a time with no sleep (a
+  newer stream registering between the generation read and the insert; a start in flight when a newer stream
+  registers; a tunnel recorded on the newer generation before the sweep; the old stream's cleanup against the newer
+  registration, in both orders). The late arrivals the race test logs (`VEZHA-247 late:` lines, a count with
+  p50/p90/p99/max at the end) were all tunnels of the NEW generation registering late, never a leftover of the old one.
+- **Open point, the agent side of a start that lands behind the stop (VEZHA-247 TL):** a start in flight when a newer
+  stream registers is sent with a clone of the OLD stream's sender, so it is queued on the old stream after that
+  stream's stops and after `SessionEvicted` (never on the newer stream: tested). The real agent
+  (`agent/src/grpc/stream.rs`) handles one message at a time and returns at `SessionEvicted` (`stop_all`), so in the
+  normal replacement it never reads that start: no shell. It would start one only when the replacement was NOT an
+  eviction (the flap breaker refused it: more than 3 evictions of one server in 60 s, i.e. two live processes with one
+  server id): the old stream stays open, `TerminalStart` runs `TerminalManager::start_session` after the stop was a
+  no-op, and the `AgentStopOnDrop` of the relay sends its stop with `fire_command` to the CURRENT stream, never the
+  old one. The shell then has no tunnel and no reader (nothing can type into it or see it) and lives until the 30 min
+  idle reaper or the end of that stream. A hub-side guard would be a compensating stop sent on the same sender after a
+  start that was sent to a tunnel closed meanwhile (the guard would need its own stop command); it was not added
+  (a change of the hot send path for a misconfigured-fleet edge, no product change in this ticket). Owner/follow-up note,
+  not covered by a test.
 - **Tests:** 12 in `agent_hub_tests.rs` (every end order of three streams, the reference model over random
   lives of streams and tunnels, two stress tests: tunnels opened while streams register and end, and stale
   cleanups against a newer stream's tunnel) and 6 in suite 5 (all three kinds on the old stream, on the new
