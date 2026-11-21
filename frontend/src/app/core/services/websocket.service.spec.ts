@@ -281,3 +281,78 @@ describe('WebSocketService reconnect during an outage (VEZHA-212)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(6); // a single bounded cycle served all three sockets
   });
 });
+
+/**
+ * VEZHA-222: the empty-frame client keepalive is what keeps a watch-only VNC
+ * viewer alive on the agent (it stamps the agent's idle timer).
+ */
+describe('WebSocketService client keepalive (VEZHA-222)', () => {
+  class KeepaliveSocket {
+    static instances: KeepaliveSocket[] = [];
+    readyState = 0;
+    binaryType = '';
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((ev: unknown) => void) | null = null;
+    onerror: (() => void) | null = null;
+    sent: unknown[] = [];
+    constructor(public url: string) { KeepaliveSocket.instances.push(this); }
+    send(data: unknown) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  (KeepaliveSocket as unknown as Record<string, number>)['OPEN'] = 1;
+
+  beforeEach(() => {
+    KeepaliveSocket.instances = [];
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', KeepaliveSocket);
+    TestBed.configureTestingModule({
+      providers: [
+        provideZonelessChangeDetection(),
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideRouter([]),
+      ],
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const base = { staleThresholdMs: 0, firstByteTimeoutMs: 0 };
+
+  it('sends a zero-length binary frame every interval while open', async () => {
+    const ws = TestBed.inject(WebSocketService);
+    const conn = ws.connectReconnecting('/ws/vnc', { ...base, clientKeepaliveMs: 20_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    const sock = KeepaliveSocket.instances[0];
+    sock.readyState = 1;
+    sock.onopen?.();
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(sock.sent).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sock.sent).toHaveLength(1);
+    const frame = sock.sent[0] as Uint8Array;
+    expect(frame).toBeInstanceOf(Uint8Array);
+    expect(frame.byteLength).toBe(0); // empty: no VNC / RDP input event
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sock.sent).toHaveLength(4);
+    conn.close();
+  });
+
+  it('sends nothing when the keepalive is disabled (0)', async () => {
+    const ws = TestBed.inject(WebSocketService);
+    const conn = ws.connectReconnecting('/ws/vnc', { ...base, clientKeepaliveMs: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    const sock = KeepaliveSocket.instances[0];
+    sock.readyState = 1;
+    sock.onopen?.();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(sock.sent).toHaveLength(0);
+    conn.close();
+  });
+});
