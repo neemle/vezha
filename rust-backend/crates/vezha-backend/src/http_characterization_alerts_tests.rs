@@ -155,7 +155,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     // ---- looks like a security or integrity problem -------------------------
     (
         "a_fourth_verification_mail_to_one_address_within_an_hour_is_refused_and_mails_nobody / the_eleventh_unverified_email_channel_of_a_user_is_refused / twenty_five_wrong_guesses_across_codes_lock_the_channel_for_a_day (dedicated tests; was a_new_send_otp_resets_the_count_but_a_lockout_does_not_skip_the_resend_guard)",
-        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity is still usable as a spam relay by anyone who can register accounts (rate-limit registration, not this cap); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
+        "SEVERITY LOW, residual after VEZHA-201 (the QA of VEZHA-201 raised it to MEDIUM because the plus-tag spellings and distinct addresses were unbounded, measured live; the TL review closed both: a +tag is folded in the cap key and a per-user daily send cap bounds the rest; before the fix: 25 channels at one address were about 9.5 % a day against the 6-digit code, every channel mailed the address owner a code every two minutes, and a hit sets `verified`, which gates incident mail). Now send-otp is capped per destination ADDRESS (3 an hour and 10 a day across channels and users: 429 0x00060019, one atomic upsert, a SHA-256 key of the lower-cased, trimmed address), unverified Email channels per USER (10: 429 0x0006001A), verification mails per USER (30 a day whatever the addresses: 429 0x0006001C, the same atomic upsert in its own table, given back when the address cap then refuses the send) and failed verifications per CHANNEL over its lifetime (25, then a 24 h lock: 429 0x0006001B, send-otp does not mail a locked channel either). What is left, by design: (1) the bound on guesses is per address and per account, not per person: at most 10 codes of 5 guesses a day against one mailbox (50 of 900 000, about 0.006 % a day, 2 % over a year of daily attempts), and at most 30 codes of 5 guesses a day from one account across all addresses (150, about 0.017 % a day), because accounts themselves are not limited (self-service registration, where enabled, makes the account count the attacker's to choose); (2) the cap works against the address's real owner too: whoever uses an address's three sends an hour (or ten a day) keeps its owner from verifying it for up to the window (an hour, or a day), and deleting and re-adding a channel does not give the sends back (a typo costs only the typo address); an owner or platform-admin reset of an address's row (`DELETE FROM email_verification_sends WHERE address_hash = ...`) is the proposed override and is NOT built; (3) the address is the MAILBOX the mail goes to, parsed with the parser `send_email` uses and folded for the KEY only (`canonical_mailbox`): lower case, a display name in front of it (`Name <a@x.test>`: fixed by the QA of VEZHA-201, it was open to anyone), the quotes of a quoted local part, a `+tag` (fixed by the TL review: the QA measured 40 codes mailed to one mailbox under 40 plus-tags in 5 s from one account), and for Gmail alone the dots and the `googlemail.com` alias. What is still another address to the cap, because its meaning belongs to the provider: dots elsewhere (Google Workspace domains), `-tag` and sub-domain addressing, Unicode against punycode spellings of a domain, and any other alias a mail provider offers; one mailbox can still be reached under those spellings, each with its own allowance and its own guessing target; folding them is a product decision; (4) the 2-minute resend guard itself is still the in-memory one of VEZHA-102, per replica; the caps are in the database and do not depend on it; (5) the lifetime lock belongs to the CHANNEL, so deleting a locked channel and adding the address again starts a new channel with a new count (that is a way round the lock, and also the way out for an owner who mistyped 25 times; there is no self-service unlock), which is why the bound that matters is the per-address one of (1), not the channel's 25; (6) the in-memory store (no database) has no send-otp or verify-otp at all; (7) distinct addresses are bounded per ACCOUNT only: before the TL review one member could add, send to and delete channels at about 14 distinct addresses a second (measured, one sequential client, 1,500 mails) and the platform mailed every one of them; now an account is mailed for 30 codes a day, but N accounts are N times that, so the platform's SMTP identity was usable as a spam relay by anyone who can register accounts (VEZHA-235 bounds the total: a global daily ceiling, a per-source and a per-recipient-domain budget in `verification_mail_guard`; registration itself is still the owner's to harden); each send leaves a log row of about 330 bytes (kept for a day); deleting a channel now removes its stored code (the TL review: the delete route used to leave an orphaned `otps` row of about 186 bytes behind every channel; rows orphaned before that are not cleaned up, nothing here mutates existing data); (8) the mail log names the recipient's DOMAIN only since the TL review (`send_email` used to write every address, a third party's among them, with `%to`); the alert-notification worker still logs the address of a failed alert mail (`notify.rs`, the verified address of the channel's own owner, outside this ticket). Proof: the dedicated tests named here and the other VEZHA-201 tests (VEZHA-201)",
     ),
     (
         "a_refused_mail_leaves_a_stored_code_and_blocks_the_next_send_for_two_minutes (dedicated test) / send_otp_when_the_recipient_is_refused / send_otp_when_the_message_is_refused / send_otp_when_the_login_is_refused / send_otp_when_the_mail_server_drops_the_connection / send_otp_to_an_address_that_does_not_parse_still_stores_the_code",
@@ -7358,4 +7358,904 @@ async fn without_a_database_the_incident_list_and_the_by_id_reads_are_unfiltered
             );
         }
     }
+}
+// ---- VEZHA-235: the platform-wide limits on verification mail --------------------------------
+//
+// VEZHA-201 bounds one ACCOUNT (30 mails a day). With self-service registration N accounts were
+// N x 30 mails a day from the platform's SMTP identity. The limits under test (global daily
+// ceiling in the database, per client address and per recipient domain in memory) are in
+// `verification_mail_guard`; the tests that need no database are in
+// `verification_mail_guard_tests`.
+
+use crate::verification_mail_guard::{Refusal, VerificationMailGuard, VerificationMailLimits};
+
+/// Fixture user names (the `{name}` ids of the seed) of the four members that can sign in.
+const MEMBERS: [(Who, &str); 4] = [
+    (Who::Owner, "owner_user_id"),
+    (Who::Viewer, "user_id"),
+    (Who::Manager, "manager_user_id"),
+    (Who::ClusterAdmin, "admin_user_id"),
+];
+
+fn mail_guard(built: &Built) -> &VerificationMailGuard {
+    &built.app.state.verification_mail
+}
+
+fn set_mail_limits(built: &Built, ceiling: u32, per_ip: u32, per_domain: u32) {
+    mail_guard(built).set_limits_for_test(VerificationMailLimits {
+        daily_ceiling: ceiling,
+        per_ip_per_hour: per_ip,
+        per_domain_per_day: per_domain,
+    });
+}
+
+/// Puts the clock of the guard (and with it the per-user and per-address logs of the route) at
+/// `hour` o'clock UTC of the NEXT UTC day, so a test is far from a midnight whatever time it runs.
+fn put_clock_at(built: &Built, hour: i64) {
+    let guard = mail_guard(built);
+    let now = crate::datetime::unix_secs(guard.now());
+    let target = (now.div_euclid(86_400) + 1) * 86_400 + hour * 3600;
+    guard.advance_clock_for_test(target - now);
+}
+
+/// Moves the clock to `seconds` past the next 00:00 UTC.
+fn advance_clock_past_midnight(built: &Built, seconds: i64) {
+    let guard = mail_guard(built);
+    let now = crate::datetime::unix_secs(guard.now());
+    guard.advance_clock_for_test(86_400 - now.rem_euclid(86_400) + seconds);
+}
+
+/// A send-otp of `who` on channel number `n`, from the client address `forwarded_for` (the
+/// harness plays one trusted proxy: the LAST entry is the client).
+async fn send_from(built: &Built, who: Who, n: u32, forwarded_for: &str) -> HttpResponse {
+    let fixture = built.fixture.as_ref().expect("a database app");
+    let token = built
+        .app
+        .stub
+        .mint(&super::characterization::token_spec(who, Some(fixture)));
+    built
+        .app
+        .fetch(
+            TestRequest::new(
+                "POST",
+                &format!("/api/notifications/channels/{}/send-otp", channel_uuid(n)),
+            )
+            .client_ip(forwarded_for)
+            .bearer(&token),
+        )
+        .await
+}
+
+fn is_refused_with(response: &HttpResponse, refusal: Refusal) -> bool {
+    (response.status, code_of(response))
+        == (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(format!("0x{:08X}", refusal.code())),
+        )
+}
+
+/// The `Retry-After` of an answer, in seconds.
+fn retry_after_of(response: &HttpResponse) -> Option<u64> {
+    response
+        .headers
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// What the global ceiling has counted (all days): the sum of the day counters.
+async fn mails_counted_by_the_ceiling(built: &Built) -> String {
+    scalar(
+        built,
+        "SELECT coalesce(sum(sent), 0)::text FROM email_verification_daily_total",
+    )
+    .await
+}
+
+/// How many verification mails the user's own log holds (0 when it has no row).
+async fn per_user_sends(built: &Built, user: &str) -> String {
+    scalar(
+        built,
+        &format!(
+            "SELECT coalesce(max(cardinality(sent_at)), 0)::text \
+             FROM email_verification_user_sends WHERE user_id = '{{{user}}}'"
+        ),
+    )
+    .await
+}
+
+/// `count` unverified Email channels for `user`, numbered from `first`, at `address(n)`.
+async fn add_channels(
+    built: &Built,
+    user: &str,
+    first: u32,
+    count: u32,
+    address: impl Fn(u32) -> String,
+) {
+    for n in first..first + count {
+        add_email_channel(built, n, user, &address(n)).await;
+    }
+}
+
+/// THE ABUSE: accounts are cheap, one source and one victim domain. Three accounts at one client
+/// address, each with the daily cap of 30 channels at its own mailbox: before VEZHA-235 all 90
+/// mails left the platform (the per-user cap counted each account alone). Now the source is
+/// stopped at the per-hour budget of 20 mails, with the fixed 429 `0x0006001D`, Retry-After, no
+/// count and no address; nothing is mailed or stored for the refused ones; the refused request
+/// took nothing from the user's own allowance; another address is not affected.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn three_accounts_at_one_address_are_stopped_at_the_source_budget_not_at_ninety_mails() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    for (index, (_, user)) in MEMBERS.iter().take(3).enumerate() {
+        let first = index as u32 * 30 + 1;
+        add_channels(&built, user, first, 30, |n| format!("u{n}@box{n}.test")).await;
+    }
+    let source = "203.0.113.50";
+    let mut answers = Vec::new();
+    for n in 1..=90u32 {
+        let who = MEMBERS[((n - 1) / 30) as usize].0;
+        answers.push(send_from(&built, who, n, source).await);
+    }
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    assert_eq!(sent, 20, "the source budget of 20 an hour decides, not 90");
+    assert!(
+        answers[..20].iter().all(|a| a.status == StatusCode::OK),
+        "the first twenty go through"
+    );
+    for refused in &answers[20..] {
+        assert!(
+            is_refused_with(refused, Refusal::PerSource),
+            "{}",
+            refused.text()
+        );
+        assert!(retry_after_of(refused).is_some_and(|secs| secs > 0));
+        assert_refusal_says_nothing_about_addresses_or_counts(refused, "box");
+    }
+    assert_eq!(mails(&built), 20, "nobody was mailed by a refused request");
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "20");
+    assert_eq!(
+        per_user_sends(&built, "owner_user_id").await,
+        "20",
+        "the refused requests of the owner took nothing from its daily allowance"
+    );
+    assert_eq!(per_user_sends(&built, "user_id").await, "0");
+    // another client address is not affected
+    let other = send_from(&built, Who::Viewer, 31, "203.0.113.51").await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text());
+    assert_eq!(mails(&built), 21);
+}
+
+/// The per-source key is the address the proxy appended, never what the caller wrote: rotating
+/// the entries to its left is no new source, and only another proxy entry is. Once the hour is
+/// over the source is let in again; an IPv6 caller is its /64.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_source_budget_keys_on_the_proxys_entry_not_on_a_forged_header_and_resets_after_an_hour()
+ {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 0, 20, 0);
+    put_clock_at(&built, 12);
+    add_channels(&built, "owner_user_id", 1, 14, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    add_channels(&built, "user_id", 15, 14, |n| format!("u{n}@box{n}.test")).await;
+    let source = "203.0.113.60";
+    for n in 1..=14 {
+        let sent = send_from(&built, Who::Owner, n, source).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 15..=20 {
+        // the viewer rotates a forged first entry: still the same source
+        let forged = format!("198.51.100.{n}, {source}");
+        let sent = send_from(&built, Who::Viewer, n, &forged).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 21..=28 {
+        let forged = format!("198.51.100.{n}, 192.0.2.{n}, {source}");
+        let refused = send_from(&built, Who::Viewer, n, &forged).await;
+        assert!(
+            is_refused_with(&refused, Refusal::PerSource),
+            "a forged header is no new source (send {n}): {}",
+            refused.text()
+        );
+    }
+    assert_eq!(per_user_sends(&built, "user_id").await, "6");
+    // a different entry written by the PROXY is another source
+    let other = send_from(&built, Who::Viewer, 21, "198.51.100.1, 203.0.113.61").await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.text());
+    // an hour later the window is over
+    let still = send_from(&built, Who::Viewer, 22, source).await;
+    assert!(is_refused_with(&still, Refusal::PerSource));
+    mail_guard(&built).advance_clock_for_test(3601);
+    let again = send_from(&built, Who::Viewer, 22, source).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    // its IPv6 /64 is one source too
+    set_mail_limits(&built, 0, 1, 0);
+    let first = send_from(&built, Who::Viewer, 23, "2001:db8:5:6::1").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let same_prefix = send_from(&built, Who::Viewer, 24, "2001:db8:5:6:aaaa::9").await;
+    assert!(is_refused_with(&same_prefix, Refusal::PerSource));
+}
+
+/// A caller that cannot be told apart (with one trusted proxy: a request that carries no entry of
+/// the proxy's) is not limited per source (the TCP peer is the proxy, and a shared bucket would
+/// let one caller use up everybody's allowance), but the per-user cap still holds.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_caller_that_cannot_be_told_apart_is_not_limited_per_source() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 0, 3, 0);
+    add_channels(&built, "owner_user_id", 1, 6, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    let fixture = built.fixture.as_ref().unwrap();
+    let token = built.app.stub.mint(&super::characterization::token_spec(
+        Who::Owner,
+        Some(fixture),
+    ));
+    for n in 1..=6 {
+        let response = built
+            .app
+            .fetch(
+                TestRequest::new(
+                    "POST",
+                    &format!("/api/notifications/channels/{}/send-otp", channel_uuid(n)),
+                )
+                .no_client_ip()
+                .bearer(&token),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "send {n}: {}",
+            response.text()
+        );
+    }
+    assert_eq!(mail_guard(&built).tracked().0, 0, "no key, nothing tracked");
+    assert_eq!(
+        mail_guard(&built).indistinct_count(),
+        6,
+        "with one trusted proxy a request without its entry is counted (and logged once per ten minutes)"
+    );
+}
+
+/// THE GLOBAL CEILING. However many accounts and addresses, at most the ceiling is sent in a UTC
+/// day: here 40 (the owner's 30 and ten of the viewer's); the next request, from any account, is
+/// refused with the fixed 429 `0x0006001F` and Retry-After, mails nobody, and takes nothing from
+/// the per-user allowance. At 00:00 UTC the counter rolls over and mail flows again; the old day's
+/// row stays (a week of rows, then they go).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_global_ceiling_stops_the_platform_and_rolls_over_at_midnight_utc() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 40, 0, 0);
+    put_clock_at(&built, 12);
+    add_channels(&built, "owner_user_id", 1, 30, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    add_channels(&built, "user_id", 31, 12, |n| format!("u{n}@box{n}.test")).await;
+    add_channels(&built, "manager_user_id", 43, 3, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    for n in 1..=30 {
+        let sent = send_from(&built, Who::Owner, n, &format!("203.0.113.{n}")).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 31..=40 {
+        let sent = send_from(&built, Who::Viewer, n, &format!("203.0.113.{n}")).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    assert_eq!(mails(&built), 40);
+    let refused = send_from(&built, Who::Viewer, 41, "203.0.113.41").await;
+    assert!(
+        is_refused_with(&refused, Refusal::Ceiling),
+        "{}",
+        refused.text()
+    );
+    assert!(retry_after_of(&refused).is_some_and(|secs| secs > 0));
+    assert_refusal_says_nothing_about_addresses_or_counts(&refused, "box");
+    let other_account = send_from(&built, Who::Manager, 43, "203.0.113.200").await;
+    assert!(
+        is_refused_with(&other_account, Refusal::Ceiling),
+        "{}",
+        other_account.text()
+    );
+    assert_eq!(mails(&built), 40, "a refused request mails nobody");
+    assert_eq!(
+        mails_counted_by_the_ceiling(&built).await,
+        "40",
+        "and counts nothing"
+    );
+    assert_eq!(
+        per_user_sends(&built, "user_id").await,
+        "10",
+        "the refused request of the viewer took nothing from its daily allowance"
+    );
+    assert_eq!(per_user_sends(&built, "manager_user_id").await, "0");
+    assert_eq!(mail_guard(&built).refused_count(Refusal::Ceiling), 2);
+
+    // 00:00 UTC: a new day, a new counter
+    advance_clock_past_midnight(&built, 30);
+    let next_day = send_from(&built, Who::Manager, 43, "203.0.113.200").await;
+    assert_eq!(next_day.status, StatusCode::OK, "{}", next_day.text());
+    assert_eq!(mails(&built), 41);
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(sent::text, ',' ORDER BY day_start) FROM email_verification_daily_total"
+        )
+        .await,
+        "40,1",
+        "yesterday's 40 and today's first"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (extract(epoch FROM max(day_start))::bigint % 86400)::text \
+             FROM email_verification_daily_total"
+        )
+        .await,
+        "0",
+        "a day is keyed by its 00:00 UTC"
+    );
+}
+
+/// The ceiling is exact however the requests arrive: twenty parallel sends against a ceiling of
+/// fifteen let exactly fifteen through (one statement checks and counts), and the five refused
+/// took nothing from the user's own allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn twenty_parallel_sends_let_exactly_the_ceiling_through() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 15, 0, 0);
+    add_channels(&built, "owner_user_id", 1, 20, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    let sources: Vec<String> = (1..=20).map(|n| format!("203.0.113.{n}")).collect();
+    let answers = futures_util::future::join_all(
+        sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| send_from(&built, Who::Owner, i as u32 + 1, source)),
+    )
+    .await;
+    let sent = answers
+        .iter()
+        .filter(|a| a.status == StatusCode::OK)
+        .count();
+    let refused = answers
+        .iter()
+        .filter(|a| is_refused_with(a, Refusal::Ceiling))
+        .count();
+    assert_eq!(
+        (sent, refused),
+        (15, 5),
+        "{:?}",
+        answers.iter().map(|a| a.text()).collect::<Vec<_>>()
+    );
+    assert_eq!(mails(&built), 15);
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "15");
+    assert_eq!(per_user_sends(&built, "owner_user_id").await, "15");
+}
+
+/// THE DOMAIN BUDGET. Whoever sends, at most 50 mails a day go to the addresses of one domain
+/// (case and a display name do not make another): here the owner's 30 and the viewer's 20; the
+/// next one, from another account, is refused with the fixed 429 `0x0006001E`, and it took
+/// nothing from the other budgets or from the user's allowance. Another domain is not affected,
+/// and a day later the domain is open again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn one_victim_domain_is_mailed_at_most_fifty_times_a_day_whoever_sends() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 2000, 0, 50);
+    add_channels(&built, "owner_user_id", 1, 30, |n| match n % 3 {
+        0 => format!("v{n}@Target.Test"),
+        1 => format!("v{n}@target.test"),
+        _ => format!("Person {n} <v{n}@TARGET.TEST>"),
+    })
+    .await;
+    add_channels(&built, "user_id", 31, 20, |n| format!("v{n}@target.test")).await;
+    add_email_channel(&built, 51, "manager_user_id", "late@target.test").await;
+    add_email_channel(&built, 52, "manager_user_id", "Another <late2@TARGET.test>").await;
+    add_email_channel(&built, 53, "manager_user_id", "fine@elsewhere.test").await;
+    for n in 1..=30 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.70").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 31..=50 {
+        let sent = send_from(&built, Who::Viewer, n, "203.0.113.71").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in [51, 52] {
+        let refused = send_from(&built, Who::Manager, n, "203.0.113.72").await;
+        assert!(
+            is_refused_with(&refused, Refusal::PerDomain),
+            "{}",
+            refused.text()
+        );
+        assert!(retry_after_of(&refused).is_some_and(|secs| secs > 0));
+        assert_refusal_says_nothing_about_addresses_or_counts(&refused, "target");
+    }
+    assert_eq!(mails(&built), 50);
+    assert_eq!(
+        mails_counted_by_the_ceiling(&built).await,
+        "50",
+        "refused: not counted"
+    );
+    assert_eq!(per_user_sends(&built, "manager_user_id").await, "0");
+    let elsewhere = send_from(&built, Who::Manager, 53, "203.0.113.72").await;
+    assert_eq!(elsewhere.status, StatusCode::OK, "{}", elsewhere.text());
+    assert_eq!(per_user_sends(&built, "manager_user_id").await, "1");
+    assert_eq!(mail_guard(&built).refused_count(Refusal::PerDomain), 2);
+    // a day later the domain is open again
+    mail_guard(&built).advance_clock_for_test(24 * 3600 + 5);
+    let later = send_from(&built, Who::Manager, 51, "203.0.113.72").await;
+    assert_eq!(later.status, StatusCode::OK, "{}", later.text());
+}
+
+/// What the limits took is GIVEN BACK when the existing per-address cap then refuses the request:
+/// the mail was never sent, so it must not use up the domain budget or the ceiling that others
+/// share. Three sends to one address pass; three more attempts at it are refused by the address
+/// cap (`0x00060019`, unchanged) and cost the domain and the ceiling nothing.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_request_the_address_cap_refuses_gives_back_what_the_platform_limits_took() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 1000, 100, 5);
+    add_email_channel(&built, 1, "owner_user_id", "x@give.test").await;
+    for (n, name) in [(2, "y"), (3, "z"), (4, "w")] {
+        add_email_channel(&built, n, "owner_user_id", &format!("{name}@give.test")).await;
+    }
+    let channel = Uuid::parse_str(&channel_uuid(1)).unwrap();
+    for _ in 0..3 {
+        skip_resend_guard(&built, channel).await;
+        let sent = send_from(&built, Who::Owner, 1, "203.0.113.80").await;
+        assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    }
+    for _ in 0..3 {
+        skip_resend_guard(&built, channel).await;
+        let refused = send_from(&built, Who::Owner, 1, "203.0.113.80").await;
+        assert!(is_address_capped(&refused), "{}", refused.text());
+    }
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "3");
+    // two more mails fit in the domain's five: none of the refused attempts used one up
+    for n in [2, 3] {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.80").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    let over = send_from(&built, Who::Owner, 4, "203.0.113.80").await;
+    assert!(
+        is_refused_with(&over, Refusal::PerDomain),
+        "{}",
+        over.text()
+    );
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "5");
+    assert_eq!(mails(&built), 5);
+}
+
+/// The same when the existing PER-USER cap refuses (`0x0006001C`, unchanged): thirty sends pass,
+/// the next attempts are refused by the user cap and leave the ceiling at thirty.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_request_the_user_cap_refuses_gives_back_what_the_platform_limits_took() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 1000, 0, 0);
+    add_channels(&built, "owner_user_id", 1, 33, |n| {
+        format!("u{n}@box{n}.test")
+    })
+    .await;
+    for n in 1..=30 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.90").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    for n in 31..=33 {
+        let refused = send_from(&built, Who::Owner, n, "203.0.113.90").await;
+        assert!(is_user_capped(&refused), "{}", refused.text());
+    }
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "30");
+    assert_eq!(mails(&built), 30);
+}
+
+/// A NORMAL USER is not affected by the defaults: three mails to three of its own addresses from
+/// one address, and the limits count them and nothing more.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_normal_user_is_not_affected_by_the_default_limits() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    assert_eq!(
+        mail_guard(&built).limits(),
+        VerificationMailLimits::default(),
+        "the app runs on the defaults"
+    );
+    add_email_channel(&built, 1, "owner_user_id", "me@work.test").await;
+    add_email_channel(&built, 2, "owner_user_id", "me@home.test").await;
+    add_email_channel(&built, 3, "owner_user_id", "Me <me@mobile.test>").await;
+    for n in 1..=3 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.95").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    assert_eq!(mails(&built), 3);
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "3");
+    assert_eq!(per_user_sends(&built, "owner_user_id").await, "3");
+}
+
+/// Every limit can be turned off (0): nothing is counted then.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn with_every_limit_off_nothing_is_counted() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 0, 0, 0);
+    add_channels(&built, "owner_user_id", 1, 25, |n| {
+        format!("u{n}@same.test")
+    })
+    .await;
+    for n in 1..=25 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.97").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "0");
+    assert_eq!(mail_guard(&built).tracked(), (0, 0));
+}
+
+/// An existing database that has no day counter yet gets it from the start-up script, which is
+/// idempotent and keeps what is there.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_schema_script_adds_the_day_counter_to_an_existing_database() {
+    assert_clean_environment();
+    let db = TestDb::create().await.expect("create the test database");
+    let client = raw_client(&db, "schema-probe-235").await;
+    client
+        .batch_execute("DROP TABLE email_verification_daily_total")
+        .await
+        .expect("an older database has none of it");
+    for _ in 0..2 {
+        client
+            .batch_execute(super::BUSINESS_SCHEMA_SQL)
+            .await
+            .expect("the start-up script runs on the existing database, twice");
+    }
+    client
+        .batch_execute(
+            "INSERT INTO email_verification_daily_total (day_start, sent) \
+             VALUES ('2026-01-01T00:00:00Z', 7)",
+        )
+        .await
+        .expect("the table takes a row");
+    client
+        .batch_execute(super::BUSINESS_SCHEMA_SQL)
+        .await
+        .expect("and the script keeps it");
+    let row = client
+        .query_one(
+            "SELECT count(*), sum(sent)::bigint FROM email_verification_daily_total",
+            &[],
+        )
+        .await
+        .expect("read back");
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (1, 7));
+}
+
+/// The table keeps a week of days: a send purges the older rows, and the ones of the last week
+/// stay. (A row per day, never more than about eight.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_day_counter_table_keeps_a_week_of_rows_and_no_more() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 100, 0, 0);
+    // the guard's day is the real day (no clock moved): rows of 20, 9 and 3 days ago
+    run_sql(
+        &built,
+        "INSERT INTO email_verification_daily_total (day_start, sent) VALUES \
+         (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '20 days', 5), \
+         (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '9 days', 5), \
+         (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '3 days', 5)",
+    )
+    .await;
+    add_email_channel(&built, 1, "owner_user_id", "old@box.test").await;
+    let sent = send_from(&built, Who::Owner, 1, "203.0.113.99").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT count(*)::text FROM email_verification_daily_total"
+        )
+        .await,
+        "2",
+        "the two rows older than a week are gone; the one of three days ago and today's stay"
+    );
+}
+
+// ---- QA of VEZHA-235 ---------------------------------------------------------------------------
+
+/// When the database cannot answer the ceiling's statement (here: the table is gone) the request
+/// is REFUSED, not let through (fail closed: a platform that cannot count must not relay), the
+/// answer is the ordinary database error (no hang, no panic, no count in it), and what the
+/// in-memory limits took for it is given back, so the source and the domain lose nothing and the
+/// user's own allowance is untouched. The same send then works once the table is back.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_ceiling_statement_that_fails_refuses_the_request_and_takes_nothing() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 10, 2, 2);
+    add_channels(&built, "owner_user_id", 1, 3, |n| format!("u{n}@down.test")).await;
+    run_sql(
+        &built,
+        "ALTER TABLE email_verification_daily_total RENAME TO qa235_parked",
+    )
+    .await;
+    for n in 1..=3 {
+        let failed = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            send_from(&built, Who::Owner, n, "203.0.113.150"),
+        )
+        .await
+        .expect("a failing ceiling statement must not hang");
+        assert_eq!(
+            (failed.status, code_of(&failed).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF0002")),
+            "send {n}: {}",
+            failed.text()
+        );
+        assert_refusal_says_nothing_about_addresses_or_counts(&failed, "down");
+    }
+    assert_eq!(mails(&built), 0, "nothing was mailed");
+    assert_eq!(
+        per_user_sends(&built, "owner_user_id").await,
+        "0",
+        "nothing was taken from the user's allowance"
+    );
+    assert_eq!(
+        mail_guard(&built).tracked(),
+        (0, 0),
+        "what the in-memory limits took was given back"
+    );
+    run_sql(
+        &built,
+        "ALTER TABLE qa235_parked RENAME TO email_verification_daily_total",
+    )
+    .await;
+    // the source and the domain each still have both of their two
+    for n in 1..=2 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.150").await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    let third = send_from(&built, Who::Owner, 3, "203.0.113.150").await;
+    assert!(
+        is_refused_with(&third, Refusal::PerSource),
+        "{}",
+        third.text()
+    );
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "2");
+}
+
+/// DECISION (pinned): a send counts when it is ATTEMPTED, like the VEZHA-201 caps. A mail the
+/// SMTP server refuses (or that times out: the relay may have delivered it) keeps its slot in the
+/// ceiling, the source budget and the domain budget, so a relay that refuses or stalls cannot be
+/// used to probe the platform's limits for free.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_mail_the_smtp_server_refuses_keeps_its_slot_in_every_platform_limit() {
+    assert_clean_environment();
+    let built = build_database_app(
+        &SUITE,
+        Env::Mail(MailMode::RefuseRecipient),
+        &TestDirs::create(),
+    )
+    .await;
+    set_mail_limits(&built, 5, 2, 3);
+    add_channels(&built, "owner_user_id", 1, 4, |n| {
+        format!("u{n}@refuses.test")
+    })
+    .await;
+    for n in 1..=2 {
+        let sent = send_from(&built, Who::Owner, n, "203.0.113.151").await;
+        assert_eq!(
+            (sent.status, code_of(&sent).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00FF000C")),
+            "attempt {n}: {}",
+            sent.text()
+        );
+    }
+    assert_eq!(
+        mails_counted_by_the_ceiling(&built).await,
+        "2",
+        "the ceiling counted both attempts"
+    );
+    let third = send_from(&built, Who::Owner, 3, "203.0.113.151").await;
+    assert!(
+        is_refused_with(&third, Refusal::PerSource),
+        "the source budget counted both attempts: {}",
+        third.text()
+    );
+    // another source: the domain budget (3) counted two, one is left, then it is over
+    let other_source = send_from(&built, Who::Owner, 3, "203.0.113.152").await;
+    assert_eq!(
+        other_source.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        other_source.text()
+    );
+    let fourth = send_from(&built, Who::Owner, 4, "203.0.113.153").await;
+    assert!(
+        is_refused_with(&fourth, Refusal::PerDomain),
+        "the domain budget counted three attempts: {}",
+        fourth.text()
+    );
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "3");
+    assert_eq!(mails(&built), 0, "no mail was ever delivered");
+}
+
+/// The warning lines of the three refusals name the limit, the user id and (for the domain) the
+/// domain, and never an address or a count.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_logged_refusals_carry_the_limit_the_user_and_the_domain_but_never_an_address() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 3, 1, 2);
+    let local = format!("qa235{}", Uuid::new_v4().simple());
+    let domain = format!("log{}.test", Uuid::new_v4().simple());
+    add_channels(&built, "owner_user_id", 1, 4, |n| {
+        format!("{local}{n}@{domain}")
+    })
+    .await;
+    let sent = send_from(&built, Who::Owner, 1, "203.0.113.160").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    let by_source = send_from(&built, Who::Owner, 2, "203.0.113.160").await;
+    assert!(is_refused_with(&by_source, Refusal::PerSource));
+    let sent = send_from(&built, Who::Owner, 2, "203.0.113.161").await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.text());
+    let by_domain = send_from(&built, Who::Owner, 3, "203.0.113.162").await;
+    assert!(is_refused_with(&by_domain, Refusal::PerDomain));
+    set_mail_limits(&built, 2, 0, 0);
+    let by_ceiling = send_from(&built, Who::Owner, 3, "203.0.113.163").await;
+    assert!(is_refused_with(&by_ceiling, Refusal::Ceiling));
+    let user = fid(&built, "owner_user_id").to_string();
+    let text = logs.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("VEZHA-235") && line.contains(&user))
+        .collect();
+    for label in ["per-source", "per-domain", "daily-ceiling"] {
+        assert!(
+            lines.iter().any(|line| line.contains(label)),
+            "no {label} line in {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("per-domain") && line.contains(&domain)),
+        "the domain limit names the domain: {lines:?}"
+    );
+    for line in &lines {
+        assert!(!line.contains(&local) && !line.contains('@'), "{line}");
+    }
+    assert!(
+        !text.contains(&local),
+        "an address of this test is in a logged warning"
+    );
+}
+
+/// The edge of the UTC day: the last seconds of a day count for THAT day (so a request that
+/// started at 23:59:5x is never booked on the next day's counter), and the first second of the
+/// next day starts a counter of its own with the whole ceiling.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_last_seconds_of_a_day_count_for_that_day_and_the_next_second_starts_a_new_one() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 2, 0, 0);
+    add_channels(&built, "owner_user_id", 1, 6, |n| format!("u{n}@edge.test")).await;
+    // 23:59:57 UTC of the next day (the requests take milliseconds)
+    {
+        let guard = mail_guard(&built);
+        let now = crate::datetime::unix_secs(guard.now());
+        let target = (now.div_euclid(86_400) + 1) * 86_400 + 86_400 - 3;
+        guard.advance_clock_for_test(target - now);
+    }
+    for n in 1..=2 {
+        let sent = send_from(&built, Who::Owner, n, &format!("203.0.113.{}", 170 + n)).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    let refused = send_from(&built, Who::Owner, 3, "203.0.113.173").await;
+    assert!(
+        is_refused_with(&refused, Refusal::Ceiling),
+        "{}",
+        refused.text()
+    );
+    // past midnight: a fresh counter with the whole ceiling, and the old day's row is unchanged
+    let guard = mail_guard(&built);
+    guard.advance_clock_for_test(4);
+    for n in 3..=4 {
+        let sent = send_from(&built, Who::Owner, n, &format!("203.0.113.{}", 170 + n)).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    let refused = send_from(&built, Who::Owner, 5, "203.0.113.175").await;
+    assert!(is_refused_with(&refused, Refusal::Ceiling));
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT string_agg(sent::text, ',' ORDER BY day_start) FROM email_verification_daily_total"
+        )
+        .await,
+        "2,2",
+        "two days, two mails each"
+    );
+    assert_eq!(
+        scalar(
+            &built,
+            "SELECT (extract(epoch FROM max(day_start) - min(day_start)))::bigint::text \
+             FROM email_verification_daily_total"
+        )
+        .await,
+        "86400",
+        "consecutive UTC midnights"
+    );
+    assert_eq!(mails(&built), 4);
+}
+
+/// The churn of the in-memory tables through the route: a user whose
+/// requests are all refused by its own daily cap (VEZHA-201, `0x0006001C`) sends from a new
+/// source to a new domain every time; none of that may push the victim domain's window out of the
+/// table, and the refused requests leave no entry behind.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_user_refused_by_its_own_cap_cannot_churn_the_tables_through_the_route() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Mail(MailMode::Accept), &TestDirs::create()).await;
+    set_mail_limits(&built, 1000, 100, 100);
+    // thirty sends pass (the user's whole day), each from its own source to its own domain
+    add_channels(&built, "owner_user_id", 1, 45, |n| {
+        format!("u{n}@churn{n}.test")
+    })
+    .await;
+    for n in 1..=30 {
+        let sent = send_from(&built, Who::Owner, n, &format!("203.0.113.{n}")).await;
+        assert_eq!(sent.status, StatusCode::OK, "send {n}: {}", sent.text());
+    }
+    let before = mail_guard(&built).tracked();
+    assert_eq!(before, (30, 30), "one entry per source and per domain");
+    // fifteen more, every one a new source and a new domain, every one refused by the user cap
+    for n in 31..=45 {
+        let refused = send_from(&built, Who::Owner, n, &format!("198.51.100.{n}")).await;
+        assert_eq!(
+            (refused.status, code_of(&refused).as_deref()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("0x0006001C")),
+            "send {n}: {}",
+            refused.text()
+        );
+    }
+    assert_eq!(
+        mail_guard(&built).tracked(),
+        before,
+        "the refused requests took their entries back: nothing to churn a table with"
+    );
+    assert_eq!(mails_counted_by_the_ceiling(&built).await, "30");
 }
