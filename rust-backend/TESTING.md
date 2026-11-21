@@ -1131,6 +1131,18 @@ an agent that is really connected to the hub.
   Planted failures (each makes at least one test fail; recorded in the ticket report): the cooldown
   never expires, a throttled peer's guesses still burn the code, the peer key is the proxy's address, the
   counter is read and written in two statements, the peer table is unbounded.
+  **Known limits, accepted (TL of VEZHA-230).** (1) Timing: a wrong guess against an OPEN code takes about
+  three times as long as the refusal of a locked, expired or missing code (the counted write: roughly
+  4 ms against 1.5 ms on the test host), so a caller can tell that an unexpired, unlocked code exists
+  for an id; this predates the ticket (VEZHA-165 had it) and gives no help in guessing the code (the three
+  refused cases are one class); not changed, a uniform delay would only cost every refusal latency.
+  (2) Every refusal, locked ones included, counts against the peer: the cost of the scan of ids
+  is the point of the limit, and an agent's join is one-shot, so a legitimate peer rarely sees 20.
+  (3) The peer limit is checked, then recorded, so a burst of parallel requests from one peer can
+  overshoot it by the burst size; the code's own five guesses stay exact (one `UPDATE`). (4) After 10 000
+  distinct addresses the oldest windows are dropped, a throttled attacker's too (only the
+  many-addresses attacker, whom the ticket excludes). (5) The table is per replica, and the clock of a
+  replica shifts a lock by its skew.
 - **Time.** No test sleeps to decide a result. The 504 and the watchdog jump the
   tokio clock (`tokio::time::pause` / `advance`, the dev-dependency feature
   `test-util`; the clock is resumed at once so real database I/O is not starved);
