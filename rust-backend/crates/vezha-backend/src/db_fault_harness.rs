@@ -344,6 +344,16 @@ fn error_then_ready() -> Vec<u8> {
             b'M',
             "canceling statement due to statement timeout [fault-endpoint-secret]",
         ),
+        // what a real constraint failure carries besides its message (VEZHA-239): the failing
+        // row or key, a hint, the context and the constraint's name. Only the name and the
+        // message are meant for a log.
+        (
+            b'D',
+            "Failing row contains (fault-detail-secret-row, 424242)",
+        ),
+        (b'H', "fault-hint-secret"),
+        (b'W', "fault-where-secret"),
+        (b'n', "fault_check_name"),
     ] {
         fields.push(tag);
         fields.extend_from_slice(text.as_bytes());

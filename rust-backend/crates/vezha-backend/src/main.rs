@@ -13526,8 +13526,44 @@ async fn column_exists(
     Ok(row.get::<_, bool>(0))
 }
 
+/// An error and its causes as one log line, with a database error reduced to what is safe to log.
+/// The `Debug` form of a `tokio_postgres::Error` carries the server's `DETAIL`, `HINT` and `WHERE`,
+/// and the detail of a constraint failure holds the failing row or key (`Key (email)=(p@x) already
+/// exists`, `Failing row contains (..., 123456, ...)`): an address or a one-time code in the log.
+/// A `DbError` is therefore written as its severity, message, SQLSTATE and (when there is one)
+/// constraint NAME, on one line, and never its detail, hint, context, column or datatype. No log
+/// line may use `?err` for a database error: `db_error` and `db_status` use this (VEZHA-239, from
+/// the VEZHA-229 TL branch's shared helper).
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        parts.push(
+            match cause.downcast_ref::<tokio_postgres::error::DbError>() {
+                Some(db) => {
+                    let mut text = format!("{}: {}", db.severity(), db.message());
+                    match db.constraint() {
+                        Some(constraint) => text.push_str(&format!(
+                            " (SQLSTATE {}, constraint {constraint})",
+                            db.code().code()
+                        )),
+                        None => text.push_str(&format!(" (SQLSTATE {})", db.code().code())),
+                    }
+                    // one line: a message of a RAISE in a trigger may hold a line break
+                    text.replace(['\r', '\n'], " ")
+                }
+                None => cause.to_string(),
+            },
+        );
+        current = cause.source();
+    }
+    parts.join(": ")
+}
+
 fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
-    error!(?err, "{message}");
+    // never the Debug form of the error: it carries the DETAIL (the failing row or key); the
+    // response text is the fixed `message` (VEZHA-182, VEZHA-239)
+    error!(error = %error_chain(&err), "{message}");
     ApiError::internal(0x00FF0002, message)
 }
 
