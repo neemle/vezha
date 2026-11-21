@@ -246,7 +246,11 @@ async fn reaper_task_ends_the_orphan_and_spares_the_active_session() {
 
     // Input stops: the same task reaps it within bound + one sweep.
     tokio::time::sleep(BOUND + 2 * MIN).await;
-    assert_eq!(mgr.session_count().await, 0, "the idle session was never reaped");
+    assert_eq!(
+        mgr.session_count().await,
+        0,
+        "the idle session was never reaped"
+    );
     assert_eq!(held(), 0);
     assert_eq!(stopped_count(&mut rx, "active"), 1);
 }
@@ -424,19 +428,36 @@ async fn start_with_a_registered_id_replaces_and_cancels_the_old_session() {
     tokio::time::sleep(25 * MIN).await;
     mgr.start_session("s", 80, 5).await;
 
-    assert!(old_root.is_cancelled(), "the replaced session must be cancelled");
-    assert!(old_capture.is_cancelled(), "its capture loop must be cancelled");
+    assert!(
+        old_root.is_cancelled(),
+        "the replaced session must be cancelled"
+    );
+    assert!(
+        old_capture.is_cancelled(),
+        "its capture loop must be cancelled"
+    );
     let new_capture = mgr.capture_token("s").await.unwrap();
     let new_root = mgr.session_token("s").await.unwrap();
     assert!(!new_capture.is_cancelled() && !new_root.is_cancelled());
     assert_eq!(mgr.session_count().await, 1);
-    assert_eq!(held(), 1, "the replaced session's wake-lock must be released");
+    assert_eq!(
+        held(),
+        1,
+        "the replaced session's wake-lock must be released"
+    );
     let (started, stopped) = started_stopped(&mut rx, "s");
-    assert_eq!((started, stopped), (2, 0), "Started per start, no Stopped for the replaced one");
+    assert_eq!(
+        (started, stopped),
+        (2, 0),
+        "Started per start, no Stopped for the replaced one"
+    );
 
     // The restart counts as activity: 25 minutes of the old session's age must
     // not carry over (it would be reaped five minutes from now).
-    assert!(mgr.reap_at(Instant::now() + BOUND - MIN, BOUND).await.is_empty());
+    assert!(mgr
+        .reap_at(Instant::now() + BOUND - MIN, BOUND)
+        .await
+        .is_empty());
     assert_eq!(
         mgr.reap_at(Instant::now() + BOUND + MIN, BOUND).await,
         vec!["s".to_string()]
@@ -492,7 +513,10 @@ async fn reap_tears_every_session_down_before_it_notifies() {
 
     let pass = mgr.reap_at(Instant::now() + 2 * BOUND, BOUND);
     let waited = tokio::time::timeout(Duration::from_secs(5), pass).await;
-    assert!(waited.is_err(), "the pass must be waiting on the full channel");
+    assert!(
+        waited.is_err(),
+        "the pass must be waiting on the full channel"
+    );
     assert_eq!(mgr.session_count().await, 0);
     assert_eq!(held(), 0, "wake-locks must not wait for the notifications");
     assert!(
@@ -514,7 +538,10 @@ async fn reap_and_stop_tear_down_even_when_the_stream_is_gone() {
         mgr.session_token("b").await.unwrap(),
     );
     drop(rx);
-    assert_eq!(mgr.reap_at(Instant::now() + 2 * BOUND, BOUND).await.len(), 2);
+    assert_eq!(
+        mgr.reap_at(Instant::now() + 2 * BOUND, BOUND).await.len(),
+        2
+    );
     assert!(ta.is_cancelled() && tb.is_cancelled());
     assert_eq!((mgr.session_count().await, held()), (0, 0));
 
@@ -532,7 +559,11 @@ async fn reaper_task_survives_a_stalled_stream_and_keeps_reaping() {
     mgr.register_session("a", 50, 10).await;
     mgr.tx.try_send(AgentToServer { payload: None }).unwrap(); // stall the stream
     tokio::time::sleep(BOUND + 2 * MIN).await;
-    assert_eq!(mgr.session_count().await, 0, "reaped although the channel is full");
+    assert_eq!(
+        mgr.session_count().await,
+        0,
+        "reaped although the channel is full"
+    );
     assert_eq!(held(), 0);
 
     // Drain: the filler, then the Stopped the reaper was waiting to send.
@@ -560,7 +591,9 @@ async fn dropped_manager_never_announces_after_the_drop() {
         // would find the idle session in the registry it still holds and send.
         tokio::time::sleep(BOUND + 5 * MIN).await;
         assert_eq!(started_stopped(&mut rx, "s"), (0, 0), "round {round}");
-        assert!(weak.upgrade().is_none(), "round {round}: the registry leaked");
+        assert!(
+            weak.upgrade().is_none(),
+            "round {round}: the registry leaked"
+        );
     }
 }
-

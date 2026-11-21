@@ -198,7 +198,10 @@ impl VncManager {
         // for good (VEZHA-222 QA). No `Stopped` for it: the id lives on in the
         // new session and the backend would take that for the new one ending.
         if let Some(old) = replaced {
-            tracing::warn!("VNC session {} started again: replacing the running one", session_id);
+            tracing::warn!(
+                "VNC session {} started again: replacing the running one",
+                session_id
+            );
             teardown(old);
         }
         capture_cancel
@@ -218,6 +221,11 @@ impl VncManager {
 
         tokio::spawn(async move {
             if let Err(e) = capture::capture_loop(&sid, tx.clone(), quality, fps, capture_cancel).await {
+                // A failed capture does NOT end the session (VEZHA-222 QA, decided):
+                // on Windows the viewer can still open an RDP bridge over the same
+                // session after the legacy capture failed, so ending it here would
+                // break that login. The entry and its wake-lock stay until the
+                // viewer's stop or the idle reaper (30 min), whichever is first.
                 tracing::error!("VNC capture loop error for {}: {}", sid, e);
                 let _ = tx.send(AgentToServer {
                     payload: Some(agent_to_server::Payload::VncData(VncData {
