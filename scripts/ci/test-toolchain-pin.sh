@@ -231,6 +231,9 @@ fresh; edit $sr 's/$/\r/';                                                  meta
 # --- the canary must be compiled (found by the QA of VEZHA-243) ----------------------------------
 fresh; edit $canary 's|^#\[expect(clippy::result_large_err)\]$|#[cfg(any())]\n&|'; meta "meta: the canary compiled out with cfg(any())" 1
 fresh; edit $canary 's|^#\[expect(clippy::result_large_err)\]$|#[ignore]\n&|';       meta "meta: an ignore attribute on the canary" 1
+# a Windows checkout may give clippy.toml and the canary CRLF endings (this repo has no eol rule for them)
+fresh; edit rust-backend/clippy.toml 's/$/\r/'; edit $canary 's/$/\r/';     meta "meta: a CRLF clippy.toml and canary pass" 0
+fresh; edit rust-backend/clippy.toml 's/$/\r/'; edit $canary 's/$/\r/'; edit rust-backend/clippy.toml 's/^large-error-threshold = 177\r$/large-error-threshold = 300\r/'; meta "meta: a CRLF clippy.toml with the threshold raised alone" 1
 
 # --- the host agent's canary (VEZHA-246): checked like the backend's once it exists ----------------
 # While VEZHA-246 is not merged the agent files are optional (require_agent_canary=0); each case

@@ -243,7 +243,7 @@ check_canary() { # check_canary LABEL TOML CANARY CARGO-TOML REQUIRED(0|1): sets
   if [ ! -f "$toml" ]; then
     report "$toml is missing (the large-error-threshold that the $label canary pins is gone)"
   else
-    threshold=$(sed -n -E 's/^large-error-threshold[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*(#.*)?$/\1/p' "$toml")
+    threshold=$(tr -d '\r' <"$toml" | sed -n -E 's/^large-error-threshold[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*(#.*)?$/\1/p')
     case "$threshold" in
       ''|*[!0-9]*) report "$toml: no single 'large-error-threshold = N' line (found '$threshold')"; threshold="" ;;
     esac
@@ -251,15 +251,17 @@ check_canary() { # check_canary LABEL TOML CANARY CARGO-TOML REQUIRED(0|1): sets
   if [ ! -f "$canary" ]; then
     report "$canary is missing (nothing pins the $label large-error-threshold any more)"
   else
-    after=$(grep -A1 -xF '#[expect(clippy::result_large_err)]' "$canary" || true)
+    # CR-tolerant (a CRLF checkout on Windows): the files are read through tr; no grep -q on a pipe
+    # (an early exit would make the pipeline fail under pipefail)
+    after=$(tr -d '\r' <"$canary" | grep -A1 -xF '#[expect(clippy::result_large_err)]' || true)
     case "$after" in
       *'pub fn canary()'*) ;;
       *) report "$canary: '#[expect(clippy::result_large_err)]' is not directly above 'pub fn canary()'" ;;
     esac
-    if grep -Eq '^[[:space:]]*#!?\[[[:space:]]*(cfg|cfg_attr|ignore)([^A-Za-z0-9_]|$)' "$canary"; then
+    if tr -d '\r' <"$canary" | grep -E '^[[:space:]]*#!?\[[[:space:]]*(cfg|cfg_attr|ignore)([^A-Za-z0-9_]|$)' >/dev/null; then
       report "$canary: a cfg / cfg_attr / ignore attribute (the canary would be compiled out)"
     fi
-    len=$(sed -n -E 's/^pub fn canary\(\) -> Result<\(\), \[u8; ([0-9]+)\]> *\{$/\1/p' "$canary")
+    len=$(tr -d '\r' <"$canary" | sed -n -E 's/^pub fn canary\(\) -> Result<\(\), \[u8; ([0-9]+)\]> *\{$/\1/p')
     case "$len" in
       ''|*[!0-9]*) report "$canary: 'pub fn canary() -> Result<(), [u8; N]> {' not found" ;;
       *)
