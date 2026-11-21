@@ -125,7 +125,7 @@ const UNCOVERED_BEHAVIOURS: &[(&str, &str)] = &[
     ),
     (
         "POST vacuum-metrics: `VACUUM FULL metric_samples` on a hypertable",
-        "needs the timescaledb extension (VEZHA-31); only the immediate 202 (and the 500 without a metrics database) is pinned: the vacuum runs in a spawned task whose outcome, duration and ACCESS EXCLUSIVE lock are not observable, and on a hypertable it works per chunk",
+        "needs the timescaledb extension (VEZHA-31); only the immediate 202 of the FIRST call (and the 500 without a metrics database) is pinned by snapshots: the vacuum runs in a spawned task whose duration and ACCESS EXCLUSIVE lock are not observable through the API, and on a hypertable it works per chunk. The second answers (409 while a run is in flight, 429 right after one), the run bound and the logged / counted outcome are proved by `vacuum_route_tests.rs` and `vacuum_gate_tests.rs` (VEZHA-83)",
     ),
     (
         "Keycloak admin client with a service account (KEYCLOAK_SERVICE_CLIENT_ID / _SECRET)",
@@ -208,7 +208,7 @@ const PINNED_QUESTIONABLE: &[(&str, &str)] = &[
     ),
     (
         "vacuum_metrics_is_accepted",
-        "only the immediate 202 (and the 500 without a metrics database) is proven by snapshots. The rest is CODE READING ONLY, nothing observable through the API or on the stand-in backs it: the handler spawns `VACUUM FULL metric_samples` and drops its failure (`let _ =`); every call spawns another one (no single-flight, no rate limit); VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31) (VEZHA-83)",
+        "only the immediate 202 of a first call (and the 500 without a metrics database) is proven by snapshots (every case and matrix cell has a fresh app, hence a fresh gate). Since VEZHA-83 the run is single-flight (409 `0x0008003C` while one is in flight), not back to back (429 `0x0008003D` for 30 minutes after one ends), bounded (statement_timeout 10 minutes, lock_timeout 30 s) and its outcome is logged and counted: proved by `vacuum_route_tests.rs` / `vacuum_gate_tests.rs`, not by snapshots. Still CODE READING ONLY: that VACUUM FULL takes an ACCESS EXCLUSIVE lock on the table the agents ingest into and the charts read, for as long as it runs (observable only on a real hypertable, VEZHA-31); a non-blocking strategy is an owner decision (TESTING.md)",
     ),
     // ---- validation and shape ----------------------------------------------
     (
