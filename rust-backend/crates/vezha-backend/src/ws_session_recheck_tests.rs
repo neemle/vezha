@@ -1958,16 +1958,70 @@ async fn command_line_flag_table<W: World, F: std::future::Future<Output = W>>(
         (Change::None, Who::Platform, true, KEEP, true),
         (Change::None, Who::Manager, false, KEEP, false),
         (Change::None, Who::Viewer, false, KEEP, false),
-        (Change::SetRole(Who::Admin, "Manager"), Who::Admin, true, KEEP, false),
-        (Change::SetRole(Who::Admin, "Viewer"), Who::Admin, true, KEEP, false),
-        (Change::SetRole(Who::Admin, "Viewer"), Who::Owner, true, KEEP, true),
-        (Change::SetRole(Who::Viewer, "Admin"), Who::Viewer, false, KEEP, false),
-        (Change::SetRole(Who::Manager, "Admin"), Who::Manager, false, KEEP, false),
-        (Change::RemoveMember(Who::Admin), Who::Admin, true, END, true),
-        (Change::RemoveMember(Who::Viewer), Who::Viewer, false, END, false),
+        (
+            Change::SetRole(Who::Admin, "Manager"),
+            Who::Admin,
+            true,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Admin, "Viewer"),
+            Who::Admin,
+            true,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Admin, "Viewer"),
+            Who::Owner,
+            true,
+            KEEP,
+            true,
+        ),
+        (
+            Change::SetRole(Who::Viewer, "Admin"),
+            Who::Viewer,
+            false,
+            KEEP,
+            false,
+        ),
+        (
+            Change::SetRole(Who::Manager, "Admin"),
+            Who::Manager,
+            false,
+            KEEP,
+            false,
+        ),
+        (
+            Change::RemoveMember(Who::Admin),
+            Who::Admin,
+            true,
+            END,
+            true,
+        ),
+        (
+            Change::RemoveMember(Who::Viewer),
+            Who::Viewer,
+            false,
+            END,
+            false,
+        ),
         (Change::DeleteServer, Who::Owner, true, END, true),
-        (Change::MoveServerToTheOtherCluster, Who::Admin, true, END, true),
-        (Change::MoveServerToTheOtherCluster, Who::Platform, true, KEEP, true),
+        (
+            Change::MoveServerToTheOtherCluster,
+            Who::Admin,
+            true,
+            END,
+            true,
+        ),
+        (
+            Change::MoveServerToTheOtherCluster,
+            Who::Platform,
+            true,
+            KEEP,
+            true,
+        ),
     ];
     if database {
         cases.push((Change::Block(Who::Admin), Who::Admin, true, END, true));
@@ -1975,7 +2029,13 @@ async fn command_line_flag_table<W: World, F: std::future::Future<Output = W>>(
     }
     if database && grants_table {
         cases.push((Change::None, Who::GrantOnly, true, KEEP, true));
-        cases.push((Change::DeleteGrant(Who::GrantOnly), Who::GrantOnly, true, END, true));
+        cases.push((
+            Change::DeleteGrant(Who::GrantOnly),
+            Who::GrantOnly,
+            true,
+            END,
+            true,
+        ));
     }
     for (change, who, started_full, verdict, flag_after) in cases {
         let world = make().await;
@@ -2128,7 +2188,10 @@ async fn db_a_tick_that_cannot_ask_keeps_the_command_lines_and_the_next_one_that
     )
     .await;
     tokio::time::sleep(StdDuration::from_millis(200)).await;
-    assert!(!task.is_finished(), "an outage at a tick must not end the stream");
+    assert!(
+        !task.is_finished(),
+        "an outage at a tick must not end the stream"
+    );
     assert!(
         flag.load(AtomicOrdering::SeqCst),
         "a tick that could not ask keeps the flag (decision of VEZHA-215 QA)"

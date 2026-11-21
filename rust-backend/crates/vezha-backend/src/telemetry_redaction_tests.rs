@@ -253,7 +253,10 @@ async fn a_sample_another_nodes_agent_left_in_redis_is_redacted_for_each_caller(
     // `read_telemetry_from_redis`): no entry, so nothing to redact
     let other = Uuid::new_v4();
     let text = frame(build_sse_event(&hub, &redis, other, ALL_SECTIONS, true).await).await;
-    assert!(!text.contains("--password") && !text.contains("/usr/"), "{text}");
+    assert!(
+        !text.contains("--password") && !text.contains("/usr/"),
+        "{text}"
+    );
 }
 
 /// The caller of a tick as the tick sees it: with no business database the snapshot stands, and a
