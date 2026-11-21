@@ -14013,20 +14013,68 @@ async fn send_email(
     // (any member can make the platform mail any address) and does not belong in log storage.
     let recipient = mail_log_recipient(to);
     mailer.send(email).await.map_err(|e| {
-        error!(recipient_domain = %recipient, %subject, %e, "failed to send email");
-        ApiError::internal(0x00FF000C, format!("failed to send email: {e}"))
+        // An SMTP server's refusal often quotes the address ("550 <person@x> unknown"): the text
+        // is scrubbed of the recipient before it is logged AND before it is returned (VEZHA-239).
+        let shown = redact_mail_address(&e.to_string(), to);
+        error!(recipient_domain = %recipient, %subject, error = %shown, "failed to send email");
+        ApiError::internal(0x00FF000C, format!("failed to send email: {shown}"))
     })?;
     info!(recipient_domain = %recipient, %subject, "email sent");
     Ok(())
 }
 
-/// What the mail log says about a recipient: the domain after the last `@` (lower case, at most 255
-/// characters), or `-` when there is none. Never the local part, never a display name.
+/// What the mail log says about a recipient: the domain after the last `@` (lower case, control
+/// characters dropped, at most 255 characters), or `-` when there is none (no `@`, or nothing
+/// after it). Never the local part, never a display name.
 fn mail_log_recipient(to: &str) -> String {
-    match to.trim().trim_end_matches('>').rsplit_once('@') {
-        Some((_, domain)) => domain.trim().to_lowercase().chars().take(255).collect(),
-        None => "-".to_string(),
+    let domain: String = match to.trim().trim_end_matches('>').rsplit_once('@') {
+        Some((_, domain)) => domain
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(255)
+            .collect(),
+        None => String::new(),
+    };
+    if domain.is_empty() {
+        "-".to_string()
+    } else {
+        domain
     }
+}
+
+/// `text` with every occurrence of the recipient's bare address (ASCII case ignored) replaced by
+/// `<address redacted>`, for texts that come back from an SMTP server or the mail library and may
+/// quote it. The bare address is what sits between `<` and `>` of a `Name <address>` recipient, or
+/// the whole trimmed string. A recipient with no `@` has no address to find; the local part alone
+/// is not searched for (a short one would mangle the text).
+fn redact_mail_address(text: &str, to: &str) -> String {
+    let to = to.trim();
+    let address = match (to.rfind('<'), to.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &to[open + 1..close],
+        _ => to,
+    }
+    .trim();
+    if !address.contains('@') {
+        return text.to_string();
+    }
+    let (haystack, needle) = (text.as_bytes(), address.as_bytes());
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        if haystack[at..].len() >= needle.len()
+            && haystack[at..at + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            out.extend_from_slice(b"<address redacted>");
+            at += needle.len();
+        } else {
+            out.push(haystack[at]);
+            at += 1;
+        }
+    }
+    // the needle is whole UTF-8 and UTF-8 is self-synchronising, so a match never splits a char
+    String::from_utf8(out).unwrap_or_else(|_| "<unprintable>".to_string())
 }
 
 fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {

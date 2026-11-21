@@ -467,6 +467,47 @@ async fn one_peer_that_never_answers_stalls_every_later_notification() {
     assert_eq!(bot.calls_of("sendMessage").len(), 1);
 }
 
+/// VEZHA-239: what the worker logs when an alert mail cannot be delivered names the recipient's
+/// DOMAIN, the user and the error, and never the address (before: `to = %email`, the channel
+/// owner's verified mailbox). The failing path is the production `send_email` against the SMTP
+/// stub refusing the recipient; the line is read from the process-wide capture (VEZHA-165 tests)
+/// by a user id and a domain no other test uses. Needs no database.
+#[tokio::test]
+async fn a_failed_alert_mail_is_logged_by_domain_not_by_address() {
+    let logs = crate::enrolment_otp_tests::capture_warnings();
+    let mail = SmtpStub::start().await;
+    mail.set_mode(MailMode::RefuseRecipient);
+    let domain = format!("alertlog-{}.example", Uuid::new_v4().simple());
+    let user = Uuid::new_v4();
+    dispatch_email(
+        &smtp_config(&mail),
+        &format!("SecretOwner.Name@{domain}"),
+        user,
+        "Alert: cpu.total Critical threshold",
+        "Server web-01: cpu.total avg=97.25, threshold=95",
+    )
+    .await;
+    assert!(mail.messages().is_empty(), "premise: the mail was refused");
+    let text = logs.text();
+    let ours: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(&user.to_string()))
+        .collect();
+    assert_eq!(ours.len(), 1, "one failure, one line: {ours:?}");
+    let line = ours[0];
+    assert!(line.contains("ERROR"), "{line}");
+    assert!(line.contains("0x00060002"), "the error code is kept: {line}");
+    assert!(
+        line.contains(&format!("recipient_domain={domain}")),
+        "the domain is kept: {line}"
+    );
+    assert!(line.contains("550"), "the error class is kept: {line}");
+    assert!(
+        text.lines().all(|l| !l.to_lowercase().contains("secretowner")),
+        "the address reached the log: {text}"
+    );
+}
+
 // ---- the link flow --------------------------------------------------------
 
 async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {
