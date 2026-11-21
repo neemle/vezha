@@ -111,7 +111,11 @@ mod proto;
 #[cfg(test)]
 mod redis_stub;
 #[cfg(test)]
+mod role_refusal_corpus_tests;
+#[cfg(test)]
 mod role_refusal_log_tests;
+#[cfg(test)]
+mod role_refusal_qa_tests;
 #[cfg(test)]
 mod route_inventory_tests;
 #[cfg(test)]

@@ -928,6 +928,14 @@ const SERVER_GATE_CODES: [u64; 7] = [
     0x000B0009, 0x000B000A, 0x000B000B, 0x000B000C, 0x000B000D, 0x000B000E, 0x00030022,
 ];
 
+/// Is `code` the code of a refusal that goes through the helper (a role gate, the six server
+/// gates, the outsider branch of a server route, the licence rule of the licence gate)?
+pub(crate) fn is_role_code(code: u64) -> bool {
+    code == 0x00080039
+        || SERVER_GATE_CODES.contains(&code)
+        || ROLE_SITES.iter().any(|(listed, _, _)| *listed == code)
+}
+
 /// Role refusals of the in-memory twins (no business database): the same rule, a different
 /// storage path that the HTTP matrices of the database tier cannot reach.
 const IN_MEMORY_TWINS: [u64; 21] = [

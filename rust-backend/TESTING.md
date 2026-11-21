@@ -1893,6 +1893,26 @@ handler, any handler that asks for the caller's cluster role and neither refuses
 listed as reading it only, and a 403 built by hand. The in-memory twins (the second code of each pair) are
 proved by the sweep only, not by a run.
 
+**QA of the ticket** (`src/role_refusal_corpus_tests.rs`, `src/role_refusal_qa_tests.rs`). The corpus
+replays about 450 requests (every role gate of the inventory as no token, an outsider, Viewer, Manager,
+cluster Admin, Owner and platform admin, plus the same routes on a cluster and a server that do not exist)
+and, with `VEZHA_QA_DUMP=<file>`, writes status, ALL headers and body of each answer with ids numbered by
+first appearance; the file compiles on the commit before VEZHA-226, and a `diff` of the two dumps (with the
+two things that are random per run, timestamps and OTP codes, replaced) is empty: logging a refusal changes
+no byte. The QA tests then pin: exactly one line per role refusal of the corpus and none for any other
+answer (the burst cap excepted), no part of a request (query, body, headers, user agent, referer, cookie,
+e-mail, client address) in any log line, 32 threads on one key counting exactly (the burst logged, every
+other refusal counted), a table that never grows past its cap nor loses a line for 100 000 distinct keys,
+10 000 probes of one route logging at most the burst per window with lines + reported + pending equal to the
+probes, a failing audit table never stopping an OTP mint (the convention of `write_audit_log`, VEZHA-214: the
+row is counted and logged at ERROR, the code is stored and returned; there is no audit-or-refuse rule for the
+mints, the sensitive allowed actions of VEZHA-211 and VEZHA-217 follow the same one), the audit API listing the
+mint rows (newest first, actor as an e-mail, client address, no metadata, never the code), and a second
+sweep for a 403 spelled in a way the first cannot see (`(StatusCode::FORBIDDEN, Json(..))`,
+`from_u16(403)`, `.status(403)`): every such line of `main.rs` is listed with its reason. Known, accepted: a
+table full of live keys scans its 4096 entries once per new key (about 140 microseconds in a debug build); a
+refusal of a membership gate (the outsider of a cluster route) is not logged, a server route's outsider is.
+
 ### The real-socket tier (`src/socket_harness.rs`, VEZHA-48)
 
 `Router::oneshot` cannot upgrade a WebSocket or read a stream. `SocketServer::start`
